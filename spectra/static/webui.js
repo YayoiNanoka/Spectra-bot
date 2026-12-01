@@ -4380,12 +4380,15 @@ async function loadDiaryDetail(diaryDate) {
   renderDiaryList();
   try {
     const res = await apiFetch(`/api/diaries/${encodeURIComponent(diaryDate)}`);
+    const data = res.data || {};
+    if (res.status === 401) {
+      openAuthModal("请输入访问令牌以查看日记。");
+      return;
+    }
     if (!res.ok) {
-      const data = await res.json().catch(() => ({}));
       showToast(data.detail || "加载日记详情失败。", "danger");
       return;
     }
-    const data = await res.json();
     state.selectedDiaryDetail = data.diary || null;
     state.selectedDiarySessions = Array.isArray(data.sessions) ? data.sessions : [];
     renderDiaryDetail();
@@ -4400,14 +4403,20 @@ async function loadDiaryDetail(diaryDate) {
 async function loadDiaries(preferredDate = "") {
   try {
     const res = await apiFetch("/api/diaries?limit=30");
+    const data = res.data || {};
+    if (res.status === 401) {
+      openAuthModal("请输入访问令牌以查看日记。");
+      return;
+    }
     if (!res.ok) {
-      const data = await res.json().catch(() => ({}));
       showToast(data.detail || "加载日记列表失败。", "danger");
       return;
     }
-    const data = await res.json();
     state.diaries = Array.isArray(data.diaries) ? data.diaries : [];
     state.diaryCanGenerate = Boolean(data.can_generate);
+    if (els.btnDiaryGenerate) {
+      els.btnDiaryGenerate.disabled = !state.diaryCanGenerate || state.diaryGenerating;
+    }
     const target =
       preferredDate && state.diaries.some((d) => d.diary_date === preferredDate)
         ? preferredDate
@@ -4443,7 +4452,7 @@ async function handleGenerateDiary() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ diary_date: dateVal, force: true }),
     });
-    const data = await res.json().catch(() => ({}));
+    const data = res.data || {};
     if (!res.ok) {
       showToast(data.detail || "生成日记失败。", "danger");
       return;
@@ -4581,12 +4590,15 @@ async function loadRuntimeLogs() {
     if (logger) params.set("logger", logger);
     if (q) params.set("q", q);
     const res = await apiFetch(`/api/logs?${params.toString()}`);
+    const data = res.data || {};
+    if (res.status === 401) {
+      openAuthModal("请输入访问令牌以查看运行日志。");
+      return;
+    }
     if (!res.ok) {
-      const data = await res.json().catch(() => ({}));
       showToast(data.detail || "加载运行日志失败。", "danger");
       return;
     }
-    const data = await res.json();
     state.logsItems = Array.isArray(data.items) ? data.items : [];
     state.logsSource = data.source || "file";
     state.logsFilePath = data.file_path || "";
@@ -4602,8 +4614,8 @@ async function loadRuntimeLogs() {
 async function handleClearLogs() {
   try {
     const res = await apiFetch("/api/logs/clear", { method: "POST" });
+    const data = res.data || {};
     if (!res.ok) {
-      const data = await res.json().catch(() => ({}));
       showToast(data.detail || "清空日志缓冲失败。", "danger");
       return;
     }
@@ -4727,12 +4739,15 @@ async function loadTraces() {
     if (els.tracesOnlyErrors?.checked) params.set("only_errors", "true");
 
     const res = await apiFetch(`/api/traces?${params.toString()}`);
+    const data = res.data || {};
+    if (res.status === 401) {
+      openAuthModal("请输入访问令牌以查看决策遥测。");
+      return;
+    }
     if (!res.ok) {
-      const data = await res.json().catch(() => ({}));
       showToast(data.detail || "加载决策遥测失败。", "danger");
       return;
     }
-    const data = await res.json();
     state.tracesEnabled = data.enabled !== false;
     state.tracesEntries = Array.isArray(data.entries) ? data.entries : [];
     state.tracesStats = data.stats || null;
