@@ -54,6 +54,17 @@ export function formatEnumLabel(value) {
     : key;
 }
 
+export function splitStickerTags(raw) {
+  return Array.from(
+    new Set(
+      String(raw || "")
+        .split(/[,，、;\n]+/)
+        .map((s) => s.trim())
+        .filter(Boolean)
+    )
+  );
+}
+
 export function localizeValidationError(err) {
   const rawMsg = String(err?.msg ?? "").trim();
   const errType = String(err?.type ?? "");
@@ -751,7 +762,7 @@ const state = {
   configExists: true,
   corruptedRecovery: null, // { detail, errors } when disk config is invalid
   activeSection: null,
-  viewMode: "visual", // "visual" | "personas" | "raw"
+  viewMode: "visual", // "visual" | "personas" | "stickers" | "raw"
   searchQuery: "",
   errorsByPath: new Map(), // "a.b.c" -> string[]
   widgetParseErrors: new Map(), // "a.b.c" -> string (live local widget error)
@@ -764,6 +775,17 @@ const state = {
   personasLoaded: false,
   personasLoading: false,
   personaModal: null, // { mode: "create" | "edit", originalId, pairs, saving }
+  stickers: [],
+  stickerCategories: [],
+  stickerCategory: "",
+  stickerSearch: "",
+  stickerIncludeDisabled: true,
+  stickerImportJob: null,
+  stickerWasImporting: false,
+  stickerPollTimer: null,
+  stickerSearchTimer: null,
+  stickerModal: null, // { id, saving }
+  stickerImageCache: new Map(),
   rawErrors: [],
   saving: false,
   restartRequired: false,
@@ -785,6 +807,7 @@ function initElements() {
     dirtyIndicator: document.getElementById("dirty-indicator"),
     modeVisual: document.getElementById("mode-visual"),
     modePersonas: document.getElementById("mode-personas"),
+    modeStickers: document.getElementById("mode-stickers"),
     modeRaw: document.getElementById("mode-raw"),
     btnDefaults: document.getElementById("btn-defaults"),
     btnReload: document.getElementById("btn-reload"),
@@ -799,6 +822,7 @@ function initElements() {
     bannerStack: document.getElementById("banner-stack"),
     visualView: document.getElementById("visual-view"),
     personasView: document.getElementById("personas-view"),
+    stickersView: document.getElementById("stickers-view"),
     rawView: document.getElementById("raw-view"),
     sectionHeader: document.getElementById("section-header"),
     formRoot: document.getElementById("form-root"),
@@ -828,6 +852,31 @@ function initElements() {
     personaModalError: document.getElementById("persona-modal-error"),
     personaModalCancel: document.getElementById("persona-modal-cancel"),
     personaModalSave: document.getElementById("persona-modal-save"),
+    stickerCountBadge: document.getElementById("sticker-count-badge"),
+    stickerCategoryFilter: document.getElementById("sticker-category-filter"),
+    stickerSearchInput: document.getElementById("sticker-search-input"),
+    stickerIncludeDisabled: document.getElementById("sticker-include-disabled"),
+    stickerPackDir: document.getElementById("sticker-pack-dir"),
+    btnStickerImport: document.getElementById("btn-sticker-import"),
+    btnStickerSyncQq: document.getElementById("btn-sticker-sync-qq"),
+    stickerImportProgress: document.getElementById("sticker-import-progress"),
+    stickerImportText: document.getElementById("sticker-import-text"),
+    stickerImportPct: document.getElementById("sticker-import-pct"),
+    stickerImportBar: document.getElementById("sticker-import-bar"),
+    stickerGrid: document.getElementById("sticker-grid"),
+    stickerModal: document.getElementById("sticker-modal"),
+    stickerModalPreview: document.getElementById("sticker-modal-preview"),
+    stickerModalTitle: document.getElementById("sticker-modal-title"),
+    stickerForm: document.getElementById("sticker-form"),
+    stickerFieldDesc: document.getElementById("sticker-field-desc"),
+    stickerFieldCategory: document.getElementById("sticker-field-category"),
+    stickerFieldOcr: document.getElementById("sticker-field-ocr"),
+    stickerFieldTags: document.getElementById("sticker-field-tags"),
+    stickerFieldScenarios: document.getElementById("sticker-field-scenarios"),
+    stickerFieldEnabled: document.getElementById("sticker-field-enabled"),
+    stickerModalError: document.getElementById("sticker-modal-error"),
+    stickerModalCancel: document.getElementById("sticker-modal-cancel"),
+    stickerModalSave: document.getElementById("sticker-modal-save"),
     authModal: document.getElementById("auth-modal"),
     authForm: document.getElementById("auth-form"),
     authInput: document.getElementById("auth-token-input"),
@@ -2617,13 +2666,19 @@ function applyViewModeDom(targetMode) {
   state.viewMode = targetMode;
   const isVisual = targetMode === "visual";
   const isPersonas = targetMode === "personas";
+  const isStickers = targetMode === "stickers";
   const isRaw = targetMode === "raw";
+  const isSubManager = isPersonas || isStickers;
 
   els.modeVisual.classList.toggle("active", isVisual);
   els.modeVisual.setAttribute("aria-selected", String(isVisual));
   if (els.modePersonas) {
     els.modePersonas.classList.toggle("active", isPersonas);
     els.modePersonas.setAttribute("aria-selected", String(isPersonas));
+  }
+  if (els.modeStickers) {
+    els.modeStickers.classList.toggle("active", isStickers);
+    els.modeStickers.setAttribute("aria-selected", String(isStickers));
   }
   els.modeRaw.classList.toggle("active", isRaw);
   els.modeRaw.setAttribute("aria-selected", String(isRaw));
@@ -2632,28 +2687,34 @@ function applyViewModeDom(targetMode) {
   if (els.personasView) {
     els.personasView.classList.toggle("hidden", !isPersonas);
   }
+  if (els.stickersView) {
+    els.stickersView.classList.toggle("hidden", !isStickers);
+  }
   els.rawView.classList.toggle("hidden", !isRaw);
 
-  els.sidebar.classList.toggle("hidden", isPersonas);
+  els.sidebar.classList.toggle("hidden", !isVisual);
   if (els.mobileNavBtn) {
-    els.mobileNavBtn.classList.toggle("hidden", isPersonas);
+    els.mobileNavBtn.classList.toggle("hidden", !isVisual);
   }
   if (els.mainPane) {
-    els.mainPane.classList.toggle("wide-pane", isPersonas);
+    els.mainPane.classList.toggle("wide-pane", isSubManager);
   }
   if (els.topbarSearchWrap) {
-    els.topbarSearchWrap.classList.toggle("hidden", isPersonas);
+    els.topbarSearchWrap.classList.toggle("hidden", isSubManager);
   }
-  els.btnDefaults.classList.toggle("hidden", isPersonas);
-  els.btnReload.classList.toggle("hidden", isPersonas);
-  els.btnSave.classList.toggle("hidden", isPersonas);
-  els.dirtyIndicator.classList.toggle("hidden", !state.dirty || isPersonas);
+  els.btnDefaults.classList.toggle("hidden", isSubManager);
+  els.btnReload.classList.toggle("hidden", isSubManager);
+  els.btnSave.classList.toggle("hidden", isSubManager);
+  els.dirtyIndicator.classList.toggle("hidden", !state.dirty || isSubManager);
 }
 
 function switchViewMode(targetMode) {
   if (targetMode === state.viewMode) return;
 
   const prevMode = state.viewMode;
+  if (prevMode === "stickers" && targetMode !== "stickers") {
+    stopStickerPolling();
+  }
 
   if (prevMode === "raw" && targetMode === "visual") {
     const parsed = parseRawEditorJson();
@@ -2668,7 +2729,10 @@ function switchViewMode(targetMode) {
     recomputeDirty();
     renderSidebar();
     renderForm();
-  } else if (prevMode === "raw" && targetMode === "personas") {
+  } else if (
+    prevMode === "raw" &&
+    (targetMode === "personas" || targetMode === "stickers")
+  ) {
     const parsed = parseRawEditorJson();
     if (parsed.ok) {
       clearLocalWidgetState();
@@ -2698,6 +2762,8 @@ function switchViewMode(targetMode) {
 
   if (targetMode === "personas") {
     void loadPersonas();
+  } else if (targetMode === "stickers") {
+    void loadStickers();
   }
 }
 
@@ -3341,6 +3407,433 @@ async function loadPersonas() {
   }
 }
 
+/* ---------- Sticker Library Manager ---------- */
+
+function stopStickerPolling() {
+  if (state.stickerPollTimer !== null) {
+    window.clearTimeout(state.stickerPollTimer);
+    state.stickerPollTimer = null;
+  }
+}
+
+function scheduleStickerPolling() {
+  stopStickerPolling();
+  if (state.viewMode === "stickers" && state.stickerImportJob?.running) {
+    state.stickerPollTimer = window.setTimeout(() => {
+      void loadStickers({ silent: true });
+    }, 1500);
+  }
+}
+
+function bindStickerImageSrc(imgEl, stickerId) {
+  const url = `/api/stickers/${encodeURIComponent(String(stickerId))}/image`;
+  const token = getAuthToken();
+  if (!token) {
+    imgEl.src = url;
+    return;
+  }
+  const cached = state.stickerImageCache.get(stickerId);
+  if (cached) {
+    imgEl.src = cached;
+    return;
+  }
+  fetch(url, { headers: { Authorization: `Bearer ${token}` } })
+    .then((resp) => (resp.ok ? resp.blob() : null))
+    .then((blob) => {
+      if (!blob) return;
+      const objUrl = URL.createObjectURL(blob);
+      state.stickerImageCache.set(stickerId, objUrl);
+      imgEl.src = objUrl;
+    })
+    .catch(() => {});
+}
+
+function renderStickerImportJob() {
+  const job = state.stickerImportJob;
+  if (!els.stickerImportProgress) return;
+  if (!job || !job.running) {
+    els.stickerImportProgress.classList.add("hidden");
+    if (els.btnStickerImport) {
+      els.btnStickerImport.disabled = false;
+      els.btnStickerImport.textContent = "导入并识图向量化";
+    }
+    return;
+  }
+  els.stickerImportProgress.classList.remove("hidden");
+  const done = Number(job.done) || 0;
+  const total = Number(job.total) || 0;
+  const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0;
+  els.stickerImportText.textContent =
+    total > 0
+      ? `正在导入并识图向量化：${done} / ${total}（${job.pack_dir || ""}）`
+      : `正在扫描表情包目录：${job.pack_dir || ""}...`;
+  els.stickerImportPct.textContent = `${pct}%`;
+  els.stickerImportBar.style.width = `${pct}%`;
+  if (els.btnStickerImport) {
+    els.btnStickerImport.disabled = true;
+    els.btnStickerImport.textContent = "导入中...";
+  }
+}
+
+function renderStickerCategories() {
+  if (!els.stickerCategoryFilter) return;
+  const prev = state.stickerCategory;
+  els.stickerCategoryFilter.textContent = "";
+  const allOpt = document.createElement("option");
+  allOpt.value = "";
+  allOpt.textContent = "全部分类";
+  els.stickerCategoryFilter.appendChild(allOpt);
+  for (const cat of state.stickerCategories) {
+    const opt = document.createElement("option");
+    opt.value = cat;
+    opt.textContent = cat;
+    els.stickerCategoryFilter.appendChild(opt);
+  }
+  els.stickerCategoryFilter.value = state.stickerCategories.includes(prev) ? prev : "";
+}
+
+function renderStickersView() {
+  if (!els.stickerGrid) return;
+  renderStickerCategories();
+  renderStickerImportJob();
+
+  const total = state.stickers.length;
+  const enabledCount = state.stickers.filter((s) => s.enabled).length;
+  if (els.stickerCountBadge) {
+    els.stickerCountBadge.textContent = `共 ${total} 张 · 已启用 ${enabledCount} 张`;
+  }
+
+  els.stickerGrid.textContent = "";
+  if (total === 0) {
+    const empty = document.createElement("div");
+    empty.className = "empty-search";
+    empty.textContent = "暂无符合条件的表情包，可在上方输入表情包目录导入或同步 QQ 收藏。";
+    els.stickerGrid.appendChild(empty);
+    return;
+  }
+
+  for (const item of state.stickers) {
+    const card = document.createElement("article");
+    card.className = `sticker-card${item.enabled ? "" : " is-disabled"}`;
+
+    const thumbWrap = document.createElement("div");
+    thumbWrap.className = "sticker-thumb-wrap";
+    const img = document.createElement("img");
+    img.className = "sticker-thumb";
+    img.loading = "lazy";
+    img.alt = item.description || `表情包 #${item.id}`;
+    bindStickerImageSrc(img, item.id);
+    thumbWrap.appendChild(img);
+
+    const metaRow = document.createElement("div");
+    metaRow.className = "sticker-meta-row";
+    const catPill = document.createElement("span");
+    catPill.className = "persona-badge";
+    catPill.textContent = item.category || "未分类";
+    const vecPill = document.createElement("span");
+    vecPill.className = item.has_embedding
+      ? "persona-badge persona-badge-default"
+      : "persona-badge persona-badge-warning";
+    vecPill.textContent = item.has_embedding ? "已向量化" : "仅词法";
+    metaRow.append(catPill, vecPill);
+
+    const desc = document.createElement("p");
+    desc.className = "sticker-desc";
+    desc.textContent = item.description || "（暂无描述）";
+    desc.title = item.description || "";
+
+    card.append(thumbWrap, metaRow, desc);
+
+    if (item.ocr_text) {
+      const ocr = document.createElement("div");
+      ocr.className = "sticker-ocr";
+      ocr.textContent = `配字：${item.ocr_text}`;
+      card.appendChild(ocr);
+    }
+
+    if (Array.isArray(item.emotion_tags) && item.emotion_tags.length > 0) {
+      const chips = document.createElement("div");
+      chips.className = "sticker-chips";
+      for (const tag of item.emotion_tags) {
+        const chip = document.createElement("span");
+        chip.className = "sticker-chip";
+        chip.textContent = tag;
+        chips.appendChild(chip);
+      }
+      card.appendChild(chips);
+    }
+
+    const foot = document.createElement("div");
+    foot.className = "sticker-foot";
+    const count = document.createElement("span");
+    count.className = "sticker-use-count";
+    count.textContent = `使用 ${item.use_count || 0} 次`;
+
+    const actions = document.createElement("div");
+    actions.className = "sticker-actions";
+
+    const toggleBtn = document.createElement("button");
+    toggleBtn.type = "button";
+    toggleBtn.className = "btn btn-secondary btn-sm";
+    toggleBtn.textContent = item.enabled ? "禁用" : "启用";
+    toggleBtn.addEventListener("click", () => {
+      void handleToggleStickerEnabled(item);
+    });
+
+    const editBtn = document.createElement("button");
+    editBtn.type = "button";
+    editBtn.className = "btn btn-secondary btn-sm";
+    editBtn.textContent = "编辑";
+    editBtn.addEventListener("click", () => {
+      openStickerModal(item);
+    });
+
+    const delBtn = document.createElement("button");
+    delBtn.type = "button";
+    delBtn.className = "btn btn-danger-ghost btn-sm";
+    delBtn.textContent = "删除";
+    delBtn.addEventListener("click", () => {
+      void handleDeleteSticker(item);
+    });
+
+    actions.append(toggleBtn, editBtn, delBtn);
+    foot.append(count, actions);
+    card.appendChild(foot);
+    els.stickerGrid.appendChild(card);
+  }
+}
+
+async function loadStickers({ silent = false } = {}) {
+  const params = new URLSearchParams();
+  if (state.stickerCategory) params.set("category", state.stickerCategory);
+  if (state.stickerSearch) params.set("q", state.stickerSearch);
+  params.set("include_disabled", state.stickerIncludeDisabled ? "true" : "false");
+
+  try {
+    const res = await apiFetch(`/api/stickers?${params.toString()}`);
+    if (res.status === 401) {
+      stopStickerPolling();
+      openAuthModal(getAuthToken() ? "令牌无效或已过期，请重试。" : "");
+      return false;
+    }
+    if (!res.ok || !res.data) {
+      if (!silent) showToast(res.data?.detail || "加载表情包列表失败。", "danger");
+      return false;
+    }
+    state.stickers = Array.isArray(res.data.stickers) ? res.data.stickers : [];
+    state.stickerCategories = Array.isArray(res.data.categories)
+      ? res.data.categories
+      : [];
+    const job = res.data.import_job || null;
+    state.stickerImportJob = job;
+
+    if (state.stickerWasImporting && job && !job.running) {
+      state.stickerWasImporting = false;
+      if (job.error) {
+        showToast(job.error, "danger", 5500);
+      } else if (job.result) {
+        const r = job.result;
+        showToast(
+          `导入完成：共 ${r.total} 张，新增 ${r.added}，跳过 ${r.skipped}，拒绝 ${r.rejected}，失败 ${r.failed}。`,
+          "success",
+          5500
+        );
+      }
+    } else if (job?.running) {
+      state.stickerWasImporting = true;
+    }
+
+    renderStickersView();
+    scheduleStickerPolling();
+    return true;
+  } catch (err) {
+    if (!silent) {
+      showToast(
+        `加载表情包时发生网络错误：${err instanceof Error ? err.message : String(err)}`,
+        "danger"
+      );
+    }
+    return false;
+  }
+}
+
+function setStickerModalError(msg) {
+  if (!els.stickerModalError) return;
+  els.stickerModalError.textContent = msg || "";
+  els.stickerModalError.classList.toggle("hidden", !msg);
+}
+
+function openStickerModal(sticker) {
+  if (!els.stickerModal) return;
+  state.stickerModal = { id: sticker.id, saving: false };
+  els.stickerModalTitle.textContent = `编辑表情包 #${sticker.id}`;
+  bindStickerImageSrc(els.stickerModalPreview, sticker.id);
+  els.stickerFieldDesc.value = sticker.description || "";
+  els.stickerFieldCategory.value = sticker.category || "";
+  els.stickerFieldOcr.value = sticker.ocr_text || "";
+  els.stickerFieldTags.value = (sticker.emotion_tags || []).join("、");
+  els.stickerFieldScenarios.value = (sticker.usage_scenarios || []).join("、");
+  els.stickerFieldEnabled.checked = Boolean(sticker.enabled);
+  els.stickerModalSave.disabled = false;
+  els.stickerModalSave.textContent = "保存并重算向量";
+  setStickerModalError("");
+  els.stickerModal.classList.remove("hidden");
+  els.stickerFieldDesc.focus();
+}
+
+function closeStickerModal() {
+  if (!els.stickerModal) return;
+  els.stickerModal.classList.add("hidden");
+  state.stickerModal = null;
+}
+
+async function handleSaveSticker() {
+  if (!state.stickerModal || state.stickerModal.saving) return;
+  const { id } = state.stickerModal;
+  state.stickerModal.saving = true;
+  els.stickerModalSave.disabled = true;
+  els.stickerModalSave.textContent = "保存中...";
+  setStickerModalError("");
+
+  try {
+    const res = await apiFetch(`/api/stickers/${encodeURIComponent(String(id))}`, {
+      method: "PUT",
+      body: JSON.stringify({
+        description: els.stickerFieldDesc.value.trim(),
+        category: els.stickerFieldCategory.value.trim(),
+        ocr_text: els.stickerFieldOcr.value.trim(),
+        emotion_tags: splitStickerTags(els.stickerFieldTags.value),
+        usage_scenarios: splitStickerTags(els.stickerFieldScenarios.value),
+        enabled: els.stickerFieldEnabled.checked,
+      }),
+    });
+    if (res.status === 401) {
+      openAuthModal("访问令牌无效，请重新输入。");
+      return;
+    }
+    if (!res.ok) {
+      setStickerModalError(res.data?.detail || "保存表情包信息失败。");
+      return;
+    }
+    closeStickerModal();
+    await loadStickers();
+    showToast("已保存描述并重算向量", "success");
+  } catch (err) {
+    setStickerModalError(
+      `保存时发生网络错误：${err instanceof Error ? err.message : String(err)}`
+    );
+  } finally {
+    if (state.stickerModal) state.stickerModal.saving = false;
+    els.stickerModalSave.disabled = false;
+    els.stickerModalSave.textContent = "保存并重算向量";
+  }
+}
+
+async function handleToggleStickerEnabled(sticker) {
+  const nextEnabled = !sticker.enabled;
+  const res = await apiFetch(
+    `/api/stickers/${encodeURIComponent(String(sticker.id))}`,
+    {
+      method: "PUT",
+      body: JSON.stringify({ enabled: nextEnabled }),
+    }
+  );
+  if (res.status === 401) {
+    openAuthModal("需要身份验证。");
+    return;
+  }
+  if (!res.ok) {
+    showToast(res.data?.detail || "更新表情包状态失败。", "danger");
+    return;
+  }
+  await loadStickers({ silent: true });
+  showToast(nextEnabled ? "已启用该表情包。" : "已禁用该表情包。", "info");
+}
+
+async function handleDeleteSticker(sticker) {
+  if (!window.confirm(`确定要删除表情包 #${sticker.id} 吗？此操作不可撤销。`)) {
+    return;
+  }
+  const res = await apiFetch(
+    `/api/stickers/${encodeURIComponent(String(sticker.id))}`,
+    { method: "DELETE" }
+  );
+  if (res.status === 401) {
+    openAuthModal("需要身份验证。");
+    return;
+  }
+  if (!res.ok) {
+    showToast(res.data?.detail || "删除表情包失败。", "danger");
+    return;
+  }
+  const cachedUrl = state.stickerImageCache.get(sticker.id);
+  if (cachedUrl) {
+    URL.revokeObjectURL(cachedUrl);
+    state.stickerImageCache.delete(sticker.id);
+  }
+  await loadStickers({ silent: true });
+  showToast(`已删除表情包 #${sticker.id}。`, "success");
+}
+
+async function handleImportStickerPack() {
+  const packDir = els.stickerPackDir?.value.trim() || "";
+  if (!packDir) {
+    showToast("请先输入表情包目录路径。", "warning");
+    els.stickerPackDir?.focus();
+    return;
+  }
+  els.btnStickerImport.disabled = true;
+  try {
+    const res = await apiFetch("/api/stickers/import-pack", {
+      method: "POST",
+      body: JSON.stringify({ pack_dir: packDir, trusted: true }),
+    });
+    if (res.status === 401) {
+      openAuthModal("需要身份验证。");
+      return;
+    }
+    if (!res.ok) {
+      showToast(res.data?.detail || "启动导入任务失败。", "danger");
+      return;
+    }
+    state.stickerImportJob = res.data?.import_job || null;
+    state.stickerWasImporting = true;
+    renderStickerImportJob();
+    scheduleStickerPolling();
+    showToast("已开始后台导入并识图向量化。", "info");
+  } finally {
+    if (!state.stickerImportJob?.running) {
+      els.btnStickerImport.disabled = false;
+    }
+  }
+}
+
+async function handleSyncQqStickers() {
+  els.btnStickerSyncQq.disabled = true;
+  els.btnStickerSyncQq.textContent = "同步中...";
+  try {
+    const res = await apiFetch("/api/stickers/sync-qq", { method: "POST" });
+    if (res.status === 401) {
+      openAuthModal("需要身份验证。");
+      return;
+    }
+    if (!res.ok) {
+      showToast(res.data?.detail || "同步 QQ 收藏夹失败。", "danger", 5200);
+      return;
+    }
+    const r = res.data?.result || {};
+    await loadStickers({ silent: true });
+    showToast(
+      `QQ 收藏同步完成：共 ${r.total || 0} 张，新增 ${r.added || 0}，跳过 ${r.skipped || 0}，失败 ${r.failed || 0}。`,
+      "success",
+      5200
+    );
+  } finally {
+    els.btnStickerSyncQq.disabled = false;
+    els.btnStickerSyncQq.textContent = "同步 QQ 收藏";
+  }
+}
+
 /* ---------- Actions ---------- */
 
 async function loadMeta() {
@@ -3628,7 +4121,56 @@ function bindEvents() {
   if (els.modePersonas) {
     els.modePersonas.addEventListener("click", () => switchViewMode("personas"));
   }
+  if (els.modeStickers) {
+    els.modeStickers.addEventListener("click", () => switchViewMode("stickers"));
+  }
   els.modeRaw.addEventListener("click", () => switchViewMode("raw"));
+
+  if (els.stickerCategoryFilter) {
+    els.stickerCategoryFilter.addEventListener("change", () => {
+      state.stickerCategory = els.stickerCategoryFilter.value;
+      void loadStickers();
+    });
+  }
+  if (els.stickerSearchInput) {
+    els.stickerSearchInput.addEventListener("input", () => {
+      state.stickerSearch = els.stickerSearchInput.value.trim();
+      if (state.stickerSearchTimer !== null) {
+        window.clearTimeout(state.stickerSearchTimer);
+      }
+      state.stickerSearchTimer = window.setTimeout(() => {
+        void loadStickers();
+      }, 250);
+    });
+  }
+  if (els.stickerIncludeDisabled) {
+    els.stickerIncludeDisabled.addEventListener("change", () => {
+      state.stickerIncludeDisabled = els.stickerIncludeDisabled.checked;
+      void loadStickers();
+    });
+  }
+  if (els.btnStickerImport) {
+    els.btnStickerImport.addEventListener("click", () => {
+      void handleImportStickerPack();
+    });
+  }
+  if (els.btnStickerSyncQq) {
+    els.btnStickerSyncQq.addEventListener("click", () => {
+      void handleSyncQqStickers();
+    });
+  }
+  if (els.stickerModal) {
+    els.stickerModalCancel.addEventListener("click", closeStickerModal);
+    els.stickerForm.addEventListener("submit", (ev) => {
+      ev.preventDefault();
+      void handleSaveSticker();
+    });
+    els.stickerModal.addEventListener("click", (ev) => {
+      if (ev.target === els.stickerModal) {
+        closeStickerModal();
+      }
+    });
+  }
 
   if (els.btnPersonaNew) {
     els.btnPersonaNew.addEventListener("click", () => {
@@ -3750,6 +4292,8 @@ function bindEvents() {
     if (ok) {
       if (state.viewMode === "personas") {
         await loadPersonas();
+      } else if (state.viewMode === "stickers") {
+        await loadStickers();
       }
       closeAuthModal();
       showToast("身份验证成功。", "success");
@@ -3775,6 +4319,11 @@ function bindEvents() {
   }
 
   document.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape" && state.stickerModal) {
+      ev.preventDefault();
+      closeStickerModal();
+      return;
+    }
     if (ev.key === "Escape" && state.personaModal) {
       ev.preventDefault();
       closePersonaModal();
@@ -3787,11 +4336,15 @@ function bindEvents() {
     }
     if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "s") {
       ev.preventDefault();
+      if (state.stickerModal) {
+        void handleSaveSticker();
+        return;
+      }
       if (state.personaModal) {
         void handleSavePersona();
         return;
       }
-      if (state.viewMode === "personas") {
+      if (state.viewMode === "personas" || state.viewMode === "stickers") {
         return;
       }
       if (state.promptModal) {
@@ -3802,7 +4355,9 @@ function bindEvents() {
       ev.key === "/" &&
       !state.promptModal &&
       !state.personaModal &&
+      !state.stickerModal &&
       state.viewMode !== "personas" &&
+      state.viewMode !== "stickers" &&
       document.activeElement?.tagName !== "INPUT" &&
       document.activeElement?.tagName !== "TEXTAREA" &&
       document.activeElement?.tagName !== "SELECT"
