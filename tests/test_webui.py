@@ -568,6 +568,8 @@ async def test_run_bot_starts_and_closes_webui_when_enabled(
 
     sentinel_persona_store = object()
     sentinel_sticker_store = object()
+    sentinel_diary_store = object()
+    sentinel_diary_manager = object()
     sentinel_adapter = object()
 
     class FakeBot:
@@ -576,12 +578,16 @@ async def test_run_bot_starts_and_closes_webui_when_enabled(
             self._stop = asyncio.Event()
             self.persona_store: Any = None
             self.sticker_store: Any = None
+            self.diary_store: Any = None
+            self.diary_manager: Any = None
             self.adapter: Any = None
 
         async def start(self) -> None:
             events.append("bot_start")
             self.persona_store = sentinel_persona_store
             self.sticker_store = sentinel_sticker_store
+            self.diary_store = sentinel_diary_store
+            self.diary_manager = sentinel_diary_manager
             self.adapter = sentinel_adapter
 
         def request_shutdown(self) -> None:
@@ -604,12 +610,16 @@ async def test_run_bot_starts_and_closes_webui_when_enabled(
             bot_running: bool,
             persona_store: Any = None,
             sticker_store: Any = None,
+            diary_store: Any = None,
+            diary_manager: Any = None,
             adapter: Any = None,
         ) -> None:
             assert bot_running is True
             assert config_path == cfg_path
             assert persona_store is sentinel_persona_store
             assert sticker_store is sentinel_sticker_store
+            assert diary_store is sentinel_diary_store
+            assert diary_manager is sentinel_diary_manager
             assert adapter is sentinel_adapter
             self._stop = asyncio.Event()
 
@@ -1775,3 +1785,152 @@ async def test_standalone_webui_sticker_store_lifecycle(tmp_path: Path) -> None:
             assert body["import_job"]["running"] is False
 
     assert (tmp_path / "data" / "standalone_stickers.db").is_file()
+
+
+async def test_webui_diary_endpoints_auth_and_csrf(tmp_path: Path) -> None:
+    from spectra.diary import DailyDiaryRecord, DiaryStore
+
+    cfg_path = tmp_path / "config.json"
+    app_cfg = AppConfig(db={"path": tmp_path / "diaries.db"})
+    save_config(app_cfg, cfg_path)
+    db = Database(app_cfg.db.path)
+    await db.connect()
+    try:
+        store = DiaryStore(db, app_cfg)
+        await store.init()
+        await store.upsert_session_diary(
+            diary_date="2026-06-10",
+            session_key="group:100",
+            group_id="100",
+            user_id="20001",
+            user_msg_count=6,
+            bot_msg_count=3,
+            worth_score=0.82,
+            weight=0.95,
+            mood="欢快",
+            summary="群里讨论了晚饭和猫猫。",
+            highlights=("晚饭推荐",),
+            unspoken_thought="好想摸猫",
+            owner_watch_item="",
+        )
+        await store.upsert_daily_diary(
+            diary_date="2026-06-10",
+            title="微风与猫",
+            mood="轻松",
+            tier="important",
+            public_diary="今天群里很热闹。",
+            private_diary="私下偷偷记了一笔。",
+            owner_brief="早安主人！",
+            session_count=1,
+            now_ts=1781136000,
+        )
+        await store.set_signature_text("2026-06-10", "微风和猫都很温柔")
+
+        class _FakeDiaryManager:
+            def __init__(self) -> None:
+                self._config = app_cfg
+                self.calls: list[tuple[str, bool]] = []
+
+            async def generate_for_date(
+                self, diary_date: str, *, force: bool = False
+            ) -> DailyDiaryRecord | None:
+                self.calls.append((diary_date, force))
+                return await store.upsert_daily_diary(
+                    diary_date=diary_date,
+                    title="重算日记",
+                    mood="平静",
+                    tier="normal",
+                    public_diary="重新生成的内容。",
+                    private_diary="私密内容。",
+                    owner_brief="早安。",
+                    session_count=1,
+                    now_ts=1781222400,
+                )
+
+        fake_mgr = _FakeDiaryManager()
+        headers = {"Authorization": "Bearer secret-diary-token"}
+
+        # 1. Standalone app (diary_manager=None) rejects generate with 400.
+        standalone_app = create_webui_app(
+            WebUIConfig(auth_token="secret-diary-token"),
+            config_path=cfg_path,
+            diary_store=store,
+        )
+        sc = standalone_app.test_client()
+        assert (await sc.get("/api/diaries")).status_code == 401
+        list_resp = await sc.get("/api/diaries?limit=10", headers=headers)
+        assert list_resp.status_code == 200
+        list_data = await list_resp.get_json()
+        assert list_data["can_generate"] is False
+        assert len(list_data["diaries"]) == 1
+        assert list_data["diaries"][0]["signature_text"] == "微风和猫都很温柔"
+
+        assert (
+            await sc.get("/api/diaries/bad-date", headers=headers)
+        ).status_code == 400
+        assert (
+            await sc.get("/api/diaries/2026-01-01", headers=headers)
+        ).status_code == 404
+
+        detail_resp = await sc.get("/api/diaries/2026-06-10", headers=headers)
+        assert detail_resp.status_code == 200
+        detail = await detail_resp.get_json()
+        assert detail["diary"]["public_diary"] == "今天群里很热闹。"
+        assert detail["diary"]["private_diary"] == "私下偷偷记了一笔。"
+        assert len(detail["sessions"]) == 1
+        assert detail["sessions"][0]["is_private"] is False
+
+        no_mgr_resp = await sc.post(
+            "/api/diaries/generate", json={"diary_date": "2026-06-10"}, headers=headers
+        )
+        assert no_mgr_resp.status_code == 400
+
+        # 2. Connected app enforces CSRF and calls diary_manager.generate_for_date.
+        live_app = create_webui_app(
+            WebUIConfig(auth_token="secret-diary-token"),
+            config_path=cfg_path,
+            diary_store=store,
+            diary_manager=fake_mgr,  # type: ignore[arg-type]
+        )
+        lc = live_app.test_client()
+        csrf_resp = await lc.post(
+            "/api/diaries/generate",
+            json={"diary_date": "2026-06-11"},
+            headers={**headers, "Origin": "https://evil.example"},
+        )
+        assert csrf_resp.status_code == 403
+
+        gen_resp = await lc.post(
+            "/api/diaries/generate",
+            json={"diary_date": "2026-06-11", "force": True},
+            headers=headers,
+        )
+        assert gen_resp.status_code == 200
+        gen_data = await gen_resp.get_json()
+        assert gen_data["generated"] is True
+        assert gen_data["diary"]["title"] == "重算日记"
+        assert fake_mgr.calls == [("2026-06-11", True)]
+    finally:
+        await db.close()
+
+
+async def test_standalone_webui_diary_store_lifecycle(tmp_path: Path) -> None:
+    cfg_path = tmp_path / "standalone_diaries.json"
+    save_config(
+        AppConfig(db={"path": Path("data/standalone_diaries.db")}),
+        cfg_path,
+    )
+    server = WebUIServer(
+        WebUIConfig(host="127.0.0.1"),
+        config_path=cfg_path,
+        bot_running=False,
+        port=0,
+    )
+    async with server:
+        assert server.url is not None
+        async with httpx.AsyncClient(base_url=server.url) as client:
+            resp = await client.get("/api/diaries")
+            assert resp.status_code == 200
+            assert resp.json() == {"diaries": [], "can_generate": False}
+
+    assert (tmp_path / "data" / "standalone_diaries.db").is_file()

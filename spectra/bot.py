@@ -46,6 +46,7 @@ from spectra.poke import (
 from spectra.proactive import ProactiveChatScheduler
 from spectra.prompts import PromptLoader
 from spectra.sessions import ClosedEpisode, SessionStore
+from spectra.signature import SignatureManager, build_set_signature_tool
 from spectra.stickers import (
     StickerRecord,
     StickerStore,
@@ -156,6 +157,7 @@ class SpectraBot:
         proactive_scheduler: ProactiveChatScheduler | None = None,
         diary_store: DiaryStore | None = None,
         diary_manager: DiaryManager | None = None,
+        signature_manager: SignatureManager | None = None,
         on_daily_diary_created: (
             Callable[[DailyDiaryRecord], Awaitable[None]] | None
         ) = None,
@@ -188,6 +190,7 @@ class SpectraBot:
         self._proactive_scheduler = proactive_scheduler
         self._diary_store = diary_store
         self._diary_manager = diary_manager
+        self._signature_manager = signature_manager
         self._on_daily_diary_created = on_daily_diary_created
         self._consolidator = consolidator
         self._owns_consolidator = consolidator is None
@@ -310,6 +313,11 @@ class SpectraBot:
     def diary_manager(self) -> DiaryManager | None:
         """Return the active :class:`DiaryManager`, if initialized."""
         return self._diary_manager
+
+    @property
+    def signature_manager(self) -> SignatureManager | None:
+        """Return the active :class:`SignatureManager`, if initialized."""
+        return self._signature_manager
 
     @property
     def consolidator(self) -> MemoryConsolidator | None:
@@ -479,6 +487,18 @@ class SpectraBot:
             if self._config.proactive.enabled:
                 self._proactive_scheduler.start()
 
+            if self._signature_manager is None:
+                self._signature_manager = SignatureManager(
+                    self._db,
+                    self._config,
+                    persona_store=self._persona_store,
+                    llm_client=self._llm_client,
+                    diary_store=self._diary_store,
+                    adapter=self._adapter,
+                    wall_clock_fn=self._wall_clock_fn,
+                )
+            await self._signature_manager.init()
+
             if self._diary_manager is None:
                 self._diary_manager = DiaryManager(
                     self._db,
@@ -490,7 +510,7 @@ class SpectraBot:
                     memory_store=self._memory_store,
                     jev_client=self._jev_client,
                     adapter=self._adapter,
-                    on_daily_diary_created=self._on_daily_diary_created,
+                    on_daily_diary_created=self._handle_daily_diary_created,
                     sleep_fn=asyncio.sleep,
                     wall_clock_fn=self._wall_clock_fn,
                 )
@@ -501,6 +521,21 @@ class SpectraBot:
         except BaseException:
             await self.close()
             raise
+
+    async def _handle_daily_diary_created(self, daily: DailyDiaryRecord) -> None:
+        """Sync QQ signature from a new daily diary then notify any external hook."""
+        if self._signature_manager is not None:
+            try:
+                await self._signature_manager.update_from_diary(daily)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception(
+                    "Failed to sync signature after daily diary (%s).",
+                    daily.diary_date,
+                )
+        if self._on_daily_diary_created is not None:
+            await self._on_daily_diary_created(daily)
 
     async def _handle_inbound_message(self, msg: InboundMessage) -> None:
         """Record private user activity for proactive scheduling then submit to gate."""
@@ -751,6 +786,16 @@ class SpectraBot:
                     is_owner=is_owner,
                 )
                 turn_tools = _merge_tools(turn_tools, (diary_tool,))
+            if (
+                self._config.signature.enabled
+                and self._config.signature.enable_set_signature_tool
+                and self._signature_manager is not None
+            ):
+                sig_tool = build_set_signature_tool(
+                    self._signature_manager,
+                    is_owner=self._config.access.is_owner(decision.user_id),
+                )
+                turn_tools = _merge_tools(turn_tools, (sig_tool,))
             if self._config.memory.enabled and self._memory_store is not None:
                 active_speaker_ids = await self._collect_active_speaker_ids(
                     decision=decision,

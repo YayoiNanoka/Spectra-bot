@@ -39,6 +39,7 @@ from spectra.config import (
     ProactiveConfig,
     SegmentedReplyConfig,
     SessionConfig,
+    SignatureConfig,
     TraceConfig,
     VisionConfig,
     WebSearchConfig,
@@ -822,3 +823,21 @@ def test_diary_config_defaults_and_validation() -> None:
         DiaryConfig(jev_worth_threshold=1.5)
     with pytest.raises(ValidationError):
         DiaryConfig(tick_interval_sec=0.0)
+
+
+def test_signature_config_defaults_and_validation() -> None:
+    cfg = SignatureConfig()
+    assert cfg.enabled is True
+    assert cfg.update_after_diary is True
+    assert cfg.max_length == 30
+    assert cfg.enable_set_signature_tool is True
+    assert cfg.daily_self_limit == 2
+    assert cfg.daily_owner_limit == 10
+    assert "{max_length}" in cfg.prompts.diary_signature_prompt
+
+    with pytest.raises(ValidationError):
+        SignatureConfig(max_length=3)
+    with pytest.raises(ValidationError):
+        SignatureConfig(daily_self_limit=21)
+    with pytest.raises(ValidationError):
+        SignatureConfig(daily_owner_limit=-1)

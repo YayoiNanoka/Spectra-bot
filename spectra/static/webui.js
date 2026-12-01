@@ -762,7 +762,7 @@ const state = {
   configExists: true,
   corruptedRecovery: null, // { detail, errors } when disk config is invalid
   activeSection: null,
-  viewMode: "visual", // "visual" | "personas" | "stickers" | "raw"
+  viewMode: "visual", // "visual" | "personas" | "stickers" | "diaries" | "raw"
   searchQuery: "",
   errorsByPath: new Map(), // "a.b.c" -> string[]
   widgetParseErrors: new Map(), // "a.b.c" -> string (live local widget error)
@@ -786,6 +786,12 @@ const state = {
   stickerSearchTimer: null,
   stickerModal: null, // { id, saving }
   stickerImageCache: new Map(),
+  diaries: [],
+  diaryCanGenerate: false,
+  selectedDiaryDate: "",
+  selectedDiaryDetail: null,
+  selectedDiarySessions: [],
+  diaryGenerating: false,
   rawErrors: [],
   saving: false,
   restartRequired: false,
@@ -808,6 +814,7 @@ function initElements() {
     modeVisual: document.getElementById("mode-visual"),
     modePersonas: document.getElementById("mode-personas"),
     modeStickers: document.getElementById("mode-stickers"),
+    modeDiaries: document.getElementById("mode-diaries"),
     modeRaw: document.getElementById("mode-raw"),
     btnDefaults: document.getElementById("btn-defaults"),
     btnReload: document.getElementById("btn-reload"),
@@ -823,7 +830,13 @@ function initElements() {
     visualView: document.getElementById("visual-view"),
     personasView: document.getElementById("personas-view"),
     stickersView: document.getElementById("stickers-view"),
+    diariesView: document.getElementById("diaries-view"),
     rawView: document.getElementById("raw-view"),
+    diaryGenDate: document.getElementById("diary-gen-date"),
+    btnDiaryGenerate: document.getElementById("btn-diary-generate"),
+    btnDiaryRefresh: document.getElementById("btn-diary-refresh"),
+    diaryList: document.getElementById("diary-list"),
+    diaryDetail: document.getElementById("diary-detail"),
     sectionHeader: document.getElementById("section-header"),
     formRoot: document.getElementById("form-root"),
     rawEditor: document.getElementById("raw-editor"),
@@ -2667,8 +2680,9 @@ function applyViewModeDom(targetMode) {
   const isVisual = targetMode === "visual";
   const isPersonas = targetMode === "personas";
   const isStickers = targetMode === "stickers";
+  const isDiaries = targetMode === "diaries";
   const isRaw = targetMode === "raw";
-  const isSubManager = isPersonas || isStickers;
+  const isSubManager = isPersonas || isStickers || isDiaries;
 
   els.modeVisual.classList.toggle("active", isVisual);
   els.modeVisual.setAttribute("aria-selected", String(isVisual));
@@ -2680,6 +2694,10 @@ function applyViewModeDom(targetMode) {
     els.modeStickers.classList.toggle("active", isStickers);
     els.modeStickers.setAttribute("aria-selected", String(isStickers));
   }
+  if (els.modeDiaries) {
+    els.modeDiaries.classList.toggle("active", isDiaries);
+    els.modeDiaries.setAttribute("aria-selected", String(isDiaries));
+  }
   els.modeRaw.classList.toggle("active", isRaw);
   els.modeRaw.setAttribute("aria-selected", String(isRaw));
 
@@ -2689,6 +2707,9 @@ function applyViewModeDom(targetMode) {
   }
   if (els.stickersView) {
     els.stickersView.classList.toggle("hidden", !isStickers);
+  }
+  if (els.diariesView) {
+    els.diariesView.classList.toggle("hidden", !isDiaries);
   }
   els.rawView.classList.toggle("hidden", !isRaw);
 
@@ -2731,7 +2752,9 @@ function switchViewMode(targetMode) {
     renderForm();
   } else if (
     prevMode === "raw" &&
-    (targetMode === "personas" || targetMode === "stickers")
+    (targetMode === "personas" ||
+      targetMode === "stickers" ||
+      targetMode === "diaries")
   ) {
     const parsed = parseRawEditorJson();
     if (parsed.ok) {
@@ -2764,6 +2787,8 @@ function switchViewMode(targetMode) {
     void loadPersonas();
   } else if (targetMode === "stickers") {
     void loadStickers();
+  } else if (targetMode === "diaries") {
+    void loadDiaries();
   }
 }
 
@@ -4087,6 +4112,309 @@ async function handleSave() {
   }
 }
 
+/* ---------- Diary Manager ---------- */
+
+const DIARY_TIER_META = {
+  normal: { label: "日常", cls: "persona-badge" },
+  important: { label: "重要", cls: "persona-badge persona-badge-accent" },
+  heart: { label: "珍藏", cls: "persona-badge persona-badge-warning" },
+};
+
+function makeDiaryBadge(text, cls = "persona-badge") {
+  const span = document.createElement("span");
+  span.className = cls;
+  span.textContent = text;
+  return span;
+}
+
+function makeDiaryTextCard(title, body, extraClass = "") {
+  const card = document.createElement("article");
+  card.className = extraClass ? `diary-card ${extraClass}` : "diary-card";
+  const h3 = document.createElement("h3");
+  h3.className = "diary-card-title";
+  h3.textContent = title;
+  const p = document.createElement("p");
+  p.className = "diary-body";
+  p.textContent = body && body.trim() ? body : "（暂无内容）";
+  card.append(h3, p);
+  return card;
+}
+
+function renderDiaryList() {
+  if (!els.diaryList) return;
+  if (els.btnDiaryGenerate) {
+    els.btnDiaryGenerate.disabled = state.diaryGenerating || !state.diaryCanGenerate;
+    els.btnDiaryGenerate.title = state.diaryCanGenerate
+      ? "立即生成或重算所选日期的日记"
+      : "独立配置台模式未连接机器人运行时，无法在线生成日记";
+  }
+  els.diaryList.textContent = "";
+  if (state.diaries.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "empty-search";
+    empty.textContent = "暂无日记记录，可在右上角选择日期后点击「立即生成/重算」。";
+    els.diaryList.appendChild(empty);
+    return;
+  }
+
+  for (const item of state.diaries) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = `diary-list-item${item.diary_date === state.selectedDiaryDate ? " active" : ""}`;
+    btn.addEventListener("click", () => {
+      void loadDiaryDetail(item.diary_date);
+    });
+
+    const top = document.createElement("div");
+    top.className = "diary-item-top";
+    const dateSpan = document.createElement("span");
+    dateSpan.className = "mono";
+    dateSpan.textContent = item.diary_date;
+    const tierInfo = DIARY_TIER_META[item.tier] || DIARY_TIER_META.normal;
+    top.append(dateSpan, makeDiaryBadge(tierInfo.label, tierInfo.cls));
+
+    const titleEl = document.createElement("div");
+    titleEl.className = "diary-item-title";
+    titleEl.textContent = `《${item.title || "无题"}》`;
+
+    const meta = document.createElement("div");
+    meta.className = "diary-item-meta";
+    meta.textContent = `心情：${item.mood || "平静"} · ${item.session_count || 0} 个会话`;
+
+    btn.append(top, titleEl, meta);
+    els.diaryList.appendChild(btn);
+  }
+}
+
+function renderDiaryDetail() {
+  if (!els.diaryDetail) return;
+  els.diaryDetail.textContent = "";
+  const diary = state.selectedDiaryDetail;
+  const sessions = state.selectedDiarySessions || [];
+  if (!diary && sessions.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "loading-state";
+    empty.textContent = "请选择左侧日期查看日记详情，或点击「立即生成/重算」。";
+    els.diaryDetail.appendChild(empty);
+    return;
+  }
+
+  if (diary) {
+    const banner = document.createElement("article");
+    banner.className = "diary-card";
+    const head = document.createElement("div");
+    head.className = "diary-meta-row";
+    const h3 = document.createElement("h3");
+    h3.className = "diary-card-title";
+    h3.textContent = `《${diary.title || "无题"}》`;
+    const badges = document.createElement("div");
+    badges.className = "diary-meta-row";
+    const tierInfo = DIARY_TIER_META[diary.tier] || DIARY_TIER_META.normal;
+    badges.append(
+      makeDiaryBadge(diary.diary_date, "pill mono"),
+      makeDiaryBadge(`心情：${diary.mood || "平静"}`, "pill"),
+      makeDiaryBadge(tierInfo.label, tierInfo.cls),
+      makeDiaryBadge(
+        diary.brief_pushed_at > 0 ? "早报已推送" : "早报未推送",
+        diary.brief_pushed_at > 0
+          ? "persona-badge persona-badge-default"
+          : "persona-badge"
+      )
+    );
+    head.append(h3, badges);
+    banner.appendChild(head);
+
+    if (diary.signature_text) {
+      const sigRow = document.createElement("div");
+      sigRow.className = "diary-item-meta";
+      sigRow.textContent = `自动更新的个性签名：${diary.signature_text}`;
+      banner.appendChild(sigRow);
+    }
+    els.diaryDetail.appendChild(banner);
+    els.diaryDetail.appendChild(makeDiaryTextCard("公开日记", diary.public_diary));
+    els.diaryDetail.appendChild(
+      makeDiaryTextCard(
+        "私密心事日记（仅主人可见）",
+        diary.private_diary,
+        "diary-card-private"
+      )
+    );
+    els.diaryDetail.appendChild(makeDiaryTextCard("主人昨日简报", diary.owner_brief));
+  }
+
+  const sessCard = document.createElement("article");
+  sessCard.className = "diary-card";
+  const sessHeading = document.createElement("h3");
+  sessHeading.className = "diary-card-title";
+  sessHeading.textContent = `各群聊 / 私聊 Subagent 笔记与权重明细（${sessions.length}）`;
+  sessCard.appendChild(sessHeading);
+
+  if (sessions.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "diary-item-meta";
+    empty.textContent = "该日期暂无子代理会话笔记。";
+    sessCard.appendChild(empty);
+  } else {
+    const wrap = document.createElement("div");
+    wrap.className = "diary-session-list";
+    for (const s of sessions) {
+      const sc = document.createElement("div");
+      sc.className = "diary-session-card";
+      const top = document.createElement("div");
+      top.className = "diary-meta-row";
+      const left = document.createElement("div");
+      left.className = "diary-meta-row";
+      left.append(
+        makeDiaryBadge(
+          s.is_private ? "[私密单聊]" : "[公开群聊]",
+          s.is_private
+            ? "persona-badge persona-badge-warning"
+            : "persona-badge persona-badge-accent"
+        ),
+        makeDiaryBadge(s.session_key, "pill mono")
+      );
+      const right = document.createElement("div");
+      right.className = "diary-meta-row";
+      right.append(
+        makeDiaryBadge(`权重 ${Number(s.weight || 0).toFixed(2)}`, "pill mono"),
+        makeDiaryBadge(`Jev 价值 ${Number(s.worth_score || 0).toFixed(2)}`, "pill mono"),
+        makeDiaryBadge(
+          `消息 ${s.user_msg_count || 0}/${s.bot_msg_count || 0}`,
+          "pill mono"
+        ),
+        makeDiaryBadge(`心情：${s.mood || "平静"}`, "pill")
+      );
+      top.append(left, right);
+      sc.appendChild(top);
+
+      const sumP = document.createElement("p");
+      sumP.className = "diary-body";
+      sumP.textContent = s.summary || "（无摘要）";
+      sc.appendChild(sumP);
+
+      if (Array.isArray(s.highlights) && s.highlights.length > 0) {
+        const ul = document.createElement("ul");
+        ul.className = "diary-hl-list";
+        for (const hl of s.highlights) {
+          const li = document.createElement("li");
+          li.textContent = hl;
+          ul.appendChild(li);
+        }
+        sc.appendChild(ul);
+      }
+      if (s.unspoken_thought) {
+        const ut = document.createElement("div");
+        ut.className = "diary-item-meta";
+        ut.textContent = `心里话：${s.unspoken_thought}`;
+        sc.appendChild(ut);
+      }
+      if (s.owner_watch_item) {
+        const ow = document.createElement("div");
+        ow.className = "diary-item-meta";
+        ow.textContent = `主人关注点：${s.owner_watch_item}`;
+        sc.appendChild(ow);
+      }
+      wrap.appendChild(sc);
+    }
+    sessCard.appendChild(wrap);
+  }
+  els.diaryDetail.appendChild(sessCard);
+}
+
+async function loadDiaryDetail(diaryDate) {
+  if (!diaryDate) return;
+  state.selectedDiaryDate = diaryDate;
+  renderDiaryList();
+  try {
+    const res = await apiFetch(`/api/diaries/${encodeURIComponent(diaryDate)}`);
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      showToast(data.detail || "加载日记详情失败。", "danger");
+      return;
+    }
+    const data = await res.json();
+    state.selectedDiaryDetail = data.diary || null;
+    state.selectedDiarySessions = Array.isArray(data.sessions) ? data.sessions : [];
+    renderDiaryDetail();
+  } catch (err) {
+    showToast(
+      `加载日记详情失败：${err instanceof Error ? err.message : String(err)}`,
+      "danger"
+    );
+  }
+}
+
+async function loadDiaries(preferredDate = "") {
+  try {
+    const res = await apiFetch("/api/diaries?limit=30");
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      showToast(data.detail || "加载日记列表失败。", "danger");
+      return;
+    }
+    const data = await res.json();
+    state.diaries = Array.isArray(data.diaries) ? data.diaries : [];
+    state.diaryCanGenerate = Boolean(data.can_generate);
+    const target =
+      preferredDate && state.diaries.some((d) => d.diary_date === preferredDate)
+        ? preferredDate
+        : state.diaries[0]?.diary_date || "";
+    state.selectedDiaryDate = target;
+    renderDiaryList();
+    if (target) {
+      await loadDiaryDetail(target);
+    } else {
+      state.selectedDiaryDetail = null;
+      state.selectedDiarySessions = [];
+      renderDiaryDetail();
+    }
+  } catch (err) {
+    showToast(
+      `加载日记列表失败：${err instanceof Error ? err.message : String(err)}`,
+      "danger"
+    );
+  }
+}
+
+async function handleGenerateDiary() {
+  if (state.diaryGenerating || !state.diaryCanGenerate) return;
+  state.diaryGenerating = true;
+  if (els.btnDiaryGenerate) {
+    els.btnDiaryGenerate.disabled = true;
+    els.btnDiaryGenerate.textContent = "生成中...";
+  }
+  try {
+    const dateVal = els.diaryGenDate ? els.diaryGenDate.value.trim() : "";
+    const res = await apiFetch("/api/diaries/generate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ diary_date: dateVal, force: true }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      showToast(data.detail || "生成日记失败。", "danger");
+      return;
+    }
+    if (data.generated) {
+      showToast(`已生成 ${data.diary_date} 的日记。`, "success");
+      await loadDiaries(data.diary_date);
+    } else {
+      showToast(`${data.diary_date} 当天暂无足够聊天记录可生成日记。`, "info");
+    }
+  } catch (err) {
+    showToast(
+      `生成日记请求失败：${err instanceof Error ? err.message : String(err)}`,
+      "danger"
+    );
+  } finally {
+    state.diaryGenerating = false;
+    if (els.btnDiaryGenerate) {
+      els.btnDiaryGenerate.textContent = "立即生成/重算";
+      els.btnDiaryGenerate.disabled = !state.diaryCanGenerate;
+    }
+  }
+}
+
 /* ---------- Event Listeners ---------- */
 
 function bindEvents() {
@@ -4124,7 +4452,21 @@ function bindEvents() {
   if (els.modeStickers) {
     els.modeStickers.addEventListener("click", () => switchViewMode("stickers"));
   }
+  if (els.modeDiaries) {
+    els.modeDiaries.addEventListener("click", () => switchViewMode("diaries"));
+  }
   els.modeRaw.addEventListener("click", () => switchViewMode("raw"));
+
+  if (els.btnDiaryRefresh) {
+    els.btnDiaryRefresh.addEventListener("click", () => {
+      void loadDiaries(state.selectedDiaryDate);
+    });
+  }
+  if (els.btnDiaryGenerate) {
+    els.btnDiaryGenerate.addEventListener("click", () => {
+      void handleGenerateDiary();
+    });
+  }
 
   if (els.stickerCategoryFilter) {
     els.stickerCategoryFilter.addEventListener("change", () => {

@@ -1568,7 +1568,131 @@ details.nested-collapsible[open] > .nested-summary .collapse-chevron {
   gap: 10px;
 }
 
+/* Diary Manager */
+.diary-toolbar {
+  align-items: center;
+}
+
+.diary-date-input {
+  width: 156px;
+}
+
+.diary-layout {
+  display: grid;
+  grid-template-columns: 280px minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+
+.diary-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.diary-list-item {
+  width: 100%;
+  text-align: left;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+  color: var(--text);
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.diary-list-item:hover {
+  background: var(--bg-hover);
+}
+
+.diary-list-item.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.diary-item-top,
+.diary-meta-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.diary-item-title {
+  font-weight: 600;
+  font-size: 13.5px;
+}
+
+.diary-item-meta {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.diary-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.diary-card {
+  padding: 14px 16px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.diary-card-private {
+  border-color: var(--warning);
+}
+
+.diary-card-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 700;
+}
+
+.diary-body {
+  margin: 0;
+  white-space: pre-wrap;
+  line-height: 1.65;
+  color: var(--text);
+}
+
+.diary-session-list {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 10px;
+}
+
+.diary-session-card {
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.diary-hl-list {
+  margin: 2px 0 0;
+  padding-left: 18px;
+  color: var(--text-muted);
+  font-size: 13px;
+}
+
 @media (max-width: 860px) {
+  .diary-layout {
+    grid-template-columns: 1fr;
+  }
   .sticker-form-row {
     grid-template-columns: 1fr;
   }

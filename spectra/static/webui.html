@@ -48,6 +48,7 @@
           <button id="mode-visual" class="toggle-btn active" type="button" role="tab" aria-selected="true">表单</button>
           <button id="mode-personas" class="toggle-btn" type="button" role="tab" aria-selected="false">人格预设</button>
           <button id="mode-stickers" class="toggle-btn" type="button" role="tab" aria-selected="false">表情包</button>
+          <button id="mode-diaries" class="toggle-btn" type="button" role="tab" aria-selected="false">日记</button>
           <button id="mode-raw" class="toggle-btn" type="button" role="tab" aria-selected="false">原始 JSON</button>
         </div>
 
@@ -182,6 +183,31 @@
 
           <div id="sticker-grid" class="sticker-grid">
             <div class="loading-state">正在加载表情包图库...</div>
+          </div>
+        </section>
+
+        <section id="diaries-view" class="editor-view hidden">
+          <div class="persona-header">
+            <div>
+              <h2 class="section-heading">机器人日记与分身手记</h2>
+              <p class="section-desc">
+                查看每日公开日记、私密心事、主人早报、联动个性签名，以及各群聊/私聊子代理的加权笔记明细。
+              </p>
+            </div>
+            <div class="persona-header-actions diary-toolbar">
+              <input id="diary-gen-date" class="text-input diary-date-input" type="date" aria-label="选择生成日记日期" />
+              <button id="btn-diary-generate" class="btn btn-primary" type="button">立即生成/重算</button>
+              <button id="btn-diary-refresh" class="btn btn-secondary" type="button">刷新</button>
+            </div>
+          </div>
+
+          <div class="diary-layout">
+            <aside id="diary-list" class="diary-list" aria-label="日记日期列表">
+              <div class="loading-state">正在加载日记列表...</div>
+            </aside>
+            <div id="diary-detail" class="diary-detail">
+              <div class="loading-state">请选择左侧日期查看日记详情。</div>
+            </div>
           </div>
         </section>
 
