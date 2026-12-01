@@ -667,7 +667,7 @@ async def test_fullstack_e2e_four_act_lifecycle(tmp_path: Path) -> None:
             )
 
         # Group consolidation: Episode 3 (Hokkaido supersedes Kyoto + reinforce gaming)
-        if "北海道滑雪" in user_prompt:
+        if "北海道滑雪" in user_prompt[json_end:]:
             existing_mems: list[dict[str, Any]] = ctx.get("existing_memories", [])
             kyoto_id = next(m["id"] for m in existing_mems if "京都" in m["content"])
             gaming_id = next(

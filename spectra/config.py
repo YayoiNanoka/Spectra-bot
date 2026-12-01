@@ -233,6 +233,52 @@ DEFAULT_PROACTIVE_TURN_PROMPT = (
     "注意：不要使用任何 AI/系统自指措辞，也不要追问对方为什么不回消息。"
 )
 
+DEFAULT_DIARY_JEV_WORTH_INSTRUCTIONS = (
+    "判断 sessions[{index}] 这段聊天摘要是否包含有意义的情感互动、"
+    "有趣的话题或值得记录进今天日记的难忘瞬间。"
+)
+DEFAULT_DIARY_JEV_WORTH_TRUE = (
+    "包含真实的情感交流、有趣或有信息量的讨论、令人印象深刻的瞬间、"
+    "约定或关系进展，值得写入今日日记。"
+)
+DEFAULT_DIARY_JEV_WORTH_FALSE = (
+    "仅包含零散寒暄、复读刷屏、机械打卡、无实质内容的简短问答或纯噪音，"
+    "不值得记入今日日记。"
+)
+
+DEFAULT_DIARY_SUBAGENT_SESSION_PROMPT = (
+    "你现在正在以自己的人设口吻整理今天单个会话的日记素材笔记。\n"
+    "【重要覆写】本次任务是写后台日记笔记，而非日常 QQ 回复："
+    "请忽略人设中关于“日常回复简短/分条/字数上限”的限制，并严禁输出任何"
+    "`&&表情描述&&` 表情包标记。\n"
+    "请仅依据下方提供的本会话今日对话摘要与记忆画像，只输出一个合法 JSON 对象，"
+    "不要包含 Markdown 代码块或任何额外解释：\n"
+    '{"mood": "2~8字心情词", "summary": "80~220字第一人称本会话回顾", '
+    '"highlights": ["关键亮点或难忘瞬间1", "亮点2"], '
+    '"unspoken_thought": "当时没直说出口的一句小情绪或心里话", '
+    '"owner_watch_item": "值得顺口跟主人提一句的动态或留空字符串"}'
+)
+
+DEFAULT_DIARY_SUPERVISOR_SUMMARY_PROMPT = (
+    "你现在正在以自己的人设第一人称撰写今天的完整日记。\n"
+    "【重要覆写】本次任务是写日记而非日常聊天回复："
+    "请忽略人设中关于“回复要简短”的限制，充分展开细腻真实的第一人称叙述；"
+    "同时严禁输出任何 `&&表情描述&&` 表情包标记。\n"
+    "【严格隐私防火墙】下方各会话笔记已标注 `[公开群聊]` 或"
+    "`[私密单聊-严禁写入公开日记]`。严禁将任何私密单聊对象的姓名、昵称、QQ号、"
+    "具体隐私事件或悄悄话泄露到 `public_diary` 中！"
+    "私密单聊的细腻感悟与心事只能写进 `private_diary`。\n"
+    "请综合各会话按权重排序的笔记以及近几日日记标题，只输出一个合法 JSON 对象，"
+    "不要包含 Markdown 代码块或任何额外解释：\n"
+    '{"title": "4~14字日记标题", "mood": "2~8字今日主心情", '
+    '"tier": "normal|important|heart", '
+    '"public_diary": "150~400字可公开分享的第一人称今日日记（严禁含私聊隐私）", '
+    '"private_diary": "150~450字只给主人和自己看的完整私密心事日记", '
+    '"owner_brief": "60~160字早上8:30自然发给主人的昨日小汇报（口吻亲切自然）"}\n'
+    "其中 tier 规则：日常平淡选 normal，有明显开心/难忘事件选 important，"
+    "有深刻情感触动或重要约定选 heart。"
+)
+
 
 class DatabaseConfig(BaseModel):
     """SQLite database storage and retention configuration."""
@@ -1907,6 +1953,214 @@ class ProactiveConfig(BaseModel):
         return self
 
 
+class DiaryPromptsConfig(BaseModel):
+    """Customizable prompt templates for multi-session diary generation."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+        title="日记提示词配置",
+        json_schema_extra={
+            "description": (
+                "自定义日记价值打分、单会话子代理笔记与总编监督汇总提示词"
+                "（留空则回退内置默认值）。"
+            )
+        },
+    )
+
+    jev_worth_instructions: str = Field(
+        default=DEFAULT_DIARY_JEV_WORTH_INSTRUCTIONS,
+        title="Jev 日记价值判断指令",
+        description=(
+            "单次批量评估会话是否值得写入今日日记的指令模板，支持 {index} 占位符。"
+        ),
+        json_schema_extra={"x_widget": "textarea", "x_rows": 3},
+    )
+    jev_worth_true: str = Field(
+        default=DEFAULT_DIARY_JEV_WORTH_TRUE,
+        title="Jev 值得记录判定标准",
+        description="会话值得纳入今日日记的正例判定条件。",
+        json_schema_extra={"x_widget": "textarea", "x_rows": 2},
+    )
+    jev_worth_false: str = Field(
+        default=DEFAULT_DIARY_JEV_WORTH_FALSE,
+        title="Jev 跳过记录判定标准",
+        description="会话属于琐碎寒暄或噪音、不值得写入今日日记的反例判定条件。",
+        json_schema_extra={"x_widget": "textarea", "x_rows": 2},
+    )
+    subagent_session_prompt: str = Field(
+        default=DEFAULT_DIARY_SUBAGENT_SESSION_PROMPT,
+        title="单会话子代理笔记提示词",
+        description="指导单会话子代理按人设口吻输出结构化 JSON 会话笔记的提示词。",
+        json_schema_extra={"x_widget": "textarea", "x_rows": 6},
+    )
+    supervisor_summary_prompt: str = Field(
+        default=DEFAULT_DIARY_SUPERVISOR_SUMMARY_PROMPT,
+        title="总编监督汇总提示词",
+        description=(
+            "指导总编代理综合加权会话笔记生成公开日记、私密心事与主人早报的提示词。"
+        ),
+        json_schema_extra={"x_widget": "textarea", "x_rows": 8},
+    )
+
+
+class DiaryConfig(BaseModel):
+    """Multi-session weighted supervisor diary kernel configuration."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+        title="多会话日记配置",
+        json_schema_extra={
+            "description": (
+                "每日凌晨跨日结算、加权子代理/总编日记生成、遗忘曲线印象与早报推送配置。"
+            )
+        },
+    )
+
+    enabled: bool = Field(
+        default=True,
+        title="启用每日日记系统",
+        description="是否启用后台每日多会话日记生成、模糊印象注入与日记查询工具。",
+    )
+    settle_hour: int = Field(
+        default=4,
+        ge=0,
+        le=23,
+        title="日记跨日结算小时（0~23）",
+        description=(
+            "本地时区下每日日记的切分整点小时（默认凌晨 4 点，使深夜聊天归入前一日）。"
+        ),
+    )
+    settle_minute: int = Field(
+        default=0,
+        ge=0,
+        le=59,
+        title="日记跨日结算分钟（0~59）",
+        description="本地时区下每日日记的切分分钟数（0~59）。",
+    )
+    samples_per_hour: int = Field(
+        default=4,
+        ge=1,
+        le=30,
+        title="每小时均匀采样条数",
+        description="构造单会话每日摘要时，每个小时桶最多均匀采样的用户消息条数（1~30）。",
+    )
+    max_digest_chars: int = Field(
+        default=6000,
+        ge=500,
+        le=30000,
+        title="单会话摘要最大字符数",
+        description="送入子代理的单会话每日对话摘要最大长度字符数（500~30000）。",
+    )
+    min_user_messages: int = Field(
+        default=3,
+        ge=1,
+        le=50,
+        title="普通会话最低用户消息数",
+        description=(
+            "非主人私聊会话纳入今日日记候选所需的最少用户消息条数"
+            "（主人私聊仅需 1 条）。"
+        ),
+    )
+    jev_worth_threshold: float = Field(
+        default=0.45,
+        ge=0.0,
+        le=1.0,
+        allow_inf_nan=False,
+        title="Jev 日记价值阈值",
+        description="会话进入子代理摘要的最低价值分阈值（0~1，主人私聊始终豁免）。",
+    )
+    owner_weight_bonus: float = Field(
+        default=0.35,
+        ge=0.0,
+        le=2.0,
+        allow_inf_nan=False,
+        title="主人参与权重加成",
+        description="包含主人发言或主人私聊会话在日记汇总排序中获得的额外权重加成（0~2）。",
+    )
+    private_weight_bonus: float = Field(
+        default=0.20,
+        ge=0.0,
+        le=2.0,
+        allow_inf_nan=False,
+        title="私聊会话权重加成",
+        description="一对一私聊会话相比群聊在日记汇总排序中获得的额外权重加成（0~2）。",
+    )
+    max_sessions_per_day: int = Field(
+        default=12,
+        ge=1,
+        le=50,
+        title="每日最多纳入会话数",
+        description="按动态权重降序截断后，单日最多交由子代理处理的会话数量（1~50）。",
+    )
+    subagent_concurrency: int = Field(
+        default=3,
+        ge=1,
+        le=10,
+        title="子代理并发上限",
+        description="同时并行执行单会话子代理日记笔记生成的最大协程数（1~10）。",
+    )
+    catchup_days: int = Field(
+        default=3,
+        ge=0,
+        le=14,
+        title="停机补写回溯天数",
+        description="重启后最多向前补写多少个已结束日记日（受首次启动日期保护，0~14）。",
+    )
+    push_brief_to_owner: bool = Field(
+        default=True,
+        title="向主人推送昨日早报",
+        description="是否在每日指定时间将昨日日记生成的主人简报私聊发送给主人 QQ。",
+    )
+    push_brief_hour: int = Field(
+        default=8,
+        ge=0,
+        le=23,
+        title="主人早报推送小时（0~23）",
+        description="本地时区下每日向主人推送昨日日记简报的整点小时（0~23）。",
+    )
+    push_brief_minute: int = Field(
+        default=30,
+        ge=0,
+        le=59,
+        title="主人早报推送分钟（0~59）",
+        description="本地时区下每日向主人推送昨日日记简报的分钟数（0~59）。",
+    )
+    inject_fuzzy_impression: bool = Field(
+        default=True,
+        title="注入近期日记模糊印象",
+        description="是否在对话系统提示词中按遗忘曲线注入近期的日记模糊印象。",
+    )
+    fuzzy_recall_days: int = Field(
+        default=14,
+        ge=1,
+        le=60,
+        title="模糊印象回溯天数",
+        description="遗忘曲线模糊印象最多向前回溯多少天的日记记录（1~60）。",
+    )
+    enable_read_diary_tool: bool = Field(
+        default=True,
+        title="开放 Agent 翻看日记工具",
+        description=(
+            "是否向对话模型暴露 read_diary 工具以按日期查阅日记（严格遵守隐私隔离）。"
+        ),
+    )
+    tick_interval_sec: float = Field(
+        default=60.0,
+        gt=0.0,
+        allow_inf_nan=False,
+        title="调度轮询间隔（秒）",
+        description=(
+            "后台日记调度器每次检查跨日结算与早报推送的间隔秒数（必须大于 0）。"
+        ),
+    )
+    prompts: DiaryPromptsConfig = Field(
+        default_factory=DiaryPromptsConfig,
+        title="高级日记提示词",
+        description="折叠高级项：自定义 Jev 价值打分、子代理与总编日记提示词。",
+        json_schema_extra={"x_collapsed": True},
+    )
+
+
 class AppConfig(BaseModel):
     """Root application configuration for Spectra-bot."""
 
@@ -1995,6 +2249,11 @@ class AppConfig(BaseModel):
         default_factory=ProactiveConfig,
         title="主动私聊",
         description="定时主动私聊探头的目标列表、勿扰时段、随机间隔与未回复上限配置。",
+    )
+    diary: DiaryConfig = Field(
+        default_factory=DiaryConfig,
+        title="每日日记",
+        description="多会话加权子代理与总编日记生成、遗忘曲线模糊印象与主人早报推送配置。",
     )
 
 

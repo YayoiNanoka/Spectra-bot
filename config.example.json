@@ -235,5 +235,33 @@
     "prompts": {
       "proactive_turn_prompt": "现在是 {now_str}，对方已经有一段时间没有在私聊里说话了。请保持你的人设语气，结合当前时段以及最近的私聊上下文或记忆，自然、简短地主动开启一句私聊问候或日常分享。\n当前已连续未回复次数：{unanswered_count} / {max_unanswered}。\n策略提示：\n- 当未回复次数为 0 时：可以轻松分享一件小事、顺嘴关心近况或自然打个招呼；\n- 当未回复次数为 1 时：语气更轻、更不打扰，简短探头问一句即可；\n- 当即将达到上限（最后一次尝试）时：用温柔体贴的收尾口吻（例如“看你还在忙，有空再聊”），不要催促或抱怨。\n注意：不要使用任何 AI/系统自指措辞，也不要追问对方为什么不回消息。"
     }
+  },
+  "diary": {
+    "enabled": true,
+    "settle_hour": 4,
+    "settle_minute": 0,
+    "samples_per_hour": 4,
+    "max_digest_chars": 6000,
+    "min_user_messages": 3,
+    "jev_worth_threshold": 0.45,
+    "owner_weight_bonus": 0.35,
+    "private_weight_bonus": 0.2,
+    "max_sessions_per_day": 12,
+    "subagent_concurrency": 3,
+    "catchup_days": 3,
+    "push_brief_to_owner": true,
+    "push_brief_hour": 8,
+    "push_brief_minute": 30,
+    "inject_fuzzy_impression": true,
+    "fuzzy_recall_days": 14,
+    "enable_read_diary_tool": true,
+    "tick_interval_sec": 60.0,
+    "prompts": {
+      "jev_worth_instructions": "判断 sessions[{index}] 这段聊天摘要是否包含有意义的情感互动、有趣的话题或值得记录进今天日记的难忘瞬间。",
+      "jev_worth_true": "包含真实的情感交流、有趣或有信息量的讨论、令人印象深刻的瞬间、约定或关系进展，值得写入今日日记。",
+      "jev_worth_false": "仅包含零散寒暄、复读刷屏、机械打卡、无实质内容的简短问答或纯噪音，不值得记入今日日记。",
+      "subagent_session_prompt": "你现在正在以自己的人设口吻整理今天单个会话的日记素材笔记。\n【重要覆写】本次任务是写后台日记笔记，而非日常 QQ 回复：请忽略人设中关于“日常回复简短/分条/字数上限”的限制，并严禁输出任何`&&表情描述&&` 表情包标记。\n请仅依据下方提供的本会话今日对话摘要与记忆画像，只输出一个合法 JSON 对象，不要包含 Markdown 代码块或任何额外解释：\n{\"mood\": \"2~8字心情词\", \"summary\": \"80~220字第一人称本会话回顾\", \"highlights\": [\"关键亮点或难忘瞬间1\", \"亮点2\"], \"unspoken_thought\": \"当时没直说出口的一句小情绪或心里话\", \"owner_watch_item\": \"值得顺口跟主人提一句的动态或留空字符串\"}",
+      "supervisor_summary_prompt": "你现在正在以自己的人设第一人称撰写今天的完整日记。\n【重要覆写】本次任务是写日记而非日常聊天回复：请忽略人设中关于“回复要简短”的限制，充分展开细腻真实的第一人称叙述；同时严禁输出任何 `&&表情描述&&` 表情包标记。\n【严格隐私防火墙】下方各会话笔记已标注 `[公开群聊]` 或`[私密单聊-严禁写入公开日记]`。严禁将任何私密单聊对象的姓名、昵称、QQ号、具体隐私事件或悄悄话泄露到 `public_diary` 中！私密单聊的细腻感悟与心事只能写进 `private_diary`。\n请综合各会话按权重排序的笔记以及近几日日记标题，只输出一个合法 JSON 对象，不要包含 Markdown 代码块或任何额外解释：\n{\"title\": \"4~14字日记标题\", \"mood\": \"2~8字今日主心情\", \"tier\": \"normal|important|heart\", \"public_diary\": \"150~400字可公开分享的第一人称今日日记（严禁含私聊隐私）\", \"private_diary\": \"150~450字只给主人和自己看的完整私密心事日记\", \"owner_brief\": \"60~160字早上8:30自然发给主人的昨日小汇报（口吻亲切自然）\"}\n其中 tier 规则：日常平淡选 normal，有明显开心/难忘事件选 important，有深刻情感触动或重要约定选 heart。"
+    }
   }
 }
