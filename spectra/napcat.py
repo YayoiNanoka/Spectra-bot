@@ -35,6 +35,8 @@ _STICKER_SUB_TYPES = frozenset({1, 2, 3, 4, 7})
 _GENERIC_STICKER_SUMMARIES = frozenset({"[动画表情]", "[表情]", "[表情包]", "[图片]"})
 _HALLUCINATED_STICKER_RE = re.compile(r"\[(?:动画表情|已发表情包)(?:[:：][^\]\n]*)?\]")
 _ECHOED_STICKER_TAG_RE = re.compile(r"\[表情包(?:[:：][^\]\n]*)?\]")
+_HALLUCINATED_POKE_RE = re.compile(r"[\[【]\s*(?:拍一拍|拍了拍|戳一戳)[^\]】]*[\]】]")
+_HALLUCINATED_ACTION_RE = re.compile(r"[\[【]\s*动作[:：][^\]】]*[\]】]")
 
 
 @dataclass(slots=True, frozen=True)
@@ -418,6 +420,20 @@ class NapCatAdapter:
         self._member_cache.move_to_end(key)
         while len(self._member_cache) > _MEMBER_CACHE_MAX_SIZE:
             self._member_cache.popitem(last=False)
+
+    def get_cached_member_name(
+        self,
+        group_id: str | None,
+        user_id: str,
+    ) -> str | None:
+        """Return a cached group display name for ``user_id``, if known."""
+        if group_id is None:
+            return None
+        key = (str(group_id), str(user_id))
+        cached = self._member_cache.get(key)
+        if cached is not None:
+            self._member_cache.move_to_end(key)
+        return cached
 
     async def _resolve_member_name(
         self,
@@ -1077,6 +1093,8 @@ class NapCatAdapter:
         cleaned = clean_assistant_text(text)
         if cleaned:
             cleaned = _HALLUCINATED_STICKER_RE.sub("", cleaned)
+            cleaned = _HALLUCINATED_POKE_RE.sub("", cleaned)
+            cleaned = _HALLUCINATED_ACTION_RE.sub("", cleaned)
             if sticker_list:
                 cleaned = _ECHOED_STICKER_TAG_RE.sub("", cleaned)
             cleaned = clean_assistant_text(cleaned)

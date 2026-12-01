@@ -1019,6 +1019,86 @@ class GateConfig(BaseModel):
         title="热聊窗口时长（秒）",
         description="机器人在群内成功回复后，跳过主动回复冷却限制的持续时间（秒）。",
     )
+    hot_window_prob_boost: float = Field(
+        default=0.80,
+        ge=0.0,
+        le=1.0,
+        allow_inf_nan=False,
+        title="热窗口主动回复概率",
+        description="未配置 Jev 时，处于热聊窗口内触发主动回复的最低概率保底（0~1）。",
+    )
+    hot_window_jev_relax: float = Field(
+        default=0.10,
+        ge=0.0,
+        le=0.5,
+        allow_inf_nan=False,
+        title="热窗口 Jev 阈值放宽幅度",
+        description=(
+            "处于热聊窗口且未触发回复疲劳时，"
+            "临时降低 Jev 主动回复置信度阈值的幅度（0~0.5）。"
+        ),
+    )
+    density_limit_enabled: bool = Field(
+        default=True,
+        title="启用回复密度疲劳控制",
+        description="开启后按滑动时间窗口统计本群回复密度，动态衰减主动插话倾向并设置硬上限。",
+    )
+    density_window_sec: float = Field(
+        default=300.0,
+        gt=0.0,
+        allow_inf_nan=False,
+        title="回复密度统计窗口（秒）",
+        description="统计单群机器人回复频率的滑动时间窗口长度（秒）。",
+    )
+    density_max_replies: int = Field(
+        default=6,
+        ge=1,
+        title="密度窗口最大回复次数",
+        description=(
+            "单个群在回复密度统计窗口内允许回复的最大次数，达到后暂停未 @ 主动插话。"
+        ),
+    )
+    density_soft_ratio: float = Field(
+        default=0.6,
+        ge=0.0,
+        le=1.0,
+        allow_inf_nan=False,
+        title="回复疲劳软限比例",
+        description="回复次数达到最大上限的该比例后开始逐步衰减主动回复倾向（0~1）。",
+    )
+    pure_sticker_pass_prob: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=1.0,
+        allow_inf_nan=False,
+        title="未艾特纯表情刷屏放行概率",
+        description=(
+            "热聊窗口外收到未 @ 机器人的纯表情包/图片消息批次时的放行概率"
+            "（0 表示全部本地过滤）。"
+        ),
+    )
+    refusal_cooldown_sec: float = Field(
+        default=600.0,
+        ge=0.0,
+        allow_inf_nan=False,
+        title="被要求安静后的退避冷却（秒）",
+        description="在被群友要求安静或闭嘴后，暂停本群未 @ 主动插话的冷却时长（秒）。",
+    )
+    refusal_keywords: list[str] = Field(
+        default_factory=lambda: [
+            "闭嘴",
+            "别吵",
+            "别烦我",
+            "安静点",
+            "先别说话",
+            "少插嘴",
+        ],
+        title="触发退避冷却的提示词",
+        description=(
+            "群聊直接 @ 机器人或热聊窗口内出现这些词"
+            "（且无否定前缀）时触发主动回复退避。"
+        ),
+    )
     state_message_limit: int = Field(
         default=10,
         ge=1,
@@ -1620,6 +1700,67 @@ class StickerConfig(BaseModel):
     )
 
 
+class PokeConfig(BaseModel):
+    """Bidirectional QQ poke handling, loop guard, and outbound tool settings."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+        title="拍一拍互动配置",
+        json_schema_extra={
+            "description": (
+                "群聊与私聊收到拍一拍的响应策略、互拍防死循环与主动拍一拍工具配置。"
+            )
+        },
+    )
+
+    enabled: bool = Field(
+        default=True,
+        title="启用拍一拍互动",
+        description="是否响应收到的 QQ 拍一拍通知并允许双向拍一拍互动。",
+    )
+    reverse_poke_probability: float = Field(
+        default=0.25,
+        ge=0.0,
+        le=1.0,
+        allow_inf_nan=False,
+        title="收到拍一拍直接反拍概率",
+        description="收到指向机器人的拍一拍时，直接调用反拍而跳过大语言模型回复的概率（0~1）。",
+    )
+    llm_reply_on_poke: bool = Field(
+        default=True,
+        title="未直接反拍时交由模型回复",
+        description="未命中直接反拍时，是否将拍一拍事件写入上下文并交由对话模型自然回复。",
+    )
+    inbound_cooldown_sec: float = Field(
+        default=15.0,
+        ge=0.0,
+        allow_inf_nan=False,
+        title="同用户拍一拍响应冷却（秒）",
+        description="同一会话内对同一用户连续拍一拍的响应冷却时间（秒）。",
+    )
+    trace_ttl_sec: float = Field(
+        default=30.0,
+        gt=0.0,
+        allow_inf_nan=False,
+        title="防互拍死循环追踪窗口（秒）",
+        description="统计机器人向同一对象主动或反拍次数的滑动追踪窗口时长（秒）。",
+    )
+    max_mutual_pokes: int = Field(
+        default=2,
+        ge=1,
+        le=10,
+        title="追踪窗口最大互拍轮数",
+        description="追踪窗口内向同一用户发出拍一拍达到该次数后，忽略其后续拍一拍以防互拍死循环（1~10）。",
+    )
+    enable_send_poke_tool: bool = Field(
+        default=True,
+        title="开放 Agent 主动拍一拍工具",
+        description=(
+            "开启后向对话模型暴露 send_poke 工具，允许其在单轮内主动拍一拍用户一次。"
+        ),
+    )
+
+
 class AppConfig(BaseModel):
     """Root application configuration for Spectra-bot."""
 
@@ -1698,6 +1839,11 @@ class AppConfig(BaseModel):
         default_factory=StickerConfig,
         title="表情包",
         description="本地表情包库、召回精挑、冷却降权、同步与提示词注入设置。",
+    )
+    poke: PokeConfig = Field(
+        default_factory=PokeConfig,
+        title="拍一拍互动",
+        description="QQ 拍一拍响应策略、防互拍死循环与 Agent 主动拍一拍工具配置。",
     )
 
 

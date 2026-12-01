@@ -11,9 +11,10 @@ import asyncio
 import inspect
 import logging
 import random
+import re
 import time
 from collections import defaultdict, deque
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Self
 
@@ -25,12 +26,46 @@ from spectra.napcat import InboundMessage
 logger = logging.getLogger(__name__)
 
 _HOUR_SECONDS = 3600.0
+_REFUSAL_NEGATIONS: tuple[str, ...] = ("不要", "不用", "别")
+_PURE_MEDIA_TAG_RE = re.compile(r"\[(?:表情包|图片)(?:[:：][^\]\n]*)?\]|\[表情\]")
 
 
 def _make_session_key(group_id: str | None, user_id: str) -> str:
     if group_id is not None:
         return f"group:{group_id}"
     return f"private:{user_id}"
+
+
+def _contains_refusal_keyword(
+    batch: Sequence[InboundMessage],
+    keywords: Sequence[str],
+) -> bool:
+    """Return ``True`` if any message contains a non-negated refusal keyword."""
+    cleaned_keywords = [kw.strip() for kw in keywords if kw and kw.strip()]
+    if not cleaned_keywords:
+        return False
+    for msg in batch:
+        text = msg.content
+        if not text:
+            continue
+        for kw in cleaned_keywords:
+            start = 0
+            while True:
+                idx = text.find(kw, start)
+                if idx == -1:
+                    break
+                prefix = text[:idx].rstrip()
+                if not any(prefix.endswith(neg) for neg in _REFUSAL_NEGATIONS):
+                    return True
+                start = idx + len(kw)
+    return False
+
+
+def _is_pure_media_chatter(batch: Sequence[InboundMessage]) -> bool:
+    """Return ``True`` if every message in ``batch`` is solely stickers/images."""
+    if not batch:
+        return False
+    return all(_PURE_MEDIA_TAG_RE.sub("", msg.content).strip() == "" for msg in batch)
 
 
 @dataclass(slots=True, frozen=True)
@@ -121,6 +156,8 @@ class EntryGate:
         self._last_bot_reply_at: dict[str, float] = {}
         self._last_proactive_at: dict[str, float] = {}
         self._proactive_timestamps: dict[str, deque[float]] = defaultdict(deque)
+        self._bot_reply_timestamps: dict[str, deque[float]] = defaultdict(deque)
+        self._refusal_until: dict[str, float] = {}
         self._closed = False
 
     async def __aenter__(self) -> Self:
@@ -299,12 +336,38 @@ class EntryGate:
                 state.debounce_task = None
             self._maybe_cleanup_session(session_key)
 
+    def density_factor(
+        self,
+        group_id: str,
+        now: float | None = None,
+    ) -> tuple[float, int]:
+        """Compute sliding-window reply density fatigue factor and reply count."""
+        gate_cfg = self._config.gate
+        ts_now = self._clock() if now is None else now
+        window = gate_cfg.density_window_sec
+        dq = self._bot_reply_timestamps[group_id]
+        while dq and (ts_now - dq[0]) >= window:
+            dq.popleft()
+        count = len(dq)
+        if not gate_cfg.density_limit_enabled:
+            return 1.0, count
+        max_replies = gate_cfg.density_max_replies
+        if count >= max_replies:
+            return 0.0, count
+        soft_limit = int(max_replies * gate_cfg.density_soft_ratio)
+        if count < soft_limit:
+            return 1.0, count
+        progress = (count - soft_limit) / max(1, max_replies - soft_limit)
+        return max(0.1, 1.0 - progress * 0.9), count
+
     async def _build_jev_state(
         self,
         *,
         group_id: str | None,
         user_id: str,
         batch: tuple[InboundMessage, ...],
+        in_hot_window: bool = False,
+        reply_density: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         bot_name = self._config.napcat.bot_name
         limit = self._config.gate.state_message_limit
@@ -344,12 +407,16 @@ class EntryGate:
             for rec in recent_rows
         ]
         latest_batch = [f"[{m.sender_name}]: {m.content}" for m in batch]
-        return {
+        state: dict[str, Any] = {
             "chat_type": "group" if group_id is not None else "private",
             "bot_name": bot_name,
             "recent_messages": recent_messages,
             "latest_batch": latest_batch,
+            "in_hot_window": in_hot_window,
         }
+        if reply_density is not None:
+            state["reply_density"] = reply_density
+        return state
 
     async def _evaluate_and_dispatch(
         self,
@@ -391,7 +458,17 @@ class EntryGate:
             )
 
         # 1. Direct wake: private chat or group batch containing @Bot / reply-to-bot.
+        gate_cfg = self._config.gate
         if group_id is None or batch_mentioned:
+            if group_id is not None and batch_mentioned:
+                now_direct = self._clock()
+                if _contains_refusal_keyword(batch, gate_cfg.refusal_keywords):
+                    if gate_cfg.refusal_cooldown_sec > 0.0:
+                        self._refusal_until[group_id] = (
+                            now_direct + gate_cfg.refusal_cooldown_sec
+                        )
+                else:
+                    self._refusal_until.pop(group_id, None)
             jev_res: JevDecision | None = None
             effort: EffortLevel = "default"
             if self._config.jev.is_configured:
@@ -426,7 +503,6 @@ class EntryGate:
             return
 
         # 2. Unmentioned group chatter: local zero-cost pre-filters in strict order.
-        gate_cfg = self._config.gate
         if gate_cfg.proactive_mode == "off":
             await self._emit_decision(
                 make_decision(
@@ -476,6 +552,64 @@ class EntryGate:
             return
 
         now = self._clock()
+        last_bot = self._last_bot_reply_at.get(group_id)
+        in_hot_window = (
+            gate_cfg.hot_window_sec > 0.0
+            and last_bot is not None
+            and (now - last_bot) <= gate_cfg.hot_window_sec
+        )
+
+        if in_hot_window and _contains_refusal_keyword(
+            batch, gate_cfg.refusal_keywords
+        ):
+            if gate_cfg.refusal_cooldown_sec > 0.0:
+                self._refusal_until[group_id] = now + gate_cfg.refusal_cooldown_sec
+            await self._emit_decision(
+                make_decision(
+                    should_reply=False,
+                    shadow=False,
+                    effort="default",
+                    reason="filtered_refusal_cooldown",
+                )
+            )
+            return
+
+        if now < self._refusal_until.get(group_id, 0.0):
+            await self._emit_decision(
+                make_decision(
+                    should_reply=False,
+                    shadow=False,
+                    effort="default",
+                    reason="filtered_refusal_cooldown",
+                )
+            )
+            return
+
+        if not in_hot_window and _is_pure_media_chatter(batch):
+            pass_prob = gate_cfg.pure_sticker_pass_prob
+            if pass_prob <= 0.0 or self._rand() >= pass_prob:
+                await self._emit_decision(
+                    make_decision(
+                        should_reply=False,
+                        shadow=False,
+                        effort="default",
+                        reason="filtered_sticker_spam",
+                    )
+                )
+                return
+
+        d_factor, recent_replies = self.density_factor(group_id, now)
+        if gate_cfg.density_limit_enabled and d_factor <= 0.0:
+            await self._emit_decision(
+                make_decision(
+                    should_reply=False,
+                    shadow=False,
+                    effort="default",
+                    reason="filtered_density_cap",
+                )
+            )
+            return
+
         timestamps = self._proactive_timestamps[group_id]
         while timestamps and (now - timestamps[0]) >= _HOUR_SECONDS:
             timestamps.popleft()
@@ -490,12 +624,6 @@ class EntryGate:
             )
             return
 
-        last_bot = self._last_bot_reply_at.get(group_id)
-        in_hot_window = (
-            gate_cfg.hot_window_sec > 0.0
-            and last_bot is not None
-            and (now - last_bot) <= gate_cfg.hot_window_sec
-        )
         last_proactive = self._last_proactive_at.get(group_id)
         if (
             not in_hot_window
@@ -514,14 +642,37 @@ class EntryGate:
 
         # 3. Model / probability gate.
         if self._config.jev.is_configured:
+            reply_density = (
+                {
+                    "recent_replies": recent_replies,
+                    "max_replies": gate_cfg.density_max_replies,
+                    "fatigue_factor": round(d_factor, 3),
+                }
+                if gate_cfg.density_limit_enabled
+                else None
+            )
             jev_state = await self._build_jev_state(
                 group_id=group_id,
                 user_id=target.user_id,
                 batch=batch,
+                in_hot_window=in_hot_window,
+                reply_density=reply_density,
             )
+            effective_threshold = self._config.jev.reply_threshold
+            if in_hot_window and d_factor >= 1.0:
+                effective_threshold = max(
+                    0.05,
+                    effective_threshold - gate_cfg.hot_window_jev_relax,
+                )
+            elif d_factor < 1.0:
+                effective_threshold = min(
+                    0.95,
+                    effective_threshold + (1.0 - d_factor) * 0.25,
+                )
             jev_res = await self._jev_client.evaluate(
                 jev_state,
                 include_should_reply=True,
+                reply_threshold_override=effective_threshold,
             )
             if self._closed:
                 return
@@ -581,7 +732,10 @@ class EntryGate:
 
         # Fallback: AstrBot active_reply possibility_reply.
         prob = gate_cfg.active_reply.possibility_reply
-        passed = False if prob <= 0.0 else (self._rand() < prob)
+        if in_hot_window:
+            prob = max(prob, gate_cfg.hot_window_prob_boost)
+        effective_prob = prob * d_factor
+        passed = False if effective_prob <= 0.0 else (self._rand() < effective_prob)
         if not passed:
             await self._emit_decision(
                 make_decision(
@@ -645,6 +799,11 @@ class EntryGate:
             if succeeded and decision.group_id is not None:
                 done_now = self._clock()
                 self._last_bot_reply_at[decision.group_id] = done_now
+                dq = self._bot_reply_timestamps[decision.group_id]
+                dq.append(done_now)
+                window = self._config.gate.density_window_sec
+                while dq and (done_now - dq[0]) >= window:
+                    dq.popleft()
                 if is_proactive:
                     self._last_proactive_at[decision.group_id] = done_now
                     self._proactive_timestamps[decision.group_id].append(done_now)
