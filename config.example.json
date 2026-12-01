@@ -173,5 +173,27 @@
     "host": "127.0.0.1",
     "port": 6200,
     "auth_token": ""
+  },
+  "stickers": {
+    "enabled": true,
+    "storage_dir": "data/stickers",
+    "send_probability": 0.35,
+    "recall_top_k": 5,
+    "min_similarity": 0.2,
+    "cooldown_seconds": 600,
+    "cooldown_min_factor": 0.25,
+    "jev_select_enabled": true,
+    "max_stickers_per_turn": 1,
+    "inject_system_prompt": true,
+    "sync_qq_favorites_on_start": false,
+    "sync_qq_favorites_count": 64,
+    "allow_collect_tool": false,
+    "dhash_hamming_threshold": 6,
+    "prompts": {
+      "usage_system_prompt": "【表情包使用指南】\n当配上一张表情包能让语气更自然、更生动时（日常闲聊约每 3～4 轮配 1 次即可；严肃排障、正经解答或沉重哀悼场景请勿随意配图，除非轻柔抱抱确实恰当），可在回复末尾另起一行附加 `&&简短态度或动作画面描述&&`（若只想单发一张表情包，可只输出 `&&描述&&` 不附文字）。\n规则：\n1. 对象关系：描述必须表达“你自己此刻想做出的表情或动作”（如 `&&摸头安慰抱抱&&`、`&&害羞脸红捂脸&&`、`&&小丑自嘲&&`），切勿机械照抄对方刚才的情绪词。\n2. 严禁在正常回复正文中提及 `&&` 标记、表情包检索或内部配图规则。",
+      "tagging_prompt": "请分析这张表情包（若为动图，画面为按时间顺序排列的 4×4 帧网格图），结合可能提供的分类与文件名提示，仅输出一个合法 JSON 对象，不要包含 Markdown 代码块或任何额外解释：\n{\"is_sticker\": true, \"reject_reason\": \"\", \"description\": \"25字内画面与动作描述\", \"emotion_tags\": [\"标签1\", \"标签2\"], \"usage_scenarios\": [\"场景1\", \"场景2\"], \"ocr_text\": \"图中文字\"}\n若图片明显不是表情包（如长截图、普通风景照、纯文字文档等），将 is_sticker 设为 false 并简述 reject_reason。",
+      "jev_select_instructions": "结合对话上下文 recent_messages、机器人回复 reply_text 与配图意图 query，从候选表情 candidates 中选出最贴切的一张；若均不贴切或配图多余则选择 none。",
+      "jev_none_criteria": "所有候选表情的画面、配字或对象关系均与当前回复不贴切，或者本轮纯文字回复已经足够自然、无需配图。"
+    }
   }
 }

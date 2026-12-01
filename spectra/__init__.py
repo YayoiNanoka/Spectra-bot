@@ -14,6 +14,8 @@ from spectra.config import (
     NapCatConfig,
     SegmentedReplyConfig,
     SessionConfig,
+    StickerConfig,
+    StickerPromptsConfig,
     TraceConfig,
     VisionConfig,
     WebSearchConfig,
@@ -38,6 +40,7 @@ from spectra.jev import (
     JevContinuityResult,
     JevDecision,
     JevRerankResult,
+    JevStickerSelectResult,
     resolve_jev_endpoint,
 )
 from spectra.llm import (
@@ -107,6 +110,15 @@ from spectra.sessions import (
     SessionRecord,
     SessionStore,
 )
+from spectra.stickers import (
+    StickerRecord,
+    StickerSearchHit,
+    StickerStore,
+    StickerSyncResult,
+    build_collect_sticker_tool,
+    extract_sticker_queries,
+    load_sticker_base64_uri,
+)
 from spectra.trace import TraceEntry, TraceLogger
 from spectra.vision import ImageCaptioner
 from spectra.web_search import WebSearchToolkit
@@ -147,6 +159,7 @@ __all__ = [
     "JevContinuityResult",
     "JevDecision",
     "JevRerankResult",
+    "JevStickerSelectResult",
     "LLMClient",
     "LLMConfig",
     "LLMError",
@@ -178,6 +191,12 @@ __all__ = [
     "SessionRecord",
     "SessionStore",
     "SpectraBot",
+    "StickerConfig",
+    "StickerPromptsConfig",
+    "StickerRecord",
+    "StickerSearchHit",
+    "StickerStore",
+    "StickerSyncResult",
     "TokenUsage",
     "ToolCall",
     "ToolSpec",
@@ -191,15 +210,18 @@ __all__ = [
     "WebSearchToolkit",
     "WebUIConfig",
     "WebUIServer",
+    "build_collect_sticker_tool",
     "build_decision_payload",
     "build_provider_headers",
     "build_recall_memory_tool",
     "clean_assistant_text",
     "cosine_similarity",
+    "extract_sticker_queries",
     "format_embedding_model_tag",
     "format_jargon_reminder",
     "is_dirty_assistant_text",
     "load_config",
+    "load_sticker_base64_uri",
     "normalize_decision_answers",
     "pack_normalized_vector",
     "resolve_decision_endpoint",
