@@ -1689,6 +1689,115 @@ details.nested-collapsible[open] > .nested-summary .collapse-chevron {
   font-size: 13px;
 }
 
+/* Logs & Trace Viewer */
+.logs-head-actions {
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.logs-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.logs-select {
+  width: 132px;
+}
+
+.logs-filter-input {
+  flex: 1 1 170px;
+  min-width: 150px;
+}
+
+.logs-console {
+  background: #0d1117;
+  color: #e6edf3;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 10px 12px;
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 12.5px;
+  line-height: 1.5;
+  max-height: 62vh;
+  overflow-y: auto;
+}
+
+.log-row {
+  display: grid;
+  grid-template-columns: 162px 72px 175px minmax(0, 1fr);
+  gap: 8px;
+  padding: 3px 4px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+  align-items: baseline;
+}
+
+.log-ts {
+  color: #8b949e;
+  white-space: nowrap;
+}
+
+.log-logger {
+  color: #79c0ff;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.log-msg {
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.log-lvl {
+  font-weight: 700;
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  text-align: center;
+}
+
+.log-lvl-DEBUG { background: rgba(139, 148, 158, 0.2); color: #8b949e; }
+.log-lvl-INFO { background: rgba(56, 139, 253, 0.22); color: #79c0ff; }
+.log-lvl-WARNING { background: rgba(210, 153, 34, 0.24); color: #e3b341; }
+.log-lvl-ERROR,
+.log-lvl-CRITICAL { background: rgba(248, 81, 73, 0.25); color: #ff7b72; }
+
+.traces-stats-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.traces-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.trace-card {
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.trace-card-error {
+  border-color: var(--danger, #f85149);
+}
+
+.trace-err-text {
+  font-size: 12.5px;
+  color: var(--danger, #f85149);
+  word-break: break-word;
+}
+
 @media (max-width: 860px) {
   .diary-layout {
     grid-template-columns: 1fr;

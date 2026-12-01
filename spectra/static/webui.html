@@ -49,6 +49,7 @@
           <button id="mode-personas" class="toggle-btn" type="button" role="tab" aria-selected="false">人格预设</button>
           <button id="mode-stickers" class="toggle-btn" type="button" role="tab" aria-selected="false">表情包</button>
           <button id="mode-diaries" class="toggle-btn" type="button" role="tab" aria-selected="false">日记</button>
+          <button id="mode-logs" class="toggle-btn" type="button" role="tab" aria-selected="false">日志</button>
           <button id="mode-raw" class="toggle-btn" type="button" role="tab" aria-selected="false">原始 JSON</button>
         </div>
 
@@ -207,6 +208,102 @@
             </aside>
             <div id="diary-detail" class="diary-detail">
               <div class="loading-state">请选择左侧日期查看日记详情。</div>
+            </div>
+          </div>
+        </section>
+
+        <section id="logs-view" class="editor-view hidden">
+          <div class="persona-header">
+            <div>
+              <h2 class="section-heading">运行日志与决策遥测</h2>
+              <p class="section-desc">
+                实时查看脱敏后的机器人运行日志（内存缓冲或轮转日志文件）与门控/LLM 决策遥测（Trace）。
+              </p>
+            </div>
+            <div class="persona-header-actions logs-head-actions">
+              <div class="view-toggle" role="tablist" aria-label="日志子视图">
+                <button id="logs-tab-runtime" class="toggle-btn active" type="button" role="tab" aria-selected="true">运行日志</button>
+                <button id="logs-tab-traces" class="toggle-btn" type="button" role="tab" aria-selected="false">决策遥测 (Trace)</button>
+              </div>
+              <label class="sticker-toggle-label">
+                <input id="logs-auto-refresh" type="checkbox" />
+                <span>自动刷新 (3s)</span>
+              </label>
+              <button id="btn-logs-refresh" class="btn btn-secondary" type="button">刷新</button>
+            </div>
+          </div>
+
+          <div id="logs-runtime-pane">
+            <div class="logs-toolbar">
+              <select id="logs-level-filter" class="select-input logs-select" aria-label="日志级别筛选">
+                <option value="">全部级别</option>
+                <option value="DEBUG">DEBUG</option>
+                <option value="INFO">INFO</option>
+                <option value="WARNING">WARNING</option>
+                <option value="ERROR">ERROR</option>
+              </select>
+              <input
+                id="logs-logger-filter"
+                class="text-input logs-filter-input"
+                type="search"
+                placeholder="按模块名筛选（如 spectra.bot）..."
+                autocomplete="off"
+                aria-label="按模块名筛选"
+              />
+              <input
+                id="logs-query-filter"
+                class="text-input logs-filter-input"
+                type="search"
+                placeholder="按关键词搜索日志内容..."
+                autocomplete="off"
+                aria-label="搜索日志内容"
+              />
+              <span id="logs-source-pill" class="pill mono">来源：--</span>
+              <button id="btn-logs-clear" class="btn btn-secondary" type="button">清空缓冲</button>
+            </div>
+            <div id="logs-console" class="logs-console">
+              <div class="loading-state">正在加载运行日志...</div>
+            </div>
+          </div>
+
+          <div id="logs-traces-pane" class="hidden">
+            <div id="traces-stats-bar" class="traces-stats-bar"></div>
+            <div class="logs-toolbar">
+              <input
+                id="traces-session-filter"
+                class="text-input logs-filter-input"
+                type="search"
+                placeholder="按会话筛选（如 group:123）..."
+                autocomplete="off"
+                aria-label="按会话筛选"
+              />
+              <input
+                id="traces-reason-filter"
+                class="text-input logs-filter-input"
+                type="search"
+                placeholder="按决策原因筛选（如 jev_reply）..."
+                autocomplete="off"
+                aria-label="按决策原因筛选"
+              />
+              <input
+                id="traces-query-filter"
+                class="text-input logs-filter-input"
+                type="search"
+                placeholder="全文搜索遥测字段..."
+                autocomplete="off"
+                aria-label="搜索遥测记录"
+              />
+              <label class="sticker-toggle-label">
+                <input id="traces-only-replied" type="checkbox" />
+                <span>仅已回复</span>
+              </label>
+              <label class="sticker-toggle-label">
+                <input id="traces-only-errors" type="checkbox" />
+                <span>仅异常</span>
+              </label>
+            </div>
+            <div id="traces-list" class="traces-list">
+              <div class="loading-state">正在加载决策遥测...</div>
             </div>
           </div>
         </section>

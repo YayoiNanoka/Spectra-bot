@@ -1454,6 +1454,72 @@ class MemoryConfig(BaseModel):
     )
 
 
+LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
+
+
+class LoggingConfig(BaseModel):
+    """Runtime logging, file rotation, and in-memory ring buffer settings."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+        title="运行日志配置",
+        json_schema_extra={
+            "description": "控制台输出、按体积轮转日志文件、内存环形缓冲与降噪配置。"
+        },
+    )
+
+    level: LogLevel = Field(
+        default="INFO",
+        title="日志级别",
+        description="全局运行日志最低输出级别（命令行 --log-level 优先覆盖此项）。",
+    )
+    console_enabled: bool = Field(
+        default=True,
+        title="启用控制台日志",
+        description="是否将脱敏后的运行日志输出到标准错误流（stderr）。",
+    )
+    file_enabled: bool = Field(
+        default=True,
+        title="启用文件日志",
+        description="是否将脱敏后的运行日志写入按体积自动轮转的本地日志文件。",
+    )
+    file_path: Path = Field(
+        default=Path("data/logs/spectra.log"),
+        title="日志文件路径",
+        description="按体积轮转的运行日志文件路径（自动创建父目录）。",
+    )
+    max_bytes: int = Field(
+        default=10_485_760,
+        ge=1024,
+        le=209_715_200,
+        title="单日志文件大小上限（字节）",
+        description=(
+            "单个日志文件达到该字节数后触发轮转（默认 10 MiB，范围 1 KiB~200 MiB）。"
+        ),
+    )
+    backup_count: int = Field(
+        default=5,
+        ge=1,
+        le=30,
+        title="日志历史备份份数",
+        description="日志轮转后保留的旧日志文件数量（1~30）。",
+    )
+    ring_buffer_size: int = Field(
+        default=1000,
+        ge=100,
+        le=10_000,
+        title="内存日志缓冲条数",
+        description="供 WebUI 实时查看的内存环形缓冲区最大保留日志条数（100~10000）。",
+    )
+    suppress_noisy_loggers: bool = Field(
+        default=True,
+        title="抑制高频第三方日志",
+        description=(
+            "非 DEBUG 级别下自动将 httpx、httpcore、hypercorn.access 降级为 WARNING。"
+        ),
+    )
+
+
 class TraceConfig(BaseModel):
     """Structured JSONL trace logging configuration."""
 
@@ -1474,6 +1540,23 @@ class TraceConfig(BaseModel):
         default=Path("data/traces.jsonl"),
         title="追踪日志文件路径",
         description="只追加写入的 JSONL 追踪日志文件路径。",
+    )
+    max_bytes: int = Field(
+        default=20_971_520,
+        ge=1024,
+        le=524_288_000,
+        title="追踪日志轮转上限（字节）",
+        description=(
+            "单个追踪日志文件达到该字节数后触发自动轮转"
+            "（默认 20 MiB，范围 1 KiB~500 MiB）。"
+        ),
+    )
+    backup_count: int = Field(
+        default=5,
+        ge=1,
+        le=30,
+        title="追踪日志备份份数",
+        description="追踪日志轮转后保留的历史归档文件数量（1~30）。",
     )
 
 
@@ -2316,6 +2399,11 @@ class AppConfig(BaseModel):
         default_factory=MemoryConfig,
         title="长期记忆",
         description="长期记忆库开关、向量召回、Jev 精排与群黑话匹配配置。",
+    )
+    logging: LoggingConfig = Field(
+        default_factory=LoggingConfig,
+        title="运行日志",
+        description="控制台日志、轮转日志文件、内存环形缓冲与敏感信息脱敏配置。",
     )
     trace: TraceConfig = Field(
         default_factory=TraceConfig,

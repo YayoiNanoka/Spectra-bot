@@ -34,6 +34,7 @@ from spectra.config import (
     JevConfig,
     JevPromptsConfig,
     LLMConfig,
+    LoggingConfig,
     MemoryConfig,
     MemoryPromptsConfig,
     ProactiveConfig,
@@ -841,3 +842,28 @@ def test_signature_config_defaults_and_validation() -> None:
         SignatureConfig(daily_self_limit=21)
     with pytest.raises(ValidationError):
         SignatureConfig(daily_owner_limit=-1)
+
+
+def test_logging_and_trace_rotation_config_defaults_and_validation() -> None:
+    app_cfg = AppConfig()
+    assert app_cfg.logging.level == "INFO"
+    assert app_cfg.logging.console_enabled is True
+    assert app_cfg.logging.file_enabled is True
+    assert app_cfg.logging.file_path == Path("data/logs/spectra.log")
+    assert app_cfg.logging.max_bytes == 10_485_760
+    assert app_cfg.logging.backup_count == 5
+    assert app_cfg.logging.ring_buffer_size == 1000
+    assert app_cfg.logging.suppress_noisy_loggers is True
+    assert app_cfg.trace.max_bytes == 20_971_520
+    assert app_cfg.trace.backup_count == 5
+
+    with pytest.raises(ValidationError):
+        LoggingConfig(level="TRACE")  # type: ignore[arg-type]
+    with pytest.raises(ValidationError):
+        LoggingConfig(max_bytes=512)
+    with pytest.raises(ValidationError):
+        LoggingConfig(ring_buffer_size=50)
+    with pytest.raises(ValidationError):
+        TraceConfig(max_bytes=512)
+    with pytest.raises(ValidationError):
+        TraceConfig(backup_count=0)
