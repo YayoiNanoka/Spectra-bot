@@ -34,6 +34,7 @@ from spectra.providers import (
     resolve_openai_compat,
     should_omit_empty_tool_parameters,
 )
+from spectra.sanitizer import clean_assistant_text
 
 logger = logging.getLogger(__name__)
 
@@ -553,6 +554,8 @@ def _parse_completion(
             f"OpenAI completion choice has no message (model={requested_model!r})."
         )
     content = _normalize_content(getattr(message, "content", None))
+    if content:
+        content = clean_assistant_text(content)
     reasoning_content = _extract_reasoning(message, reasoning_key=reasoning_key)
     tool_calls = _parse_tool_calls(getattr(message, "tool_calls", None))
     usage = _extract_usage(getattr(completion, "usage", None))
@@ -937,8 +940,11 @@ class LLMClient:
             )
 
             if not resp.tool_calls:
+                final_content = (
+                    clean_assistant_text(resp.content) if resp.content else ""
+                )
                 return AgentResult(
-                    content=resp.content,
+                    content=final_content,
                     steps=step,
                     usage=total_usage,
                     messages=working_messages,

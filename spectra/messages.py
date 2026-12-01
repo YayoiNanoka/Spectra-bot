@@ -14,6 +14,7 @@ from typing import Literal
 import aiosqlite
 
 from spectra.db import Database
+from spectra.sanitizer import clean_assistant_text
 
 MessageRole = Literal["user", "assistant"]
 
@@ -166,6 +167,8 @@ class MessageStore:
             raise TypeError(
                 "extra_platform_ids must be a sequence of IDs, not a single str."
             )
+        if role == "assistant":
+            content = clean_assistant_text(content)
 
         ts = int(time.time()) if created_at is None else int(created_at)
         norm_platform_id = _normalize_optional_id(platform_message_id)

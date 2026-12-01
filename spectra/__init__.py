@@ -66,7 +66,12 @@ from spectra.memory import (
     format_jargon_reminder,
 )
 from spectra.messages import MessageRecord, MessageStore
-from spectra.napcat import InboundMessage, NapCatAdapter
+from spectra.napcat import (
+    InboundMessage,
+    InboundPokeEvent,
+    NapCatAdapter,
+    OutboundSticker,
+)
 from spectra.personas import (
     SYSTEM_DEFAULT_PERSONA_ID,
     EffectivePersona,
@@ -95,6 +100,7 @@ from spectra.providers import (
     should_omit_empty_tool_parameters,
     should_send_embedding_dimensions,
 )
+from spectra.sanitizer import clean_assistant_text, is_dirty_assistant_text
 from spectra.sessions import (
     ClosedEpisode,
     EpisodeResolution,
@@ -134,6 +140,7 @@ __all__ = [
     "GroupProfile",
     "ImageCaptioner",
     "InboundMessage",
+    "InboundPokeEvent",
     "JargonEntry",
     "JevClient",
     "JevConfig",
@@ -157,6 +164,7 @@ __all__ = [
     "NapCatAdapter",
     "NapCatConfig",
     "OpenAICompatProfile",
+    "OutboundSticker",
     "PersonaBinding",
     "PersonaExistsError",
     "PersonaNotFoundError",
@@ -186,9 +194,11 @@ __all__ = [
     "build_decision_payload",
     "build_provider_headers",
     "build_recall_memory_tool",
+    "clean_assistant_text",
     "cosine_similarity",
     "format_embedding_model_tag",
     "format_jargon_reminder",
+    "is_dirty_assistant_text",
     "load_config",
     "normalize_decision_answers",
     "pack_normalized_vector",

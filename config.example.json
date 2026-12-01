@@ -4,6 +4,7 @@
     "message_retention_days": 7
   },
   "access": {
+    "owner_qq": "",
     "admin_users": [],
     "ignored_users": [
       "2854196310"
@@ -45,7 +46,7 @@
     "api_key": "",
     "model": "gpt-4o-mini",
     "prompt": "请用简短中文（30字以内）描述这张图片或表情包的画面内容、图中文字和情绪。",
-    "montage_prompt_note": "（注：这是一张动图或动态表情包按时间顺序均匀抽取的3×3帧网格图，请结合整体动作变化和文字内容进行简短描述。）",
+    "montage_prompt_note": "（注：这是一张动图或动态表情包按时间顺序均匀抽取的4×4帧网格图，请结合整体动作变化和文字内容进行简短描述。）",
     "timeout_sec": 15.0,
     "max_size": 1280,
     "reasoning_effort": "",

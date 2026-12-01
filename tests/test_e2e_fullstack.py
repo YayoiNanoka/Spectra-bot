@@ -1057,7 +1057,7 @@ async def test_fullstack_e2e_four_act_lifecycle(tmp_path: Path) -> None:
             assert xiaoxia_ep1 is not None
             assert "[图片: 像素猫举着双爪欢呼冲分]" in xiaoxia_ep1.content
 
-            # Verify 3x3 JPEG montage sent to vision endpoint & cached by SHA-256.
+            # Verify 4x4 JPEG montage sent to vision endpoint & cached by SHA-256.
             assert image_download_urls == [gif_url_primary]
             assert len(vision_requests) == 1
             v_content = vision_requests[0]["messages"][0]["content"]
@@ -1065,7 +1065,7 @@ async def test_fullstack_e2e_four_act_lifecycle(tmp_path: Path) -> None:
             v_img_url = next(
                 p["image_url"]["url"] for p in v_content if p["type"] == "image_url"
             )
-            assert "3×3" in v_text
+            assert "4×4" in v_text
             assert v_img_url.startswith("data:image/jpeg;base64,")
             montage_bytes = base64.b64decode(
                 v_img_url.removeprefix("data:image/jpeg;base64,")
@@ -1073,7 +1073,7 @@ async def test_fullstack_e2e_four_act_lifecycle(tmp_path: Path) -> None:
             assert len(montage_bytes) < MODEL_IMAGE_MAX_BYTES
             with Image.open(io.BytesIO(montage_bytes)) as montage_img:
                 assert montage_img.format == "JPEG"
-                assert montage_img.size == (3 * frame_w, 3 * frame_h)
+                assert montage_img.size == (4 * frame_w, 4 * frame_h)
 
             cache_row = await db.fetchone(
                 "SELECT sha256, caption FROM image_cache WHERE sha256 = ?",
@@ -1542,6 +1542,12 @@ async def test_fullstack_e2e_four_act_lifecycle(tmp_path: Path) -> None:
 
             # Retention cleanup: prune expired already-extracted messages (> 7 days old
             # & behind min_protected_message_id) while keeping active Episode 5 intact.
+            # Anchor Act 1's assistant row to simulated Act 1 time (send_reply uses real
+            # wall clock, which drifts past t0 + 2d on later calendar dates).
+            await db.execute(
+                "UPDATE messages SET created_at = ? WHERE id = ?",
+                (t0 + 90, bot_ep1_row.id),
+            )
             deleted_count = await bot.consolidator.maybe_cleanup_expired_messages(
                 force=True
             )

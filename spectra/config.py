@@ -20,7 +20,7 @@ DEFAULT_VISION_PROMPT = (
     "请用简短中文（30字以内）描述这张图片或表情包的画面内容、图中文字和情绪。"
 )
 DEFAULT_MONTAGE_PROMPT_NOTE = (
-    "（注：这是一张动图或动态表情包按时间顺序均匀抽取的3×3帧网格图，"
+    "（注：这是一张动图或动态表情包按时间顺序均匀抽取的4×4帧网格图，"
     "请结合整体动作变化和文字内容进行简短描述。）"
 )
 
@@ -223,6 +223,14 @@ class AccessConfig(BaseModel):
         },
     )
 
+    owner_qq: str = Field(
+        default="",
+        title="主人 QQ 号",
+        description=(
+            "机器人唯一主人的 QQ 号"
+            "（用于日记简报推送、主动私聊探头与主人专属权限；填写后自动享有全部管理员豁免权）。"
+        ),
+    )
     admin_users: list[str] = Field(
         default_factory=list,
         title="管理员 QQ 列表",
@@ -267,6 +275,17 @@ class AccessConfig(BaseModel):
         description="当私聊访问模式为白名单时，允许响应的 QQ 号列表。",
     )
 
+    def is_owner(self, user_id: str) -> bool:
+        """Return whether ``user_id`` matches the configured ``owner_qq``."""
+        norm = str(user_id).strip()
+        owner = self.owner_qq.strip()
+        return bool(owner and norm == owner)
+
+    def is_admin(self, user_id: str) -> bool:
+        """Return whether ``user_id`` has administrator privileges (including owner)."""
+        norm = str(user_id).strip()
+        return self.is_owner(norm) or norm in self.admin_users
+
     def is_allowed(
         self,
         *,
@@ -289,7 +308,7 @@ class AccessConfig(BaseModel):
         if uid == sid or uid in self.ignored_users:
             return False
 
-        is_admin = uid in self.admin_users
+        is_admin = self.is_admin(uid)
 
         if group_id is not None:
             gid = str(group_id)
@@ -461,7 +480,7 @@ class VisionConfig(BaseModel):
         default=DEFAULT_MONTAGE_PROMPT_NOTE,
         title="动图拼图补充提示词",
         description=(
-            "处理 GIF 或动态表情包 3×3 帧网格拼图时，"
+            "处理 GIF 或动态表情包 4×4 帧网格拼图时，"
             "自动追加在识图提示词后的说明指令（留空则回退内置默认值）。"
         ),
         json_schema_extra={
@@ -479,7 +498,7 @@ class VisionConfig(BaseModel):
     )
     max_size: int = Field(
         default=1280,
-        ge=3,
+        ge=4,
         title="图片最大边长（像素）",
         description="静态图片与动图拼图预处理时允许的最大最长边像素值。",
     )

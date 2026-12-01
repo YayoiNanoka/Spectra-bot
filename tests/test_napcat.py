@@ -10,7 +10,12 @@ import pytest
 from spectra.config import AccessConfig, AppConfig, NapCatConfig, SegmentedReplyConfig
 from spectra.db import Database
 from spectra.messages import MessageStore
-from spectra.napcat import InboundMessage, NapCatAdapter
+from spectra.napcat import (
+    InboundMessage,
+    InboundPokeEvent,
+    NapCatAdapter,
+    OutboundSticker,
+)
 
 
 class _FakeCaptioner:
@@ -56,6 +61,8 @@ def _make_adapter(
     config: AppConfig | None = None,
     captioner: Any = None,
     on_message: Any = None,
+    on_poke: Any = None,
+    on_self_connected: Any = None,
     action_responses: dict[str, Any] | None = None,
 ) -> tuple[NapCatAdapter, _ActionRecorder, list[float]]:
     sleeps: list[float] = []
@@ -68,6 +75,8 @@ def _make_adapter(
         message_store=store,
         captioner=captioner,
         on_message=on_message,
+        on_poke=on_poke,
+        on_self_connected=on_self_connected,
         sleep_fn=fake_sleep,
     )
     recorder = _ActionRecorder(action_responses)
@@ -967,3 +976,184 @@ async def test_outbound_segmented_and_forward_capture_all_platform_ids(
         )
         == dup_db_id
     )
+
+
+async def test_inbound_sticker_and_mface_formatting(store: MessageStore) -> None:
+    captioner = _FakeCaptioner(
+        {
+            "https://img/photo.jpg": "一只猫",
+            "https://img/sticker.gif": "猫猫点头",
+            "https://img/mface.png": "大笑表情",
+        }
+    )
+    adapter, _, _ = _make_adapter(store, captioner=captioner)
+    inbound = await adapter.handle_event(
+        {
+            "self_id": 99999,
+            "group_id": 123456,
+            "user_id": 10001,
+            "message_id": 9001,
+            "time": 1700002000,
+            "sender": {"nickname": "Alice"},
+            "message": [
+                {"type": "image", "data": {"url": "https://img/photo.jpg"}},
+                {
+                    "type": "image",
+                    "data": {"url": "https://img/sticker.gif", "sub_type": 1},
+                },
+                {
+                    "type": "image",
+                    "data": {"emoji_id": "e1", "summary": "[害羞]"},
+                },
+                {
+                    "type": "image",
+                    "data": {"summary": "[动画表情]"},
+                },
+                {"type": "mface", "data": {"url": "https://img/mface.png"}},
+                {"type": "mface", "data": {}},
+                {"type": "face", "data": {"id": "14"}},
+            ],
+        }
+    )
+    assert inbound is not None
+    assert inbound.content == (
+        "[图片: 一只猫] [表情包: 猫猫点头] [表情包: 害羞] "
+        "[表情包] [表情包: 大笑表情] [表情包] [表情]"
+    )
+
+
+async def test_handle_poke_event_and_self_connected(store: MessageStore) -> None:
+    pokes: list[InboundPokeEvent] = []
+    connected: list[str] = []
+
+    async def on_poke(ev: InboundPokeEvent) -> None:
+        pokes.append(ev)
+
+    cfg = AppConfig(access=AccessConfig(private_blacklist=["55555"]))
+    adapter, _, _ = _make_adapter(
+        store,
+        config=cfg,
+        on_poke=on_poke,
+        on_self_connected=connected.append,
+    )
+
+    # Non-poke notify ignored.
+    assert (
+        await adapter.handle_poke_event({"sub_type": "honor", "self_id": 99999}) is None
+    )
+    # Self-poke rejected by AccessConfig.is_allowed.
+    assert (
+        await adapter.handle_poke_event(
+            {
+                "sub_type": "poke",
+                "self_id": 99999,
+                "user_id": 99999,
+                "target_id": 10001,
+                "group_id": 123456,
+            }
+        )
+        is None
+    )
+    # Disallowed user rejected.
+    assert (
+        await adapter.handle_poke_event(
+            {
+                "sub_type": "poke",
+                "self_id": 99999,
+                "user_id": 55555,
+                "target_id": 99999,
+            }
+        )
+        is None
+    )
+    # Allowed group poke dispatched.
+    ev = await adapter.handle_poke_event(
+        {
+            "sub_type": "poke",
+            "self_id": 99999,
+            "user_id": 10001,
+            "target_id": 99999,
+            "group_id": 123456,
+            "time": 1700003000,
+        }
+    )
+    assert ev == InboundPokeEvent(
+        self_id="99999",
+        group_id="123456",
+        user_id="10001",
+        target_id="99999",
+        timestamp=1700003000,
+    )
+    assert pokes == [ev]
+    assert connected == ["99999"]
+
+
+async def test_outbound_stickers_poke_longnick_and_custom_faces(
+    store: MessageStore,
+) -> None:
+    ids = iter([{"message_id": 8001}, {"message_id": 8002}, {"message_id": 8003}])
+    adapter, recorder, sleeps = _make_adapter(
+        store,
+        action_responses={
+            "send_group_msg": lambda _: next(ids),
+            "send_private_msg": {"message_id": 8004},
+            "send_poke": {},
+            "set_self_longnick": {},
+            "fetch_custom_face_detail": RuntimeError("unsupported"),
+            "fetch_custom_face": ["https://face/1.gif", "https://face/2.png"],
+        },
+    )
+
+    seg = NapCatAdapter.build_sticker_segment("file:///tmp/a.gif")
+    assert seg == {
+        "type": "image",
+        "data": {"file": "file:///tmp/a.gif", "sub_type": 1, "summary": "[动画表情]"},
+    }
+
+    # Text + sticker: strips leaks & hallucinated tags, sleeps before sticker.
+    db_id = await adapter.send_reply(
+        "[Spectra]: 哈哈[动画表情: 假][表情包: 假]",
+        group_id="123456",
+        user_id="10001",
+        self_id="99999",
+        stickers=[OutboundSticker("file:///tmp/a.gif", description="猫猫笑")],
+    )
+    assert db_id is not None
+    assert len(sleeps) == 1
+    assert recorder.calls[0][1]["message"] == [
+        {"type": "text", "data": {"text": "哈哈"}}
+    ]
+    assert recorder.calls[1][1]["message"] == [seg]
+    assert (
+        await store.resolve_platform_message_id(
+            platform_message_id="8002", group_id="123456", user_id="10001"
+        )
+        == db_id
+    )
+
+    # Sticker-only reply persists descriptive marker.
+    only_id = await adapter.send_reply(
+        "",
+        group_id="123456",
+        user_id="10001",
+        self_id="99999",
+        stickers=[OutboundSticker("file:///tmp/b.gif", description="鼓掌")],
+    )
+    assert only_id is not None
+    rows = await store.get_group_messages("123456")
+    assert rows[-1].content == "[动画表情: 鼓掌]"
+
+    # send_sticker, send_poke, set_self_longnick, fetch_custom_face_detail fallback.
+    assert (
+        await adapter.send_sticker(
+            "file:///tmp/c.gif", group_id=None, user_id="10001", self_id="99999"
+        )
+        == "8004"
+    )
+    assert await adapter.send_poke(user_id="10001", group_id="123456", self_id="99999")
+    assert await adapter.set_self_longnick("  今日份好心情  ", self_id="99999")
+    longnick_call = next(c for c in recorder.calls if c[0] == "set_self_longnick")
+    assert longnick_call[1]["longNick"] == "今日份好心情"
+
+    faces = await adapter.fetch_custom_face_detail(count=16, self_id="99999")
+    assert faces == [{"url": "https://face/1.gif"}, {"url": "https://face/2.png"}]

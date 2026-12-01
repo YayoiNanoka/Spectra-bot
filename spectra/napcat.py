@@ -11,7 +11,7 @@ import random
 import re
 import time
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -19,6 +19,7 @@ from aiocqhttp import CQHttp
 
 from spectra.config import AppConfig, SegmentedReplyConfig
 from spectra.messages import MessageStore
+from spectra.sanitizer import clean_assistant_text
 from spectra.vision import ImageCaptioner
 
 logger = logging.getLogger(__name__)
@@ -30,6 +31,30 @@ _MEMBER_CACHE_MAX_SIZE = 4096
 _REPLY_SUMMARY_MAX_LEN = 200
 _FORWARD_SUMMARY_MAX_LEN = 300
 _CARD_FIELD_MAX_LEN = 200
+_STICKER_SUB_TYPES = frozenset({1, 2, 3, 4, 7})
+_GENERIC_STICKER_SUMMARIES = frozenset({"[动画表情]", "[表情]", "[表情包]", "[图片]"})
+_HALLUCINATED_STICKER_RE = re.compile(r"\[(?:动画表情|已发表情包)(?:[:：][^\]\n]*)?\]")
+_ECHOED_STICKER_TAG_RE = re.compile(r"\[表情包(?:[:：][^\]\n]*)?\]")
+
+
+@dataclass(slots=True, frozen=True)
+class OutboundSticker:
+    """Outbound sticker attachment sent alongside or instead of text bubbles."""
+
+    file_uri: str
+    description: str = ""
+    summary: str = "[动画表情]"
+
+
+@dataclass(slots=True, frozen=True)
+class InboundPokeEvent:
+    """Normalized inbound OneBot v11 poke notice event."""
+
+    self_id: str
+    group_id: str | None
+    user_id: str
+    target_id: str
+    timestamp: int
 
 
 @dataclass(slots=True, frozen=True)
@@ -64,6 +89,37 @@ class InboundMessage:
     starts_with_at_other: bool
     timestamp: int
     reply_to_message_id: str | None = None
+
+
+def _extract_inner_summary(summary: str) -> str:
+    cleaned = summary.strip()
+    if not cleaned or cleaned in _GENERIC_STICKER_SUMMARIES:
+        return ""
+    while len(cleaned) >= 2 and (
+        (cleaned[0] == "[" and cleaned[-1] == "]")
+        or (cleaned[0] == "【" and cleaned[-1] == "】")
+    ):
+        cleaned = cleaned[1:-1].strip()
+    return cleaned
+
+
+def _normalize_custom_face_items(resp: Any) -> list[dict[str, Any]]:
+    raw_items: Any = resp
+    if isinstance(resp, Mapping):
+        for key in ("data", "faces", "list", "items"):
+            candidate = resp.get(key)
+            if isinstance(candidate, list):
+                raw_items = candidate
+                break
+    if not isinstance(raw_items, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for item in raw_items:
+        if isinstance(item, Mapping):
+            out.append(dict(item))
+        elif isinstance(item, str) and item.strip():
+            out.append({"url": item.strip()})
+    return out
 
 
 def _extract_platform_message_id(resp: Any) -> str | None:
@@ -301,12 +357,16 @@ class NapCatAdapter:
         captioner: ImageCaptioner | None = None,
         on_message: Callable[[InboundMessage], Awaitable[None]] | None = None,
         *,
+        on_poke: Callable[[InboundPokeEvent], Awaitable[None]] | None = None,
+        on_self_connected: Callable[[str], None] | None = None,
         sleep_fn: Callable[[float], Awaitable[None]] | None = None,
     ) -> None:
         self._config = config
         self._message_store = message_store
         self._captioner = captioner
         self._on_message = on_message
+        self._on_poke = on_poke
+        self._on_self_connected = on_self_connected
         self._sleep = sleep_fn or asyncio.sleep
 
         self._bot = CQHttp(
@@ -325,6 +385,24 @@ class NapCatAdapter:
         @self._bot.on_message("private")
         async def _on_private_message(event: Mapping[str, Any]) -> None:
             await self.handle_event(event)
+
+        @self._bot.on_notice("notify")
+        async def _on_notify(event: Mapping[str, Any]) -> None:
+            await self.handle_poke_event(event)
+
+    def _notify_self_connected(self, self_id: str) -> None:
+        if not self_id:
+            return
+        prev = self._last_self_id
+        self._last_self_id = self_id
+        if self._on_self_connected is not None and self_id != prev:
+            try:
+                self._on_self_connected(self_id)
+            except Exception:
+                logger.exception(
+                    "Unhandled exception in on_self_connected callback (self_id=%s)",
+                    self_id,
+                )
 
     @property
     def bot(self) -> CQHttp:
@@ -523,7 +601,7 @@ class NapCatAdapter:
         if not isinstance(raw_segments, list):
             return None
 
-        self._last_self_id = self_id
+        self._notify_self_connected(self_id)
         routing: dict[str, Any] = {"self_id": _maybe_int(self_id)} if self_id else {}
 
         sender = event.get("sender")
@@ -615,11 +693,31 @@ class NapCatAdapter:
                     else:
                         tokens.append((False, f"@{qq}({qq})"))
             elif seg_type == "image":
+                raw_sub_type = data.get("sub_type", 0)
+                try:
+                    sub_type = (
+                        int(raw_sub_type) if not isinstance(raw_sub_type, bool) else 0
+                    )
+                except (TypeError, ValueError):
+                    sub_type = 0
+                summary = str(data.get("summary") or "").strip()
+                emoji_id = str(data.get("emoji_id") or "").strip()
+                is_sticker = (
+                    (sub_type in _STICKER_SUB_TYPES)
+                    or bool(emoji_id)
+                    or (summary == "[动画表情]")
+                )
                 source = str(data.get("url") or data.get("file") or "").strip()
                 caption: str | None = None
                 if source and self._captioner is not None:
                     caption = await self._captioner.caption(source)
-                if caption:
+                if is_sticker:
+                    label = caption or _extract_inner_summary(summary)
+                    if label:
+                        tokens.append((False, f"[表情包: {label}]"))
+                    else:
+                        tokens.append((False, "[表情包]"))
+                elif caption:
                     tokens.append((False, f"[图片: {caption}]"))
                 else:
                     tokens.append((False, "[图片]"))
@@ -635,7 +733,18 @@ class NapCatAdapter:
                 tokens.append(
                     (True, str(data.get("content") or data.get("markdown") or ""))
                 )
-            elif seg_type in ("face", "mface"):
+            elif seg_type == "mface":
+                source = str(data.get("url") or "").strip()
+                caption = None
+                if source and self._captioner is not None:
+                    caption = await self._captioner.caption(source)
+                summary = str(data.get("summary") or "").strip()
+                label = caption or _extract_inner_summary(summary)
+                if label:
+                    tokens.append((False, f"[表情包: {label}]"))
+                else:
+                    tokens.append((False, "[表情包]"))
+            elif seg_type == "face":
                 tokens.append((False, "[表情]"))
             elif seg_type == "record":
                 tokens.append((False, "[语音]"))
@@ -685,6 +794,173 @@ class NapCatAdapter:
                 )
 
         return inbound
+
+    async def handle_poke_event(
+        self,
+        event: Mapping[str, Any],
+    ) -> InboundPokeEvent | None:
+        """Process a raw OneBot v11 ``notify`` event and dispatch poke callbacks."""
+        if str(event.get("sub_type") or "").strip().lower() != "poke":
+            return None
+
+        raw_self_id = event.get("self_id")
+        raw_user_id = event.get("user_id")
+        raw_target_id = event.get("target_id")
+        if raw_self_id is None or raw_user_id is None or raw_target_id is None:
+            return None
+
+        self_id = str(raw_self_id).strip()
+        user_id = str(raw_user_id).strip()
+        target_id = str(raw_target_id).strip()
+        if not self_id or not user_id or not target_id:
+            return None
+
+        raw_group_id = event.get("group_id")
+        if raw_group_id is None:
+            group_id: str | None = None
+        else:
+            gid_str = str(raw_group_id).strip()
+            group_id = None if gid_str in ("", "0") else gid_str
+
+        self._notify_self_connected(self_id)
+
+        if not self._config.access.is_allowed(
+            group_id=group_id,
+            user_id=user_id,
+            self_id=self_id,
+        ):
+            return None
+
+        raw_time = event.get("time")
+        try:
+            timestamp = int(raw_time) if raw_time is not None else int(time.time())
+        except (TypeError, ValueError):
+            timestamp = int(time.time())
+
+        poke_event = InboundPokeEvent(
+            self_id=self_id,
+            group_id=group_id,
+            user_id=user_id,
+            target_id=target_id,
+            timestamp=timestamp,
+        )
+        if self._on_poke is not None:
+            try:
+                await self._on_poke(poke_event)
+            except Exception:
+                logger.exception(
+                    "Unhandled exception in inbound poke callback (user_id=%s)",
+                    user_id,
+                )
+        return poke_event
+
+    def _build_routing(self, self_id: str | None) -> tuple[str | None, dict[str, Any]]:
+        resolved = self_id or self._last_self_id
+        routing: dict[str, Any] = {"self_id": _maybe_int(resolved)} if resolved else {}
+        return resolved, routing
+
+    @staticmethod
+    def build_sticker_segment(
+        file_uri: str,
+        *,
+        summary: str = "[动画表情]",
+    ) -> dict[str, Any]:
+        """Build an OneBot v11 sticker image segment (``sub_type=1``)."""
+        return {
+            "type": "image",
+            "data": {
+                "file": file_uri,
+                "sub_type": 1,
+                "summary": summary,
+            },
+        }
+
+    async def send_sticker(
+        self,
+        file_uri: str,
+        *,
+        group_id: str | None,
+        user_id: str,
+        summary: str = "[动画表情]",
+        self_id: str | None = None,
+    ) -> str | None:
+        """Send a single sticker segment and return its platform message ID."""
+        _, routing = self._build_routing(self_id)
+        return await self._send_segments(
+            group_id=group_id,
+            user_id=user_id,
+            segments=[self.build_sticker_segment(file_uri, summary=summary)],
+            routing=routing,
+        )
+
+    async def send_poke(
+        self,
+        *,
+        user_id: str,
+        group_id: str | None = None,
+        self_id: str | None = None,
+    ) -> bool:
+        """Send a OneBot v11 poke (group or friend)."""
+        _, routing = self._build_routing(self_id)
+        params: dict[str, Any] = {"user_id": _maybe_int(user_id), **routing}
+        if group_id is not None:
+            params["group_id"] = _maybe_int(group_id)
+        try:
+            await self._call_action("send_poke", **params)
+            return True
+        except Exception as exc:
+            logger.warning("Failed to send poke to user %s: %s", user_id, exc)
+            return False
+
+    async def set_self_longnick(
+        self,
+        signature: str,
+        *,
+        self_id: str | None = None,
+    ) -> bool:
+        """Update the bot account's QQ signature via ``set_self_longnick``."""
+        _, routing = self._build_routing(self_id)
+        try:
+            await self._call_action(
+                "set_self_longnick",
+                longNick=signature.strip(),
+                **routing,
+            )
+            return True
+        except Exception as exc:
+            logger.warning("Failed to set self longnick: %s", exc)
+            return False
+
+    async def fetch_custom_face_detail(
+        self,
+        count: int = 64,
+        *,
+        self_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Fetch custom stickers via ``fetch_custom_face_detail`` with fallback."""
+        _, routing = self._build_routing(self_id)
+        try:
+            resp = await self._call_action(
+                "fetch_custom_face_detail",
+                count=int(count),
+                **routing,
+            )
+            return _normalize_custom_face_items(resp)
+        except Exception as exc:
+            logger.warning(
+                "fetch_custom_face_detail failed (%s); falling back.",
+                exc,
+            )
+        try:
+            resp = await self._call_action(
+                "fetch_custom_face",
+                count=int(count),
+                **routing,
+            )
+            return _normalize_custom_face_items(resp)
+        except Exception as exc:
+            logger.warning("fetch_custom_face fallback failed: %s", exc)
+            return []
 
     async def _send_segments(
         self,
@@ -775,6 +1051,7 @@ class NapCatAdapter:
         reply_to_msg_id: str | None = None,
         self_id: str | None = None,
         segmented: bool | None = None,
+        stickers: Sequence[OutboundSticker] = (),
     ) -> int | None:
         """Send an outbound reply via NapCat and persist one merged assistant row.
 
@@ -789,65 +1066,105 @@ class NapCatAdapter:
                 persistence.
             segmented: Optional override for
                 ``config.napcat.segmented_reply.enable``.
+            stickers: Optional sequence of :class:`OutboundSticker` attachments
+                sent after text bubbles (or standalone when text is empty).
 
         Returns:
             Inserted ``messages.id`` for the persisted assistant row, or
-            ``None`` if ``text`` is empty/whitespace.
+            ``None`` if both cleaned text and ``stickers`` are empty.
         """
-        cleaned = text.strip()
-        if not cleaned:
+        sticker_list = list(stickers)
+        cleaned = clean_assistant_text(text)
+        if cleaned:
+            cleaned = _HALLUCINATED_STICKER_RE.sub("", cleaned)
+            if sticker_list:
+                cleaned = _ECHOED_STICKER_TAG_RE.sub("", cleaned)
+            cleaned = clean_assistant_text(cleaned)
+        if not cleaned and not sticker_list:
             return None
 
-        resolved_self_id = self_id or self._last_self_id
-        routing: dict[str, Any] = (
-            {"self_id": _maybe_int(resolved_self_id)} if resolved_self_id else {}
-        )
+        resolved_self_id, routing = self._build_routing(self_id)
         napcat_cfg = self._config.napcat
         seg_cfg = napcat_cfg.segmented_reply
         use_segmented = seg_cfg.enable if segmented is None else segmented
 
         collected_ids: list[str] = []
+        sent_any = False
 
-        if len(cleaned) > napcat_cfg.forward_threshold:
-            uin = (
-                resolved_self_id
-                if resolved_self_id and resolved_self_id.isdigit()
-                else "10000"
-            )
-            nodes = [
-                {
-                    "type": "node",
-                    "data": {
-                        "name": napcat_cfg.bot_name,
-                        "uin": uin,
-                        "content": [{"type": "text", "data": {"text": cleaned}}],
-                    },
-                }
-            ]
-            try:
-                if group_id is not None:
-                    resp = await self._call_action(
-                        "send_group_forward_msg",
-                        group_id=_maybe_int(group_id),
-                        messages=nodes,
-                        **routing,
-                    )
-                else:
-                    resp = await self._call_action(
-                        "send_private_forward_msg",
-                        user_id=_maybe_int(user_id),
-                        messages=nodes,
-                        **routing,
-                    )
-                sent_id = _extract_platform_message_id(resp)
-                if sent_id is not None:
-                    collected_ids.append(sent_id)
-            except Exception as exc:
-                logger.warning(
-                    "Forward message failed (%s); falling back to single message.",
-                    exc,
+        if cleaned:
+            if len(cleaned) > napcat_cfg.forward_threshold:
+                uin = (
+                    resolved_self_id
+                    if resolved_self_id and resolved_self_id.isdigit()
+                    else "10000"
                 )
-                fallback_id = await self._send_segments(
+                nodes = [
+                    {
+                        "type": "node",
+                        "data": {
+                            "name": napcat_cfg.bot_name,
+                            "uin": uin,
+                            "content": [{"type": "text", "data": {"text": cleaned}}],
+                        },
+                    }
+                ]
+                try:
+                    if group_id is not None:
+                        resp = await self._call_action(
+                            "send_group_forward_msg",
+                            group_id=_maybe_int(group_id),
+                            messages=nodes,
+                            **routing,
+                        )
+                    else:
+                        resp = await self._call_action(
+                            "send_private_forward_msg",
+                            user_id=_maybe_int(user_id),
+                            messages=nodes,
+                            **routing,
+                        )
+                    sent_id = _extract_platform_message_id(resp)
+                    if sent_id is not None:
+                        collected_ids.append(sent_id)
+                except Exception as exc:
+                    logger.warning(
+                        "Forward message failed (%s); falling back to single message.",
+                        exc,
+                    )
+                    fallback_id = await self._send_segments(
+                        group_id=group_id,
+                        user_id=user_id,
+                        segments=self._build_text_segments(
+                            cleaned,
+                            reply_to_msg_id=reply_to_msg_id,
+                        ),
+                        routing=routing,
+                    )
+                    if fallback_id is not None:
+                        collected_ids.append(fallback_id)
+            elif (
+                use_segmented
+                and len(cleaned) <= seg_cfg.words_count_threshold
+                and "```" not in cleaned
+            ):
+                pieces = self._split_reply_text(cleaned)
+                for idx, piece in enumerate(pieces):
+                    if idx > 0:
+                        delay = _calc_segment_interval(piece, seg_cfg)
+                        await self._sleep(delay)
+                    sent_id = await self._send_segments(
+                        group_id=group_id,
+                        user_id=user_id,
+                        segments=self._build_text_segments(
+                            piece,
+                            reply_to_msg_id=reply_to_msg_id if idx == 0 else None,
+                        ),
+                        routing=routing,
+                    )
+                    if sent_id is not None:
+                        collected_ids.append(sent_id)
+            else:
+                sent_id = await self._send_segments(
                     group_id=group_id,
                     user_id=user_id,
                     segments=self._build_text_segments(
@@ -856,42 +1173,40 @@ class NapCatAdapter:
                     ),
                     routing=routing,
                 )
-                if fallback_id is not None:
-                    collected_ids.append(fallback_id)
-        elif (
-            use_segmented
-            and len(cleaned) <= seg_cfg.words_count_threshold
-            and "```" not in cleaned
-        ):
-            pieces = self._split_reply_text(cleaned)
-            for idx, piece in enumerate(pieces):
-                if idx > 0:
-                    delay = _calc_segment_interval(piece, seg_cfg)
-                    await self._sleep(delay)
-                sent_id = await self._send_segments(
-                    group_id=group_id,
-                    user_id=user_id,
-                    segments=self._build_text_segments(
-                        piece,
-                        reply_to_msg_id=reply_to_msg_id if idx == 0 else None,
-                    ),
-                    routing=routing,
-                )
                 if sent_id is not None:
                     collected_ids.append(sent_id)
-        else:
+            sent_any = True
+
+        for sticker in sticker_list:
+            if use_segmented and sent_any:
+                delay = _calc_segment_interval(
+                    sticker.description or sticker.summary,
+                    seg_cfg,
+                )
+                await self._sleep(delay)
             sent_id = await self._send_segments(
                 group_id=group_id,
                 user_id=user_id,
-                segments=self._build_text_segments(
-                    cleaned,
-                    reply_to_msg_id=reply_to_msg_id,
-                ),
+                segments=[
+                    self.build_sticker_segment(
+                        sticker.file_uri,
+                        summary=sticker.summary,
+                    )
+                ],
                 routing=routing,
             )
             if sent_id is not None:
                 collected_ids.append(sent_id)
+            sent_any = True
 
+        persisted_content = (
+            cleaned
+            if cleaned
+            else " ".join(
+                f"[动画表情: {s.description}]" if s.description else "[动画表情]"
+                for s in sticker_list
+            )
+        )
         persisted_user_id = (
             (resolved_self_id or "bot") if group_id is not None else str(user_id)
         )
@@ -900,7 +1215,7 @@ class NapCatAdapter:
             user_id=persisted_user_id,
             sender_name=napcat_cfg.bot_name,
             role="assistant",
-            content=cleaned,
+            content=persisted_content,
             platform_message_id=collected_ids[0] if collected_ids else None,
             extra_platform_ids=collected_ids,
         )

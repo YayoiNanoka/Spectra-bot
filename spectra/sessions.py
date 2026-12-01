@@ -23,6 +23,7 @@ from spectra.db import Database
 from spectra.jev import JevClient
 from spectra.messages import MessageRecord, MessageStore
 from spectra.personas import validate_begin_dialogs
+from spectra.sanitizer import clean_assistant_text
 
 _MIGRATIONS: tuple[str, ...] = (
     """
@@ -1126,11 +1127,17 @@ class SessionStore:
 
         is_group = group_id is not None
         for rec in active:
-            if not rec.content.strip():
-                continue
-            if len(messages) == prefix_len and rec.role == "assistant":
-                continue
-            formatted = self._format_message(rec, is_group=is_group)
+            if rec.role == "assistant":
+                cleaned_content = clean_assistant_text(rec.content)
+                if not cleaned_content:
+                    continue
+                if len(messages) == prefix_len:
+                    continue
+                formatted = cleaned_content
+            else:
+                if not rec.content.strip():
+                    continue
+                formatted = self._format_message(rec, is_group=is_group)
             if messages[-1]["role"] == rec.role:
                 messages[-1]["content"] = f"{messages[-1]['content']}\n{formatted}"
             else:
