@@ -220,6 +220,19 @@ DEFAULT_STICKER_JEV_NONE_CRITERIA = (
     "或者本轮纯文字回复已经足够自然、无需配图。"
 )
 
+DEFAULT_PROACTIVE_TURN_PROMPT = (
+    "现在是 {now_str}，对方已经有一段时间没有在私聊里说话了。"
+    "请保持你的人设语气，结合当前时段以及最近的私聊上下文或记忆，"
+    "自然、简短地主动开启一句私聊问候或日常分享。\n"
+    "当前已连续未回复次数：{unanswered_count} / {max_unanswered}。\n"
+    "策略提示：\n"
+    "- 当未回复次数为 0 时：可以轻松分享一件小事、顺嘴关心近况或自然打个招呼；\n"
+    "- 当未回复次数为 1 时：语气更轻、更不打扰，简短探头问一句即可；\n"
+    "- 当即将达到上限（最后一次尝试）时：用温柔体贴的收尾口吻"
+    "（例如“看你还在忙，有空再聊”），不要催促或抱怨。\n"
+    "注意：不要使用任何 AI/系统自指措辞，也不要追问对方为什么不回消息。"
+)
+
 
 class DatabaseConfig(BaseModel):
     """SQLite database storage and retention configuration."""
@@ -1761,6 +1774,139 @@ class PokeConfig(BaseModel):
     )
 
 
+class ProactivePromptsConfig(BaseModel):
+    """Customizable prompt templates for proactive private check-ins."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+        title="主动私聊提示词配置",
+        json_schema_extra={
+            "description": (
+                "自定义主动私聊探头触发时的系统提醒提示词模板（留空则回退内置默认值）。"
+            )
+        },
+    )
+
+    proactive_turn_prompt: str = Field(
+        default=DEFAULT_PROACTIVE_TURN_PROMPT,
+        title="主动私聊触发提示词",
+        description=(
+            "触发主动私聊时附加的临时提示词模板，支持 {now_str}、"
+            "{unanswered_count}、{max_unanswered} 占位符。"
+        ),
+        json_schema_extra={"x_widget": "textarea", "x_rows": 6},
+    )
+
+
+class ProactiveConfig(BaseModel):
+    """Proactive private chat check-in scheduler configuration."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+        title="主动私聊配置",
+        json_schema_extra={
+            "description": (
+                "定时主动私聊探头的目标用户、勿扰时段、随机间隔与防骚扰上限配置。"
+            )
+        },
+    )
+
+    enabled: bool = Field(
+        default=False,
+        title="启用主动私聊",
+        description="是否开启后台定时主动私聊探头功能（默认关闭，需手动开启）。",
+    )
+    include_owner: bool = Field(
+        default=True,
+        title="自动包含主人 QQ",
+        description="开启后自动将访问控制中的主人 QQ 号纳入主动私聊目标列表。",
+    )
+    target_users: list[str] = Field(
+        default_factory=list,
+        title="额外目标用户 QQ 列表",
+        description="除主人外需要开启主动私聊探头的额外用户 QQ 号列表。",
+    )
+    quiet_hours_start: int = Field(
+        default=0,
+        ge=0,
+        le=23,
+        title="勿扰开始小时（0~23）",
+        description="本地时区下主动私聊勿扰时段的开始整点小时（支持跨午夜，与结束小时相同则关闭勿扰）。",
+    )
+    quiet_hours_end: int = Field(
+        default=8,
+        ge=0,
+        le=23,
+        title="勿扰结束小时（0~23）",
+        description=(
+            "本地时区下主动私聊勿扰时段的结束整点小时"
+            "（左闭右开，如 0 到 8 表示 00:00~07:59 勿扰）。"
+        ),
+    )
+    min_interval_minutes: int = Field(
+        default=45,
+        ge=1,
+        le=10080,
+        title="最短触发间隔（分钟）",
+        description="相邻两次主动私聊探头之间的最短随机等待时间（分钟，1~10080）。",
+    )
+    max_interval_minutes: int = Field(
+        default=240,
+        ge=1,
+        le=10080,
+        title="最长触发间隔（分钟）",
+        description="相邻两次主动私聊探头之间的最长随机等待时间（分钟，需大于等于最短间隔）。",
+    )
+    idle_before_trigger_minutes: int = Field(
+        default=30,
+        ge=0,
+        le=10080,
+        title="用户静默前置时长（分钟）",
+        description="用户最后一次私聊发言后至少经过多少分钟无新消息，才允许触发主动私聊。",
+    )
+    max_unanswered: int = Field(
+        default=3,
+        ge=1,
+        le=20,
+        title="连续未回复上限",
+        description="连续主动发送达到该次数且用户仍未回复后暂停打扰，直到用户再次私聊回复（1~20）。",
+    )
+    tick_interval_sec: float = Field(
+        default=60.0,
+        gt=0.0,
+        allow_inf_nan=False,
+        title="调度轮询间隔（秒）",
+        description="后台主动私聊调度器每次巡检的等待间隔秒数（必须大于 0）。",
+    )
+    prompts: ProactivePromptsConfig = Field(
+        default_factory=ProactivePromptsConfig,
+        title="高级主动私聊提示词",
+        description="折叠高级项：自定义主动私聊触发时的提示词模板。",
+        json_schema_extra={"x_collapsed": True},
+    )
+
+    @field_validator("target_users")
+    @classmethod
+    def _normalize_target_users(cls, value: list[str]) -> list[str]:
+        normalized: list[str] = []
+        seen: set[str] = set()
+        for item in value:
+            cleaned = str(item).strip()
+            if cleaned and cleaned not in seen:
+                seen.add(cleaned)
+                normalized.append(cleaned)
+        return normalized
+
+    @model_validator(mode="after")
+    def _validate_interval_bounds(self) -> ProactiveConfig:
+        if self.max_interval_minutes < self.min_interval_minutes:
+            raise ValueError(
+                "max_interval_minutes must be greater than or equal to "
+                "min_interval_minutes."
+            )
+        return self
+
+
 class AppConfig(BaseModel):
     """Root application configuration for Spectra-bot."""
 
@@ -1844,6 +1990,11 @@ class AppConfig(BaseModel):
         default_factory=PokeConfig,
         title="拍一拍互动",
         description="QQ 拍一拍响应策略、防互拍死循环与 Agent 主动拍一拍工具配置。",
+    )
+    proactive: ProactiveConfig = Field(
+        default_factory=ProactiveConfig,
+        title="主动私聊",
+        description="定时主动私聊探头的目标列表、勿扰时段、随机间隔与未回复上限配置。",
     )
 
 

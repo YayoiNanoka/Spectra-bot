@@ -1,0 +1,584 @@
+"""Proactive private chat check-in scheduler backed by SQLite state."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import random
+import time
+from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any
+from zoneinfo import ZoneInfo
+
+import aiosqlite
+
+from spectra.config import (
+    DEFAULT_PROACTIVE_TURN_PROMPT,
+    DEFAULT_STICKER_USAGE_PROMPT,
+    AppConfig,
+)
+from spectra.db import Database
+from spectra.jev import JevClient
+from spectra.llm import LLMClient, ToolSpec
+from spectra.memory import MemoryStore, build_recall_memory_tool
+from spectra.messages import MessageStore
+from spectra.napcat import NapCatAdapter, OutboundSticker
+from spectra.personas import PersonaStore
+from spectra.poke import (
+    POKE_OUTBOUND_ACTION_TEXT,
+    PokeManager,
+    build_send_poke_tool,
+)
+from spectra.sessions import SessionStore
+from spectra.stickers import (
+    StickerRecord,
+    StickerStore,
+    extract_sticker_queries,
+    load_sticker_base64_uri,
+)
+
+logger = logging.getLogger(__name__)
+
+_MIGRATIONS: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS proactive_state (
+        user_id TEXT PRIMARY KEY,
+        unanswered_count INTEGER NOT NULL DEFAULT 0,
+        last_user_msg_at INTEGER NOT NULL DEFAULT 0,
+        last_proactive_at INTEGER NOT NULL DEFAULT 0,
+        next_trigger_at INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL DEFAULT 0
+    );
+    """,
+)
+
+_STATE_COLUMNS = (
+    "user_id, unanswered_count, last_user_msg_at, "
+    "last_proactive_at, next_trigger_at, updated_at"
+)
+
+
+@dataclass(slots=True, frozen=True)
+class ProactiveStateRecord:
+    """Immutable row from the ``proactive_state`` table."""
+
+    user_id: str
+    unanswered_count: int
+    last_user_msg_at: int
+    last_proactive_at: int
+    next_trigger_at: int
+    updated_at: int
+
+
+def _row_to_state(row: aiosqlite.Row) -> ProactiveStateRecord:
+    return ProactiveStateRecord(
+        user_id=str(row["user_id"]),
+        unanswered_count=int(row["unanswered_count"]),
+        last_user_msg_at=int(row["last_user_msg_at"]),
+        last_proactive_at=int(row["last_proactive_at"]),
+        next_trigger_at=int(row["next_trigger_at"]),
+        updated_at=int(row["updated_at"]),
+    )
+
+
+def _merge_tools(
+    primary: Sequence[ToolSpec],
+    secondary: Sequence[ToolSpec],
+) -> tuple[ToolSpec, ...]:
+    merged: list[ToolSpec] = []
+    seen: set[str] = set()
+    for spec in (*primary, *secondary):
+        if spec.name in seen:
+            continue
+        seen.add(spec.name)
+        merged.append(spec)
+    return tuple(merged)
+
+
+def is_in_quiet_hours(dt: datetime, start_hour: int, end_hour: int) -> bool:
+    """Return whether ``dt`` falls inside ``[start_hour, end_hour)`` local hours.
+
+    When ``start_hour == end_hour``, quiet hours are disabled (returns ``False``).
+    Supports overnight ranges where ``start_hour > end_hour`` (e.g. ``23`` to ``8``).
+    """
+    if start_hour == end_hour:
+        return False
+    if start_hour < end_hour:
+        return start_hour <= dt.hour < end_hour
+    return dt.hour >= start_hour or dt.hour < end_hour
+
+
+class ProactiveChatScheduler:
+    """Periodic scheduler that initiates natural private chat check-ins."""
+
+    def __init__(
+        self,
+        db: Database,
+        config: AppConfig,
+        *,
+        message_store: MessageStore,
+        session_store: SessionStore,
+        persona_store: PersonaStore,
+        llm_client: LLMClient,
+        adapter: NapCatAdapter | None = None,
+        memory_store: MemoryStore | None = None,
+        sticker_store: StickerStore | None = None,
+        jev_client: JevClient | None = None,
+        poke_manager: PokeManager | None = None,
+        tools: Sequence[ToolSpec] = (),
+        sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        wall_clock_fn: Callable[[], float] = time.time,
+        rand_fn: Callable[[], float] = random.random,
+    ) -> None:
+        self._db = db
+        self._config = config
+        self._message_store = message_store
+        self._session_store = session_store
+        self._persona_store = persona_store
+        self._llm_client = llm_client
+        self._adapter = adapter
+        self._memory_store = memory_store
+        self._sticker_store = sticker_store
+        self._jev_client = jev_client
+        self._poke_manager = poke_manager
+        self._tools: tuple[ToolSpec, ...] = _merge_tools(tools, ())
+        self._sleep_fn = sleep_fn
+        self._wall_clock_fn = wall_clock_fn
+        self._rand_fn = rand_fn
+        self._lock = asyncio.Lock()
+        self._task: asyncio.Task[None] | None = None
+        self._closed = False
+
+    async def init(self) -> None:
+        """Apply schema migrations for the ``proactive_state`` table."""
+        await self._db.migrate("proactive", _MIGRATIONS)
+
+    def resolve_target_users(self) -> list[str]:
+        """Return deduplicated proactive target QQ IDs excluding ignored users."""
+        ignored = {
+            str(uid).strip() for uid in self._config.access.ignored_users if str(uid)
+        }
+        targets: list[str] = []
+        seen: set[str] = set()
+
+        def _add(raw_uid: str) -> None:
+            uid = str(raw_uid).strip()
+            if uid and uid not in ignored and uid not in seen:
+                seen.add(uid)
+                targets.append(uid)
+
+        if self._config.proactive.include_owner:
+            _add(self._config.access.owner_qq)
+        for raw_uid in self._config.proactive.target_users:
+            _add(raw_uid)
+        return targets
+
+    def _sample_interval_sec(self) -> int:
+        low = int(self._config.proactive.min_interval_minutes) * 60
+        high = int(self._config.proactive.max_interval_minutes) * 60
+        if high <= low:
+            return low
+        roll = min(max(float(self._rand_fn()), 0.0), 1.0)
+        return low + int(roll * (high - low))
+
+    async def get_state(self, user_id: str) -> ProactiveStateRecord | None:
+        """Fetch persisted proactive scheduling state for ``user_id``."""
+        uid = str(user_id).strip()
+        if not uid:
+            return None
+        row = await self._db.fetchone(
+            f"SELECT {_STATE_COLUMNS} FROM proactive_state WHERE user_id = ?",
+            (uid,),
+        )
+        return _row_to_state(row) if row is not None else None
+
+    async def record_user_activity(
+        self,
+        user_id: str,
+        *,
+        now_ts: int | None = None,
+    ) -> None:
+        """Reset unanswered counter and reschedule after an inbound private message."""
+        uid = str(user_id).strip()
+        if not uid:
+            return
+        ts = int(self._wall_clock_fn()) if now_ts is None else int(now_ts)
+        next_trigger = ts + self._sample_interval_sec()
+        await self._db.execute(
+            """
+            INSERT INTO proactive_state (
+                user_id, unanswered_count, last_user_msg_at,
+                last_proactive_at, next_trigger_at, updated_at
+            )
+            VALUES (?, 0, ?, 0, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+                unanswered_count = 0,
+                last_user_msg_at = MAX(last_user_msg_at, excluded.last_user_msg_at),
+                next_trigger_at = excluded.next_trigger_at,
+                updated_at = excluded.updated_at
+            """,
+            (uid, ts, next_trigger, ts),
+        )
+
+    async def _init_cold_state(
+        self,
+        uid: str,
+        *,
+        existing: ProactiveStateRecord | None,
+        now_ts: int,
+    ) -> None:
+        last_user_ts = existing.last_user_msg_at if existing is not None else 0
+        if last_user_ts <= 0:
+            recent = await self._message_store.get_private_messages(uid, limit=20)
+            user_times = [r.created_at for r in recent if r.role == "user"]
+            if user_times:
+                last_user_ts = max(user_times)
+        next_trigger = now_ts + self._sample_interval_sec()
+        if existing is None:
+            await self._db.execute(
+                """
+                INSERT INTO proactive_state (
+                    user_id, unanswered_count, last_user_msg_at,
+                    last_proactive_at, next_trigger_at, updated_at
+                )
+                VALUES (?, 0, ?, 0, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    last_user_msg_at = MAX(last_user_msg_at, excluded.last_user_msg_at),
+                    next_trigger_at = excluded.next_trigger_at,
+                    updated_at = excluded.updated_at
+                """,
+                (uid, last_user_ts, next_trigger, now_ts),
+            )
+        else:
+            await self._db.execute(
+                """
+                UPDATE proactive_state
+                SET last_user_msg_at = MAX(last_user_msg_at, ?),
+                    next_trigger_at = ?,
+                    updated_at = ?
+                WHERE user_id = ?
+                """,
+                (last_user_ts, next_trigger, now_ts, uid),
+            )
+
+    async def _reschedule(self, uid: str, *, now_ts: int) -> None:
+        next_trigger = now_ts + self._sample_interval_sec()
+        await self._db.execute(
+            """
+            UPDATE proactive_state
+            SET next_trigger_at = ?, updated_at = ?
+            WHERE user_id = ?
+            """,
+            (next_trigger, now_ts, uid),
+        )
+
+    async def _record_proactive_sent(
+        self,
+        uid: str,
+        *,
+        next_unanswered: int,
+        now_ts: int,
+    ) -> None:
+        next_trigger = now_ts + self._sample_interval_sec()
+        await self._db.execute(
+            """
+            UPDATE proactive_state
+            SET unanswered_count = ?,
+                last_proactive_at = ?,
+                next_trigger_at = ?,
+                updated_at = ?
+            WHERE user_id = ?
+            """,
+            (next_unanswered, now_ts, next_trigger, now_ts, uid),
+        )
+
+    async def run_once(self, *, now_ts: int | None = None) -> list[str]:
+        """Run one scheduling pass across all configured proactive target users."""
+        if not self._config.proactive.enabled or self._adapter is None:
+            return []
+
+        ts = int(self._wall_clock_fn()) if now_ts is None else int(now_ts)
+        tz = ZoneInfo(self._config.session.timezone)
+        local_dt = datetime.fromtimestamp(ts, tz=tz)
+        if is_in_quiet_hours(
+            local_dt,
+            self._config.proactive.quiet_hours_start,
+            self._config.proactive.quiet_hours_end,
+        ):
+            return []
+
+        triggered_users: list[str] = []
+        min_idle_sec = self._config.proactive.idle_before_trigger_minutes * 60
+        max_unanswered = self._config.proactive.max_unanswered
+
+        for uid in self.resolve_target_users():
+            async with self._lock:
+                state = await self.get_state(uid)
+                if state is None or state.next_trigger_at <= 0:
+                    await self._init_cold_state(uid, existing=state, now_ts=ts)
+                    continue
+                if state.unanswered_count >= max_unanswered:
+                    continue
+                if (
+                    state.last_user_msg_at > 0
+                    and (ts - state.last_user_msg_at) < min_idle_sec
+                ):
+                    continue
+                if ts < state.next_trigger_at:
+                    continue
+
+                try:
+                    sent = await self._trigger_for_user(
+                        uid,
+                        state=state,
+                        now_ts=ts,
+                        local_dt=local_dt,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.exception(
+                        "Proactive private check-in failed for user %s.",
+                        uid,
+                    )
+                    await self._reschedule(uid, now_ts=ts)
+                    continue
+
+                if sent:
+                    await self._record_proactive_sent(
+                        uid,
+                        next_unanswered=state.unanswered_count + 1,
+                        now_ts=ts,
+                    )
+                    triggered_users.append(uid)
+                else:
+                    await self._reschedule(uid, now_ts=ts)
+
+        return triggered_users
+
+    async def _trigger_for_user(
+        self,
+        uid: str,
+        *,
+        state: ProactiveStateRecord,
+        now_ts: int,
+        local_dt: datetime,
+    ) -> bool:
+        assert self._adapter is not None
+        session_key = f"private:{uid}"
+        persona = await self._persona_store.resolve_effective_persona(
+            group_id=None,
+            user_id=uid,
+            default_persona_id=self._config.session.default_persona_id,
+        )
+        effective_system_prompt = persona.system_prompt
+        if (
+            self._config.stickers.enabled
+            and self._config.stickers.inject_system_prompt
+            and self._sticker_store is not None
+            and await self._sticker_store.has_enabled_stickers(
+                group_id=None,
+                user_id=uid,
+            )
+        ):
+            usage_prompt = (
+                self._config.stickers.prompts.usage_system_prompt.strip()
+                or DEFAULT_STICKER_USAGE_PROMPT
+            )
+            effective_system_prompt = (
+                f"{effective_system_prompt}\n\n{usage_prompt}"
+                if effective_system_prompt
+                else usage_prompt
+            )
+
+        if self._config.memory.enabled and self._memory_store is not None:
+            session = await self._session_store.get_or_create(session_key, now=now_ts)
+            if not session.profile_snapshot.strip():
+                rendered_profile = (
+                    await self._memory_store.render_private_profile(uid)
+                ).strip()
+                if rendered_profile:
+                    effective_system_prompt = (
+                        f"{effective_system_prompt}\n\n{rendered_profile}"
+                        if effective_system_prompt
+                        else rendered_profile
+                    )
+
+        context_messages = await self._session_store.build_context(
+            session_key=session_key,
+            group_id=None,
+            user_id=uid,
+            system_prompt=effective_system_prompt,
+            begin_dialogs=persona.begin_dialogs,
+            now=now_ts,
+        )
+
+        tz_label = local_dt.strftime("%Z") or self._config.session.timezone
+        now_str = f"{local_dt.strftime('%Y-%m-%d %H:%M')} ({tz_label})"
+        template = (
+            self._config.proactive.prompts.proactive_turn_prompt.strip()
+            or DEFAULT_PROACTIVE_TURN_PROMPT
+        )
+        try:
+            rendered_prompt = template.format(
+                now_str=now_str,
+                unanswered_count=state.unanswered_count,
+                max_unanswered=self._config.proactive.max_unanswered,
+            )
+        except (KeyError, ValueError):
+            rendered_prompt = DEFAULT_PROACTIVE_TURN_PROMPT.format(
+                now_str=now_str,
+                unanswered_count=state.unanswered_count,
+                max_unanswered=self._config.proactive.max_unanswered,
+            )
+        if not rendered_prompt.lstrip().startswith("<system_reminder>"):
+            rendered_prompt = (
+                f"<system_reminder>\n{rendered_prompt}\n</system_reminder>"
+            )
+
+        if context_messages and context_messages[-1].get("role") == "user":
+            base_text = str(context_messages[-1].get("content") or "")
+            context_messages[-1] = {
+                **context_messages[-1],
+                "content": f"{base_text}\n\n{rendered_prompt}",
+            }
+        else:
+            context_messages.append({"role": "user", "content": rendered_prompt})
+
+        turn_tools = self._tools
+        poke_sent_targets: list[str] = []
+        if (
+            self._config.poke.enabled
+            and self._config.poke.enable_send_poke_tool
+            and self._poke_manager is not None
+        ):
+            poke_tool = build_send_poke_tool(
+                self._poke_manager,
+                adapter=self._adapter,
+                group_id=None,
+                user_id=uid,
+                on_sent=poke_sent_targets.append,
+            )
+            turn_tools = _merge_tools(turn_tools, (poke_tool,))
+        if self._config.memory.enabled and self._memory_store is not None:
+            recall_tool = build_recall_memory_tool(
+                self._memory_store,
+                group_id=None,
+                user_id=uid,
+                active_speaker_ids=(uid,),
+            )
+            turn_tools = _merge_tools(turn_tools, (recall_tool,))
+
+        result = await self._llm_client.run_tool_loop(
+            context_messages,
+            tools=turn_tools,
+            effort="default",
+            session_key=session_key,
+        )
+
+        raw_reply = result.content.strip()
+        sticker_queries: list[str] = []
+        if self._config.stickers.enabled and raw_reply:
+            reply_text, sticker_queries = extract_sticker_queries(
+                raw_reply,
+                max_queries=self._config.stickers.max_stickers_per_turn,
+            )
+        else:
+            reply_text = raw_reply
+
+        resolved_stickers: list[StickerRecord] = []
+        outbound_stickers: list[OutboundSticker] = []
+        if (
+            sticker_queries
+            and self._config.stickers.enabled
+            and self._sticker_store is not None
+        ):
+            prob_hit = (not reply_text) or (
+                self._rand_fn() < self._config.stickers.send_probability
+            )
+            if prob_hit:
+                recent_rows = await self._message_store.get_private_messages(
+                    uid,
+                    limit=4,
+                )
+                resolved_stickers = (
+                    await self._sticker_store.resolve_stickers_for_queries(
+                        sticker_queries,
+                        group_id=None,
+                        user_id=uid,
+                        jev_client=self._jev_client,
+                        reply_text=reply_text,
+                        recent_messages=[r.content for r in recent_rows],
+                    )
+                )
+                for rec in resolved_stickers:
+                    uri = load_sticker_base64_uri(
+                        rec,
+                        storage_dir=self._config.stickers.storage_dir,
+                    )
+                    if uri is not None:
+                        outbound_stickers.append(
+                            OutboundSticker(
+                                file_uri=uri,
+                                description=rec.description,
+                            )
+                        )
+
+        if not reply_text and not outbound_stickers:
+            if poke_sent_targets:
+                await self._message_store.append_message(
+                    group_id=None,
+                    user_id=uid,
+                    sender_name=self._config.napcat.bot_name,
+                    role="assistant",
+                    content=POKE_OUTBOUND_ACTION_TEXT,
+                    created_at=now_ts,
+                )
+                await self._session_store.record_turn(session_key, message_at=now_ts)
+                return True
+            return False
+
+        send_kwargs: dict[str, Any] = {
+            "group_id": None,
+            "user_id": uid,
+        }
+        if outbound_stickers:
+            send_kwargs["stickers"] = outbound_stickers
+        await self._adapter.send_reply(reply_text, **send_kwargs)
+        if resolved_stickers and self._sticker_store is not None:
+            await self._sticker_store.record_used([r.id for r in resolved_stickers])
+        await self._session_store.record_turn(session_key, message_at=now_ts)
+        return True
+
+    def start(self) -> None:
+        """Start the periodic background scheduling task if not already running."""
+        if self._task is not None and not self._task.done():
+            return
+        self._closed = False
+        self._task = asyncio.create_task(
+            self._loop(),
+            name="spectra-proactive-scheduler",
+        )
+
+    async def _loop(self) -> None:
+        while not self._closed:
+            await self._sleep_fn(self._config.proactive.tick_interval_sec)
+            if self._closed:
+                break
+            try:
+                await self.run_once()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("Unhandled error in proactive scheduler tick.")
+
+    async def close(self) -> None:
+        """Cancel and await the background scheduling task."""
+        self._closed = True
+        task = self._task
+        self._task = None
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
