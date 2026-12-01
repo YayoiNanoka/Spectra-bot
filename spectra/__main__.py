@@ -244,6 +244,7 @@ async def _run_bot(
                 sticker_store=bot.sticker_store,
                 diary_store=bot.diary_store,
                 diary_manager=bot.diary_manager,
+                memory_store=bot.memory_store,
                 adapter=bot.adapter,
                 log_buffer=log_buffer,
             )

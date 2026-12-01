@@ -836,6 +836,10 @@ const state = {
   selectedDiaryDetail: null,
   selectedDiarySessions: [],
   diaryGenerating: false,
+  overviewData: null,
+  memoriesSubTab: "items", // "items" | "groups" | "jargon" | "users"
+  memoriesData: null,
+  memoriesFilterTimer: null,
   logsSubTab: "runtime", // "runtime" | "traces"
   logsAutoRefresh: false,
   logsPollTimer: null,
@@ -897,6 +901,22 @@ function initElements() {
     settingsView: document.getElementById("settings-view"),
     visualView: document.getElementById("visual-view"),
     rawView: document.getElementById("raw-view"),
+    btnOverviewRefresh: document.getElementById("btn-overview-refresh"),
+    overviewKpiGrid: document.getElementById("overview-kpi-grid"),
+    overviewLatestDiary: document.getElementById("overview-latest-diary"),
+    overviewFeatures: document.getElementById("overview-features"),
+    memoryCountBadge: document.getElementById("memory-count-badge"),
+    btnMemoriesRefresh: document.getElementById("btn-memories-refresh"),
+    memoriesTabItems: document.getElementById("memories-tab-items"),
+    memoriesTabGroups: document.getElementById("memories-tab-groups"),
+    memoriesTabJargon: document.getElementById("memories-tab-jargon"),
+    memoriesTabUsers: document.getElementById("memories-tab-users"),
+    memoryGroupFilter: document.getElementById("memory-group-filter"),
+    memoryUserFilter: document.getElementById("memory-user-filter"),
+    memoryStatusFilter: document.getElementById("memory-status-filter"),
+    memoryKindFilter: document.getElementById("memory-kind-filter"),
+    memoryQueryFilter: document.getElementById("memory-query-filter"),
+    memoriesList: document.getElementById("memories-list"),
     logsTabRuntime: document.getElementById("logs-tab-runtime"),
     logsTabTraces: document.getElementById("logs-tab-traces"),
     logsAutoRefresh: document.getElementById("logs-auto-refresh"),
@@ -2944,12 +2964,16 @@ function switchPage(targetPage) {
 
   applyPageDom();
 
-  if (targetPage === "personas") {
+  if (targetPage === "overview") {
+    void loadOverview();
+  } else if (targetPage === "personas") {
     void loadPersonas();
   } else if (targetPage === "stickers") {
     void loadStickers();
   } else if (targetPage === "diaries") {
     void loadDiaries();
+  } else if (targetPage === "memories") {
+    void loadMemories();
   } else if (targetPage === "logs") {
     void refreshActiveLogsView();
     if (state.logsAutoRefresh) {
@@ -4901,6 +4925,654 @@ async function loadTraces() {
   }
 }
 
+/* ---------- Overview Dashboard ---------- */
+
+const OVERVIEW_FEATURE_ITEMS = [
+  { key: "vision_enabled", label: "视觉识图", section: "vision" },
+  { key: "memory_enabled", label: "长期记忆", section: "memory" },
+  { key: "stickers_enabled", label: "表情包", section: "stickers" },
+  { key: "poke_enabled", label: "拍一拍互动", section: "poke" },
+  { key: "proactive_enabled", label: "主动私聊", section: "proactive" },
+  { key: "diary_enabled", label: "每日日记", section: "diary" },
+  { key: "signature_enabled", label: "个性签名", section: "signature" },
+  { key: "web_search_enabled", label: "联网搜索", section: "web_search" },
+];
+
+function renderOverview() {
+  const d = state.overviewData;
+  if (!d) return;
+
+  if (els.overviewKpiGrid) {
+    els.overviewKpiGrid.textContent = "";
+    const bot = d.bot || {};
+    const personas = d.personas || {};
+    const stickers = d.stickers || {};
+    const memories = d.memories || {};
+    const traces = d.traces || {};
+    const diaries = d.diaries || {};
+
+    const kpis = [
+      {
+        title: "运行与连接",
+        badge: bot.name || "Spectra",
+        badgeCls: d.bot_running
+          ? "persona-badge badge-success"
+          : "persona-badge persona-badge-accent",
+        value: d.bot_running ? "随 Bot 运行" : "独立配置台",
+        sub: `${bot.napcat_ws || "ws://127.0.0.1:8080/onebot/v11/ws"} · ${formatEnumLabel(
+          bot.access_mode || "blacklist"
+        )}${bot.owner_qq ? ` · 主人 ${bot.owner_qq}` : ""}`,
+        jumpSettings: "access",
+      },
+      {
+        title: "人格预设",
+        badge: `默认：${personas.default_persona_id || "default"}`,
+        badgeCls: "persona-badge persona-badge-accent",
+        value: `${personas.total ?? 0} 个预设`,
+        sub: `已绑定 ${personas.bindings_count ?? 0} 个群聊/私聊专属人格`,
+        navPage: "personas",
+      },
+      {
+        title: "表情包图库",
+        badge: `${stickers.categories ?? 0} 个分类`,
+        badgeCls: "persona-badge",
+        value: `${stickers.enabled ?? 0} / ${stickers.total ?? 0} 张`,
+        sub: `已启用 ${stickers.enabled ?? 0} 张 · 点击管理图库与情绪标签`,
+        navPage: "stickers",
+      },
+      {
+        title: "长期记忆",
+        badge: `黑话 ${memories.jargon_count ?? 0}`,
+        badgeCls: "persona-badge persona-badge-accent",
+        value: `${memories.active_items ?? 0} 条活跃`,
+        sub: `已更替 ${memories.superseded_items ?? 0} · 群画像 ${
+          memories.groups_count ?? 0
+        } · 用户画像 ${memories.users_count ?? 0}`,
+        navPage: "memories",
+      },
+      {
+        title: "近期决策遥测",
+        badge: traces.error_count > 0 ? `异常 ${traces.error_count}` : "运行平稳",
+        badgeCls:
+          traces.error_count > 0
+            ? "persona-badge persona-badge-warning"
+            : "persona-badge badge-success",
+        value: `回复 ${traces.replied_count ?? 0} / ${traces.total ?? 0}`,
+        sub: `平均耗时 ${Number(traces.avg_latency_ms || 0).toFixed(1)} ms · ${
+          traces.enabled ? "已开启追踪" : "未开启追踪"
+        }`,
+        navPage: "logs",
+      },
+      {
+        title: "日记与个性签名",
+        badge: diaries.latest ? diaries.latest.diary_date : "暂无日记",
+        badgeCls: "persona-badge",
+        value: `共 ${diaries.total ?? 0} 篇`,
+        sub: diaries.latest
+          ? `最新：《${diaries.latest.title || "无题"}》· 心情：${
+              diaries.latest.mood || "平静"
+            }`
+          : "尚未生成每日日记，点击前往日记管理",
+        navPage: "diaries",
+      },
+    ];
+
+    const frag = document.createDocumentFragment();
+    for (const item of kpis) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "kpi-card";
+      if (item.navPage) btn.setAttribute("data-nav-page", item.navPage);
+      if (item.jumpSettings) btn.setAttribute("data-jump-settings", item.jumpSettings);
+
+      const head = document.createElement("div");
+      head.className = "kpi-card-head";
+      const titleEl = document.createElement("span");
+      titleEl.className = "kpi-title";
+      titleEl.textContent = item.title;
+      head.append(titleEl, makeDiaryBadge(item.badge, item.badgeCls));
+
+      const valEl = document.createElement("div");
+      valEl.className = "kpi-value";
+      valEl.textContent = item.value;
+
+      const subEl = document.createElement("div");
+      subEl.className = "kpi-sub";
+      subEl.textContent = item.sub;
+
+      btn.append(head, valEl, subEl);
+      frag.appendChild(btn);
+    }
+    els.overviewKpiGrid.appendChild(frag);
+  }
+
+  if (els.overviewLatestDiary) {
+    els.overviewLatestDiary.textContent = "";
+    const head = document.createElement("div");
+    head.className = "overview-panel-head";
+    const h3 = document.createElement("h3");
+    h3.className = "overview-panel-title";
+    h3.textContent = "最新日记与联动签名";
+    const goBtn = document.createElement("button");
+    goBtn.type = "button";
+    goBtn.className = "btn btn-secondary btn-sm";
+    goBtn.setAttribute("data-nav-page", "diaries");
+    goBtn.textContent = "查看日记管理";
+    head.append(h3, goBtn);
+    els.overviewLatestDiary.appendChild(head);
+
+    const latest = d.diaries?.latest || null;
+    if (!latest) {
+      const empty = document.createElement("div");
+      empty.className = "diary-item-meta";
+      empty.textContent =
+        "暂无每日日记记录。开启每日日记后，机器人将在每日结算时自动汇总各会话手记、推送主人早报并更新个性签名。";
+      const actRow = document.createElement("div");
+      actRow.className = "diary-meta-row";
+      const cfgBtn = document.createElement("button");
+      cfgBtn.type = "button";
+      cfgBtn.className = "btn btn-secondary btn-sm";
+      cfgBtn.setAttribute("data-jump-settings", "diary");
+      cfgBtn.textContent = "前往日记策略设置";
+      actRow.appendChild(cfgBtn);
+      els.overviewLatestDiary.append(empty, actRow);
+    } else {
+      const metaRow = document.createElement("div");
+      metaRow.className = "diary-meta-row";
+      const titleSpan = document.createElement("strong");
+      titleSpan.textContent = `《${latest.title || "无题"}》`;
+      const badges = document.createElement("div");
+      badges.className = "diary-meta-row";
+      const tierInfo = DIARY_TIER_META[latest.tier] || DIARY_TIER_META.normal;
+      badges.append(
+        makeDiaryBadge(latest.diary_date || "", "pill mono"),
+        makeDiaryBadge(`心情：${latest.mood || "平静"}`, "pill"),
+        makeDiaryBadge(tierInfo.label, tierInfo.cls)
+      );
+      metaRow.append(titleSpan, badges);
+
+      const excerpt = document.createElement("p");
+      excerpt.className = "overview-diary-excerpt";
+      const rawExcerpt = String(latest.public_diary_excerpt || "").trim();
+      excerpt.textContent = rawExcerpt
+        ? rawExcerpt.length >= 180
+          ? `${rawExcerpt}…`
+          : rawExcerpt
+        : "（暂无公开日记摘要）";
+
+      els.overviewLatestDiary.append(metaRow, excerpt);
+      if (latest.signature_text) {
+        const sig = document.createElement("div");
+        sig.className = "overview-diary-sig";
+        sig.textContent = `联动个性签名：${latest.signature_text}`;
+        els.overviewLatestDiary.appendChild(sig);
+      }
+    }
+  }
+
+  if (els.overviewFeatures) {
+    els.overviewFeatures.textContent = "";
+    const feat = d.features || {};
+    const head = document.createElement("div");
+    head.className = "overview-panel-head";
+    const h3 = document.createElement("h3");
+    h3.className = "overview-panel-title";
+    h3.textContent = "核心模型与功能模块开关";
+    const llmBtn = document.createElement("button");
+    llmBtn.type = "button";
+    llmBtn.className = "btn btn-secondary btn-sm";
+    llmBtn.setAttribute("data-jump-settings", "llm");
+    llmBtn.textContent = "模型设置";
+    head.append(h3, llmBtn);
+
+    const modelGrid = document.createElement("div");
+    modelGrid.className = "overview-model-grid";
+    const models = [
+      { label: "主对话模型", val: feat.llm_model || "--" },
+      {
+        label: "视觉识图模型",
+        val: feat.vision_enabled ? feat.vision_model || "已启用" : "已关闭",
+      },
+      { label: "Jev 门控模式", val: formatEnumLabel(feat.jev_mode || "off") },
+    ];
+    for (const m of models) {
+      const box = document.createElement("div");
+      box.className = "overview-model-item";
+      const lbl = document.createElement("span");
+      lbl.className = "overview-model-label";
+      lbl.textContent = m.label;
+      const val = document.createElement("span");
+      val.className = "overview-model-val mono";
+      val.textContent = m.val;
+      val.title = m.val;
+      box.append(lbl, val);
+      modelGrid.appendChild(box);
+    }
+
+    const pillGrid = document.createElement("div");
+    pillGrid.className = "feature-pill-grid";
+    for (const item of OVERVIEW_FEATURE_ITEMS) {
+      const enabled = Boolean(feat[item.key]);
+      const pill = document.createElement("button");
+      pill.type = "button";
+      pill.className = `feature-pill ${enabled ? "feature-pill-on" : "feature-pill-off"}`;
+      pill.setAttribute("data-jump-settings", item.section);
+      pill.title = `点击前往「${item.label}」设置`;
+      const dot = document.createElement("span");
+      dot.className = "feature-pill-dot";
+      dot.setAttribute("aria-hidden", "true");
+      const text = document.createElement("span");
+      text.textContent = `${item.label} · ${enabled ? "开" : "关"}`;
+      pill.append(dot, text);
+      pillGrid.appendChild(pill);
+    }
+
+    els.overviewFeatures.append(head, modelGrid, pillGrid);
+  }
+}
+
+async function loadOverview() {
+  try {
+    const res = await apiFetch("/api/overview");
+    const data = res.data || {};
+    if (res.status === 401) {
+      openAuthModal("请输入访问令牌以查看系统概览。");
+      return;
+    }
+    if (!res.ok) {
+      showToast(data.detail || "加载系统概览失败。", "danger");
+      return;
+    }
+    state.overviewData = data;
+    renderOverview();
+  } catch (err) {
+    showToast(
+      `加载系统概览失败：${err instanceof Error ? err.message : String(err)}`,
+      "danger"
+    );
+  }
+}
+
+/* ---------- Long-Term Memory Viewer ---------- */
+
+const MEMORY_KIND_META = {
+  fact: { label: "事实", cls: "persona-badge persona-badge-accent" },
+  preference: { label: "偏好", cls: "persona-badge badge-success" },
+  event: { label: "事件", cls: "persona-badge persona-badge-warning" },
+  promise: { label: "约定", cls: "persona-badge persona-badge-default" },
+};
+
+const MEMORY_VIS_META = {
+  public: { label: "公开", cls: "pill" },
+  group_only: { label: "仅本群", cls: "pill" },
+  private: { label: "私密", cls: "persona-badge persona-badge-warning" },
+};
+
+function syncSelectOptions(selectEl, values, defaultLabel, prefix) {
+  if (!selectEl) return;
+  const current = selectEl.value;
+  selectEl.textContent = "";
+  const allOpt = document.createElement("option");
+  allOpt.value = "";
+  allOpt.textContent = defaultLabel;
+  selectEl.appendChild(allOpt);
+  for (const val of values) {
+    const opt = document.createElement("option");
+    opt.value = val;
+    opt.textContent = prefix ? `${prefix} ${val}` : val;
+    selectEl.appendChild(opt);
+  }
+  if (current && values.includes(current)) {
+    selectEl.value = current;
+  }
+}
+
+function applyMemoriesSubTabDom() {
+  const tab = state.memoriesSubTab;
+  const tabs = [
+    ["items", els.memoriesTabItems],
+    ["groups", els.memoriesTabGroups],
+    ["jargon", els.memoriesTabJargon],
+    ["users", els.memoriesTabUsers],
+  ];
+  for (const [key, btn] of tabs) {
+    const active = tab === key;
+    if (btn) {
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-selected", String(active));
+    }
+  }
+  if (els.memoryGroupFilter) {
+    els.memoryGroupFilter.classList.toggle("hidden", tab === "users");
+  }
+  if (els.memoryUserFilter) {
+    els.memoryUserFilter.classList.toggle(
+      "hidden",
+      tab === "groups" || tab === "jargon"
+    );
+  }
+  if (els.memoryStatusFilter) {
+    els.memoryStatusFilter.classList.toggle("hidden", tab !== "items");
+  }
+  if (els.memoryKindFilter) {
+    els.memoryKindFilter.classList.toggle("hidden", tab !== "items");
+  }
+}
+
+function switchMemoriesSubTab(tab) {
+  if (tab === state.memoriesSubTab) return;
+  state.memoriesSubTab = tab;
+  applyMemoriesSubTabDom();
+  renderMemories();
+}
+
+function scheduleMemoriesFilterRefresh() {
+  if (state.memoriesFilterTimer !== null) {
+    window.clearTimeout(state.memoriesFilterTimer);
+  }
+  state.memoriesFilterTimer = window.setTimeout(() => {
+    state.memoriesFilterTimer = null;
+    void loadMemories();
+  }, 250);
+}
+
+function makeProfileField(label, value, extraCls = "") {
+  const box = document.createElement("div");
+  box.className = extraCls
+    ? `memory-profile-field ${extraCls}`
+    : "memory-profile-field";
+  const lbl = document.createElement("span");
+  lbl.className = "memory-profile-label";
+  lbl.textContent = label;
+  const val = document.createElement("div");
+  val.className = "memory-profile-val";
+  val.textContent = value && String(value).trim() ? String(value) : "（暂无）";
+  box.append(lbl, val);
+  return box;
+}
+
+function renderMemories() {
+  applyMemoriesSubTabDom();
+  const data = state.memoriesData;
+  if (!data) return;
+
+  const counts = data.counts || {};
+  if (els.memoryCountBadge) {
+    els.memoryCountBadge.textContent = `活跃 ${counts.active_items ?? 0} · 群画像 ${
+      counts.groups_count ?? 0
+    } · 黑话 ${counts.jargon_count ?? 0} · 用户 ${counts.users_count ?? 0}`;
+  }
+  if (els.memoriesTabItems) {
+    els.memoriesTabItems.textContent = `长期记忆条目 (${(data.items || []).length})`;
+  }
+  if (els.memoriesTabGroups) {
+    els.memoriesTabGroups.textContent = `群聊画像 (${(data.groups || []).length})`;
+  }
+  if (els.memoriesTabJargon) {
+    els.memoriesTabJargon.textContent = `群黑话词典 (${(data.jargon || []).length})`;
+  }
+  if (els.memoriesTabUsers) {
+    els.memoriesTabUsers.textContent = `用户画像 (${(data.users || []).length})`;
+  }
+
+  if (!els.memoriesList) return;
+  els.memoriesList.textContent = "";
+
+  if (data.enabled === false) {
+    const warn = document.createElement("div");
+    warn.className = "banner banner-info";
+    warn.textContent =
+      "当前配置未启用长期记忆模块（memory.enabled = false），以下展示已保存的历史只读数据。";
+    els.memoriesList.appendChild(warn);
+  }
+
+  const tab = state.memoriesSubTab;
+  const frag = document.createDocumentFragment();
+
+  if (tab === "items") {
+    const items = Array.isArray(data.items) ? data.items : [];
+    if (items.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "loading-state";
+      empty.textContent = "暂无匹配的长期记忆条目。";
+      els.memoriesList.appendChild(empty);
+      return;
+    }
+    for (const item of items) {
+      const card = document.createElement("article");
+      card.className = "memory-card";
+
+      const top = document.createElement("div");
+      top.className = "diary-meta-row";
+      const left = document.createElement("div");
+      left.className = "diary-meta-row";
+      const kindMeta = MEMORY_KIND_META[item.kind] || {
+        label: item.kind || "未知",
+        cls: "persona-badge",
+      };
+      const visMeta = MEMORY_VIS_META[item.visibility] || {
+        label: item.visibility || "未知",
+        cls: "pill",
+      };
+      left.append(
+        makeDiaryBadge(`#${item.id}`, "pill mono"),
+        makeDiaryBadge(kindMeta.label, kindMeta.cls),
+        makeDiaryBadge(visMeta.label, visMeta.cls),
+        makeDiaryBadge(
+          item.status === "superseded" ? "已更替" : "活跃",
+          item.status === "superseded"
+            ? "persona-badge"
+            : "persona-badge badge-success"
+        )
+      );
+      if (item.source_group_id) {
+        left.appendChild(makeDiaryBadge(`群 ${item.source_group_id}`, "pill mono"));
+      }
+      if (item.owner_user_id) {
+        left.appendChild(makeDiaryBadge(`用户 ${item.owner_user_id}`, "pill mono"));
+      }
+      if (item.event_time) {
+        left.appendChild(makeDiaryBadge(`时间：${item.event_time}`, "pill"));
+      }
+      top.appendChild(left);
+
+      const body = document.createElement("p");
+      body.className = "memory-content";
+      body.textContent = item.content || "";
+
+      const foot = document.createElement("div");
+      foot.className = "memory-meta-foot";
+      foot.append(
+        makeDiaryBadge(
+          `置信度 ${Math.round(Number(item.confidence || 0) * 100)}%`,
+          "pill mono"
+        ),
+        makeDiaryBadge(`证据 ×${item.evidence_count ?? 1}`, "pill mono"),
+        makeDiaryBadge(
+          item.has_embedding ? "已向量化" : "未向量化",
+          item.has_embedding ? "persona-badge badge-success" : "pill"
+        )
+      );
+      if (item.superseded_by) {
+        foot.appendChild(
+          makeDiaryBadge(`被 #${item.superseded_by} 更替`, "pill mono")
+        );
+      }
+      const ts = document.createElement("span");
+      ts.className = "mono";
+      ts.textContent = `更新于 ${formatBindingTimestamp(item.updated_at)}`;
+      foot.appendChild(ts);
+
+      card.append(top, body, foot);
+      frag.appendChild(card);
+    }
+  } else if (tab === "groups") {
+    const groups = Array.isArray(data.groups) ? data.groups : [];
+    if (groups.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "loading-state";
+      empty.textContent = "暂无匹配的群聊画像。";
+      els.memoriesList.appendChild(empty);
+      return;
+    }
+    for (const g of groups) {
+      const card = document.createElement("article");
+      card.className = "memory-card";
+      const head = document.createElement("div");
+      head.className = "diary-meta-row";
+      const title = document.createElement("strong");
+      title.className = "mono";
+      title.textContent = `群聊 ${g.group_id}`;
+      const ts = document.createElement("span");
+      ts.className = "diary-item-meta mono";
+      ts.textContent = `更新于 ${formatBindingTimestamp(g.updated_at)}`;
+      head.append(title, ts);
+
+      const grid = document.createElement("div");
+      grid.className = "memory-profile-grid";
+      grid.append(
+        makeProfileField("互动风格", g.interaction_style),
+        makeProfileField("高频话题", g.frequent_topics),
+        makeProfileField("雷区与边界", g.taboos_and_boundaries),
+        makeProfileField("成员印象备注", g.member_notes)
+      );
+      card.append(head, grid);
+      frag.appendChild(card);
+    }
+  } else if (tab === "jargon") {
+    const jargon = Array.isArray(data.jargon) ? data.jargon : [];
+    if (jargon.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "loading-state";
+      empty.textContent = "暂无匹配的群黑话词条。";
+      els.memoriesList.appendChild(empty);
+      return;
+    }
+    for (const j of jargon) {
+      const card = document.createElement("article");
+      card.className = "memory-card";
+      const top = document.createElement("div");
+      top.className = "diary-meta-row";
+      const left = document.createElement("div");
+      left.className = "diary-meta-row";
+      const termEl = document.createElement("strong");
+      termEl.textContent = j.term || "";
+      left.append(termEl, makeDiaryBadge(`群 ${j.group_id}`, "pill mono"));
+      const right = document.createElement("div");
+      right.className = "diary-meta-row";
+      right.append(
+        makeDiaryBadge(
+          `置信度 ${Math.round(Number(j.confidence || 0) * 100)}%`,
+          "pill mono"
+        ),
+        makeDiaryBadge(`证据 ×${j.evidence_count ?? 1}`, "pill mono"),
+        makeDiaryBadge(formatBindingTimestamp(j.updated_at), "pill mono")
+      );
+      top.append(left, right);
+
+      const meaning = document.createElement("p");
+      meaning.className = "memory-content";
+      meaning.textContent = j.meaning || "";
+      card.append(top, meaning);
+      frag.appendChild(card);
+    }
+  } else if (tab === "users") {
+    const users = Array.isArray(data.users) ? data.users : [];
+    if (users.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "loading-state";
+      empty.textContent = "暂无匹配的用户画像。";
+      els.memoriesList.appendChild(empty);
+      return;
+    }
+    for (const u of users) {
+      const card = document.createElement("article");
+      card.className = "memory-card";
+      const head = document.createElement("div");
+      head.className = "diary-meta-row";
+      const left = document.createElement("div");
+      left.className = "diary-meta-row";
+      const title = document.createElement("strong");
+      title.className = "mono";
+      title.textContent = `用户 ${u.user_id}`;
+      left.appendChild(title);
+      const aliases = Array.isArray(u.aliases) ? u.aliases : [];
+      for (const alias of aliases) {
+        left.appendChild(makeDiaryBadge(alias, "sticker-chip"));
+      }
+      const ts = document.createElement("span");
+      ts.className = "diary-item-meta mono";
+      ts.textContent = `更新于 ${formatBindingTimestamp(u.updated_at)}`;
+      head.append(left, ts);
+
+      const grid = document.createElement("div");
+      grid.className = "memory-profile-grid";
+      grid.append(
+        makeProfileField("互动风格", u.interaction_style),
+        makeProfileField("话题偏好", u.topic_preferences),
+        makeProfileField("关系定位", u.relationship),
+        makeProfileField("近期关注", u.recent_focus)
+      );
+      card.append(head, grid);
+      if (u.private_notes && String(u.private_notes).trim()) {
+        card.appendChild(
+          makeProfileField("私聊专属备注", u.private_notes, "memory-private-box")
+        );
+      }
+      frag.appendChild(card);
+    }
+  }
+
+  els.memoriesList.appendChild(frag);
+}
+
+async function loadMemories() {
+  try {
+    const params = new URLSearchParams({ limit: "100" });
+    const status = els.memoryStatusFilter?.value || "active";
+    const kind = els.memoryKindFilter?.value || "";
+    const groupId = els.memoryGroupFilter?.value || "";
+    const userId = els.memoryUserFilter?.value || "";
+    const q = els.memoryQueryFilter?.value.trim() || "";
+    if (status) params.set("status", status);
+    if (kind) params.set("kind", kind);
+    if (groupId) params.set("group_id", groupId);
+    if (userId) params.set("user_id", userId);
+    if (q) params.set("q", q);
+
+    const res = await apiFetch(`/api/memories?${params.toString()}`);
+    const data = res.data || {};
+    if (res.status === 401) {
+      openAuthModal("请输入访问令牌以查看长期记忆库。");
+      return;
+    }
+    if (!res.ok) {
+      showToast(data.detail || "加载长期记忆库失败。", "danger");
+      return;
+    }
+    state.memoriesData = data;
+    const opts = data.filter_options || {};
+    syncSelectOptions(
+      els.memoryGroupFilter,
+      Array.isArray(opts.group_ids) ? opts.group_ids : [],
+      "全部群聊",
+      "群"
+    );
+    syncSelectOptions(
+      els.memoryUserFilter,
+      Array.isArray(opts.user_ids) ? opts.user_ids : [],
+      "全部用户",
+      "用户"
+    );
+    renderMemories();
+  } catch (err) {
+    showToast(
+      `加载长期记忆库失败：${err instanceof Error ? err.message : String(err)}`,
+      "danger"
+    );
+  }
+}
+
 /* ---------- Event Listeners ---------- */
 
 function bindEvents() {
@@ -4978,6 +5650,42 @@ function bindEvents() {
         if (page) switchPage(page);
       }
     });
+  }
+
+  if (els.btnOverviewRefresh) {
+    els.btnOverviewRefresh.addEventListener("click", () => {
+      void loadOverview();
+    });
+  }
+  if (els.btnMemoriesRefresh) {
+    els.btnMemoriesRefresh.addEventListener("click", () => {
+      void loadMemories();
+    });
+  }
+  for (const [tabKey, btn] of [
+    ["items", els.memoriesTabItems],
+    ["groups", els.memoriesTabGroups],
+    ["jargon", els.memoriesTabJargon],
+    ["users", els.memoriesTabUsers],
+  ]) {
+    if (btn) {
+      btn.addEventListener("click", () => switchMemoriesSubTab(tabKey));
+    }
+  }
+  for (const sel of [
+    els.memoryGroupFilter,
+    els.memoryUserFilter,
+    els.memoryStatusFilter,
+    els.memoryKindFilter,
+  ]) {
+    if (sel) {
+      sel.addEventListener("change", () => {
+        void loadMemories();
+      });
+    }
+  }
+  if (els.memoryQueryFilter) {
+    els.memoryQueryFilter.addEventListener("input", scheduleMemoriesFilterRefresh);
   }
 
   if (els.logsTabRuntime) {
@@ -5212,12 +5920,16 @@ function bindEvents() {
     els.authError.classList.add("hidden");
     const ok = await loadSchemaAndConfig();
     if (ok) {
-      if (state.activePage === "personas") {
+      if (state.activePage === "overview") {
+        await loadOverview();
+      } else if (state.activePage === "personas") {
         await loadPersonas();
       } else if (state.activePage === "stickers") {
         await loadStickers();
       } else if (state.activePage === "diaries") {
         await loadDiaries();
+      } else if (state.activePage === "memories") {
+        await loadMemories();
       } else if (state.activePage === "logs") {
         await refreshActiveLogsView();
       }
@@ -5341,7 +6053,10 @@ async function bootstrap() {
       openAuthModal();
       return;
     }
-    await loadSchemaAndConfig();
+    const loaded = await loadSchemaAndConfig();
+    if (loaded && state.activePage === "overview") {
+      await loadOverview();
+    }
   } catch (err) {
     els.formRoot.textContent = "";
     const box = document.createElement("div");

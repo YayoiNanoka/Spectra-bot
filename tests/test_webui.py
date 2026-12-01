@@ -29,8 +29,10 @@ from spectra.config import (
     save_config,
 )
 from spectra.db import Database
+from spectra.diary import DiaryStore
 from spectra.embedding import EmbeddingResult, pack_normalized_vector
 from spectra.log_system import RingBufferLogHandler
+from spectra.memory import MemoryStore
 from spectra.personas import PersonaStore
 from spectra.stickers import StickerStore
 from spectra.webui import WebUIServer, create_webui_app
@@ -585,6 +587,7 @@ async def test_run_bot_starts_and_closes_webui_when_enabled(
     sentinel_sticker_store = object()
     sentinel_diary_store = object()
     sentinel_diary_manager = object()
+    sentinel_memory_store = object()
     sentinel_adapter = object()
 
     class FakeBot:
@@ -595,6 +598,7 @@ async def test_run_bot_starts_and_closes_webui_when_enabled(
             self.sticker_store: Any = None
             self.diary_store: Any = None
             self.diary_manager: Any = None
+            self.memory_store: Any = None
             self.adapter: Any = None
 
         async def start(self) -> None:
@@ -603,6 +607,7 @@ async def test_run_bot_starts_and_closes_webui_when_enabled(
             self.sticker_store = sentinel_sticker_store
             self.diary_store = sentinel_diary_store
             self.diary_manager = sentinel_diary_manager
+            self.memory_store = sentinel_memory_store
             self.adapter = sentinel_adapter
 
         def request_shutdown(self) -> None:
@@ -627,6 +632,7 @@ async def test_run_bot_starts_and_closes_webui_when_enabled(
             sticker_store: Any = None,
             diary_store: Any = None,
             diary_manager: Any = None,
+            memory_store: Any = None,
             adapter: Any = None,
             log_buffer: Any = None,
         ) -> None:
@@ -636,6 +642,7 @@ async def test_run_bot_starts_and_closes_webui_when_enabled(
             assert sticker_store is sentinel_sticker_store
             assert diary_store is sentinel_diary_store
             assert diary_manager is sentinel_diary_manager
+            assert memory_store is sentinel_memory_store
             assert adapter is sentinel_adapter
             self._stop = asyncio.Event()
 
@@ -2117,3 +2124,271 @@ async def test_logs_and_traces_webui_endpoints_auth_csrf_and_fallback(
     assert tr_data["stats"]["error_count"] == 1
     assert len(tr_data["entries"]) == 1
     assert tr_data["entries"][0]["error"] == "upstream timeout"
+
+
+async def test_overview_and_memories_webui_endpoints(tmp_path: Path) -> None:
+    cfg_path = tmp_path / "config.json"
+    db_path = tmp_path / "data" / "spectra.db"
+    trace_path = tmp_path / "data" / "traces.jsonl"
+    trace_path.parent.mkdir(parents=True, exist_ok=True)
+    trace_path.write_text(
+        json.dumps(
+            {
+                "timestamp": "2026-06-10T10:00:00+00:00",
+                "session_key": "group:1001",
+                "reason": "jev_reply",
+                "should_reply": True,
+                "shadow": False,
+                "reply_sent": True,
+                "total_latency_ms": 95.0,
+                "error": None,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    cfg = AppConfig(
+        db={"path": db_path},
+        access={"group_mode": "whitelist", "owner_qq": "888888"},
+        napcat={"bot_name": "星璃"},
+        gate={"proactive_mode": "on"},
+        jev={"enabled": True},
+        llm={"model": "gpt-4o-mini"},
+        vision={"enabled": True, "model": "gpt-4o"},
+        memory={"enabled": True},
+        stickers={"enabled": True},
+        diary={"enabled": True},
+        signature={"enabled": True},
+        trace={"enabled": True, "path": trace_path},
+        webui={"auth_token": "ov-secret-token"},
+    )
+    save_config(cfg, cfg_path)
+
+    db = Database(db_path)
+    await db.connect()
+    try:
+        p_store = PersonaStore(db, prompts_dir=tmp_path / "prompts")
+        await p_store.init()
+        await p_store.create_persona(persona_id="cat", system_prompt="喵喵设定")
+        await p_store.set_binding("group", "1001", "cat")
+
+        s_store = StickerStore(
+            db,
+            StickerConfig(storage_dir=tmp_path / "stickers"),
+        )
+        await s_store.init()
+
+        d_store = DiaryStore(db, cfg)
+        await d_store.init()
+        long_pub = "今天和群友聊得很开心。" * 30
+        await d_store.upsert_daily_diary(
+            diary_date="2026-06-10",
+            title="夏日午后",
+            mood="开心",
+            tier="important",
+            public_diary=long_pub,
+            private_diary="偷偷记下小秘密",
+            owner_brief="昨日无异常",
+            session_count=2,
+        )
+        await d_store.set_signature_text("2026-06-10", "风吹过夏日的午后")
+
+        m_store = MemoryStore(db, cfg.memory)
+        await m_store.init()
+        await m_store.patch_group_profile(
+            "1001",
+            interaction_style="轻松吐槽",
+            frequent_topics="Python、游戏",
+            taboos_and_boundaries="禁止剧透",
+            member_notes="群主爱喝咖啡",
+            now=1700000100,
+        )
+        await m_store.patch_user_profile(
+            "2002",
+            aliases=["小明", "Ming"],
+            interaction_style="直爽",
+            topic_preferences="Rust",
+            relationship="老朋友",
+            recent_focus="写编译器",
+            private_notes="私聊提到下周出差",
+            now=1700000200,
+        )
+        await m_store.upsert_jargon(
+            "1001",
+            "摸鱼",
+            "上班期间划水聊天",
+            confidence=0.88,
+            now=1700000300,
+        )
+        old_id = await m_store.add_memory(
+            kind="preference",
+            content="小明以前喜欢喝拿铁",
+            visibility="public",
+            owner_user_id="2002",
+            source_group_id="1001",
+            confidence=0.8,
+            now=1700000400,
+        )
+        blob, dim = pack_normalized_vector([1.0, 0.0, 0.0])
+        emb = EmbeddingResult(
+            blob=blob,
+            dimension=dim,
+            model_tag="text-embedding-3-small:3",
+        )
+        new_id = await m_store.supersede_memory(
+            old_id,
+            kind="preference",
+            content="小明现在更喜欢喝美式咖啡",
+            visibility="public",
+            owner_user_id="2002",
+            source_group_id="1001",
+            confidence=0.92,
+            embedding=emb,
+            now=1700000500,
+        )
+        await m_store.add_memory(
+            kind="promise",
+            content="下周五一起开黑",
+            visibility="group_only",
+            source_group_id="1001",
+            event_time="2026-06-19",
+            now=1700000600,
+        )
+
+        app = create_webui_app(
+            WebUIConfig(auth_token="ov-secret-token"),
+            config_path=cfg_path,
+            bot_running=True,
+            persona_store=p_store,
+            sticker_store=s_store,
+            diary_store=d_store,
+            memory_store=m_store,
+        )
+        client = app.test_client()
+        headers = {"Authorization": "Bearer ov-secret-token"}
+
+        # HTML shell updated for overview dashboard & memories viewer
+        html = await (await client.get("/")).get_data(as_text=True)
+        assert 'id="btn-overview-refresh"' in html
+        assert 'id="overview-kpi-grid"' in html
+        assert 'id="overview-latest-diary"' in html
+        assert 'id="overview-features"' in html
+        assert 'id="memory-count-badge"' in html
+        assert 'id="memories-tab-items"' in html
+        assert 'id="memories-list"' in html
+        assert "placeholder-panel" not in html
+
+        # Auth enforced
+        assert (await client.get("/api/overview")).status_code == 401
+        assert (await client.get("/api/memories")).status_code == 401
+
+        # GET /api/overview
+        ov_resp = await client.get("/api/overview", headers=headers)
+        assert ov_resp.status_code == 200
+        ov = await ov_resp.get_json()
+        assert ov["bot_running"] is True
+        assert ov["bot"]["name"] == "星璃"
+        assert ov["bot"]["owner_qq"] == "888888"
+        assert ov["bot"]["access_mode"] == "whitelist"
+        assert ov["personas"]["total"] >= 2
+        assert ov["personas"]["bindings_count"] == 1
+        assert ov["stickers"] == {"total": 0, "enabled": 0, "categories": 0}
+        assert ov["diaries"]["total"] == 1
+        assert ov["diaries"]["latest"]["diary_date"] == "2026-06-10"
+        assert ov["diaries"]["latest"]["title"] == "夏日午后"
+        assert ov["diaries"]["latest"]["signature_text"] == "风吹过夏日的午后"
+        assert len(ov["diaries"]["latest"]["public_diary_excerpt"]) == 180
+        assert ov["memories"] == {
+            "active_items": 2,
+            "superseded_items": 1,
+            "groups_count": 1,
+            "users_count": 1,
+            "jargon_count": 1,
+        }
+        assert ov["traces"]["enabled"] is True
+        assert ov["traces"]["total"] == 1
+        assert ov["traces"]["replied_count"] == 1
+        assert ov["features"]["llm_model"] == "gpt-4o-mini"
+        assert ov["features"]["vision_enabled"] is True
+        assert ov["features"]["jev_mode"] == "on"
+        assert ov["features"]["memory_enabled"] is True
+
+        # GET /api/memories default (active) + embedding safety
+        mem_resp = await client.get("/api/memories", headers=headers)
+        assert mem_resp.status_code == 200
+        mem = await mem_resp.get_json()
+        assert mem["enabled"] is True
+        assert mem["counts"]["active_items"] == 2
+        assert mem["counts"]["superseded_items"] == 1
+        assert mem["filter_options"] == {"group_ids": ["1001"], "user_ids": ["2002"]}
+        assert len(mem["items"]) == 2
+        by_id = {it["id"]: it for it in mem["items"]}
+        assert by_id[new_id]["has_embedding"] is True
+        assert "embedding" not in by_id[new_id]
+        other_item = next(it for it in mem["items"] if it["id"] != new_id)
+        assert other_item["has_embedding"] is False
+        assert "embedding" not in other_item
+        assert mem["groups"][0]["group_id"] == "1001"
+        assert mem["jargon"][0]["term"] == "摸鱼"
+        assert mem["users"][0]["aliases"] == ["小明", "Ming"]
+
+        # Filtering: status=superseded, status=all, kind, group_id, user_id, q
+        sup_resp = await client.get("/api/memories?status=superseded", headers=headers)
+        sup_data = await sup_resp.get_json()
+        assert len(sup_data["items"]) == 1
+        assert sup_data["items"][0]["id"] == old_id
+        assert sup_data["items"][0]["superseded_by"] == new_id
+
+        all_resp = await client.get("/api/memories?status=all", headers=headers)
+        assert len((await all_resp.get_json())["items"]) == 3
+
+        flt_resp = await client.get(
+            "/api/memories",
+            query_string={
+                "kind": "preference",
+                "group_id": "1001",
+                "user_id": "2002",
+                "q": "美式",
+            },
+            headers=headers,
+        )
+        flt = await flt_resp.get_json()
+        assert len(flt["items"]) == 1
+        assert flt["items"][0]["id"] == new_id
+    finally:
+        await db.close()
+
+
+async def test_standalone_webui_overview_and_memories_lifecycle(
+    tmp_path: Path,
+) -> None:
+    cfg_path = tmp_path / "standalone_overview.json"
+    save_config(
+        AppConfig(db={"path": Path("data/standalone_overview.db")}),
+        cfg_path,
+    )
+    server = WebUIServer(
+        WebUIConfig(host="127.0.0.1"),
+        config_path=cfg_path,
+        bot_running=False,
+        port=0,
+    )
+    async with server:
+        assert server.url is not None
+        async with httpx.AsyncClient(base_url=server.url) as client:
+            ov = await client.get("/api/overview")
+            assert ov.status_code == 200
+            ov_json = ov.json()
+            assert ov_json["bot_running"] is False
+            assert ov_json["diaries"]["latest"] is None
+            assert ov_json["memories"]["active_items"] == 0
+
+            mem = await client.get("/api/memories")
+            assert mem.status_code == 200
+            mem_json = mem.json()
+            assert mem_json["items"] == []
+            assert mem_json["groups"] == []
+            assert mem_json["jargon"] == []
+            assert mem_json["users"] == []
+
+    assert (tmp_path / "data" / "standalone_overview.db").is_file()
