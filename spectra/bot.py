@@ -22,13 +22,19 @@ from spectra.memory import (
     format_jargon_reminder,
 )
 from spectra.messages import MessageStore
-from spectra.napcat import InboundPokeEvent, NapCatAdapter, OutboundSticker
+from spectra.napcat import (
+    InboundMessage,
+    InboundPokeEvent,
+    NapCatAdapter,
+    OutboundSticker,
+)
 from spectra.personas import EffectivePersona, PersonaStore
 from spectra.poke import (
     POKE_OUTBOUND_ACTION_TEXT,
     PokeManager,
     build_send_poke_tool,
 )
+from spectra.proactive import ProactiveChatScheduler
 from spectra.prompts import PromptLoader
 from spectra.sessions import ClosedEpisode, SessionStore
 from spectra.stickers import (
@@ -138,11 +144,13 @@ class SpectraBot:
         persona_store: PersonaStore | None = None,
         sticker_store: StickerStore | None = None,
         poke_manager: PokeManager | None = None,
+        proactive_scheduler: ProactiveChatScheduler | None = None,
         consolidator: MemoryConsolidator | None = None,
         on_episode_closed: Callable[[ClosedEpisode], Awaitable[None]] | None = None,
         tools: Sequence[ToolSpec] = (),
         sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
         clock_fn: Callable[[], float] = time.monotonic,
+        wall_clock_fn: Callable[[], float] = time.time,
         rand_fn: Callable[[], float] = random.random,
     ) -> None:
         self._config = config
@@ -163,6 +171,7 @@ class SpectraBot:
         self._persona_store = persona_store
         self._sticker_store = sticker_store
         self._poke_manager = poke_manager
+        self._proactive_scheduler = proactive_scheduler
         self._consolidator = consolidator
         self._owns_consolidator = consolidator is None
         self._on_episode_closed = on_episode_closed
@@ -170,6 +179,7 @@ class SpectraBot:
         self._tools: tuple[ToolSpec, ...] = self._base_tools
         self._sleep_fn = sleep_fn
         self._clock_fn = clock_fn
+        self._wall_clock_fn = wall_clock_fn
         self._rand_fn = rand_fn
         self._bg_tasks: set[asyncio.Task[Any]] = set()
 
@@ -268,6 +278,11 @@ class SpectraBot:
     def poke_manager(self) -> PokeManager | None:
         """Return the active :class:`PokeManager`, if initialized."""
         return self._poke_manager
+
+    @property
+    def proactive_scheduler(self) -> ProactiveChatScheduler | None:
+        """Return the active :class:`ProactiveChatScheduler`, if initialized."""
+        return self._proactive_scheduler
 
     @property
     def consolidator(self) -> MemoryConsolidator | None:
@@ -393,23 +408,55 @@ class SpectraBot:
                     self._config,
                     self._message_store,
                     captioner=self._captioner,
-                    on_message=self._gate.submit,
+                    on_message=self._handle_inbound_message,
                     on_poke=self._handle_poke,
                     on_self_connected=self._handle_self_connected,
                     sleep_fn=self._sleep_fn,
                 )
             elif isinstance(self._adapter, NapCatAdapter):
                 if self._adapter._on_message is None:
-                    self._adapter._on_message = self._gate.submit
+                    self._adapter._on_message = self._handle_inbound_message
                 if self._adapter._on_poke is None:
                     self._adapter._on_poke = self._handle_poke
                 if self._adapter._on_self_connected is None:
                     self._adapter._on_self_connected = self._handle_self_connected
 
+            if self._proactive_scheduler is None:
+                self._proactive_scheduler = ProactiveChatScheduler(
+                    self._db,
+                    self._config,
+                    message_store=self._message_store,
+                    session_store=self._session_store,
+                    persona_store=self._persona_store,
+                    llm_client=self._llm_client,
+                    adapter=self._adapter,
+                    memory_store=self._memory_store,
+                    sticker_store=self._sticker_store,
+                    jev_client=self._jev_client,
+                    poke_manager=self._poke_manager,
+                    tools=self._tools,
+                    sleep_fn=self._sleep_fn,
+                    wall_clock_fn=self._wall_clock_fn,
+                    rand_fn=self._rand_fn,
+                )
+            await self._proactive_scheduler.init()
+            if self._config.proactive.enabled:
+                self._proactive_scheduler.start()
+
             self._started = True
         except BaseException:
             await self.close()
             raise
+
+    async def _handle_inbound_message(self, msg: InboundMessage) -> None:
+        """Record private user activity for proactive scheduling then submit to gate."""
+        if msg.group_id is None and self._proactive_scheduler is not None:
+            await self._proactive_scheduler.record_user_activity(
+                msg.user_id,
+                now_ts=int(msg.timestamp),
+            )
+        if self._gate is not None:
+            await self._gate.submit(msg)
 
     async def _handle_poke(self, event: InboundPokeEvent) -> None:
         """Route inbound poke events through :class:`PokeManager`."""
@@ -913,6 +960,8 @@ class SpectraBot:
             self._bg_tasks.clear()
 
         steps: list[tuple[str, Callable[[], Awaitable[Any]]]] = []
+        if self._proactive_scheduler is not None:
+            steps.append(("proactive_scheduler", self._proactive_scheduler.close))
         if self._adapter is not None:
             steps.append(("adapter", self._adapter.shutdown))
         if self._gate is not None:

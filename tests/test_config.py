@@ -35,6 +35,7 @@ from spectra.config import (
     LLMConfig,
     MemoryConfig,
     MemoryPromptsConfig,
+    ProactiveConfig,
     SegmentedReplyConfig,
     SessionConfig,
     TraceConfig,
@@ -599,6 +600,8 @@ def test_model_json_schema_has_webui_metadata() -> None:
         "StickerConfig",
         "StickerPromptsConfig",
         "PokeConfig",
+        "ProactiveConfig",
+        "ProactivePromptsConfig",
     ):
         model_def = defs[model_name]
         assert cjk_re.search(model_def.get("title", "")), (
@@ -647,6 +650,11 @@ def test_model_json_schema_has_webui_metadata() -> None:
     assert sp["jev_none_criteria"]["x_rows"] == 3
     for name, meta in sp.items():
         assert meta["x_widget"] == "textarea", f"StickerPromptsConfig.{name}"
+
+    assert defs["ProactiveConfig"]["properties"]["prompts"]["x_collapsed"] is True
+    pp = defs["ProactivePromptsConfig"]["properties"]
+    assert pp["proactive_turn_prompt"]["x_widget"] == "textarea"
+    assert pp["proactive_turn_prompt"]["x_rows"] == 6
 
 
 def test_example_config_matches_defaults(tmp_path: Path) -> None:
@@ -766,3 +774,20 @@ def test_access_owner_qq_and_admin_helpers() -> None:
     assert "4×4" in v.montage_prompt_note
     with pytest.raises(ValidationError):
         VisionConfig(max_size=3)
+
+
+def test_proactive_config_defaults_and_validation() -> None:
+    cfg = ProactiveConfig(target_users=[" 10001 ", "", "10002", "10001"])
+    assert cfg.enabled is False
+    assert cfg.include_owner is True
+    assert cfg.target_users == ["10001", "10002"]
+    assert cfg.quiet_hours_start == 0
+    assert cfg.quiet_hours_end == 8
+    assert cfg.min_interval_minutes == 45
+    assert cfg.max_interval_minutes == 240
+    assert cfg.idle_before_trigger_minutes == 30
+    assert cfg.max_unanswered == 3
+    assert cfg.tick_interval_sec == 60.0
+
+    with pytest.raises(ValidationError):
+        ProactiveConfig(min_interval_minutes=120, max_interval_minutes=60)

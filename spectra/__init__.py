@@ -13,6 +13,8 @@ from spectra.config import (
     MemoryConfig,
     NapCatConfig,
     PokeConfig,
+    ProactiveConfig,
+    ProactivePromptsConfig,
     SegmentedReplyConfig,
     SessionConfig,
     StickerConfig,
@@ -86,6 +88,11 @@ from spectra.personas import (
     PersonaStore,
 )
 from spectra.poke import PokeManager, build_send_poke_tool
+from spectra.proactive import (
+    ProactiveChatScheduler,
+    ProactiveStateRecord,
+    is_in_quiet_hours,
+)
 from spectra.prompts import PromptLoader
 from spectra.providers import (
     DEFAULT_USER_AGENT,
@@ -187,6 +194,10 @@ __all__ = [
     "PersonaStore",
     "PokeConfig",
     "PokeManager",
+    "ProactiveChatScheduler",
+    "ProactiveConfig",
+    "ProactivePromptsConfig",
+    "ProactiveStateRecord",
     "PromptLoader",
     "PublicUserProfile",
     "SYSTEM_DEFAULT_PERSONA_ID",
@@ -225,6 +236,7 @@ __all__ = [
     "format_embedding_model_tag",
     "format_jargon_reminder",
     "is_dirty_assistant_text",
+    "is_in_quiet_hours",
     "load_config",
     "load_sticker_base64_uri",
     "normalize_decision_answers",

@@ -220,5 +220,20 @@
     "trace_ttl_sec": 30.0,
     "max_mutual_pokes": 2,
     "enable_send_poke_tool": true
+  },
+  "proactive": {
+    "enabled": false,
+    "include_owner": true,
+    "target_users": [],
+    "quiet_hours_start": 0,
+    "quiet_hours_end": 8,
+    "min_interval_minutes": 45,
+    "max_interval_minutes": 240,
+    "idle_before_trigger_minutes": 30,
+    "max_unanswered": 3,
+    "tick_interval_sec": 60.0,
+    "prompts": {
+      "proactive_turn_prompt": "现在是 {now_str}，对方已经有一段时间没有在私聊里说话了。请保持你的人设语气，结合当前时段以及最近的私聊上下文或记忆，自然、简短地主动开启一句私聊问候或日常分享。\n当前已连续未回复次数：{unanswered_count} / {max_unanswered}。\n策略提示：\n- 当未回复次数为 0 时：可以轻松分享一件小事、顺嘴关心近况或自然打个招呼；\n- 当未回复次数为 1 时：语气更轻、更不打扰，简短探头问一句即可；\n- 当即将达到上限（最后一次尝试）时：用温柔体贴的收尾口吻（例如“看你还在忙，有空再聊”），不要催促或抱怨。\n注意：不要使用任何 AI/系统自指措辞，也不要追问对方为什么不回消息。"
+    }
   }
 }
