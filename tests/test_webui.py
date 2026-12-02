@@ -2466,3 +2466,36 @@ async def test_webui_memories_profile_summary_and_two_tier_assets(
         assert ".memory-summary-block" in css_text
     finally:
         await db.close()
+
+
+async def test_webui_chats_trace_inspector_static_shell(tmp_path: Path) -> None:
+    cfg_path = tmp_path / "chats_shell.json"
+    save_config(AppConfig(db={"path": tmp_path / "chats_shell.db"}), cfg_path)
+    app = create_webui_app(WebUIConfig(), config_path=cfg_path)
+    client = app.test_client()
+
+    html_resp = await client.get("/")
+    assert html_resp.status_code == 200
+    html_text = await html_resp.get_data(as_text=True)
+    for elem_id in (
+        'id="mode-chats"',
+        'id="chats-view"',
+        'id="chat-type-all"',
+        'id="chat-type-group"',
+        'id="chat-type-private"',
+        'id="chat-session-list"',
+        'id="chat-messages-stream"',
+        'id="chat-trace-drawer"',
+        'id="btn-chat-copy-llm-msgs"',
+        'id="chat-mobile-session-select"',
+    ):
+        assert elem_id in html_text
+
+    js_text = await (await client.get("/static/webui.js")).get_data(as_text=True)
+    css_text = await (await client.get("/static/webui.css")).get_data(as_text=True)
+    assert "/api/chats" in js_text
+    assert "/api/traces/" in js_text
+    assert "/api/avatar/" in js_text
+    assert "历史精简遥测：未采集完整载荷" in js_text
+    assert ".chat-trace-drawer" in css_text
+    assert ".chat-episode-divider" in css_text
