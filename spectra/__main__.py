@@ -201,6 +201,8 @@ async def _run_bot(config_path: Path) -> None:
                 config_path=config_path,
                 bot_running=True,
                 persona_store=bot.persona_store,
+                sticker_store=bot.sticker_store,
+                adapter=bot.adapter,
             )
             await webui.start()
         if webui is None:

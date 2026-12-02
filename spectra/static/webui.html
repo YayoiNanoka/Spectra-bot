@@ -47,6 +47,7 @@
         <div class="view-toggle" role="tablist" aria-label="编辑模式">
           <button id="mode-visual" class="toggle-btn active" type="button" role="tab" aria-selected="true">表单</button>
           <button id="mode-personas" class="toggle-btn" type="button" role="tab" aria-selected="false">人格预设</button>
+          <button id="mode-stickers" class="toggle-btn" type="button" role="tab" aria-selected="false">表情包</button>
           <button id="mode-raw" class="toggle-btn" type="button" role="tab" aria-selected="false">原始 JSON</button>
         </div>
 
@@ -122,6 +123,65 @@
             </form>
 
             <div id="binding-list-wrap" class="binding-list-wrap"></div>
+          </div>
+        </section>
+
+        <section id="stickers-view" class="editor-view hidden">
+          <div class="sticker-header">
+            <div>
+              <div class="sticker-title-row">
+                <h2 class="section-heading">表情包图库管理</h2>
+                <span id="sticker-count-badge" class="persona-badge persona-badge-accent">共 0 张 · 已启用 0 张</span>
+              </div>
+              <p class="section-desc">
+                管理表情包的 VLM 识图描述、情绪标签、使用场景与图内配字；编辑保存后将自动重算语义向量。
+              </p>
+            </div>
+          </div>
+
+          <div class="sticker-toolbar">
+            <select id="sticker-category-filter" class="select-input sticker-cat-select" aria-label="按分类筛选">
+              <option value="">全部分类</option>
+            </select>
+            <input
+              id="sticker-search-input"
+              class="text-input sticker-search-input"
+              type="search"
+              placeholder="搜索描述、标签、配字..."
+              autocomplete="off"
+              aria-label="搜索表情包"
+            />
+            <label class="sticker-toggle-label">
+              <input id="sticker-include-disabled" type="checkbox" checked />
+              <span>显示已禁用</span>
+            </label>
+          </div>
+
+          <div class="sticker-import-bar">
+            <input
+              id="sticker-pack-dir"
+              class="text-input mono sticker-pack-input"
+              type="text"
+              value="data/server_meme_packs/blue-fat-fish-meme-pack"
+              placeholder="输入服务器本地表情包目录路径..."
+              aria-label="表情包目录路径"
+            />
+            <button id="btn-sticker-import" class="btn btn-primary" type="button">导入并识图向量化</button>
+            <button id="btn-sticker-sync-qq" class="btn btn-secondary" type="button">同步 QQ 收藏</button>
+          </div>
+
+          <div id="sticker-import-progress" class="sticker-progress hidden" role="status">
+            <div class="sticker-progress-top">
+              <span id="sticker-import-text">正在导入...</span>
+              <span id="sticker-import-pct" class="mono">0%</span>
+            </div>
+            <div class="sticker-progress-track">
+              <div id="sticker-import-bar" class="sticker-progress-fill" style="width: 0%"></div>
+            </div>
+          </div>
+
+          <div id="sticker-grid" class="sticker-grid">
+            <div class="loading-state">正在加载表情包图库...</div>
           </div>
         </section>
 
@@ -269,6 +329,53 @@
         <div class="modal-actions persona-modal-footer">
           <button id="persona-modal-cancel" class="btn btn-secondary" type="button">取消</button>
           <button id="persona-modal-save" class="btn btn-primary" type="submit">保存人格</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div id="sticker-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="sticker-modal-title">
+    <div class="modal-card modal-card-wide sticker-modal-card">
+      <div class="sticker-modal-head">
+        <img id="sticker-modal-preview" class="sticker-modal-thumb" alt="表情包预览" />
+        <div>
+          <h2 id="sticker-modal-title" class="modal-title">编辑表情包</h2>
+          <p class="modal-desc">修改描述、标签、使用场景、配字或分类后，将自动重新计算语义向量。</p>
+        </div>
+      </div>
+      <form id="sticker-form" class="persona-modal-form" novalidate>
+        <div class="persona-modal-scroll">
+          <div class="persona-form-field">
+            <label class="field-label" for="sticker-field-desc">画面与含义描述</label>
+            <textarea id="sticker-field-desc" class="textarea-input" rows="3" placeholder="描述表情包画面内容、人物动作和情绪表达..."></textarea>
+          </div>
+          <div class="sticker-form-row">
+            <div class="persona-form-field">
+              <label class="field-label" for="sticker-field-category">分类</label>
+              <input id="sticker-field-category" class="text-input" type="text" placeholder="例如：angry、affection、happy" />
+            </div>
+            <div class="persona-form-field">
+              <label class="field-label" for="sticker-field-ocr">图内配字（OCR）</label>
+              <input id="sticker-field-ocr" class="text-input" type="text" placeholder="图片中包含的文字（可选）" />
+            </div>
+          </div>
+          <div class="persona-form-field">
+            <label class="field-label" for="sticker-field-tags">情绪标签（逗号或顿号分隔）</label>
+            <input id="sticker-field-tags" class="text-input" type="text" placeholder="例如：无语、敷衍、偷笑" />
+          </div>
+          <div class="persona-form-field">
+            <label class="field-label" for="sticker-field-scenarios">适用场景（逗号或顿号分隔）</label>
+            <input id="sticker-field-scenarios" class="text-input" type="text" placeholder="例如：吐槽群友、赞同对方、打招呼" />
+          </div>
+          <label class="sticker-toggle-label">
+            <input id="sticker-field-enabled" type="checkbox" checked />
+            <span>启用此表情包（允许机器人召回与发送）</span>
+          </label>
+        </div>
+        <div id="sticker-modal-error" class="inline-error hidden" role="alert"></div>
+        <div class="modal-actions persona-modal-footer">
+          <button id="sticker-modal-cancel" class="btn btn-secondary" type="button">取消</button>
+          <button id="sticker-modal-save" class="btn btn-primary" type="submit">保存并重算向量</button>
         </div>
       </form>
     </div>

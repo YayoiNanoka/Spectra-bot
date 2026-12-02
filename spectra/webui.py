@@ -12,7 +12,7 @@ import logging
 import socket
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Self
+from typing import TYPE_CHECKING, Any, Self
 from urllib.parse import urlsplit
 
 from hypercorn.asyncio import serve as hypercorn_serve
@@ -24,12 +24,18 @@ from quart import Quart, Response, jsonify, request
 
 from spectra.config import AppConfig, WebUIConfig, load_config, save_config
 from spectra.db import Database
+from spectra.embedding import EmbeddingClient
 from spectra.personas import (
     SYSTEM_DEFAULT_PERSONA_ID,
     PersonaExistsError,
     PersonaNotFoundError,
     PersonaStore,
 )
+from spectra.stickers import StickerRecord, StickerStore
+from spectra.vision import ImageCaptioner
+
+if TYPE_CHECKING:
+    from spectra.napcat import NapCatAdapter
 
 logger = logging.getLogger(__name__)
 
@@ -384,6 +390,68 @@ def _read_default_persona_id(config_path: Path) -> str:
     return SYSTEM_DEFAULT_PERSONA_ID
 
 
+def _load_standalone_app_config(config_path: Path) -> AppConfig:
+    """Load :class:`AppConfig` for standalone WebUI helpers with safe fallback."""
+    if config_path.exists() and config_path.is_file():
+        try:
+            return load_config(config_path)
+        except (ValidationError, UnicodeDecodeError, json.JSONDecodeError, OSError):
+            pass
+    return AppConfig()
+
+
+def _serialize_sticker(rec: StickerRecord) -> dict[str, Any]:
+    """Serialize a :class:`StickerRecord` into the WebUI API JSON payload."""
+    return {
+        "id": rec.id,
+        "sha256": rec.sha256,
+        "scope": rec.scope,
+        "enabled": rec.enabled,
+        "pack_id": rec.pack_id,
+        "category": rec.category,
+        "mime_type": rec.mime_type,
+        "is_animated": rec.is_animated,
+        "source": rec.source,
+        "description": rec.description,
+        "emotion_tags": list(rec.emotion_tags),
+        "usage_scenarios": list(rec.usage_scenarios),
+        "ocr_text": rec.ocr_text,
+        "has_embedding": rec.embedding is not None,
+        "embedding_model": rec.embedding_model,
+        "use_count": rec.use_count,
+        "last_used_at": rec.last_used_at,
+        "created_at": rec.created_at,
+        "updated_at": rec.updated_at,
+    }
+
+
+def _read_sticker_bytes(file_path: Path, fallback_dir: Path | None) -> bytes | None:
+    """Read raw sticker image bytes, falling back to ``fallback_dir / name``."""
+    target = file_path
+    if not target.is_file() and fallback_dir is not None:
+        candidate = fallback_dir / file_path.name
+        if candidate.is_file():
+            target = candidate
+    if not target.is_file():
+        return None
+    try:
+        return target.read_bytes()
+    except OSError:
+        return None
+
+
+def _resolve_pack_dir(raw_pack_dir: str, config_path: Path) -> Path | None:
+    """Resolve a user-supplied meme pack directory if it exists on disk."""
+    raw = Path(raw_pack_dir.strip())
+    if raw.is_dir():
+        return raw
+    if not raw.is_absolute():
+        rel = config_path.parent / raw
+        if rel.is_dir():
+            return rel
+    return None
+
+
 def create_webui_app(
     webui_config: WebUIConfig,
     *,
@@ -391,6 +459,8 @@ def create_webui_app(
     bot_running: bool = False,
     max_body_bytes: int = MAX_CONFIG_BODY_BYTES,
     persona_store: PersonaStore | None = None,
+    sticker_store: StickerStore | None = None,
+    adapter: NapCatAdapter | None = None,
 ) -> Quart:
     """Build the Quart ASGI application for the Spectra-bot Config WebUI.
 
@@ -403,6 +473,8 @@ def create_webui_app(
             When omitted, an owned standalone SQLite :class:`Database` and
             :class:`PersonaStore` are lazily initialized and closed cleanly on
             shutdown.
+        sticker_store: Optional shared :class:`spectra.stickers.StickerStore`.
+        adapter: Optional live :class:`spectra.napcat.NapCatAdapter` for QQ sync.
 
     Returns:
         Configured :class:`quart.Quart` ASGI application.
@@ -411,54 +483,127 @@ def create_webui_app(
     expected_token = webui_config.auth_token.strip()
     auth_required = bool(expected_token)
     write_lock = asyncio.Lock()
-    persona_lock = asyncio.Lock()
+    store_lock = asyncio.Lock()
     owned_db: Database | None = None
     owned_persona_store: PersonaStore | None = None
+    owned_captioner: ImageCaptioner | None = None
+    owned_embedding_client: EmbeddingClient | None = None
+    owned_sticker_store: StickerStore | None = None
+    import_task: asyncio.Task[None] | None = None
+    import_job: dict[str, Any] = {
+        "running": False,
+        "done": 0,
+        "total": 0,
+        "pack_dir": "",
+        "result": None,
+        "error": "",
+    }
     version = _get_package_version()
 
     app = Quart(__name__, static_folder=None)
     app.config["MAX_CONTENT_LENGTH"] = max_body_bytes
     app.config["JSON_SORT_KEYS"] = False
 
+    async def _ensure_owned_db(db_path: Path) -> Database:
+        nonlocal owned_db
+        if owned_db is not None:
+            return owned_db
+        db = Database(db_path)
+        await db.connect()
+        owned_db = db
+        return db
+
     async def _get_persona_store() -> PersonaStore:
-        nonlocal owned_db, owned_persona_store
+        nonlocal owned_persona_store
         if persona_store is not None:
             return persona_store
         if owned_persona_store is not None:
             return owned_persona_store
-        async with persona_lock:
+        async with store_lock:
             if owned_persona_store is not None:
                 return owned_persona_store
             db_path, prompts_dir = await asyncio.to_thread(
                 _load_persona_storage_paths,
                 resolved_config_path,
             )
-            db = Database(db_path)
-            await db.connect()
-            try:
-                store = PersonaStore(db, prompts_dir=prompts_dir)
-                await store.init()
-            except BaseException:
-                await db.close()
-                raise
-            owned_db = db
+            db = await _ensure_owned_db(db_path)
+            store = PersonaStore(db, prompts_dir=prompts_dir)
+            await store.init()
             owned_persona_store = store
             return store
 
-    async def _close_owned_persona_store() -> None:
-        nonlocal owned_db, owned_persona_store
-        async with persona_lock:
+    async def _get_sticker_store() -> StickerStore:
+        nonlocal owned_captioner, owned_embedding_client, owned_sticker_store
+        if sticker_store is not None:
+            return sticker_store
+        if owned_sticker_store is not None:
+            return owned_sticker_store
+        async with store_lock:
+            if owned_sticker_store is not None:
+                return owned_sticker_store
+            cfg = await asyncio.to_thread(
+                _load_standalone_app_config,
+                resolved_config_path,
+            )
+            base_dir = resolved_config_path.parent
+            db_path = _resolve_relative_path(cfg.db.path, base_dir)
+            storage_dir = _resolve_relative_path(cfg.stickers.storage_dir, base_dir)
+            sticker_cfg = cfg.stickers.model_copy(update={"storage_dir": storage_dir})
+            db = await _ensure_owned_db(db_path)
+            captioner: ImageCaptioner | None = None
+            embedding_client: EmbeddingClient | None = None
+            try:
+                if cfg.vision.enabled:
+                    captioner = ImageCaptioner(db, cfg.vision)
+                    await captioner.init()
+                embedding_client = EmbeddingClient(cfg.embedding)
+                store = StickerStore(
+                    db,
+                    sticker_cfg,
+                    captioner=captioner,
+                    embedding_client=embedding_client,
+                )
+                await store.init()
+            except BaseException:
+                if captioner is not None:
+                    await captioner.close()
+                if embedding_client is not None:
+                    await embedding_client.close()
+                raise
+            owned_captioner = captioner
+            owned_embedding_client = embedding_client
+            owned_sticker_store = store
+            return store
+
+    async def _close_owned_resources() -> None:
+        nonlocal owned_db, owned_persona_store, owned_captioner
+        nonlocal owned_embedding_client, owned_sticker_store, import_task
+        task = import_task
+        import_task = None
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        async with store_lock:
+            captioner = owned_captioner
+            embedding_client = owned_embedding_client
             db = owned_db
-            owned_db = None
+            owned_captioner = None
+            owned_embedding_client = None
+            owned_sticker_store = None
             owned_persona_store = None
+            owned_db = None
+        if captioner is not None:
+            await captioner.close()
+        if embedding_client is not None:
+            await embedding_client.close()
         if db is not None:
             await db.close()
 
-    app.config["_close_owned_persona_store"] = _close_owned_persona_store
+    app.config["_close_owned_persona_store"] = _close_owned_resources
 
     @app.after_serving
-    async def _shutdown_owned_persona_store() -> None:
-        await _close_owned_persona_store()
+    async def _shutdown_owned_resources() -> None:
+        await _close_owned_resources()
 
     def _unauthorized_response() -> tuple[Response, int]:
         resp = jsonify(
@@ -594,7 +739,7 @@ def create_webui_app(
         response.headers.setdefault("X-Frame-Options", "DENY")
         response.headers.setdefault("Referrer-Policy", "no-referrer")
         if request.path.startswith("/api/"):
-            response.headers["Cache-Control"] = "no-store"
+            response.headers.setdefault("Cache-Control", "no-store")
         elif request.path == "/":
             response.headers.setdefault("Cache-Control", "no-store")
         else:
@@ -939,6 +1084,304 @@ def create_webui_app(
             200,
         )
 
+    @app.get("/api/stickers")
+    async def _list_stickers() -> Response | tuple[Response, int]:
+        denied = _check_auth()
+        if denied is not None:
+            return denied
+        category = request.args.get("category", "").strip()
+        q = request.args.get("q", "").strip()
+        inc_raw = request.args.get("include_disabled", "true").strip().lower()
+        include_disabled = inc_raw not in {"false", "0", "no"}
+        store = await _get_sticker_store()
+        records = await store.list_stickers(
+            category=category or None,
+            query=q,
+            include_disabled=include_disabled,
+        )
+        if category or q or not include_disabled:
+            all_records = await store.list_stickers(include_disabled=True)
+        else:
+            all_records = records
+        categories = sorted({r.category for r in all_records if r.category})
+        return (
+            jsonify(
+                {
+                    "stickers": [_serialize_sticker(r) for r in records],
+                    "categories": categories,
+                    "import_job": dict(import_job),
+                }
+            ),
+            200,
+        )
+
+    @app.get("/api/stickers/<int:sticker_id>/image")
+    async def _get_sticker_image(sticker_id: int) -> Response | tuple[Response, int]:
+        denied = _check_auth()
+        if denied is not None:
+            return denied
+        store = await _get_sticker_store()
+        rec = await store.get_sticker(sticker_id)
+        if rec is None:
+            return (
+                jsonify(
+                    {"error": "Not Found", "detail": f"表情包 #{sticker_id} 不存在。"}
+                ),
+                404,
+            )
+        fallback_dir = getattr(getattr(store, "_config", None), "storage_dir", None)
+        if fallback_dir is None:
+            cfg = await asyncio.to_thread(
+                _load_standalone_app_config, resolved_config_path
+            )
+            fallback_dir = _resolve_relative_path(
+                cfg.stickers.storage_dir, resolved_config_path.parent
+            )
+        raw_bytes = await asyncio.to_thread(
+            _read_sticker_bytes, Path(rec.file_path), fallback_dir
+        )
+        if raw_bytes is None:
+            return (
+                jsonify(
+                    {
+                        "error": "Not Found",
+                        "detail": "表情包图片文件不存在或无法读取。",
+                    }
+                ),
+                404,
+            )
+        return Response(
+            raw_bytes,
+            status=200,
+            content_type=rec.mime_type,
+            headers={"Cache-Control": "public, max-age=86400"},
+        )
+
+    @app.put("/api/stickers/<int:sticker_id>")
+    async def _update_sticker(sticker_id: int) -> Response | tuple[Response, int]:
+        csrf_denied = _check_same_origin()
+        if csrf_denied is not None:
+            return csrf_denied
+        denied = _check_auth()
+        if denied is not None:
+            return denied
+        payload, err_resp, err_status = await _parse_json_object()
+        if err_resp is not None or payload is None:
+            assert err_resp is not None
+            return err_resp, err_status
+
+        def _invalid(msg: str) -> tuple[Response, int]:
+            return jsonify({"error": "Validation Error", "detail": msg}), 422
+
+        desc = payload.get("description")
+        if desc is not None and not isinstance(desc, str):
+            return _invalid("description 必须是字符串。")
+        tags = payload.get("emotion_tags")
+        if tags is not None and (
+            not isinstance(tags, list) or not all(isinstance(x, str) for x in tags)
+        ):
+            return _invalid("emotion_tags 必须是字符串列表。")
+        scenarios = payload.get("usage_scenarios")
+        if scenarios is not None and (
+            not isinstance(scenarios, list)
+            or not all(isinstance(x, str) for x in scenarios)
+        ):
+            return _invalid("usage_scenarios 必须是字符串列表。")
+        ocr = payload.get("ocr_text")
+        if ocr is not None and not isinstance(ocr, str):
+            return _invalid("ocr_text 必须是字符串。")
+        category = payload.get("category")
+        if category is not None and not isinstance(category, str):
+            return _invalid("category 必须是字符串。")
+        enabled = payload.get("enabled")
+        if enabled is not None and not isinstance(enabled, bool):
+            return _invalid("enabled 必须是布尔值。")
+
+        store = await _get_sticker_store()
+        updated = await store.update_sticker(
+            sticker_id,
+            description=desc,
+            emotion_tags=tags,
+            usage_scenarios=scenarios,
+            ocr_text=ocr,
+            category=category,
+            enabled=enabled,
+        )
+        if updated is None:
+            return (
+                jsonify(
+                    {"error": "Not Found", "detail": f"表情包 #{sticker_id} 不存在。"}
+                ),
+                404,
+            )
+        return jsonify({"sticker": _serialize_sticker(updated)}), 200
+
+    @app.delete("/api/stickers/<int:sticker_id>")
+    async def _delete_sticker(sticker_id: int) -> Response | tuple[Response, int]:
+        csrf_denied = _check_same_origin()
+        if csrf_denied is not None:
+            return csrf_denied
+        denied = _check_auth()
+        if denied is not None:
+            return denied
+        store = await _get_sticker_store()
+        deleted = await store.delete_sticker(sticker_id)
+        if not deleted:
+            return (
+                jsonify(
+                    {"error": "Not Found", "detail": f"表情包 #{sticker_id} 不存在。"}
+                ),
+                404,
+            )
+        return jsonify({"deleted": True, "id": sticker_id}), 200
+
+    @app.post("/api/stickers/import-pack")
+    async def _import_sticker_pack() -> Response | tuple[Response, int]:
+        nonlocal import_task
+        csrf_denied = _check_same_origin()
+        if csrf_denied is not None:
+            return csrf_denied
+        denied = _check_auth()
+        if denied is not None:
+            return denied
+        payload, err_resp, err_status = await _parse_json_object()
+        if err_resp is not None or payload is None:
+            assert err_resp is not None
+            return err_resp, err_status
+
+        raw_pack_dir = payload.get("pack_dir")
+        if not isinstance(raw_pack_dir, str) or not raw_pack_dir.strip():
+            return (
+                jsonify(
+                    {
+                        "error": "Bad Request",
+                        "detail": "请提供有效的表情包目录路径（pack_dir）。",
+                    }
+                ),
+                400,
+            )
+        target_dir = await asyncio.to_thread(
+            _resolve_pack_dir, raw_pack_dir, resolved_config_path
+        )
+        if target_dir is None:
+            return (
+                jsonify(
+                    {
+                        "error": "Not Found",
+                        "detail": f"表情包目录不存在：{raw_pack_dir.strip()}",
+                    }
+                ),
+                404,
+            )
+        if import_job["running"] or (
+            import_task is not None and not import_task.done()
+        ):
+            return (
+                jsonify(
+                    {
+                        "error": "Conflict",
+                        "detail": "已有表情包导入任务正在进行，请等待完成后重试。",
+                    }
+                ),
+                409,
+            )
+
+        store = await _get_sticker_store()
+        trusted = bool(payload.get("trusted", True))
+        import_job.update(
+            {
+                "running": True,
+                "done": 0,
+                "total": 0,
+                "pack_dir": str(target_dir),
+                "result": None,
+                "error": "",
+            }
+        )
+
+        def _on_progress(done: int, total: int) -> None:
+            import_job["done"] = done
+            import_job["total"] = total
+
+        async def _run_import() -> None:
+            try:
+                res = await store.import_meme_pack(
+                    target_dir,
+                    concurrency=4,
+                    trusted=trusted,
+                    on_progress=_on_progress,
+                )
+                import_job["done"] = res.total
+                import_job["total"] = res.total
+                import_job["result"] = {
+                    "total": res.total,
+                    "added": res.added,
+                    "skipped": res.skipped,
+                    "rejected": res.rejected,
+                    "failed": res.failed,
+                }
+            except asyncio.CancelledError:
+                import_job["error"] = "导入任务已取消。"
+                raise
+            except Exception as exc:
+                logger.warning("Sticker pack import failed (%s): %s", target_dir, exc)
+                import_job["error"] = f"导入失败：{exc}"
+            finally:
+                import_job["running"] = False
+
+        import_task = asyncio.create_task(_run_import(), name="spectra-sticker-import")
+        return jsonify({"import_job": dict(import_job)}), 202
+
+    @app.post("/api/stickers/sync-qq")
+    async def _sync_qq_stickers() -> Response | tuple[Response, int]:
+        csrf_denied = _check_same_origin()
+        if csrf_denied is not None:
+            return csrf_denied
+        denied = _check_auth()
+        if denied is not None:
+            return denied
+        if adapter is None:
+            return (
+                jsonify(
+                    {
+                        "error": "Bad Request",
+                        "detail": (
+                            "当前仅启动了独立配置台，未连接 NapCat，"
+                            "无法同步 QQ 收藏夹。"
+                        ),
+                    }
+                ),
+                400,
+            )
+        store = await _get_sticker_store()
+        try:
+            res = await store.sync_qq_favorites(adapter)
+        except Exception as exc:
+            logger.warning("Failed to sync QQ favorite stickers: %s", exc)
+            return (
+                jsonify(
+                    {
+                        "error": "Sync Error",
+                        "detail": f"同步 QQ 收藏表情失败：{exc}",
+                    }
+                ),
+                500,
+            )
+        return (
+            jsonify(
+                {
+                    "result": {
+                        "total": res.total,
+                        "added": res.added,
+                        "skipped": res.skipped,
+                        "rejected": res.rejected,
+                        "failed": res.failed,
+                    }
+                }
+            ),
+            200,
+        )
+
     return app
 
 
@@ -953,6 +1396,8 @@ class WebUIServer:
         port: Optional bind port override (defaults to ``config.port``; ``0``
             binds an ephemeral OS-assigned port for testing).
         persona_store: Optional shared :class:`spectra.personas.PersonaStore`.
+        sticker_store: Optional shared :class:`spectra.stickers.StickerStore`.
+        adapter: Optional live :class:`spectra.napcat.NapCatAdapter`.
     """
 
     def __init__(
@@ -964,6 +1409,8 @@ class WebUIServer:
         host: str | None = None,
         port: int | None = None,
         persona_store: PersonaStore | None = None,
+        sticker_store: StickerStore | None = None,
+        adapter: NapCatAdapter | None = None,
     ) -> None:
         self._config = config
         self._config_path = Path(config_path)
@@ -980,6 +1427,8 @@ class WebUIServer:
             config_path=self._config_path,
             bot_running=bot_running,
             persona_store=persona_store,
+            sticker_store=sticker_store,
+            adapter=adapter,
         )
         self._shutdown_event = asyncio.Event()
         self._ready_event = asyncio.Event()

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import logging
 import shutil
@@ -12,6 +13,7 @@ from typing import Any
 
 import httpx
 import pytest
+from PIL import Image
 
 from spectra.__main__ import (
     _load_webui_config_for_standalone,
@@ -19,9 +21,17 @@ from spectra.__main__ import (
     _run_webui_only,
     main,
 )
-from spectra.config import AppConfig, WebUIConfig, load_config, save_config
+from spectra.config import (
+    AppConfig,
+    StickerConfig,
+    WebUIConfig,
+    load_config,
+    save_config,
+)
 from spectra.db import Database
+from spectra.embedding import EmbeddingResult, pack_normalized_vector
 from spectra.personas import PersonaStore
+from spectra.stickers import StickerStore
 from spectra.webui import WebUIServer, create_webui_app
 
 
@@ -41,7 +51,11 @@ async def test_static_assets_and_path_traversal_blocked(tmp_path: Path) -> None:
     assert 'id="mode-personas"' in html
     assert 'id="personas-view"' in html
     assert 'id="persona-modal"' in html
+    assert 'id="mode-stickers"' in html
+    assert 'id="stickers-view"' in html
+    assert 'id="sticker-modal"' in html
     assert "人格预设管理" in html
+    assert "表情包图库管理" in html
     assert "会话专属人格绑定" in html
     assert "/static/webui.js" in html
     assert "/static/webui.css" in html
@@ -553,16 +567,22 @@ async def test_run_bot_starts_and_closes_webui_when_enabled(
     events: list[str] = []
 
     sentinel_persona_store = object()
+    sentinel_sticker_store = object()
+    sentinel_adapter = object()
 
     class FakeBot:
         def __init__(self, config: AppConfig) -> None:
             self.config = config
             self._stop = asyncio.Event()
             self.persona_store: Any = None
+            self.sticker_store: Any = None
+            self.adapter: Any = None
 
         async def start(self) -> None:
             events.append("bot_start")
             self.persona_store = sentinel_persona_store
+            self.sticker_store = sentinel_sticker_store
+            self.adapter = sentinel_adapter
 
         def request_shutdown(self) -> None:
             events.append("bot_shutdown")
@@ -583,10 +603,14 @@ async def test_run_bot_starts_and_closes_webui_when_enabled(
             config_path: Path,
             bot_running: bool,
             persona_store: Any = None,
+            sticker_store: Any = None,
+            adapter: Any = None,
         ) -> None:
             assert bot_running is True
             assert config_path == cfg_path
             assert persona_store is sentinel_persona_store
+            assert sticker_store is sentinel_sticker_store
+            assert adapter is sentinel_adapter
             self._stop = asyncio.Event()
 
         async def start(self) -> None:
@@ -1474,3 +1498,280 @@ async def test_standalone_webui_persona_store_db_lifecycle_no_resource_warning(
         assert eff.system_prompt == "简洁助手"
         assert eff.begin_dialogs == ("你好", "在呢！")
         assert eff.custom_error_message == "出错啦"
+
+
+def _make_png_bytes(seed: int, size: tuple[int, int] = (32, 32)) -> bytes:
+    img = Image.new("RGB", size, color=(20, 20, 20))
+    px = img.load()
+    assert px is not None
+    w, h = size
+    for y in range(h):
+        for x in range(w):
+            v = (x * (seed * 7 + 3) + y * (seed * 13 + 5) + (x ^ y) * seed) % 256
+            px[x, y] = (v, (v + seed * 47) % 256, (255 - v) % 256)
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+class _FakeStickerEmbeddingClient:
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
+    async def embed_one(self, text: str) -> EmbeddingResult:
+        self.calls.append(text)
+        val = float(len(self.calls))
+        blob, dim = pack_normalized_vector([val, 1.0])
+        return EmbeddingResult(
+            blob=blob,
+            dimension=dim,
+            model_tag="fake-emb:2",
+        )
+
+
+async def test_sticker_api_crud_image_import_sync_auth_and_csrf(tmp_path: Path) -> None:
+    token = "sticker-secret-token"
+    headers = {"Authorization": f"Bearer {token}"}
+    csrf_headers = {**headers, "Origin": "https://evil.example"}
+
+    storage_dir = tmp_path / "stickers_img"
+    cfg_path = tmp_path / "config.json"
+    save_config(AppConfig(), cfg_path)
+
+    fake_emb = _FakeStickerEmbeddingClient()
+
+    async with Database(tmp_path / "stickers.db") as db:
+        store = StickerStore(
+            db,
+            StickerConfig(storage_dir=storage_dir),
+            embedding_client=fake_emb,  # type: ignore[arg-type]
+        )
+        await store.init()
+
+        rec1, st1 = await store.add_sticker_bytes(
+            _make_png_bytes(1),
+            category="angry",
+            description="生气拍桌",
+            emotion_tags=("生气", "暴躁"),
+            usage_scenarios=("吐槽",),
+            ocr_text="气死我了",
+            use_vlm=False,
+        )
+        assert st1 == "added" and rec1 is not None
+        rec2, st2 = await store.add_sticker_bytes(
+            _make_png_bytes(2),
+            category="happy",
+            description="开心比耶",
+            emotion_tags=("开心",),
+            use_vlm=False,
+        )
+        assert st2 == "added" and rec2 is not None
+        await store.update_sticker(rec2.id, enabled=False)
+
+        app = create_webui_app(
+            WebUIConfig(auth_token=token),
+            config_path=cfg_path,
+            sticker_store=store,
+        )
+        client = app.test_client()
+
+        # 1. Auth enforced on all sticker endpoints.
+        assert (await client.get("/api/stickers")).status_code == 401
+        assert (await client.get(f"/api/stickers/{rec1.id}/image")).status_code == 401
+        assert (
+            await client.put(f"/api/stickers/{rec1.id}", json={"description": "x"})
+        ).status_code == 401
+        assert (await client.delete(f"/api/stickers/{rec1.id}")).status_code == 401
+        assert (
+            await client.post("/api/stickers/import-pack", json={"pack_dir": "."})
+        ).status_code == 401
+        assert (await client.post("/api/stickers/sync-qq")).status_code == 401
+
+        # 2. Cross-origin CSRF rejected on mutating sticker endpoints.
+        assert (
+            await client.put(
+                f"/api/stickers/{rec1.id}",
+                json={"description": "hijack"},
+                headers=csrf_headers,
+            )
+        ).status_code == 403
+        assert (
+            await client.delete(f"/api/stickers/{rec1.id}", headers=csrf_headers)
+        ).status_code == 403
+        assert (
+            await client.post(
+                "/api/stickers/import-pack",
+                json={"pack_dir": str(tmp_path)},
+                headers=csrf_headers,
+            )
+        ).status_code == 403
+        assert (
+            await client.post("/api/stickers/sync-qq", headers=csrf_headers)
+        ).status_code == 403
+
+        # 3. GET /api/stickers listing & filters.
+        list_resp = await client.get("/api/stickers", headers=headers)
+        assert list_resp.status_code == 200
+        assert list_resp.headers["Cache-Control"] == "no-store"
+        data = await list_resp.get_json()
+        assert len(data["stickers"]) == 2
+        assert data["categories"] == ["angry", "happy"]
+        assert data["import_job"]["running"] is False
+
+        only_enabled = await (
+            await client.get("/api/stickers?include_disabled=false", headers=headers)
+        ).get_json()
+        assert [s["id"] for s in only_enabled["stickers"]] == [rec1.id]
+
+        by_cat = await (
+            await client.get(
+                "/api/stickers",
+                query_string={"category": "angry", "q": "拍桌"},
+                headers=headers,
+            )
+        ).get_json()
+        assert [s["id"] for s in by_cat["stickers"]] == [rec1.id]
+        assert by_cat["categories"] == ["angry", "happy"]
+
+        # 4. GET /api/stickers/<id>/image returns raw PNG with cache header.
+        img_resp = await client.get(f"/api/stickers/{rec1.id}/image", headers=headers)
+        assert img_resp.status_code == 200
+        assert img_resp.content_type == "image/png"
+        assert img_resp.headers["Cache-Control"] == "public, max-age=86400"
+        assert len(await img_resp.get_data()) > 0
+        assert (
+            await client.get("/api/stickers/999999/image", headers=headers)
+        ).status_code == 404
+
+        # 5. PUT /api/stickers/<id> updates metadata & recomputes embedding.
+        calls_before = len(fake_emb.calls)
+        old_emb = (await store.get_sticker(rec1.id)).embedding  # type: ignore[union-attr]
+        upd_resp = await client.put(
+            f"/api/stickers/{rec1.id}",
+            json={
+                "description": "超级生气狂拍桌子",
+                "emotion_tags": ["暴怒", "无语"],
+                "usage_scenarios": ["强烈吐槽"],
+                "ocr_text": "真的气死了",
+                "category": "rage",
+                "enabled": True,
+            },
+            headers=headers,
+        )
+        assert upd_resp.status_code == 200
+        updated = (await upd_resp.get_json())["sticker"]
+        assert updated["description"] == "超级生气狂拍桌子"
+        assert updated["emotion_tags"] == ["暴怒", "无语"]
+        assert updated["usage_scenarios"] == ["强烈吐槽"]
+        assert updated["ocr_text"] == "真的气死了"
+        assert updated["category"] == "rage"
+        assert updated["has_embedding"] is True
+        assert len(fake_emb.calls) == calls_before + 1
+        assert "超级生气狂拍桌子" in fake_emb.calls[-1]
+        new_emb = (await store.get_sticker(rec1.id)).embedding  # type: ignore[union-attr]
+        assert new_emb != old_emb
+
+        # 422 on invalid field types, 404 on missing ID.
+        assert (
+            await client.put(
+                f"/api/stickers/{rec1.id}",
+                json={"emotion_tags": "not-a-list"},
+                headers=headers,
+            )
+        ).status_code == 422
+        assert (
+            await client.put(
+                "/api/stickers/999999",
+                json={"description": "missing"},
+                headers=headers,
+            )
+        ).status_code == 404
+
+        # 6. POST /api/stickers/sync-qq returns 400 when adapter is None.
+        sync_resp = await client.post("/api/stickers/sync-qq", headers=headers)
+        assert sync_resp.status_code == 400
+        assert "未连接 NapCat" in (await sync_resp.get_json())["detail"]
+
+        # 7. POST /api/stickers/import-pack validation & background import completion.
+        assert (
+            await client.post(
+                "/api/stickers/import-pack",
+                json={"pack_dir": "   "},
+                headers=headers,
+            )
+        ).status_code == 400
+        assert (
+            await client.post(
+                "/api/stickers/import-pack",
+                json={"pack_dir": str(tmp_path / "no-such-pack")},
+                headers=headers,
+            )
+        ).status_code == 404
+
+        pack_dir = tmp_path / "demo-pack"
+        (pack_dir / "memes" / "funny").mkdir(parents=True)
+        (pack_dir / "memes" / "funny" / "01_laugh.png").write_bytes(_make_png_bytes(3))
+        (pack_dir / "memes" / "funny" / "02_wink.png").write_bytes(_make_png_bytes(4))
+
+        imp_resp = await client.post(
+            "/api/stickers/import-pack",
+            json={"pack_dir": str(pack_dir), "trusted": True},
+            headers=headers,
+        )
+        assert imp_resp.status_code == 202
+
+        job: dict[str, Any] = {}
+        for _ in range(50):
+            poll = await (await client.get("/api/stickers", headers=headers)).get_json()
+            job = poll["import_job"]
+            if not job["running"]:
+                break
+            await asyncio.sleep(0.02)
+
+        assert job["running"] is False
+        assert job["error"] == ""
+        assert job["result"] == {
+            "total": 2,
+            "added": 2,
+            "skipped": 0,
+            "rejected": 0,
+            "failed": 0,
+        }
+
+        # 8. DELETE /api/stickers/<id>.
+        del_resp = await client.delete(f"/api/stickers/{rec2.id}", headers=headers)
+        assert del_resp.status_code == 200
+        assert await del_resp.get_json() == {"deleted": True, "id": rec2.id}
+        assert (
+            await client.delete(f"/api/stickers/{rec2.id}", headers=headers)
+        ).status_code == 404
+
+
+async def test_standalone_webui_sticker_store_lifecycle(tmp_path: Path) -> None:
+    cfg_path = tmp_path / "standalone_stickers.json"
+    save_config(
+        AppConfig(
+            db={"path": Path("data/standalone_stickers.db")},
+            stickers={"storage_dir": Path("data/stickers")},
+            vision={"enabled": False},
+        ),
+        cfg_path,
+    )
+
+    server = WebUIServer(
+        WebUIConfig(host="127.0.0.1"),
+        config_path=cfg_path,
+        bot_running=False,
+        port=0,
+    )
+    async with server:
+        assert server.url is not None
+        async with httpx.AsyncClient(base_url=server.url) as client:
+            resp = await client.get("/api/stickers")
+            assert resp.status_code == 200
+            body = resp.json()
+            assert body["stickers"] == []
+            assert body["categories"] == []
+            assert body["import_job"]["running"] is False
+
+    assert (tmp_path / "data" / "standalone_stickers.db").is_file()
