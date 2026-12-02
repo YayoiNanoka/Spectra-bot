@@ -846,6 +846,91 @@ pre,
   background: var(--warning-soft);
 }
 
+.affinity-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-soft, rgba(255, 255, 255, 0.02));
+}
+
+.affinity-info,
+.affinity-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.affinity-badge {
+  font-weight: 600;
+}
+
+.affinity-tier-estranged {
+  background: rgba(239, 68, 68, 0.14);
+  color: #f87171;
+  border-color: rgba(239, 68, 68, 0.35);
+}
+
+.affinity-tier-stranger {
+  background: rgba(148, 163, 184, 0.16);
+  color: var(--text-subtle);
+  border-color: rgba(148, 163, 184, 0.32);
+}
+
+.affinity-tier-familiar {
+  background: rgba(56, 189, 248, 0.14);
+  color: #38bdf8;
+  border-color: rgba(56, 189, 248, 0.35);
+}
+
+.affinity-tier-close {
+  background: rgba(52, 211, 153, 0.14);
+  color: #34d399;
+  border-color: rgba(52, 211, 153, 0.35);
+}
+
+.affinity-tier-trusted {
+  background: rgba(251, 191, 36, 0.16);
+  color: #fbbf24;
+  border-color: rgba(251, 191, 36, 0.38);
+}
+
+.affinity-lock-badge {
+  background: rgba(167, 139, 250, 0.15);
+  color: #c4b5fd;
+  border-color: rgba(167, 139, 250, 0.35);
+}
+
+[data-theme="light"] .affinity-tier-estranged { color: #b91c1c; }
+[data-theme="light"] .affinity-tier-familiar { color: #0369a1; }
+[data-theme="light"] .affinity-tier-close { color: #047857; }
+[data-theme="light"] .affinity-tier-trusted { color: #b45309; }
+[data-theme="light"] .affinity-lock-badge { color: #6d28d9; }
+
+.affinity-score-input {
+  width: 72px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface, transparent);
+  color: var(--text);
+  font-size: 12.5px;
+}
+
+.affinity-lock-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12.5px;
+  color: var(--text-subtle);
+  cursor: pointer;
+}
+
 .badge-success {
   background: var(--success-soft);
   color: var(--success);

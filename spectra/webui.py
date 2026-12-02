@@ -29,6 +29,7 @@ from hypercorn.logging import Logger as HypercornLogger
 from pydantic import ValidationError
 from quart import Quart, Response, jsonify, request
 
+from spectra.affinity import make_affinity_snapshot
 from spectra.config import (
     AppConfig,
     WebUIConfig,
@@ -2378,7 +2379,116 @@ def create_webui_app(
             q=q,
             limit=limit,
         )
-        return jsonify({"enabled": cfg.memory.enabled, **result}), 200
+        aff_cfg = cfg.affinity
+        enriched_users: list[dict[str, Any]] = []
+        for raw_u in result.get("users") or ():
+            uid = str(raw_u.get("user_id") or "").strip()
+            updated_at = raw_u.get("affinity_updated_at")
+            if cfg.access.is_owner(uid) and updated_at is None:
+                eff_score = aff_cfg.owner_default_score
+                eff_locked = aff_cfg.owner_auto_lock
+            elif updated_at is None:
+                eff_score = aff_cfg.default_score
+                eff_locked = bool(raw_u.get("affinity_locked", False))
+            else:
+                eff_score = int(raw_u.get("affinity_score", aff_cfg.default_score))
+                eff_locked = bool(raw_u.get("affinity_locked", False))
+            snap = make_affinity_snapshot(
+                uid,
+                eff_score,
+                locked=eff_locked,
+                updated_at=updated_at,
+                min_score=aff_cfg.min_score,
+                max_score=aff_cfg.max_score,
+            )
+            enriched_users.append(
+                {
+                    **raw_u,
+                    "affinity_score": snap.score,
+                    "affinity_tier": snap.tier,
+                    "affinity_tier_label": snap.tier_label,
+                    "affinity_locked": snap.locked,
+                    "affinity_updated_at": snap.updated_at,
+                }
+            )
+        result["users"] = enriched_users
+        return (
+            jsonify(
+                {
+                    "enabled": cfg.memory.enabled,
+                    "affinity_config": {
+                        "enabled": aff_cfg.enabled,
+                        "min_score": aff_cfg.min_score,
+                        "max_score": aff_cfg.max_score,
+                        "default_score": aff_cfg.default_score,
+                    },
+                    **result,
+                }
+            ),
+            200,
+        )
+
+    @app.put("/api/memories/users/<user_id>/affinity")
+    async def _put_user_affinity(user_id: str) -> Response | tuple[Response, int]:
+        for guard in (_check_same_origin(), _check_auth()):
+            if guard is not None:
+                return guard
+        uid = str(user_id or "").strip()
+        if not uid or not uid.isdigit():
+            return _json_err(400, "Bad Request", "user_id 必须为纯数字 QQ 号。")
+        body = await request.get_json(silent=True)
+        if not isinstance(body, dict):
+            return _json_err(400, "Bad Request", "请求体必须为合法 JSON 对象。")
+        cfg = await asyncio.to_thread(
+            _load_standalone_app_config,
+            resolved_config_path,
+        )
+        aff_cfg = cfg.affinity
+        raw_score = body.get("affinity_score")
+        if isinstance(raw_score, bool) or not isinstance(raw_score, int):
+            return _json_err(400, "Bad Request", "affinity_score 必须为整数。")
+        if not (aff_cfg.min_score <= raw_score <= aff_cfg.max_score):
+            return _json_err(
+                400,
+                "Bad Request",
+                (
+                    f"affinity_score 必须在 "
+                    f"[{aff_cfg.min_score}, {aff_cfg.max_score}] 范围内。"
+                ),
+            )
+        raw_locked = body.get("affinity_locked")
+        if not isinstance(raw_locked, bool):
+            return _json_err(400, "Bad Request", "affinity_locked 必须为布尔值。")
+        store = await _get_memory_store()
+        profile = await store.set_user_affinity(
+            uid,
+            raw_score,
+            locked=raw_locked,
+            min_score=aff_cfg.min_score,
+            max_score=aff_cfg.max_score,
+        )
+        snap = make_affinity_snapshot(
+            profile.user_id,
+            profile.affinity_score,
+            locked=profile.affinity_locked,
+            updated_at=profile.affinity_updated_at,
+            min_score=aff_cfg.min_score,
+            max_score=aff_cfg.max_score,
+        )
+        return (
+            jsonify(
+                {
+                    "ok": True,
+                    "user_id": snap.user_id,
+                    "affinity_score": snap.score,
+                    "affinity_tier": snap.tier,
+                    "affinity_tier_label": snap.tier_label,
+                    "affinity_locked": snap.locked,
+                    "affinity_updated_at": snap.updated_at,
+                }
+            ),
+            200,
+        )
 
     def _json_err(status: int, error: str, detail: str) -> tuple[Response, int]:
         return jsonify({"error": error, "detail": detail}), status

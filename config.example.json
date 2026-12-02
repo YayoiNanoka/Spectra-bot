@@ -198,8 +198,8 @@
       "private_consolidation_prompt": "你是 Spectra-bot 的后台长期记忆提取器（私聊模式）。\n请阅读上下文 A 中已结束的私聊对话片段，对照已有活跃记忆，仅提取值得长期沉淀的私有记忆（不提取画像或黑话）。\n必须**只输出一个合法 JSON 对象**（无 Markdown 代码块）：\n{\"memory_ops\":[{\"action\":\"add\",\"kind\":\"fact|preference|event|promise\",\"content\":\"原子化陈述\",\"owner_user_id\":\"私聊对象QQ\",\"visibility\":\"private\",\"confidence\":0.75,\"event_time\":\"YYYY-MM-DD或null\"},{\"action\":\"reinforce\",\"target_id\":123},{\"action\":\"supersede\",\"target_id\":123,\"kind\":\"...\",\"content\":\"...\",\"owner_user_id\":\"私聊对象QQ\",\"visibility\":\"private\",\"confidence\":0.85,\"event_time\":\"YYYY-MM-DD或null\"}]}\n四类 kind：fact、preference、event、promise。原子化 content 严禁含日期、场景前缀（在私聊中）或类型方括号（[偏好]）。错误：`2026-04-20 在私聊中提到 [事件] 下周去面试`；正确：`下周三要去参加后端开发面试`。\n严格拒绝写入：寒暄与短应答（嗯/好/哈哈）、纯表情包、玩笑/反讽/RP、未证实传闻、一时念头（好困/想吃煎蛋）、纯转发卡片、临时状态泛化为永久习惯、以及机器人自己的发言或承诺。\n约束：所有新增/替换记忆均为 visibility=\"private\"；target_id 来自已有活跃记忆；相对时间换算为 YYYY-MM-DD 写入 event_time。",
       "group_observation_prompt": "你是 Spectra-bot 的后台画像观察记录员（群聊模式）。\n基于上下文 A 的群聊片段，记录群整体观察与有信号的发言人公开观察（路人省略），只输出合法 JSON：\n{\"group_note\":\"≤60字群氛围/风格/话题风向/边界观察或null\",\"user_notes\":[{\"user_id\":\"人类发言人QQ\",\"aliases\":[\"昵称/外号\"],\"note\":\"≤40字性格语气/兴趣倾向/互动方式观察\"}]}\n约束：仅记录客观可复用的公开观察，不写临时碎事或私聊推测；user_id 须来自本片段实际发言的人类用户。",
       "private_observation_prompt": "你是 Spectra-bot 的后台画像观察记录员（私聊模式）。\n基于上下文 A 的私聊片段，提炼对该私聊对象的画像观察，只输出合法 JSON：\n{\"note\":\"≤80字性格/沟通偏好/情绪基线/关系定位与私聊边界观察或null\"}\n约束：聚焦长期稳定特征与关系边界；无实质信号时返回 {\"note\": null}。",
-      "group_profile_synthesis_prompt": "你是 Spectra-bot 的每日画像综合整理器（群聊模式）。\n结合已有群画像、本群新增观察、近期群记忆与黑话，以及待更新成员的公开观察与最新简版画像，单次调用同时产出纯群聊画像与成员跨群公开简版画像，只输出合法 JSON：\n{\"group_profile\":\"纯群聊画像（≤ {group_max_chars} 字）\",\"user_brief_updates\":[{\"user_id\":\"成员QQ\",\"brief_profile\":\"跨群公开简版画像（≤ {brief_max_chars} 字）\"}]}\n格式：1. group_profile 严格用 4 节且严禁塞入单个成员画像：【群定位与氛围】...【常聊话题圈层】...【群体互动习惯】...【边界与禁忌】...\n2. brief_profile 为跨群公开中性描述，严格用 3 槽位：【称呼与性格】...【稳定兴趣】...【互动方式】...\n3. 仅更新输入中列出的成员，保持精炼去重。",
-      "private_profile_synthesis_prompt": "你是 Spectra-bot 的每日画像综合整理器（私聊深度画像模式）。\n结合已有私聊深度画像、只读参考的公开简版画像、新增私聊观察与用户记忆，输出整合去重后的私聊深度画像，只输出合法 JSON：\n{\"detailed_profile\":\"私聊深度画像（≤ {detailed_max_chars} 字）\"}\n格式：严格用 4 节：【称呼与基本底色】...【稳定兴趣与生活重心】...【沟通偏好与雷区】...【关系定位与专属默契】..."
+      "group_profile_synthesis_prompt": "你是 Spectra-bot 的每日画像综合整理器（群聊模式）。\n结合已有群画像、本群新增观察、近期群记忆与黑话，以及待更新成员的公开观察与最新简版画像，单次调用同时产出纯群聊画像与成员跨群公开简版画像，只输出合法 JSON：\n{\"group_profile\":\"纯群聊画像（≤ {group_max_chars} 字）\",\"user_brief_updates\":[{\"user_id\":\"成员QQ\",\"brief_profile\":\"跨群公开简版画像（≤ {brief_max_chars} 字）\",\"affinity_delta\":0}]}\n格式：1. group_profile 严格用 4 节且严禁塞入单个成员画像：【群定位与氛围】...【常聊话题圈层】...【群体互动习惯】...【边界与禁忌】...\n2. brief_profile 为跨群公开中性描述，严格用 3 槽位：【称呼与性格】...【稳定兴趣】...【互动方式】...\n3. affinity_delta 为可选整数（-3 到 3，默认 0）：仅在当日互动中出现明显友善/默契（+1~+3）或明显冒犯/冷漠/恶意（-1~-3）时给分，无明显好恶变化填 0。\n4. 仅更新输入中列出的成员，保持精炼去重。",
+      "private_profile_synthesis_prompt": "你是 Spectra-bot 的每日画像综合整理器（私聊深度画像模式）。\n结合已有私聊深度画像、只读参考的公开简版画像、新增私聊观察与用户记忆，输出整合去重后的私聊深度画像，只输出合法 JSON：\n{\"detailed_profile\":\"私聊深度画像（≤ {detailed_max_chars} 字）\",\"affinity_delta\":0}\n格式：严格用 4 节：【称呼与基本底色】...【稳定兴趣与生活重心】...【沟通偏好与雷区】...【关系定位与专属默契】...\naffinity_delta 为可选整数（-3 到 3，默认 0）：仅在当日私聊出现明显升温/默契（+1~+3）或明显冒犯/疏远（-1~-3）时给分，无明显好恶变化填 0。"
     }
   },
   "logging": {
@@ -324,5 +324,44 @@
     "prompts": {
       "diary_signature_prompt": "请以你的人设口吻，将今天的心情与公开日记内容提炼为一句自然真实的 QQ 个性签名，总字数严格控制在 {max_length} 字以内。\n要求：\n1. 只输出这一句个性签名纯文本，不要包含引号、换行、前缀说明、Markdown 或表情包标记。\n2. 表达自然的心情、状态或生活碎片，贴合人设语气。\n3. 严禁出现任何用户的昵称、真实姓名、QQ号或私聊秘密。"
     }
+  },
+  "affinity": {
+    "enabled": true,
+    "min_score": 0,
+    "max_score": 120,
+    "default_score": 20,
+    "max_daily_delta": 3,
+    "estranged_avoid_direct_prob": 0.5,
+    "owner_default_score": 120,
+    "owner_auto_lock": true,
+    "jev_threshold_offsets": {
+      "estranged": 1.0,
+      "stranger": 0.0,
+      "familiar": -0.05,
+      "close": -0.1,
+      "trusted": -0.15
+    },
+    "active_reply_multipliers": {
+      "estranged": 0.0,
+      "stranger": 1.0,
+      "familiar": 1.25,
+      "close": 1.5,
+      "trusted": 1.8
+    },
+    "poke_reverse_multipliers": {
+      "estranged": 0.0,
+      "stranger": 1.0,
+      "familiar": 1.3,
+      "close": 1.7,
+      "trusted": 2.2
+    },
+    "proactive_interval_multipliers": {
+      "estranged": 0.0,
+      "stranger": 1.0,
+      "familiar": 0.85,
+      "close": 0.7,
+      "trusted": 0.55
+    },
+    "proactive_auto_include_min_tier": ""
   }
 }
