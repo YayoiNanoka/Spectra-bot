@@ -34,6 +34,7 @@ from spectra.napcat import (
     OutboundSticker,
     sanitize_outbound_reply_text,
 )
+from spectra.owner_channel import OwnerChannel, OwnerOutboundMessage
 from spectra.personas import PersonaStore
 from spectra.poke import (
     POKE_OUTBOUND_ACTION_TEXT,
@@ -141,6 +142,7 @@ class ProactiveChatScheduler:
         persona_store: PersonaStore,
         llm_client: LLMClient,
         adapter: NapCatAdapter | None = None,
+        owner_channel: OwnerChannel | None = None,
         memory_store: MemoryStore | None = None,
         sticker_store: StickerStore | None = None,
         jev_client: JevClient | None = None,
@@ -160,6 +162,7 @@ class ProactiveChatScheduler:
         self._persona_store = persona_store
         self._llm_client = llm_client
         self._adapter = adapter
+        self._owner_channel = owner_channel
         self._memory_store = memory_store
         self._sticker_store = sticker_store
         self._jev_client = jev_client
@@ -320,7 +323,9 @@ class ProactiveChatScheduler:
 
     async def run_once(self, *, now_ts: int | None = None) -> list[str]:
         """Run one scheduling pass across all configured proactive target users."""
-        if not self._config.proactive.enabled or self._adapter is None:
+        if not self._config.proactive.enabled or (
+            self._adapter is None and self._owner_channel is None
+        ):
             return []
 
         ts = int(self._wall_clock_fn()) if now_ts is None else int(now_ts)
@@ -390,7 +395,10 @@ class ProactiveChatScheduler:
         now_ts: int,
         local_dt: datetime,
     ) -> bool:
-        assert self._adapter is not None
+        is_owner = self._config.access.is_owner(uid)
+        use_owner_channel = is_owner and self._owner_channel is not None
+        if not use_owner_channel and self._adapter is None:
+            return False
         session_key = f"private:{uid}"
         persona = await self._persona_store.resolve_effective_persona(
             group_id=None,
@@ -430,7 +438,6 @@ class ProactiveChatScheduler:
                         else rendered_profile
                     )
 
-        is_owner = self._config.access.is_owner(uid)
         if (
             self._config.diary.enabled
             and self._config.diary.inject_fuzzy_impression
@@ -626,15 +633,35 @@ class ProactiveChatScheduler:
                 )
                 reply_sent = True
         else:
-            send_kwargs: dict[str, Any] = {
-                "group_id": None,
-                "user_id": uid,
-            }
-            if outbound_stickers:
-                send_kwargs["stickers"] = outbound_stickers
-            sent_res = await self._adapter.send_reply(reply_text, **send_kwargs)
-            if isinstance(sent_res, int) and not isinstance(sent_res, bool):
-                reply_db_id = sent_res
+            if use_owner_channel and self._owner_channel is not None:
+                delivery = await self._owner_channel.send_direct(
+                    OwnerOutboundMessage(
+                        kind="proactive_checkin",
+                        text=reply_text,
+                        stickers=tuple(outbound_stickers),
+                        persist_to_history=True,
+                        sync_session=False,
+                        record_trace=False,
+                        metadata={
+                            "source": "proactive",
+                            "unanswered_count": state.unanswered_count,
+                        },
+                    )
+                )
+                if not delivery.ok:
+                    return False
+                reply_db_id = delivery.message_db_id
+            else:
+                assert self._adapter is not None
+                send_kwargs: dict[str, Any] = {
+                    "group_id": None,
+                    "user_id": uid,
+                }
+                if outbound_stickers:
+                    send_kwargs["stickers"] = outbound_stickers
+                sent_res = await self._adapter.send_reply(reply_text, **send_kwargs)
+                if isinstance(sent_res, int) and not isinstance(sent_res, bool):
+                    reply_db_id = sent_res
             if resolved_stickers and self._sticker_store is not None:
                 await self._sticker_store.record_used([r.id for r in resolved_stickers])
             await self._session_store.record_turn(

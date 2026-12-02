@@ -59,6 +59,7 @@ from spectra.vision import (
 
 if TYPE_CHECKING:
     from spectra.napcat import NapCatAdapter
+    from spectra.owner_channel import OwnerChannel
 
 logger = logging.getLogger(__name__)
 
@@ -596,6 +597,7 @@ def create_webui_app(
     session_store: SessionStore | None = None,
     trace_payload_store: TracePayloadStore | None = None,
     adapter: NapCatAdapter | None = None,
+    owner_channel: OwnerChannel | None = None,
     log_buffer: RingBufferLogHandler | None = None,
     media_cache_dir: Path | None = None,
 ) -> Quart:
@@ -2040,12 +2042,27 @@ def create_webui_app(
             limit=50,
         )
 
+        owner_transports = (
+            [
+                {
+                    "name": t.name,
+                    "supports_inbound": t.supports_inbound,
+                    "available": t.available,
+                    "is_primary": t.is_primary,
+                }
+                for t in owner_channel.list_transports()
+            ]
+            if owner_channel is not None
+            else []
+        )
+
         return (
             jsonify(
                 {
                     "bot_running": bot_running,
                     "version": version,
                     "config_path": str(resolved_config_path),
+                    "owner_transports": owner_transports,
                     "bot": {
                         "name": cfg.napcat.bot_name.strip() or "Spectra",
                         "napcat_ws": f"ws://{cfg.napcat.host}:{cfg.napcat.port}",
@@ -2442,6 +2459,7 @@ class WebUIServer:
         session_store: SessionStore | None = None,
         trace_payload_store: TracePayloadStore | None = None,
         adapter: NapCatAdapter | None = None,
+        owner_channel: OwnerChannel | None = None,
         log_buffer: RingBufferLogHandler | None = None,
         media_cache_dir: Path | None = None,
     ) -> None:
@@ -2468,6 +2486,7 @@ class WebUIServer:
             session_store=session_store,
             trace_payload_store=trace_payload_store,
             adapter=adapter,
+            owner_channel=owner_channel,
             log_buffer=log_buffer,
             media_cache_dir=media_cache_dir,
         )

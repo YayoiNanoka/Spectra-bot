@@ -592,6 +592,7 @@ async def test_run_bot_starts_and_closes_webui_when_enabled(
     sentinel_session_store = object()
     sentinel_trace_payload_store = object()
     sentinel_adapter = object()
+    sentinel_owner_channel = object()
 
     class FakeBot:
         def __init__(self, config: AppConfig) -> None:
@@ -618,6 +619,7 @@ async def test_run_bot_starts_and_closes_webui_when_enabled(
             self.session_store = sentinel_session_store
             self.trace_payload_store = sentinel_trace_payload_store
             self.adapter = sentinel_adapter
+            self.owner_channel = sentinel_owner_channel
 
         def request_shutdown(self) -> None:
             events.append("bot_shutdown")
@@ -646,6 +648,7 @@ async def test_run_bot_starts_and_closes_webui_when_enabled(
             session_store: Any = None,
             trace_payload_store: Any = None,
             adapter: Any = None,
+            owner_channel: Any = None,
             log_buffer: Any = None,
         ) -> None:
             assert bot_running is True
@@ -659,6 +662,7 @@ async def test_run_bot_starts_and_closes_webui_when_enabled(
             assert session_store is sentinel_session_store
             assert trace_payload_store is sentinel_trace_payload_store
             assert adapter is sentinel_adapter
+            assert owner_channel is sentinel_owner_channel
             self._stop = asyncio.Event()
 
         async def start(self) -> None:
