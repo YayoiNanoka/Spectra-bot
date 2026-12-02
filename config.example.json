@@ -42,7 +42,14 @@
     "dry_run": false,
     "dry_run_groups": [],
     "mute_fallback_cooldown_sec": 600,
-    "unmute_anchor_ttl_sec": 1800
+    "unmute_anchor_ttl_sec": 1800,
+    "heartbeat_timeout_sec": 90.0,
+    "health_check_interval_sec": 30.0,
+    "auto_reconnect": true,
+    "webui_url": "",
+    "webui_token": "",
+    "webui_timeout_sec": 10.0,
+    "auto_quick_login_account": ""
   },
   "vision": {
     "enabled": true,

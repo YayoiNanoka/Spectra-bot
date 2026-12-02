@@ -42,6 +42,7 @@ from spectra.napcat import (
     UnmuteAnchor,
     sanitize_outbound_reply_text,
 )
+from spectra.napcat_webui import NapCatWebUIClient
 from spectra.owner_channel import (
     OwnerChannel,
     OwnerDeliveryResult,
@@ -206,6 +207,7 @@ class SpectraBot:
         jev_client: JevClient | None = None,
         llm_client: LLMClient | None = None,
         adapter: NapCatAdapter | None = None,
+        napcat_webui: NapCatWebUIClient | None = None,
         owner_channel: OwnerChannel | None = None,
         web_search: WebSearchToolkit | None = None,
         embedding_client: EmbeddingClient | None = None,
@@ -239,6 +241,8 @@ class SpectraBot:
         self._llm_client = llm_client
         self._owns_llm_client = llm_client is None
         self._adapter = adapter
+        self._napcat_webui = napcat_webui
+        self._owns_napcat_webui = napcat_webui is None
         self._web_search = web_search
         self._owns_web_search = web_search is None
         self._embedding_client = embedding_client
@@ -363,6 +367,11 @@ class SpectraBot:
     def adapter(self) -> NapCatAdapter | None:
         """Return the active :class:`NapCatAdapter`, if initialized."""
         return self._adapter
+
+    @property
+    def napcat_webui(self) -> NapCatWebUIClient | None:
+        """Return the active :class:`NapCatWebUIClient`, if initialized."""
+        return self._napcat_webui
 
     @property
     def owner_channel(self) -> OwnerChannel:
@@ -558,6 +567,9 @@ class SpectraBot:
                     rand_fn=self._rand_fn,
                 )
 
+            if self._napcat_webui is None:
+                self._napcat_webui = NapCatWebUIClient(self._config.napcat)
+
             if self._adapter is None:
                 self._adapter = NapCatAdapter(
                     self._config,
@@ -576,6 +588,8 @@ class SpectraBot:
                     self._adapter._on_poke = self._handle_poke
                 if self._adapter._on_self_connected is None:
                     self._adapter._on_self_connected = self._handle_self_connected
+            if isinstance(self._adapter, NapCatAdapter):
+                self._adapter.start_watchdog(self._napcat_webui)
 
             self._owner_channel.configure(
                 config=self._config,
@@ -2023,6 +2037,8 @@ class SpectraBot:
             steps.append(("proactive_scheduler", self._proactive_scheduler.close))
         if self._adapter is not None:
             steps.append(("adapter", self._adapter.shutdown))
+        if self._owns_napcat_webui and self._napcat_webui is not None:
+            steps.append(("napcat_webui", self._napcat_webui.close))
         if self._gate is not None:
             steps.append(("gate", self._gate.close))
         if self._owns_profile_synthesizer and self._profile_synthesizer is not None:

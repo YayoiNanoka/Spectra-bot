@@ -849,6 +849,13 @@ const state = {
   selectedDiarySessions: [],
   diaryGenerating: false,
   overviewData: null,
+  napcatStatus: null,
+  napcatLoading: false,
+  napcatBusy: false,
+  napcatPollTimer: null,
+  napcatQrBlobUrl: null,
+  napcatQrUrlKey: "",
+  napcatClearAutoLoginOnRestart: false,
   memoriesSubTab: "items", // "items" | "groups" | "jargon" | "users"
   memoriesData: null,
   memoriesFilterTimer: null,
@@ -945,6 +952,7 @@ function initElements() {
     rawView: document.getElementById("raw-view"),
     btnOverviewRefresh: document.getElementById("btn-overview-refresh"),
     overviewKpiGrid: document.getElementById("overview-kpi-grid"),
+    overviewNapcatCard: document.getElementById("overview-napcat-card"),
     overviewLatestDiary: document.getElementById("overview-latest-diary"),
     overviewFeatures: document.getElementById("overview-features"),
     btnChatsRefresh: document.getElementById("btn-chats-refresh"),
@@ -3016,6 +3024,9 @@ function switchPage(targetPage) {
   if (targetPage === state.activePage) return;
 
   const prevPage = state.activePage;
+  if (prevPage === "overview" && targetPage !== "overview") {
+    stopNapcatPolling();
+  }
   if (prevPage === "stickers" && targetPage !== "stickers") {
     stopStickerPolling();
   }
@@ -5288,6 +5299,348 @@ function renderOverview() {
   }
 }
 
+const NAPCAT_PHASE_LABELS = {
+  ready: "已就绪（在线）",
+  waiting_qrcode: "等待扫码登录",
+  qrcode_scanned: "已扫码，请在手机 QQ 确认",
+  reconnecting: "正在重连中",
+  initializing: "正在初始化中",
+  offline: "账号已离线",
+  quick_login: "正在快速登录",
+};
+
+function stopNapcatPolling() {
+  if (state.napcatPollTimer !== null) {
+    window.clearInterval(state.napcatPollTimer);
+    state.napcatPollTimer = null;
+  }
+}
+
+function revokeNapcatQrBlob() {
+  if (state.napcatQrBlobUrl) {
+    URL.revokeObjectURL(state.napcatQrBlobUrl);
+    state.napcatQrBlobUrl = null;
+  }
+  state.napcatQrUrlKey = "";
+}
+
+function syncNapcatPolling() {
+  const status = state.napcatStatus;
+  const login = status && status.login_status ? status.login_status : null;
+  const shouldPoll =
+    state.activePage === "overview" &&
+    Boolean(status && status.webui_configured && status.webui_reachable) &&
+    Boolean(!login || !login.isLogin || login.isOffline);
+
+  if (shouldPoll) {
+    if (state.napcatPollTimer === null) {
+      state.napcatPollTimer = window.setInterval(() => {
+        if (state.activePage !== "overview") {
+          stopNapcatPolling();
+          return;
+        }
+        void loadNapcatStatus({ silent: true });
+      }, 3000);
+    }
+  } else {
+    stopNapcatPolling();
+  }
+}
+
+async function loadNapcatQrImage(imgEl, qrKey) {
+  if (!imgEl) return;
+  const headers = new Headers();
+  const token = getAuthToken();
+  if (token) {
+    headers.set("Authorization", `Bearer ${token}`);
+  }
+  try {
+    const resp = await fetch(`/api/napcat/qrcode/image?t=${Date.now()}`, {
+      headers,
+      cache: "no-store",
+    });
+    if (!resp.ok) return;
+    const blob = await resp.blob();
+    const objUrl = URL.createObjectURL(blob);
+    revokeNapcatQrBlob();
+    state.napcatQrBlobUrl = objUrl;
+    state.napcatQrUrlKey = qrKey;
+    if (imgEl.isConnected) {
+      imgEl.src = objUrl;
+    }
+  } catch {
+    // Ignore transient image fetch errors; next poll will retry.
+  }
+}
+
+function formatNapcatPhase(phase, isLogin, isOffline) {
+  const key = String(phase || "").trim().toLowerCase();
+  if (key && NAPCAT_PHASE_LABELS[key]) return NAPCAT_PHASE_LABELS[key];
+  if (isLogin && !isOffline) return "已登录（在线）";
+  if (isOffline) return "账号已离线";
+  return key || "未登录";
+}
+
+function mkNcEl(tag, className = "", text = "") {
+  const el = document.createElement(tag);
+  if (className) el.className = className;
+  if (text) el.textContent = text;
+  return el;
+}
+
+function mkNcBtn(label, cls, disabled, onClick) {
+  const btn = mkNcEl("button", cls, label);
+  btn.type = "button";
+  btn.disabled = Boolean(disabled);
+  if (onClick) btn.addEventListener("click", onClick);
+  return btn;
+}
+
+function renderNapcatCard() {
+  const container = els.overviewNapcatCard;
+  if (!container) return;
+  container.textContent = "";
+
+  const status = state.napcatStatus;
+  const head = mkNcEl("div", "overview-panel-head");
+  const actions = mkNcEl("div", "napcat-head-actions");
+  actions.append(
+    mkNcBtn(state.napcatLoading ? "刷新中..." : "刷新状态", "btn btn-secondary btn-sm", state.napcatLoading || state.napcatBusy, () => void loadNapcatStatus({ forceQrReload: true })),
+    mkNcBtn("手动重连 WS", "btn btn-secondary btn-sm", state.napcatBusy, () => void handleNapcatReconnect())
+  );
+  head.append(mkNcEl("h3", "overview-panel-title", "QQ 账号与 NapCat 连接管理"), actions);
+  container.appendChild(head);
+
+  if (!status) {
+    container.appendChild(mkNcEl("div", "loading-state", "正在加载 QQ 账号与 NapCat 连接状态..."));
+    return;
+  }
+
+  const conn = status.connection || {};
+  const login = status.login_status || null;
+  const info = status.login_info || null;
+
+  const summaryGrid = mkNcEl("div", "napcat-summary-grid");
+  const mkStat = (label, val, valCls = "napcat-stat-val") => {
+    const item = mkNcEl("div", "napcat-stat-item");
+    item.appendChild(mkNcEl("span", "napcat-stat-label", label));
+    const v = mkNcEl("div", valCls);
+    if (typeof val === "string") v.textContent = val;
+    else v.appendChild(val);
+    item.appendChild(v);
+    return item;
+  };
+  const wsBadge = mkNcEl("span", conn.ws_connected ? "persona-badge badge-success" : "persona-badge persona-badge-warning", conn.ws_connected ? "已连接" : "未连接");
+  const phaseText = !status.webui_configured ? "未配置 WebUI" : !status.webui_reachable ? "管理端不可达" : login ? formatNapcatPhase(login.loginPhase, login.isLogin, login.isOffline) : "未知";
+  summaryGrid.append(
+    mkStat("反向 WS 连接", wsBadge),
+    mkStat("上次心跳", conn.heartbeat_age_sec != null ? `${conn.heartbeat_age_sec} 秒前` : "暂无心跳", "napcat-stat-val mono"),
+    mkStat("自动重连", conn.auto_reconnect_enabled ? `已开启（已重试 ${conn.reconnect_attempts || 0} 次）` : "已关闭"),
+    mkStat("NapCat 登录阶段", phaseText)
+  );
+  container.appendChild(summaryGrid);
+
+  if (conn.last_error) container.appendChild(mkNcEl("div", "napcat-alert napcat-alert-warning", `连接看门狗提示：${conn.last_error}`));
+  if (login && login.loginError) container.appendChild(mkNcEl("div", "napcat-alert napcat-alert-danger", `NapCat 登录错误：${login.loginError}`));
+
+  if (!status.webui_configured) {
+    const guide = mkNcEl("div", "napcat-account-row");
+    const cfgBtn = mkNcBtn("去配置 NapCat 管理地址", "btn btn-primary btn-sm", false, null);
+    cfgBtn.setAttribute("data-jump-settings", "napcat");
+    cfgBtn.setAttribute("data-focus-field", "napcat.webui_url");
+    guide.append(mkNcEl("div", "napcat-account-sub", "尚未配置 NapCat WebUI 管理地址（napcat.webui_url）。配置后可直接在此扫码登录、快速切号与重启 NapCat。"), cfgBtn);
+    container.appendChild(guide);
+    return;
+  }
+  if (!status.webui_reachable) {
+    container.appendChild(mkNcEl("div", "napcat-alert napcat-alert-danger", `无法连接 NapCat WebUI：${status.webui_error || "请求失败"}`));
+    return;
+  }
+
+  const mkProfile = (uin, nick, subText) => {
+    const profile = mkNcEl("div", "napcat-account-profile");
+    if (uin) {
+      const avatar = mkNcEl("img", "napcat-avatar");
+      avatar.alt = nick;
+      bindAvatarImgSrc(avatar, "user", uin);
+      profile.appendChild(avatar);
+    }
+    const meta = mkNcEl("div", "napcat-account-meta");
+    meta.append(mkNcEl("span", "napcat-account-nick", nick), mkNcEl("span", "napcat-account-sub mono", subText));
+    profile.appendChild(meta);
+    return profile;
+  };
+
+  if (login && login.isLogin && !login.isOffline) {
+    revokeNapcatQrBlob();
+    const uin = String((info && info.uin) || conn.self_id || "").trim();
+    const nick = String((info && info.nick) || "").trim() || (uin ? `QQ ${uin}` : "已登录账号");
+    const sub = uin ? `QQ: ${uin}${status.auto_login_qq ? ` · 自动登录: ${status.auto_login_qq}` : ""}` : "当前账号在线";
+    const accRow = mkNcEl("div", "napcat-account-row");
+    accRow.append(mkProfile(uin, nick, sub), mkNcEl("span", "persona-badge badge-success", "QQ 在线"));
+    container.appendChild(accRow);
+  } else {
+    const loginGrid = mkNcEl("div", "napcat-login-grid");
+    const qrBox = mkNcEl("div", "napcat-qr-box");
+    const qrUrl = String((login && login.qrcodeurl) || "").trim();
+    if (qrUrl) {
+      const qrImg = mkNcEl("img", "napcat-qr-img");
+      qrImg.alt = "QQ 扫码登录二维码";
+      if (state.napcatQrBlobUrl && state.napcatQrUrlKey === qrUrl) qrImg.src = state.napcatQrBlobUrl;
+      else void loadNapcatQrImage(qrImg, qrUrl);
+      qrBox.appendChild(qrImg);
+    } else {
+      qrBox.appendChild(mkNcEl("div", "napcat-qr-placeholder", "暂无二维码，请点击下方“刷新二维码”获取。"));
+    }
+    qrBox.append(
+      mkNcEl("div", "napcat-account-sub", login && login.qrLoginAccepted ? "已扫码，请在手机 QQ 上点击确认登录（每 3 秒自动刷新）" : "请使用手机 QQ 扫描上方二维码登录（每 3 秒自动检测登录态）"),
+      mkNcBtn("刷新二维码", "btn btn-primary btn-sm", state.napcatBusy, () => void handleNapcatRefreshQr())
+    );
+    loginGrid.appendChild(qrBox);
+
+    const quickWrap = mkNcEl("div", "napcat-quick-list");
+    quickWrap.appendChild(mkNcEl("div", "napcat-stat-label", "可快速登录账号"));
+    const accounts = Array.isArray(status.quick_login_list) ? status.quick_login_list : [];
+    if (accounts.length === 0) {
+      quickWrap.appendChild(mkNcEl("div", "napcat-alert", "暂无可快速登录的历史 QQ 账号，请使用左侧二维码扫码登录。"));
+    } else {
+      for (const acc of accounts) {
+        const row = mkNcEl("div", "napcat-quick-item");
+        row.append(
+          mkProfile(acc.uin, acc.nickName || `QQ ${acc.uin}`, acc.isAutoLogin ? `${acc.uin} · 自动登录` : acc.uin),
+          mkNcBtn("快速登录", "btn btn-secondary btn-sm", state.napcatBusy, () => void handleNapcatQuickLogin(acc.uin))
+        );
+        quickWrap.appendChild(row);
+      }
+    }
+    loginGrid.appendChild(quickWrap);
+    container.appendChild(loginGrid);
+  }
+
+  const restartRow = mkNcEl("div", "napcat-restart-row");
+  const clearLabel = mkNcEl("label", "napcat-checkbox-label");
+  const clearCheck = document.createElement("input");
+  clearCheck.type = "checkbox";
+  clearCheck.checked = state.napcatClearAutoLoginOnRestart;
+  clearCheck.addEventListener("change", () => { state.napcatClearAutoLoginOnRestart = clearCheck.checked; });
+  clearLabel.append(clearCheck, mkNcEl("span", "", "重启时清空自动登录 QQ（用于扫码切换新账号）"));
+  restartRow.append(clearLabel, mkNcBtn("切号 / 重启 NapCat", "btn btn-danger btn-sm", state.napcatBusy, () => void handleNapcatRestart()));
+  container.appendChild(restartRow);
+}
+
+async function loadNapcatStatus(options = {}) {
+  const silent = Boolean(options.silent);
+  const forceQrReload = Boolean(options.forceQrReload);
+  if (!silent) {
+    state.napcatLoading = true;
+    renderNapcatCard();
+  }
+  try {
+    const res = await apiFetch("/api/napcat/status");
+    const data = res.data || {};
+    if (res.status === 401) {
+      stopNapcatPolling();
+      if (!silent) openAuthModal("请输入访问令牌以查看 NapCat 状态。");
+      return;
+    }
+    if (!res.ok) {
+      if (!silent) showToast(data.detail || "获取 NapCat 状态失败。", "danger");
+      return;
+    }
+    if (forceQrReload) {
+      revokeNapcatQrBlob();
+    }
+    state.napcatStatus = data;
+    renderNapcatCard();
+    syncNapcatPolling();
+  } catch (err) {
+    if (!silent) {
+      showToast(
+        `获取 NapCat 状态失败：${err instanceof Error ? err.message : String(err)}`,
+        "danger"
+      );
+    }
+  } finally {
+    if (!silent) {
+      state.napcatLoading = false;
+      renderNapcatCard();
+    }
+  }
+}
+
+async function runNapcatAction(fn) {
+  state.napcatBusy = true;
+  renderNapcatCard();
+  try {
+    await fn();
+  } finally {
+    state.napcatBusy = false;
+    renderNapcatCard();
+  }
+}
+
+async function handleNapcatRefreshQr() {
+  await runNapcatAction(async () => {
+    const res = await apiFetch("/api/napcat/qrcode/refresh", { method: "POST" });
+    const data = res.data || {};
+    if (!res.ok) return showToast(data.detail || "刷新二维码失败。", "danger");
+    revokeNapcatQrBlob();
+    showToast(
+      data.restarting ? "NapCat 正在重启生成新二维码，请稍候..." : "已刷新登录二维码。",
+      "success"
+    );
+    await loadNapcatStatus({ forceQrReload: true });
+  });
+}
+
+async function handleNapcatQuickLogin(uin) {
+  await runNapcatAction(async () => {
+    const res = await apiFetch("/api/napcat/quick-login", {
+      method: "POST",
+      body: JSON.stringify({ uin }),
+    });
+    if (!res.ok) return showToast((res.data && res.data.detail) || "快速登录请求失败。", "danger");
+    showToast(`已触发 QQ ${uin} 快速登录，正在等待上线...`, "success");
+    await loadNapcatStatus();
+  });
+}
+
+async function handleNapcatReconnect() {
+  await runNapcatAction(async () => {
+    const res = await apiFetch("/api/napcat/reconnect", {
+      method: "POST",
+      body: JSON.stringify({ reset_quick_login: true }),
+    });
+    const data = res.data || {};
+    if (!res.ok) return showToast(data.detail || "手动重连失败。", "danger");
+    showToast(
+      data.ok
+        ? `已触发重连（断开旧连接 ${data.kicked || 0} 条，状态：${data.health_result || "ok"}）。`
+        : data.detail || "当前无运行中的 NapCat 适配器。",
+      data.ok ? "success" : "info"
+    );
+    await loadNapcatStatus();
+  });
+}
+
+async function handleNapcatRestart() {
+  const clearAuto = state.napcatClearAutoLoginOnRestart;
+  const msg = clearAuto
+    ? "确定要清空自动登录 QQ 并重启 NapCat 吗？重启后可扫码登录新账号。"
+    : "确定要重启 NapCat 吗？重启期间机器人将短暂离线。";
+  if (!window.confirm(msg)) return;
+  await runNapcatAction(async () => {
+    const res = await apiFetch("/api/napcat/restart", {
+      method: "POST",
+      body: JSON.stringify(clearAuto ? { auto_login_uin: "" } : {}),
+    });
+    if (!res.ok) return showToast((res.data && res.data.detail) || "重启 NapCat 失败。", "danger");
+    revokeNapcatQrBlob();
+    showToast("已发送重启 NapCat 指令，正在等待重新上线...", "success");
+    await loadNapcatStatus({ forceQrReload: true });
+  });
+}
+
 async function loadOverview() {
   try {
     const res = await apiFetch("/api/overview");
@@ -5302,6 +5655,7 @@ async function loadOverview() {
     }
     state.overviewData = data;
     renderOverview();
+    void loadNapcatStatus();
   } catch (err) {
     showToast(
       `加载系统概览失败：${err instanceof Error ? err.message : String(err)}`,

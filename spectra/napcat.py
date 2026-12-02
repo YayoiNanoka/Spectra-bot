@@ -13,7 +13,7 @@ import time
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from aiocqhttp import CQHttp
 
@@ -21,6 +21,9 @@ from spectra.config import AppConfig, SegmentedReplyConfig
 from spectra.messages import MessageStore
 from spectra.sanitizer import clean_assistant_text
 from spectra.vision import ImageCaptioner
+
+if TYPE_CHECKING:
+    from spectra.napcat_webui import NapCatWebUIClient
 
 logger = logging.getLogger(__name__)
 
@@ -481,6 +484,17 @@ class NapCatAdapter:
         self._unmute_anchors: dict[str, UnmuteAnchor] = {}
         self._shutdown_event = asyncio.Event()
         self._last_self_id: str | None = None
+        self._last_heartbeat_at: float | None = None
+        self._last_connected_at: float | None = None
+        self._qq_online: bool | None = None
+        self._last_lifecycle_event: str = ""
+        self._reconnect_attempts: int = 0
+        self._last_reconnect_at: float | None = None
+        self._last_error: str = ""
+        self._quick_login_attempted_in_outage: bool = False
+        self._watchdog_task: asyncio.Task[None] | None = None
+        self._watchdog_stop_event: asyncio.Event | None = None
+        self._watchdog_webui: NapCatWebUIClient | None = None
 
         @self._bot.on_message("group")
         async def _on_group_message(event: Mapping[str, Any]) -> None:
@@ -497,6 +511,14 @@ class NapCatAdapter:
         @self._bot.on_notice("group_ban")
         async def _on_group_ban(event: Mapping[str, Any]) -> None:
             await self.handle_group_ban_event(event)
+
+        @self._bot.on_meta_event("heartbeat")
+        async def _on_heartbeat(event: Mapping[str, Any]) -> None:
+            await self.handle_heartbeat_event(event)
+
+        @self._bot.on_meta_event("lifecycle")
+        async def _on_lifecycle(event: Mapping[str, Any]) -> None:
+            await self.handle_lifecycle_event(event)
 
     def _notify_self_connected(self, self_id: str) -> None:
         if not self_id:
@@ -1873,6 +1895,233 @@ class NapCatAdapter:
             media=outbound_media or None,
         )
 
+    async def handle_heartbeat_event(self, event: Mapping[str, Any]) -> None:
+        """Process OneBot v11 ``meta_event.heartbeat`` payloads."""
+        self._last_heartbeat_at = self._wall_clock()
+        raw_self_id = event.get("self_id")
+        if raw_self_id is not None:
+            sid = str(raw_self_id).strip()
+            if sid:
+                self._notify_self_connected(sid)
+
+        status = event.get("status")
+        if isinstance(status, Mapping):
+            raw_online = status.get("online")
+            if isinstance(raw_online, bool):
+                self._qq_online = raw_online
+            else:
+                raw_good = status.get("good")
+                if isinstance(raw_good, bool):
+                    self._qq_online = raw_good
+
+        if self._qq_online is not False:
+            self._quick_login_attempted_in_outage = False
+            self._last_error = ""
+
+    async def handle_lifecycle_event(self, event: Mapping[str, Any]) -> None:
+        """Process OneBot v11 ``meta_event.lifecycle`` payloads."""
+        sub_type = str(event.get("sub_type") or "").strip()
+        if sub_type:
+            self._last_lifecycle_event = sub_type
+        self._last_connected_at = self._wall_clock()
+        raw_self_id = event.get("self_id")
+        if raw_self_id is not None:
+            sid = str(raw_self_id).strip()
+            if sid:
+                self._notify_self_connected(sid)
+        if sub_type in ("connect", "enable", ""):
+            self._quick_login_attempted_in_outage = False
+            self._last_error = ""
+
+    def _has_ws_clients(self) -> bool:
+        api_clients = getattr(self._bot, "_wsr_api_clients", None)
+        event_clients = getattr(self._bot, "_wsr_event_clients", None)
+        return bool(api_clients) or bool(event_clients)
+
+    def get_connection_status(self) -> dict[str, Any]:
+        """Return a snapshot of reverse WS connection and heartbeat health."""
+        now = self._wall_clock()
+        heartbeat_age_sec: float | None = None
+        if self._last_heartbeat_at is not None:
+            heartbeat_age_sec = round(max(0.0, now - self._last_heartbeat_at), 1)
+        return {
+            "ws_connected": self._has_ws_clients(),
+            "qq_online": self._qq_online,
+            "self_id": self._last_self_id,
+            "last_heartbeat_at": self._last_heartbeat_at,
+            "heartbeat_age_sec": heartbeat_age_sec,
+            "last_lifecycle_event": self._last_lifecycle_event,
+            "reconnect_attempts": self._reconnect_attempts,
+            "last_reconnect_at": self._last_reconnect_at,
+            "last_error": self._last_error,
+            "auto_reconnect_enabled": bool(self._config.napcat.auto_reconnect),
+        }
+
+    def reset_outage_reconnect_flag(self) -> None:
+        """Reset the one-shot quick-login outage guard (e.g. for manual reconnect)."""
+        self._quick_login_attempted_in_outage = False
+
+    async def kick_stale_connections(self) -> int:
+        """Close active reverse WS clients to force NapCat to reconnect."""
+        return await self._close_reverse_ws_connections(reason="Stale connection reset")
+
+    def start_watchdog(
+        self,
+        napcat_webui: NapCatWebUIClient | None = None,
+    ) -> None:
+        """Start the background heartbeat and auto-reconnect watchdog task."""
+        if napcat_webui is not None:
+            self._watchdog_webui = napcat_webui
+        if self._watchdog_task is not None and not self._watchdog_task.done():
+            return
+        self._watchdog_stop_event = asyncio.Event()
+        self._watchdog_task = asyncio.create_task(
+            self._watchdog_loop(),
+            name="spectra-napcat-watchdog",
+        )
+
+    async def stop_watchdog(self) -> None:
+        """Stop the background heartbeat watchdog task if running."""
+        if self._watchdog_stop_event is not None:
+            self._watchdog_stop_event.set()
+        task = self._watchdog_task
+        self._watchdog_task = None
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    async def _watchdog_loop(self) -> None:
+        stop_event = self._watchdog_stop_event
+        assert stop_event is not None
+        while not stop_event.is_set():
+            interval = max(5.0, float(self._config.napcat.health_check_interval_sec))
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=interval)
+                break
+            except TimeoutError:
+                pass
+            try:
+                await self.run_health_check_once(self._watchdog_webui)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("Unhandled error in NapCat health watchdog tick.")
+
+    async def run_health_check_once(
+        self,
+        napcat_webui: NapCatWebUIClient | None = None,
+    ) -> str:
+        """Execute one heartbeat/connection health check and optional auto-reconnect."""
+        now = self._wall_clock()
+        napcat_cfg = self._config.napcat
+        timeout_sec = float(napcat_cfg.heartbeat_timeout_sec)
+        auto_reconnect = bool(napcat_cfg.auto_reconnect)
+        ws_connected = self._has_ws_clients()
+
+        if ws_connected:
+            stale = (
+                self._last_heartbeat_at is not None
+                and (now - self._last_heartbeat_at) > timeout_sec
+            ) or (
+                self._last_heartbeat_at is None
+                and self._last_connected_at is not None
+                and (now - self._last_connected_at) > timeout_sec
+            )
+            if stale:
+                _, routing = self._build_routing(self._last_self_id)
+                probe_online: bool | None = None
+                probe_exc: Exception | None = None
+                try:
+                    resp = await asyncio.wait_for(
+                        self._call_action("get_status", **routing),
+                        timeout=5.0,
+                    )
+                    if isinstance(resp, Mapping):
+                        raw_online = resp.get("online")
+                        if isinstance(raw_online, bool):
+                            probe_online = raw_online
+                        elif isinstance(resp.get("good"), bool):
+                            probe_online = bool(resp["good"])
+                except Exception as exc:
+                    probe_exc = exc
+
+                if probe_online is True:
+                    self._last_heartbeat_at = self._wall_clock()
+                    self._qq_online = True
+                    self._last_error = ""
+                    self._quick_login_attempted_in_outage = False
+                    return "probe_ok"
+
+                if probe_online is False:
+                    self._qq_online = False
+                    self._last_error = "心跳超时且 NapCat 上报 QQ 离线"
+                else:
+                    self._last_error = (
+                        f"心跳超时且探活失败：{probe_exc}"
+                        if probe_exc is not None
+                        else "心跳超时且探活返回无效状态"
+                    )
+                    if auto_reconnect:
+                        await self.kick_stale_connections()
+                        self._reconnect_attempts += 1
+                        self._last_reconnect_at = self._wall_clock()
+                        return "kicked_stale_ws"
+                    return "heartbeat_timeout"
+
+        if not self._has_ws_clients() or self._qq_online is False:
+            if not auto_reconnect:
+                return "offline_no_auto_reconnect"
+            webui = napcat_webui if napcat_webui is not None else self._watchdog_webui
+            if webui is None or not webui.is_configured():
+                return "offline_no_webui"
+            if self._quick_login_attempted_in_outage:
+                return "quick_login_already_attempted"
+
+            try:
+                status = await webui.check_login_status()
+            except Exception as exc:
+                self._last_error = f"查询 NapCat 登录状态失败：{exc}"
+                return "webui_unreachable"
+
+            if status.get("isLogin") and not status.get("isOffline"):
+                return "napcat_already_online"
+
+            login_error = str(status.get("loginError") or "").strip()
+            phase = str(status.get("loginPhase") or "").strip().lower()
+            if login_error:
+                self._last_error = login_error
+                self._quick_login_attempted_in_outage = True
+                return "aborted_login_error"
+            if phase in {"qrcode_scanned", "reconnecting", "initializing"}:
+                if phase == "qrcode_scanned":
+                    self._quick_login_attempted_in_outage = True
+                return "aborted_transitional_phase"
+
+            target_uin = napcat_cfg.auto_quick_login_account.strip()
+            if not target_uin:
+                try:
+                    target_uin = (await webui.get_auto_login_qq()).strip()
+                except Exception:
+                    target_uin = ""
+            if not target_uin and self._last_self_id:
+                target_uin = self._last_self_id.strip()
+
+            self._quick_login_attempted_in_outage = True
+            if not target_uin:
+                return "no_quick_login_account"
+
+            try:
+                await webui.set_quick_login(target_uin)
+                self._reconnect_attempts += 1
+                self._last_reconnect_at = self._wall_clock()
+                self._last_error = ""
+                return "quick_login_triggered"
+            except Exception as exc:
+                self._last_error = f"自动快速登录失败：{exc}"
+                return "quick_login_failed"
+
+        return "healthy"
+
     async def run(self) -> None:
         """Start the reverse WebSocket server until :meth:`shutdown` is called."""
         try:
@@ -1887,9 +2136,14 @@ class NapCatAdapter:
     async def shutdown(self) -> None:
         """Signal server shutdown and close all active reverse WebSocket clients."""
         self._shutdown_event.set()
+        await self.stop_watchdog()
         await self._close_reverse_ws_connections()
 
-    async def _close_reverse_ws_connections(self) -> None:
+    async def _close_reverse_ws_connections(
+        self,
+        *,
+        reason: str = "Adapter shutdown",
+    ) -> int:
         api_clients = getattr(self._bot, "_wsr_api_clients", None)
         event_clients = getattr(self._bot, "_wsr_event_clients", None)
 
@@ -1905,7 +2159,7 @@ class NapCatAdapter:
             if not callable(close_func):
                 continue
             try:
-                result = close_func(code=1000, reason="Adapter shutdown")
+                result = close_func(code=1000, reason=reason)
             except TypeError:
                 result = close_func()
             except Exception:
@@ -1920,3 +2174,4 @@ class NapCatAdapter:
             api_clients.clear()
         if isinstance(event_clients, set):
             event_clients.clear()
+        return len(ws_clients)
