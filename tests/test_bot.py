@@ -27,6 +27,7 @@ from spectra.config import (
     NapCatConfig,
     SegmentedReplyConfig,
     SessionConfig,
+    StickerConfig,
     TraceConfig,
     VisionConfig,
     WebSearchConfig,
@@ -1826,6 +1827,113 @@ async def test_bot_persona_hot_reload_begin_dialogs_and_custom_error_reply(
             assert traces[3]["error"] and "upstream boom" in traces[3]["error"]
             assert traces[4]["reply_sent"] is False
             assert traces[4]["error"] and "upstream boom" in traces[4]["error"]
+    finally:
+        await sdk_client.close()
+        await llm_http.aclose()
+
+
+async def test_bot_stickers_mixed_standalone_and_probability_gate(
+    tmp_path: Path,
+) -> None:
+    prompts_dir = tmp_path / "prompts"
+    prompts_dir.mkdir()
+    (prompts_dir / "default.md").write_text("你是测试机器人。", encoding="utf-8")
+
+    replies = iter(
+        ["嘿嘿不好意思啦\n&&害羞脸红&&", "嗯嗯知道啦\n&&害羞脸红&&", "&&害羞脸红&&"]
+    )
+    seen_system_prompts: list[str] = []
+
+    def llm_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        seen_system_prompts.append(body["messages"][0]["content"])
+        return httpx.Response(200, json=_chat_completion_json(content=next(replies)))
+
+    cfg = AppConfig(
+        db=DatabaseConfig(path=tmp_path / "bot.db"),
+        napcat=NapCatConfig(segmented_reply=SegmentedReplyConfig(enable=False)),
+        vision=VisionConfig(enabled=False),
+        jev=JevConfig(enabled=False),
+        llm=LLMConfig(api_key="sk-test", model="gpt-4o", max_retries=1),
+        gate=GateConfig(private_debounce_sec=0.0),
+        session=SessionConfig(prompts_dir=prompts_dir),
+        trace=TraceConfig(path=tmp_path / "traces.jsonl"),
+        stickers=StickerConfig(
+            enabled=True,
+            storage_dir=tmp_path / "stickers",
+            send_probability=1.0,
+            jev_select_enabled=False,
+            min_similarity=0.1,
+        ),
+    )
+    llm_client, llm_http, sdk_client = _make_llm_client(cfg.llm, llm_handler)
+
+    async def _fast_sleep(_sec: float) -> None:
+        await asyncio.sleep(0)
+
+    sent_calls: list[tuple[str, list[Any]]] = []
+
+    try:
+        async with SpectraBot(
+            cfg,
+            llm_client=llm_client,
+            sleep_fn=_fast_sleep,
+            rand_fn=lambda: 0.5,
+        ) as bot:
+            assert bot.adapter is not None and bot.sticker_store is not None
+            img_buf = io.BytesIO()
+            Image.new("RGB", (16, 16), (255, 180, 200)).save(img_buf, format="PNG")
+            rec, status = await bot.sticker_store.add_sticker_bytes(
+                img_buf.getvalue(),
+                description="害羞脸红捂脸",
+                emotion_tags=["害羞"],
+                use_vlm=False,
+            )
+            assert status == "added" and rec is not None
+
+            async def _fake_send_reply(text: str, **kwargs: Any) -> int:
+                sent_calls.append((text, list(kwargs.get("stickers", ()))))
+                return len(sent_calls)
+
+            bot.adapter.send_reply = _fake_send_reply  # type: ignore[method-assign]
+            waiter = _TraceWaiter(bot)
+
+            async def _send_dm(mid: int, text: str) -> None:
+                assert bot.adapter is not None
+                await bot.adapter.handle_event(
+                    {
+                        "post_type": "message",
+                        "message_type": "private",
+                        "self_id": 99999,
+                        "user_id": 30001,
+                        "message_id": mid,
+                        "time": 1700003000 + mid * 10,
+                        "sender": {"nickname": "小美"},
+                        "message": [{"type": "text", "data": {"text": text}}],
+                    }
+                )
+
+            # Turn 1: send_probability=1.0 -> text + sticker both sent.
+            await _send_dm(1, "夸你一句")
+            await waiter.wait_count(1)
+            assert "表情包使用指南" in seen_system_prompts[0]
+            assert sent_calls[0][0] == "嘿嘿不好意思啦"
+            assert len(sent_calls[0][1]) == 1
+            assert sent_calls[0][1][0].file_uri.startswith("base64://")
+
+            # Turn 2 & 3: send_probability=0.0 skips mixed but keeps standalone!
+            cfg.stickers.send_probability = 0.0
+            await _send_dm(2, "再夸一句")
+            await waiter.wait_count(2)
+            assert sent_calls[1] == ("嗯嗯知道啦", [])
+
+            await _send_dm(3, "发个表情")
+            await waiter.wait_count(3)
+            assert sent_calls[2][0] == ""
+            assert len(sent_calls[2][1]) == 1
+
+            refreshed = await bot.sticker_store.get_sticker(rec.id)
+            assert refreshed is not None and refreshed.use_count == 2
     finally:
         await sdk_client.close()
         await llm_http.aclose()

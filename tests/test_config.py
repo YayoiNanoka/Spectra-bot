@@ -565,6 +565,7 @@ def test_model_json_schema_has_webui_metadata() -> None:
         "trace",
         "web_search",
         "webui",
+        "stickers",
     ):
         assert section in schema["properties"]
         sec_meta = schema["properties"][section]
@@ -594,6 +595,8 @@ def test_model_json_schema_has_webui_metadata() -> None:
         "TraceConfig",
         "WebSearchConfig",
         "WebUIConfig",
+        "StickerConfig",
+        "StickerPromptsConfig",
     ):
         model_def = defs[model_name]
         assert cjk_re.search(model_def.get("title", "")), (
@@ -633,6 +636,15 @@ def test_model_json_schema_has_webui_metadata() -> None:
     for field_name, meta in defs["MemoryPromptsConfig"]["properties"].items():
         assert meta["x_widget"] == "textarea", f"MemoryPromptsConfig.{field_name}"
         assert meta["x_rows"] == 10, f"MemoryPromptsConfig.{field_name}"
+
+    assert defs["StickerConfig"]["properties"]["prompts"]["x_collapsed"] is True
+    sp = defs["StickerPromptsConfig"]["properties"]
+    assert sp["usage_system_prompt"]["x_rows"] == 6
+    assert sp["tagging_prompt"]["x_rows"] == 8
+    assert sp["jev_select_instructions"]["x_rows"] == 3
+    assert sp["jev_none_criteria"]["x_rows"] == 3
+    for name, meta in sp.items():
+        assert meta["x_widget"] == "textarea", f"StickerPromptsConfig.{name}"
 
 
 def test_example_config_matches_defaults(tmp_path: Path) -> None:

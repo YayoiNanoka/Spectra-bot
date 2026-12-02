@@ -1247,3 +1247,89 @@ async def test_custom_prompts_literal_braces_and_whitespace_fallback() -> None:
     assert _build_rerank_questions(1)["m0"][
         "instructions"
     ] == DEFAULT_JEV_RERANK_INSTRUCTIONS.replace("{index}", "0")
+
+
+async def test_select_sticker_choice_none_and_degraded() -> None:
+    cands = [
+        {"description": "小猫开心鼓掌", "emotion_tags": ["开心"]},
+        {"description": "摸头温柔安慰抱抱", "emotion_tags": ["安慰"]},
+    ]
+    s1_cfg = JevConfig(
+        base_url="https://opencode.ai/zen/v1/systemone",
+        api_key="sk-test",
+        model="jev-1.14",
+    )
+    oa_cfg = JevConfig(
+        base_url="https://openrouter.ai/api/alpha/decisions",
+        api_key="sk-test",
+        model="typesafe/jev-1.14",
+        protocol="openai_decision",
+    )
+
+    s1_body = {
+        "model": "jev-1.14",
+        "usage": {"input_tokens": 90},
+        "answers": {
+            "selected": {
+                "choice": "c1",
+                "probabilities": {"c0": 0.1, "c1": 0.8, "none": 0.1},
+            }
+        },
+    }
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _r: httpx.Response(200, json=s1_body))
+    ) as http:
+        client = JevClient(s1_cfg, http_client=http)
+        empty = await client.select_sticker(
+            query="抱抱", reply_text="没事", candidates=[]
+        )
+        assert empty.selected_index is None and empty.selected_key == "none"
+
+        res = await client.select_sticker(
+            query="摸头安慰",
+            reply_text="别难过啦，抱抱你",
+            candidates=cands,
+            recent_messages=["[小明]: 今天好累"],
+        )
+        assert res.selected_index == 1 and res.selected_key == "c1"
+        assert res.probability == pytest.approx(0.8) and res.degraded is False
+
+    oa_body = {
+        "model": "typesafe/jev-1.14",
+        "usage": {"prompt_tokens": 75},
+        "answers": [
+            {
+                "name": "selected",
+                "type": "choice",
+                "choice": "none",
+                "confidence": 0.9,
+                "probabilities": [
+                    {"value": "c0", "probability": 0.05},
+                    {"value": "c1", "probability": 0.05},
+                    {"value": "none", "probability": 0.9},
+                ],
+            }
+        ],
+    }
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _r: httpx.Response(200, json=oa_body))
+    ) as http:
+        res_none = await JevClient(oa_cfg, http_client=http).select_sticker(
+            query="严肃排障", reply_text="请检查配置", candidates=cands
+        )
+        assert res_none.selected_index is None and res_none.selected_key == "none"
+        assert res_none.degraded is False
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _r: httpx.Response(500, text="boom"))
+    ) as http:
+        res_deg = await JevClient(s1_cfg, http_client=http).select_sticker(
+            query="抱抱", reply_text="摸摸头", candidates=cands
+        )
+        assert res_deg.selected_index == 0 and res_deg.selected_key == "c0"
+        assert res_deg.degraded is True
+
+    res_unconf = await JevClient(JevConfig(api_key="")).select_sticker(
+        query="抱抱", reply_text="摸摸头", candidates=cands
+    )
+    assert res_unconf.selected_index == 0 and res_unconf.degraded is True

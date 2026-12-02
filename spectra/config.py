@@ -187,6 +187,39 @@ DEFAULT_PRIVATE_CONSOLIDATION_PROMPT = """\
    [YYYY-MM-DD HH:MM] 换算为绝对日期 YYYY-MM-DD 填入 event_time（否则填 null）。
 6. 宁缺毋滥：无长期价值的一次性寒暄不要写入记忆。"""
 
+DEFAULT_STICKER_USAGE_PROMPT = (
+    "【表情包使用指南】\n"
+    "当配上一张表情包能让语气更自然、更生动时（日常闲聊约每 3～4 轮配 1 次即可；"
+    "严肃排障、正经解答或沉重哀悼场景请勿随意配图，除非轻柔抱抱确实恰当），"
+    "可在回复末尾另起一行附加 `&&简短态度或动作画面描述&&`"
+    "（若只想单发一张表情包，可只输出 `&&描述&&` 不附文字）。\n"
+    "规则：\n"
+    "1. 对象关系：描述必须表达“你自己此刻想做出的表情或动作”"
+    "（如 `&&摸头安慰抱抱&&`、`&&害羞脸红捂脸&&`、`&&小丑自嘲&&`），"
+    "切勿机械照抄对方刚才的情绪词。\n"
+    "2. 严禁在正常回复正文中提及 `&&` 标记、表情包检索或内部配图规则。"
+)
+
+DEFAULT_STICKER_TAGGING_PROMPT = (
+    "请分析这张表情包（若为动图，画面为按时间顺序排列的 4×4 帧网格图），"
+    "结合可能提供的分类与文件名提示，仅输出一个合法 JSON 对象，"
+    "不要包含 Markdown 代码块或任何额外解释：\n"
+    '{"is_sticker": true, "reject_reason": "", "description": "25字内画面与动作描述", '
+    '"emotion_tags": ["标签1", "标签2"], "usage_scenarios": ["场景1", "场景2"], '
+    '"ocr_text": "图中文字"}\n'
+    "若图片明显不是表情包（如长截图、普通风景照、纯文字文档等），"
+    "将 is_sticker 设为 false 并简述 reject_reason。"
+)
+
+DEFAULT_STICKER_JEV_SELECT_INSTRUCTIONS = (
+    "结合对话上下文 recent_messages、机器人回复 reply_text 与配图意图 query，"
+    "从候选表情 candidates 中选出最贴切的一张；若均不贴切或配图多余则选择 none。"
+)
+DEFAULT_STICKER_JEV_NONE_CRITERIA = (
+    "所有候选表情的画面、配字或对象关系均与当前回复不贴切，"
+    "或者本轮纯文字回复已经足够自然、无需配图。"
+)
+
 
 class DatabaseConfig(BaseModel):
     """SQLite database storage and retention configuration."""
@@ -1429,6 +1462,164 @@ class WebUIConfig(BaseModel):
     )
 
 
+class StickerPromptsConfig(BaseModel):
+    """Customizable prompts for sticker usage, VLM tagging, and Jev selection."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+        title="表情包提示词配置",
+        json_schema_extra={
+            "description": (
+                "自定义对话配图使用指引、视觉打标与 Jev 候选精挑提示词"
+                "（留空则回退内置默认值）。"
+            )
+        },
+    )
+
+    usage_system_prompt: str = Field(
+        default=DEFAULT_STICKER_USAGE_PROMPT,
+        title="对话配图指引提示词",
+        description=(
+            "注入对话系统提示词的表情包使用规则，指导模型按需输出 &&描述&& 标记。"
+        ),
+        json_schema_extra={"x_widget": "textarea", "x_rows": 6},
+    )
+    tagging_prompt: str = Field(
+        default=DEFAULT_STICKER_TAGGING_PROMPT,
+        title="表情包视觉打标提示词",
+        description="导入或同步表情包时发送给视觉模型的结构化 JSON 打标提示词。",
+        json_schema_extra={"x_widget": "textarea", "x_rows": 8},
+    )
+    jev_select_instructions: str = Field(
+        default=DEFAULT_STICKER_JEV_SELECT_INSTRUCTIONS,
+        title="Jev 表情精挑指令",
+        description="调用 Jev 从召回候选表情中择优选择时的判断指令。",
+        json_schema_extra={"x_widget": "textarea", "x_rows": 3},
+    )
+    jev_none_criteria: str = Field(
+        default=DEFAULT_STICKER_JEV_NONE_CRITERIA,
+        title="Jev 放弃配图判据",
+        description="调用 Jev 精挑候选表情时，判定选择 none（不配图）的参考标准。",
+        json_schema_extra={"x_widget": "textarea", "x_rows": 3},
+    )
+
+
+class StickerConfig(BaseModel):
+    """Sticker library, recall, cooldown, Jev selection, and sync settings."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+        title="表情包配置",
+        json_schema_extra={
+            "description": "本地表情包库路径、召回阈值、冷却降权、Jev 精挑与同步设置。"
+        },
+    )
+
+    enabled: bool = Field(
+        default=True,
+        title="启用表情包系统",
+        description="是否启用本地表情包检索、配图标记解析与出站表情发送功能。",
+    )
+    storage_dir: Path = Field(
+        default=Path("data/stickers"),
+        title="表情包本地存储目录",
+        description="本地持久化保存表情包原始图片文件的目录路径。",
+    )
+    send_probability: float = Field(
+        default=0.35,
+        ge=0.0,
+        le=1.0,
+        allow_inf_nan=False,
+        title="图文回复配图触发概率",
+        description=(
+            "带文字回复附加表情包时的触发概率（0~1）；"
+            "仅发纯表情包且无文字时始终绕过该概率门控直接发送。"
+        ),
+    )
+    recall_top_k: int = Field(
+        default=5,
+        ge=1,
+        le=20,
+        title="向量召回候选数",
+        description="单次表情检索初筛保留送入精挑或发送的最大候选数量（1~20）。",
+    )
+    min_similarity: float = Field(
+        default=0.20,
+        ge=-1.0,
+        le=1.0,
+        allow_inf_nan=False,
+        title="召回最低相关度阈值",
+        description="表情初筛保留候选所需的最低混合相关度分数（-1.0~1.0）。",
+    )
+    cooldown_seconds: int = Field(
+        default=600,
+        ge=0,
+        title="单张表情重复发送冷却（秒）",
+        description="同一张表情包在发送后进入降权冷却期的持续秒数（0 表示不冷却）。",
+    )
+    cooldown_min_factor: float = Field(
+        default=0.25,
+        ge=0.0,
+        le=1.0,
+        allow_inf_nan=False,
+        title="冷却期最低降权系数",
+        description="表情刚发送完毕时的最低分数乘数，随后随冷却时间线性恢复至 1.0。",
+    )
+    jev_select_enabled: bool = Field(
+        default=True,
+        title="启用 Jev 候选精挑",
+        description=(
+            "开启后由 Jev 结合对话上下文与回复内容从召回候选中精挑最贴切的表情。"
+        ),
+    )
+    max_stickers_per_turn: int = Field(
+        default=1,
+        ge=1,
+        le=3,
+        title="单轮最多发送表情数",
+        description="单次回复中最多解析并发送的表情包数量上限（1~3）。",
+    )
+    inject_system_prompt: bool = Field(
+        default=True,
+        title="自动注入表情使用提示词",
+        description="当当前会话存在可用表情包时，自动向系统提示词追加表情使用指南。",
+    )
+    sync_qq_favorites_on_start: bool = Field(
+        default=False,
+        title="连接后自动同步 QQ 收藏表情",
+        description=(
+            "NapCat 成功连接并识别机器人 QQ 号后，后台自动拉取并入库 QQ 收藏表情。"
+        ),
+    )
+    sync_qq_favorites_count: int = Field(
+        default=64,
+        ge=1,
+        le=500,
+        title="同步 QQ 收藏表情上限",
+        description="单次从 NapCat 拉取 QQ 收藏表情的最大数量（1~500）。",
+    )
+    allow_collect_tool: bool = Field(
+        default=False,
+        title="启用收集表情工具接口（预留）",
+        description="是否向对话模型暴露预留的 collect_sticker 工具接口（默认关闭）。",
+    )
+    dhash_hamming_threshold: int = Field(
+        default=6,
+        ge=0,
+        le=64,
+        title="静态表情感知哈希去重阈值",
+        description=(
+            "静态表情 64 位 dHash 汉明距离小于等于该值时视为重复图跳过（0~64）。"
+        ),
+    )
+    prompts: StickerPromptsConfig = Field(
+        default_factory=StickerPromptsConfig,
+        title="高级表情包提示词",
+        description="折叠高级项：自定义对话配图指引、视觉打标与 Jev 精挑提示词。",
+        json_schema_extra={"x_collapsed": True},
+    )
+
+
 class AppConfig(BaseModel):
     """Root application configuration for Spectra-bot."""
 
@@ -1502,6 +1693,11 @@ class AppConfig(BaseModel):
         default_factory=WebUIConfig,
         title="配置台 WebUI",
         description="本地 Schema 驱动配置台服务端口与访问鉴权配置。",
+    )
+    stickers: StickerConfig = Field(
+        default_factory=StickerConfig,
+        title="表情包",
+        description="本地表情包库、召回精挑、冷却降权、同步与提示词注入设置。",
     )
 
 

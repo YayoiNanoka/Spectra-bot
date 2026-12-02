@@ -1,0 +1,1006 @@
+"""Sticker library, VLM tagging, pack importer, inline query parser, and recall."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import hashlib
+import io
+import json
+import logging
+import os
+import re
+import tempfile
+import time
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import httpx
+from PIL import Image, ImageOps
+
+from spectra.config import DEFAULT_STICKER_TAGGING_PROMPT, StickerConfig
+from spectra.db import Database
+from spectra.embedding import EmbeddingClient, cosine_similarity, unpack_vector
+from spectra.jev import JevClient
+from spectra.llm import ToolSpec
+from spectra.vision import ImageCaptioner
+
+logger = logging.getLogger(__name__)
+
+_MIGRATIONS: tuple[str, ...] = (
+    """
+    CREATE TABLE stickers (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        sha256 TEXT NOT NULL,
+        dhash TEXT NOT NULL DEFAULT '',
+        scope TEXT NOT NULL DEFAULT 'global',
+        enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+        pack_id TEXT NOT NULL DEFAULT '',
+        category TEXT NOT NULL DEFAULT '',
+        file_path TEXT NOT NULL,
+        mime_type TEXT NOT NULL DEFAULT 'image/png',
+        is_animated INTEGER NOT NULL DEFAULT 0 CHECK (is_animated IN (0, 1)),
+        source TEXT NOT NULL DEFAULT 'manual',
+        qq_res_id TEXT NOT NULL DEFAULT '',
+        qq_md5 TEXT NOT NULL DEFAULT '',
+        description TEXT NOT NULL DEFAULT '',
+        emotion_tags TEXT NOT NULL DEFAULT '[]',
+        usage_scenarios TEXT NOT NULL DEFAULT '[]',
+        ocr_text TEXT NOT NULL DEFAULT '',
+        embedding BLOB,
+        embedding_model TEXT NOT NULL DEFAULT '',
+        use_count INTEGER NOT NULL DEFAULT 0,
+        last_used_at INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        UNIQUE (sha256, scope)
+    );
+    CREATE INDEX idx_stickers_scope_enabled ON stickers(scope, enabled);
+    CREATE INDEX idx_stickers_category ON stickers(category);
+    """,
+)
+
+_IMAGE_EXTS = frozenset({".gif", ".png", ".jpg", ".jpeg", ".webp"})
+_FORMAT_MIME_EXT = {
+    "GIF": ("image/gif", ".gif"),
+    "PNG": ("image/png", ".png"),
+    "WEBP": ("image/webp", ".webp"),
+    "JPEG": ("image/jpeg", ".jpg"),
+    "JPG": ("image/jpeg", ".jpg"),
+}
+_CODE_SPAN_RE = re.compile(r"```[\s\S]*?```|`[^`\r\n]*`")
+_OWN_LINE_MARKER_RE = re.compile(r"(?m)^[ \t]*&&([^&\r\n]{1,60})&&[ \t]*(?:\r?\n)?")
+_TRAILING_MARKER_RE = re.compile(r"[ \t]*&&([^&\r\n]{1,60})&&[ \t]*\Z")
+_ASCII_TOKEN_RE = re.compile(r"[a-z0-9_+#.-]{2,}")
+_CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]{2,}")
+_JSON_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
+_SELECT_COLS = (
+    "id, sha256, dhash, scope, enabled, pack_id, category, file_path, mime_type, "
+    "is_animated, source, qq_res_id, qq_md5, description, emotion_tags, "
+    "usage_scenarios, ocr_text, embedding, embedding_model, use_count, "
+    "last_used_at, created_at, updated_at"
+)
+
+
+def _dumps_list(items: Sequence[str]) -> str:
+    return json.dumps(list(items), ensure_ascii=False)
+
+
+def _join_searchable(
+    description: str,
+    emotion_tags: Sequence[str],
+    usage_scenarios: Sequence[str],
+    ocr_text: str,
+    category: str,
+) -> str:
+    parts = (
+        description,
+        " ".join(emotion_tags),
+        " ".join(usage_scenarios),
+        ocr_text,
+        category,
+    )
+    return " ".join(p.strip() for p in parts if p and p.strip())
+
+
+@dataclass(slots=True, frozen=True)
+class StickerRecord:
+    """Persisted sticker metadata and optional float32 embedding."""
+
+    id: int
+    sha256: str
+    dhash: str
+    scope: str
+    enabled: bool
+    pack_id: str
+    category: str
+    file_path: str
+    mime_type: str
+    is_animated: bool
+    source: str
+    qq_res_id: str
+    qq_md5: str
+    description: str
+    emotion_tags: tuple[str, ...]
+    usage_scenarios: tuple[str, ...]
+    ocr_text: str
+    embedding: bytes | None
+    embedding_model: str
+    use_count: int
+    last_used_at: int
+    created_at: int
+    updated_at: int
+
+    @property
+    def searchable_text(self) -> str:
+        return _join_searchable(
+            self.description,
+            self.emotion_tags,
+            self.usage_scenarios,
+            self.ocr_text,
+            self.category,
+        )
+
+    def to_jev_candidate(self) -> dict[str, Any]:
+        return {
+            "description": self.description,
+            "emotion_tags": list(self.emotion_tags),
+            "usage_scenarios": list(self.usage_scenarios),
+            "ocr_text": self.ocr_text,
+            "category": self.category,
+        }
+
+
+@dataclass(slots=True, frozen=True)
+class StickerSearchHit:
+    """Scored recall candidate returned by :meth:`StickerStore.search_stickers`."""
+
+    record: StickerRecord
+    score: float
+    raw_score: float
+    cooldown_factor: float
+
+
+@dataclass(slots=True, frozen=True)
+class StickerSyncResult:
+    """Summary counters returned by pack import or QQ favorite sync."""
+
+    total: int = 0
+    added: int = 0
+    skipped: int = 0
+    rejected: int = 0
+    failed: int = 0
+
+
+def _parse_str_tuple(raw: Any) -> tuple[str, ...]:
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except json.JSONDecodeError:
+            return ()
+    if not isinstance(raw, Sequence) or isinstance(raw, str | bytes):
+        return ()
+    return tuple(dict.fromkeys(s for x in raw if (s := str(x).strip())))
+
+
+def _row_to_record(row: Any) -> StickerRecord:
+    raw_emb = row["embedding"]
+    return StickerRecord(
+        id=int(row["id"]),
+        sha256=str(row["sha256"]),
+        dhash=str(row["dhash"] or ""),
+        scope=str(row["scope"]),
+        enabled=bool(row["enabled"]),
+        pack_id=str(row["pack_id"] or ""),
+        category=str(row["category"] or ""),
+        file_path=str(row["file_path"]),
+        mime_type=str(row["mime_type"] or "image/png"),
+        is_animated=bool(row["is_animated"]),
+        source=str(row["source"] or "manual"),
+        qq_res_id=str(row["qq_res_id"] or ""),
+        qq_md5=str(row["qq_md5"] or ""),
+        description=str(row["description"] or ""),
+        emotion_tags=_parse_str_tuple(row["emotion_tags"]),
+        usage_scenarios=_parse_str_tuple(row["usage_scenarios"]),
+        ocr_text=str(row["ocr_text"] or ""),
+        embedding=bytes(raw_emb) if raw_emb is not None else None,
+        embedding_model=str(row["embedding_model"] or ""),
+        use_count=int(row["use_count"] or 0),
+        last_used_at=int(row["last_used_at"] or 0),
+        created_at=int(row["created_at"] or 0),
+        updated_at=int(row["updated_at"] or 0),
+    )
+
+
+def _compute_dhash64(image: Image.Image) -> str:
+    oriented = ImageOps.exif_transpose(image)
+    try:
+        with oriented.convert("L").resize((9, 8), Image.Resampling.LANCZOS) as gray:
+            px = gray.tobytes()
+    finally:
+        if oriented is not image:
+            oriented.close()
+    bits = 0
+    for r in range(8):
+        off = r * 9
+        for c in range(8):
+            bits = (bits << 1) | (1 if px[off + c] > px[off + c + 1] else 0)
+    return f"{bits:016x}"
+
+
+def _inspect_image_sync(raw_bytes: bytes) -> tuple[str, str, bool, str]:
+    with Image.open(io.BytesIO(raw_bytes)) as img:
+        is_anim = bool(
+            getattr(img, "is_animated", False) or getattr(img, "n_frames", 1) > 1
+        )
+        mime, ext = _FORMAT_MIME_EXT.get(
+            (img.format or "PNG").upper(), ("image/png", ".png")
+        )
+        dhash = "" if is_anim else _compute_dhash64(img)
+    return mime, ext, is_anim, dhash
+
+
+def _hamming_hex(a: str, b: str) -> int:
+    if len(a) != 16 or len(b) != 16:
+        return 64
+    try:
+        return (int(a, 16) ^ int(b, 16)).bit_count()
+    except ValueError:
+        return 64
+
+
+def _write_file_atomic(target: Path, data: bytes) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if target.is_file():
+        return
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=target.parent,
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp:
+            tmp_path = Path(tmp.name)
+            tmp.write(data)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        os.replace(tmp_path, target)
+    except BaseException:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def load_sticker_base64_uri(
+    record: StickerRecord, *, storage_dir: Path | None = None
+) -> str | None:
+    """Read a sticker file from disk and return a OneBot ``base64://`` URI."""
+    path = Path(record.file_path)
+    if not path.is_file() and storage_dir is not None:
+        fallback = storage_dir / path.name
+        if fallback.is_file():
+            path = fallback
+    if not path.is_file():
+        return None
+    try:
+        raw = path.read_bytes()
+    except OSError as exc:
+        logger.warning("Failed to read sticker file %s: %s", path, exc)
+        return None
+    return f"base64://{base64.b64encode(raw).decode('ascii')}" if raw else None
+
+
+def clean_meme_stem(stem: str) -> str:
+    """Clean numeric prefixes and trailing copy indices from meme filenames."""
+    cleaned = re.sub(r"^\d+[_\-\s]+", "", stem.strip())
+    cleaned = re.sub(r"(?:\s+|_)\d+$", "", cleaned)
+    return cleaned.strip() or stem.strip()
+
+
+def extract_sticker_queries(
+    text: str, *, max_queries: int = 1
+) -> tuple[str, list[str]]:
+    """Safely extract inline ``&&query&&`` markers outside code spans."""
+    if not text:
+        return "", []
+    stashed: list[str] = []
+
+    def _stash(m: re.Match[str]) -> str:
+        stashed.append(m.group(0))
+        return f"\x00SPEC_CODE_{len(stashed) - 1}\x00"
+
+    protected = _CODE_SPAN_RE.sub(_stash, text)
+    found: list[str] = []
+
+    def _collect(raw: str) -> None:
+        if (q := raw.strip()) and q not in found:
+            found.append(q)
+
+    def _on_line(m: re.Match[str]) -> str:
+        _collect(m.group(1))
+        return ""
+
+    stripped = _OWN_LINE_MARKER_RE.sub(_on_line, protected)
+    while (tail := _TRAILING_MARKER_RE.search(stripped)) is not None:
+        _collect(tail.group(1))
+        stripped = stripped[: tail.start()]
+    for idx, orig in enumerate(stashed):
+        stripped = stripped.replace(f"\x00SPEC_CODE_{idx}\x00", orig)
+    return re.sub(r"\n{3,}", "\n\n", stripped).strip(), found[: max(0, max_queries)]
+
+
+def _lexical_score(query: str, content: str) -> float:
+    q_cf = query.strip().casefold()
+    if not q_cf or not content:
+        return 0.0
+    c_cf = content.casefold()
+    if len(q_cf) >= 2 and q_cf in c_cf:
+        return 1.0
+    tokens = list(
+        dict.fromkeys(
+            [
+                *_ASCII_TOKEN_RE.findall(q_cf),
+                *(
+                    run[i : i + 2]
+                    for run in _CJK_RUN_RE.findall(q_cf)
+                    for i in range(len(run) - 1)
+                ),
+            ]
+        )
+    )
+    if not tokens:
+        return 1.0 if len(q_cf) == 1 and q_cf in c_cf else 0.0
+    return sum(1 for t in tokens if t in c_cf) / len(tokens)
+
+
+def _parse_tagging_json(raw: str | None) -> dict[str, Any] | None:
+    if not raw or not raw.strip():
+        return None
+    cleaned = _JSON_FENCE_RE.sub("", raw.strip()).strip()
+    start, end = cleaned.find("{"), cleaned.rfind("}")
+    if start == -1 or end < start:
+        return None
+    try:
+        parsed = json.loads(cleaned[start : end + 1])
+    except json.JSONDecodeError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _load_json(path: Path) -> Any:
+    if not path.is_file():
+        return None
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def _read_pack_meta(pack_dir: Path) -> tuple[str, dict[str, str]]:
+    pack_id, cat_descs = pack_dir.name, {}
+    for fname in ("manifest.json", "memes_data.json"):
+        data = _load_json(pack_dir / fname)
+        if not isinstance(data, Mapping):
+            continue
+        if fname == "manifest.json":
+            for key in ("pack_id", "id", "name"):
+                if isinstance(data.get(key), str) and data[key].strip():
+                    pack_id = data[key].strip()
+                    break
+        cats = (
+            data.get("categories")
+            if isinstance(data.get("categories"), Mapping)
+            else data
+        )
+        if isinstance(cats, Mapping):
+            for k, v in cats.items():
+                if isinstance(v, str) and v.strip():
+                    cat_descs.setdefault(str(k), v.strip())
+                elif isinstance(v, Mapping):
+                    desc = v.get("description") or v.get("desc")
+                    if isinstance(desc, str) and desc.strip():
+                        cat_descs.setdefault(str(k), desc.strip())
+    return pack_id, cat_descs
+
+
+def _scan_pack_dir_sync(
+    root: Path,
+) -> tuple[str, dict[str, str], dict[str, str], list[tuple[Path, str]]]:
+    if not root.is_dir():
+        raise FileNotFoundError(f"Meme pack directory not found: {root}")
+    pack_id, cat_descs = _read_pack_meta(root)
+    src_raw = _load_json(root / "source_index.json")
+    src_titles: dict[str, str] = {}
+    if isinstance(src_raw, Mapping):
+        for entry in (
+            src_raw.get("images") if isinstance(src_raw.get("images"), list) else ()
+        ):
+            if isinstance(entry, Mapping):
+                raw_lbl = str(entry.get("title") or entry.get("source_name") or "")
+                lbl = clean_meme_stem(Path(raw_lbl).stem) if raw_lbl.strip() else ""
+                for k in ("path", "filename"):
+                    if (kv := str(entry.get(k) or "").strip()) and lbl:
+                        src_titles[kv] = lbl
+    memes_root = root / "memes" if (root / "memes").is_dir() else root
+    files = [
+        (
+            p,
+            p.relative_to(memes_root).parts[0]
+            if len(p.relative_to(memes_root).parts) > 1
+            else "",
+        )
+        for p in sorted(memes_root.rglob("*"))
+        if p.is_file() and p.suffix.lower() in _IMAGE_EXTS
+    ]
+    return pack_id, cat_descs, src_titles, files
+
+
+class StickerStore:
+    """SQLite-backed sticker storage, VLM tagging, pack import, and recall."""
+
+    def __init__(
+        self,
+        db: Database,
+        config: StickerConfig,
+        *,
+        captioner: ImageCaptioner | None = None,
+        embedding_client: EmbeddingClient | None = None,
+    ) -> None:
+        self._db = db
+        self._config = config
+        self._captioner = captioner
+        self._embedding_client = embedding_client
+
+    async def init(self) -> None:
+        """Apply SQLite migrations for the ``stickers`` table."""
+        await self._db.migrate("stickers", _MIGRATIONS)
+
+    @staticmethod
+    def _scopes(group_id: str | None, user_id: str) -> tuple[str, str]:
+        return (
+            "global",
+            f"group:{group_id}" if group_id is not None else f"private:{user_id}",
+        )
+
+    async def has_enabled_stickers(self, *, group_id: str | None, user_id: str) -> bool:
+        """Return whether at least one enabled sticker is visible in this chat."""
+        row = await self._db.fetchone(
+            "SELECT 1 AS ok FROM stickers "
+            "WHERE enabled = 1 AND scope IN (?, ?) LIMIT 1",
+            self._scopes(group_id, user_id),
+        )
+        return row is not None
+
+    async def get_sticker(self, sticker_id: int) -> StickerRecord | None:
+        """Fetch a single sticker by primary key."""
+        row = await self._db.fetchone(
+            f"SELECT {_SELECT_COLS} FROM stickers WHERE id = ?", (int(sticker_id),)
+        )
+        return _row_to_record(row) if row is not None else None
+
+    async def list_stickers(
+        self,
+        *,
+        scope: str | None = None,
+        category: str | None = None,
+        query: str = "",
+        include_disabled: bool = True,
+    ) -> list[StickerRecord]:
+        """List stickers with optional scope, category, enabled, and text filters."""
+        clauses, params = [], []
+        if not include_disabled:
+            clauses.append("enabled = 1")
+        if scope and scope.strip():
+            clauses.append("scope = ?")
+            params.append(scope.strip())
+        if category and category.strip():
+            clauses.append("category = ?")
+            params.append(category.strip())
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        rows = await self._db.fetchall(
+            f"SELECT {_SELECT_COLS} FROM stickers {where} ORDER BY id DESC", params
+        )
+        records = [_row_to_record(r) for r in rows]
+        if q_cf := query.strip().casefold():
+            records = [
+                r
+                for r in records
+                if q_cf in r.searchable_text.casefold() or q_cf in r.pack_id.casefold()
+            ]
+        return records
+
+    async def _is_dup_dhash(self, dhash: str, *, scope: str) -> bool:
+        if not dhash:
+            return False
+        thr = self._config.dhash_hamming_threshold
+        rows = await self._db.fetchall(
+            "SELECT dhash FROM stickers "
+            "WHERE scope = ? AND is_animated = 0 AND dhash != ''",
+            (scope,),
+        )
+        return any(_hamming_hex(dhash, str(r["dhash"])) <= thr for r in rows)
+
+    async def _embed(self, text: str) -> tuple[bytes | None, str]:
+        if self._embedding_client is None or not text.strip():
+            return None, ""
+        res = await self._embedding_client.embed_one(text)
+        return (res.blob, res.model_tag) if res is not None else (None, "")
+
+    async def add_sticker_bytes(
+        self,
+        raw_bytes: bytes,
+        *,
+        scope: str = "global",
+        source: str = "manual",
+        pack_id: str = "",
+        category: str = "",
+        qq_res_id: str = "",
+        qq_md5: str = "",
+        description: str | None = None,
+        emotion_tags: Sequence[str] | None = None,
+        usage_scenarios: Sequence[str] | None = None,
+        ocr_text: str | None = None,
+        hint: str = "",
+        use_vlm: bool = True,
+        trusted: bool = False,
+        now: int | None = None,
+    ) -> tuple[StickerRecord | None, str]:
+        """Ingest image bytes with SHA-256 + static dHash dedup, VLM, and embedding."""
+        if not raw_bytes:
+            return None, "failed"
+        digest = hashlib.sha256(raw_bytes).hexdigest()
+        if await self._db.fetchone(
+            "SELECT 1 FROM stickers WHERE sha256 = ? AND scope = ?", (digest, scope)
+        ):
+            return None, "skipped"
+
+        try:
+            mime, ext, is_anim, dhash = await asyncio.to_thread(
+                _inspect_image_sync, raw_bytes
+            )
+        except Exception as exc:
+            logger.warning("Failed to inspect sticker image bytes: %s", exc)
+            return None, "failed"
+
+        if not is_anim and await self._is_dup_dhash(dhash, scope=scope):
+            return None, "skipped"
+
+        desc = (description or "").strip()
+        tags = _parse_str_tuple(emotion_tags or ())
+        scenarios = _parse_str_tuple(usage_scenarios or ())
+        ocr = (ocr_text or "").strip()
+
+        if use_vlm and not desc and self._captioner is not None:
+            base = (
+                self._config.prompts.tagging_prompt.strip()
+                or DEFAULT_STICKER_TAGGING_PROMPT
+            )
+            prompt = f"{base}\n补充提示：{hint.strip()}" if hint.strip() else base
+            parsed = _parse_tagging_json(
+                await self._captioner.analyze_image_bytes(raw_bytes, prompt=prompt)
+            )
+            if parsed is not None:
+                if not trusted and parsed.get("is_sticker") is False:
+                    return None, "rejected"
+                desc = str(parsed.get("description") or "").strip()
+                tags = _parse_str_tuple(parsed.get("emotion_tags"))
+                scenarios = _parse_str_tuple(parsed.get("usage_scenarios"))
+                ocr = str(parsed.get("ocr_text") or "").strip()
+
+        if not desc and hint.strip():
+            desc = hint.strip()[:60]
+
+        file_path = self._config.storage_dir / f"{digest}{ext}"
+        await asyncio.to_thread(_write_file_atomic, file_path, raw_bytes)
+        emb_blob, emb_model = await self._embed(
+            _join_searchable(desc, tags, scenarios, ocr, category)
+        )
+        ts = int(now if now is not None else time.time())
+        res = await self._db.execute(
+            "INSERT OR IGNORE INTO stickers ("
+            "sha256, dhash, scope, enabled, pack_id, category, file_path, mime_type, "
+            "is_animated, source, qq_res_id, qq_md5, description, emotion_tags, "
+            "usage_scenarios, ocr_text, embedding, embedding_model, use_count, "
+            "last_used_at, created_at, updated_at"
+            ") VALUES (?,?,?,1,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,0,?,?)",
+            (
+                digest,
+                dhash,
+                scope,
+                pack_id,
+                category,
+                str(file_path),
+                mime,
+                int(is_anim),
+                source,
+                qq_res_id,
+                qq_md5,
+                desc,
+                _dumps_list(tags),
+                _dumps_list(scenarios),
+                ocr,
+                emb_blob,
+                emb_model,
+                ts,
+                ts,
+            ),
+        )
+        if res.rowcount == 0 or res.lastrowid is None:
+            return None, "skipped"
+        return await self.get_sticker(int(res.lastrowid)), "added"
+
+    async def update_sticker(
+        self,
+        sticker_id: int,
+        *,
+        description: str | None = None,
+        emotion_tags: Sequence[str] | None = None,
+        usage_scenarios: Sequence[str] | None = None,
+        ocr_text: str | None = None,
+        category: str | None = None,
+        enabled: bool | None = None,
+    ) -> StickerRecord | None:
+        """Update sticker metadata/enabled flag and recompute embedding on edits."""
+        cur = await self.get_sticker(sticker_id)
+        if cur is None:
+            return None
+        new_desc = cur.description if description is None else description.strip()
+        new_tags = (
+            cur.emotion_tags if emotion_tags is None else _parse_str_tuple(emotion_tags)
+        )
+        new_sc = (
+            cur.usage_scenarios
+            if usage_scenarios is None
+            else _parse_str_tuple(usage_scenarios)
+        )
+        new_ocr = cur.ocr_text if ocr_text is None else ocr_text.strip()
+        new_cat = cur.category if category is None else category.strip()
+        new_en = cur.enabled if enabled is None else bool(enabled)
+
+        emb_blob, emb_model = cur.embedding, cur.embedding_model
+        new_fields = (new_desc, new_tags, new_sc, new_ocr, new_cat)
+        old_fields = (
+            cur.description,
+            cur.emotion_tags,
+            cur.usage_scenarios,
+            cur.ocr_text,
+            cur.category,
+        )
+        if new_fields != old_fields:
+            emb_blob, emb_model = await self._embed(_join_searchable(*new_fields))
+        await self._db.execute(
+            "UPDATE stickers SET description=?, emotion_tags=?, usage_scenarios=?, "
+            "ocr_text=?, category=?, enabled=?, embedding=?, embedding_model=?, "
+            "updated_at=? WHERE id=?",
+            (
+                new_desc,
+                _dumps_list(new_tags),
+                _dumps_list(new_sc),
+                new_ocr,
+                new_cat,
+                int(new_en),
+                emb_blob,
+                emb_model,
+                int(time.time()),
+                int(sticker_id),
+            ),
+        )
+        return await self.get_sticker(sticker_id)
+
+    async def delete_sticker(
+        self, sticker_id: int, *, remove_file_if_unreferenced: bool = True
+    ) -> bool:
+        """Delete a sticker row and optionally remove its unreferenced disk file."""
+        cur = await self.get_sticker(sticker_id)
+        if cur is None:
+            return False
+        res = await self._db.execute(
+            "DELETE FROM stickers WHERE id = ?", (int(sticker_id),)
+        )
+        if res.rowcount == 0:
+            return False
+        if remove_file_if_unreferenced and cur.file_path:
+            if not await self._db.fetchone(
+                "SELECT 1 FROM stickers WHERE file_path = ? LIMIT 1", (cur.file_path,)
+            ):
+                try:
+                    await asyncio.to_thread(Path(cur.file_path).unlink, missing_ok=True)
+                except OSError as exc:
+                    logger.warning(
+                        "Failed to unlink sticker file %s: %s", cur.file_path, exc
+                    )
+        return True
+
+    async def record_used(
+        self, sticker_ids: Sequence[int], *, now: int | None = None
+    ) -> None:
+        """Increment ``use_count`` and update ``last_used_at`` for sent stickers."""
+        ts = int(now if now is not None else time.time())
+        for sid in sticker_ids:
+            await self._db.execute(
+                "UPDATE stickers SET use_count=use_count+1, "
+                "last_used_at=?, updated_at=? WHERE id=?",
+                (ts, ts, int(sid)),
+            )
+
+    async def import_meme_pack(
+        self,
+        pack_dir: Path,
+        *,
+        concurrency: int = 4,
+        trusted: bool = False,
+        on_progress: Callable[[int, int], None] | None = None,
+    ) -> StickerSyncResult:
+        """Import a ``meme_manager`` directory pack into ``scope='global'``."""
+        root = Path(pack_dir)
+        pack_id, cat_descs, src_map, files = await asyncio.to_thread(
+            _scan_pack_dir_sync, root
+        )
+        if not files:
+            return StickerSyncResult()
+
+        known = {
+            str(r["sha256"])
+            for r in await self._db.fetchall(
+                "SELECT sha256 FROM stickers WHERE scope = 'global'"
+            )
+        }
+        sem = asyncio.Semaphore(max(1, concurrency))
+        counts = {"added": 0, "skipped": 0, "rejected": 0, "failed": 0}
+        done = 0
+
+        async def _one(fp: Path, cat: str) -> None:
+            nonlocal done
+            async with sem:
+                try:
+                    raw = await asyncio.to_thread(fp.read_bytes)
+                    digest = hashlib.sha256(raw).hexdigest()
+                    if digest in known:
+                        counts["skipped"] += 1
+                    else:
+                        parts = [
+                            p
+                            for p in (
+                                cat,
+                                cat_descs.get(cat, ""),
+                                clean_meme_stem(fp.stem),
+                            )
+                            if p
+                        ]
+                        extra = src_map.get(str(fp.relative_to(root))) or src_map.get(
+                            fp.name
+                        )
+                        if extra and extra not in parts:
+                            parts.append(extra)
+                        _, status = await self.add_sticker_bytes(
+                            raw,
+                            scope="global",
+                            source="meme_pack",
+                            pack_id=pack_id,
+                            category=cat,
+                            hint=" / ".join(parts),
+                            use_vlm=True,
+                            trusted=trusted,
+                        )
+                        counts[status] += 1
+                        if status == "added":
+                            known.add(digest)
+                except Exception as exc:
+                    logger.warning("Failed to import meme %s: %s", fp, exc)
+                    counts["failed"] += 1
+                finally:
+                    done += 1
+                    if on_progress is not None:
+                        on_progress(done, len(files))
+
+        await asyncio.gather(*(_one(p, c) for p, c in files))
+        return StickerSyncResult(total=len(files), **counts)
+
+    async def sync_qq_favorites(
+        self, adapter: Any, *, self_id: str | None = None
+    ) -> StickerSyncResult:
+        """Fetch QQ custom favorite stickers from NapCat and ingest into ``global``."""
+        items = await adapter.fetch_custom_face_detail(
+            count=self._config.sync_qq_favorites_count, self_id=self_id
+        )
+        if not items:
+            return StickerSyncResult()
+        counts = {"added": 0, "skipped": 0, "rejected": 0, "failed": 0}
+        http_client: httpx.AsyncClient | None = None
+        try:
+            for item in items:
+                url = str(
+                    item.get("url") or item.get("file") or item.get("src") or ""
+                ).strip()
+                if not url:
+                    counts["failed"] += 1
+                    continue
+                try:
+                    if self._captioner is not None:
+                        raw = await self._captioner.load_image_bytes(url)
+                    else:
+                        http_client = http_client or httpx.AsyncClient(timeout=15.0)
+                        resp = await http_client.get(url)
+                        resp.raise_for_status()
+                        raw = resp.content
+                    res_id = str(
+                        item.get("res_id")
+                        or item.get("emoji_id")
+                        or item.get("id")
+                        or ""
+                    ).strip()
+                    md5 = str(item.get("md5") or item.get("file_md5") or "").strip()
+                    _, status = await self.add_sticker_bytes(
+                        raw,
+                        scope="global",
+                        source="qq_favorite",
+                        qq_res_id=res_id,
+                        qq_md5=md5,
+                        use_vlm=True,
+                        trusted=True,
+                    )
+                    counts[status] += 1
+                except Exception as exc:
+                    logger.warning("Failed to sync QQ favorite (%s): %s", url, exc)
+                    counts["failed"] += 1
+        finally:
+            if http_client is not None:
+                await http_client.aclose()
+        return StickerSyncResult(total=len(items), **counts)
+
+    async def search_stickers(
+        self,
+        query: str,
+        *,
+        group_id: str | None,
+        user_id: str,
+        top_k: int | None = None,
+        now: int | None = None,
+    ) -> list[StickerSearchHit]:
+        """Recall enabled stickers using hybrid scoring and cooldown decay."""
+        cleaned = query.strip()
+        if not cleaned:
+            return []
+        rows = await self._db.fetchall(
+            f"SELECT {_SELECT_COLS} FROM stickers "
+            "WHERE enabled = 1 AND scope IN (?, ?)",
+            self._scopes(group_id, user_id),
+        )
+        if not rows:
+            return []
+
+        by_sha: dict[str, StickerRecord] = {}
+        for row in rows:
+            rec = _row_to_record(row)
+            prev = by_sha.get(rec.sha256)
+            if prev is None or (prev.scope == "global" and rec.scope != "global"):
+                by_sha[rec.sha256] = rec
+
+        q_emb = (
+            await self._embedding_client.embed_one(cleaned)
+            if self._embedding_client is not None
+            else None
+        )
+        q_vec = unpack_vector(q_emb.blob) if q_emb is not None else None
+        q_model = q_emb.model_tag if q_emb is not None else ""
+        min_sim = max(0.01, self._config.min_similarity)
+        now_ts = int(now if now is not None else time.time())
+        cd_sec, cd_min = self._config.cooldown_seconds, self._config.cooldown_min_factor
+
+        hits: list[StickerSearchHit] = []
+        for rec in by_sha.values():
+            lex = _lexical_score(cleaned, rec.searchable_text)
+            if (
+                q_vec is not None
+                and rec.embedding is not None
+                and rec.embedding_model == q_model
+            ):
+                try:
+                    vec = cosine_similarity(q_vec, unpack_vector(rec.embedding))
+                    raw_score = 0.75 * max(0.0, vec) + 0.25 * lex
+                except ValueError:
+                    raw_score = lex
+            else:
+                raw_score = lex
+            if raw_score < min_sim:
+                continue
+
+            cd_factor = 1.0
+            if cd_sec > 0 and rec.last_used_at > 0:
+                elapsed = max(0, now_ts - rec.last_used_at)
+                if elapsed < cd_sec:
+                    cd_factor = cd_min + (1.0 - cd_min) * (elapsed / cd_sec)
+            hits.append(
+                StickerSearchHit(rec, raw_score * cd_factor, raw_score, cd_factor)
+            )
+
+        hits.sort(key=lambda h: (-h.score, -h.raw_score, h.record.id))
+        return hits[: max(1, top_k if top_k is not None else self._config.recall_top_k)]
+
+    async def resolve_stickers_for_queries(
+        self,
+        queries: Sequence[str],
+        *,
+        group_id: str | None,
+        user_id: str,
+        jev_client: JevClient | None = None,
+        reply_text: str = "",
+        recent_messages: Sequence[str] = (),
+        max_stickers: int | None = None,
+        now: int | None = None,
+    ) -> list[StickerRecord]:
+        """Resolve extracted ``&&query&&`` intents into stickers via recall + Jev."""
+        cap = (
+            max_stickers
+            if max_stickers is not None
+            else self._config.max_stickers_per_turn
+        )
+        chosen: list[StickerRecord] = []
+        seen_shas: set[str] = set()
+
+        for query in queries:
+            if len(chosen) >= cap:
+                break
+            hits = [
+                h
+                for h in await self.search_stickers(
+                    query, group_id=group_id, user_id=user_id, now=now
+                )
+                if h.record.sha256 not in seen_shas
+            ]
+            if not hits:
+                continue
+            if self._config.jev_select_enabled and jev_client is not None:
+                sel = await jev_client.select_sticker(
+                    query=query,
+                    reply_text=reply_text,
+                    candidates=[h.record.to_jev_candidate() for h in hits],
+                    recent_messages=recent_messages,
+                    instructions=self._config.prompts.jev_select_instructions,
+                    none_criteria=self._config.prompts.jev_none_criteria,
+                )
+                rec = (
+                    hits[sel.selected_index].record
+                    if sel.selected_index is not None
+                    and 0 <= sel.selected_index < len(hits)
+                    else None
+                )
+            else:
+                rec = hits[0].record
+            if rec is not None:
+                seen_shas.add(rec.sha256)
+                chosen.append(rec)
+        return chosen
+
+
+def build_collect_sticker_tool(
+    sticker_store: StickerStore, *, group_id: str | None, user_id: str
+) -> ToolSpec:
+    """Build the reserved ``collect_sticker`` :class:`ToolSpec` extension stub."""
+    _ = (sticker_store, group_id, user_id)
+
+    async def _collect_sticker(description: Any = "", **_ignored: Any) -> str:
+        _ = description
+        return json.dumps(
+            {"ok": False, "error": "表情包收集接口暂未启用实现。"}, ensure_ascii=False
+        )
+
+    return ToolSpec(
+        name="collect_sticker",
+        description="预留接口：收藏当前对话中的表情包到本地表情库（当前版本暂未启用实现）。",
+        parameters={
+            "type": "object",
+            "properties": {
+                "description": {
+                    "type": "string",
+                    "description": "可选的表情包备注描述。",
+                }
+            },
+            "required": [],
+        },
+        handler=_collect_sticker,
+    )

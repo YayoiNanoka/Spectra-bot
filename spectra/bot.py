@@ -9,7 +9,7 @@ import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Any, Self
 
-from spectra.config import AppConfig
+from spectra.config import DEFAULT_STICKER_USAGE_PROMPT, AppConfig
 from spectra.consolidation import MemoryConsolidator
 from spectra.db import Database
 from spectra.embedding import EmbeddingClient
@@ -22,10 +22,17 @@ from spectra.memory import (
     format_jargon_reminder,
 )
 from spectra.messages import MessageStore
-from spectra.napcat import NapCatAdapter
+from spectra.napcat import NapCatAdapter, OutboundSticker
 from spectra.personas import EffectivePersona, PersonaStore
 from spectra.prompts import PromptLoader
 from spectra.sessions import ClosedEpisode, SessionStore
+from spectra.stickers import (
+    StickerRecord,
+    StickerStore,
+    build_collect_sticker_tool,
+    extract_sticker_queries,
+    load_sticker_base64_uri,
+)
 from spectra.trace import TraceEntry, TraceLogger
 from spectra.vision import ImageCaptioner
 from spectra.web_search import WebSearchToolkit
@@ -124,6 +131,7 @@ class SpectraBot:
         embedding_client: EmbeddingClient | None = None,
         memory_store: MemoryStore | None = None,
         persona_store: PersonaStore | None = None,
+        sticker_store: StickerStore | None = None,
         consolidator: MemoryConsolidator | None = None,
         on_episode_closed: Callable[[ClosedEpisode], Awaitable[None]] | None = None,
         tools: Sequence[ToolSpec] = (),
@@ -147,6 +155,7 @@ class SpectraBot:
         self._owns_embedding_client = embedding_client is None
         self._memory_store = memory_store
         self._persona_store = persona_store
+        self._sticker_store = sticker_store
         self._consolidator = consolidator
         self._owns_consolidator = consolidator is None
         self._on_episode_closed = on_episode_closed
@@ -155,6 +164,7 @@ class SpectraBot:
         self._sleep_fn = sleep_fn
         self._clock_fn = clock_fn
         self._rand_fn = rand_fn
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
 
         self._message_store: MessageStore | None = None
         self._session_store: SessionStore | None = None
@@ -243,6 +253,11 @@ class SpectraBot:
         return self._memory_store
 
     @property
+    def sticker_store(self) -> StickerStore | None:
+        """Return the active :class:`StickerStore`, if initialized."""
+        return self._sticker_store
+
+    @property
     def consolidator(self) -> MemoryConsolidator | None:
         """Return the active :class:`MemoryConsolidator`, if enabled or injected."""
         return self._consolidator
@@ -314,6 +329,14 @@ class SpectraBot:
                     jev_client=self._jev_client,
                 )
             await self._memory_store.init()
+            if self._sticker_store is None:
+                self._sticker_store = StickerStore(
+                    self._db,
+                    self._config.stickers,
+                    captioner=self._captioner,
+                    embedding_client=self._embedding_client,
+                )
+            await self._sticker_store.init()
             if (
                 self._consolidator is None
                 and self._on_episode_closed is None
@@ -351,18 +374,48 @@ class SpectraBot:
                     self._message_store,
                     captioner=self._captioner,
                     on_message=self._gate.submit,
+                    on_self_connected=self._handle_self_connected,
                     sleep_fn=self._sleep_fn,
                 )
-            elif (
-                isinstance(self._adapter, NapCatAdapter)
-                and self._adapter._on_message is None
-            ):
-                self._adapter._on_message = self._gate.submit
+            elif isinstance(self._adapter, NapCatAdapter):
+                if self._adapter._on_message is None:
+                    self._adapter._on_message = self._gate.submit
+                if self._adapter._on_self_connected is None:
+                    self._adapter._on_self_connected = self._handle_self_connected
 
             self._started = True
         except BaseException:
             await self.close()
             raise
+
+    def _handle_self_connected(self, self_id: str) -> None:
+        """Optionally trigger background QQ favorite sticker sync on connect."""
+        if (
+            not self._config.stickers.enabled
+            or not self._config.stickers.sync_qq_favorites_on_start
+            or self._sticker_store is None
+            or self._adapter is None
+        ):
+            return
+
+        async def _run_sync() -> None:
+            assert self._sticker_store is not None
+            try:
+                await self._sticker_store.sync_qq_favorites(
+                    self._adapter,
+                    self_id=self_id,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception(
+                    "Background QQ favorite sticker sync failed (self_id=%s).",
+                    self_id,
+                )
+
+        task = asyncio.create_task(_run_sync(), name=f"spectra-sticker-sync-{self_id}")
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
 
     async def _handle_decision(self, decision: GateDecision) -> None:
         """Record filtered and shadow decisions immediately to the trace log."""
@@ -450,6 +503,25 @@ class SpectraBot:
                 user_id=decision.user_id,
                 default_persona_id=self._config.session.default_persona_id,
             )
+            effective_system_prompt = persona.system_prompt
+            if (
+                self._config.stickers.enabled
+                and self._config.stickers.inject_system_prompt
+                and self._sticker_store is not None
+                and await self._sticker_store.has_enabled_stickers(
+                    group_id=decision.group_id,
+                    user_id=decision.user_id,
+                )
+            ):
+                usage_prompt = (
+                    self._config.stickers.prompts.usage_system_prompt.strip()
+                    or DEFAULT_STICKER_USAGE_PROMPT
+                )
+                effective_system_prompt = (
+                    f"{effective_system_prompt}\n\n{usage_prompt}"
+                    if effective_system_prompt
+                    else usage_prompt
+                )
             min_keep_id = min(m.db_id for m in decision.messages)
             up_to_id = max(m.db_id for m in decision.messages)
             batch_ts = max(int(m.timestamp) for m in decision.messages)
@@ -457,7 +529,7 @@ class SpectraBot:
                 session_key=decision.session_key,
                 group_id=decision.group_id,
                 user_id=decision.user_id,
-                system_prompt=persona.system_prompt,
+                system_prompt=effective_system_prompt,
                 begin_dialogs=persona.begin_dialogs,
                 up_to_id=up_to_id,
                 min_keep_id=min_keep_id,
@@ -475,6 +547,17 @@ class SpectraBot:
                     )
 
             turn_tools = self._tools
+            if (
+                self._config.stickers.enabled
+                and self._config.stickers.allow_collect_tool
+                and self._sticker_store is not None
+            ):
+                collect_tool = build_collect_sticker_tool(
+                    self._sticker_store,
+                    group_id=decision.group_id,
+                    user_id=decision.user_id,
+                )
+                turn_tools = _merge_tools(turn_tools, (collect_tool,))
             if self._config.memory.enabled and self._memory_store is not None:
                 active_speaker_ids = await self._collect_active_speaker_ids(
                     decision=decision,
@@ -487,7 +570,7 @@ class SpectraBot:
                     user_id=decision.user_id,
                     active_speaker_ids=active_speaker_ids,
                 )
-                turn_tools = _merge_tools(self._tools, (recall_tool,))
+                turn_tools = _merge_tools(turn_tools, (recall_tool,))
 
                 if decision.group_id is not None:
                     batch_text = "\n".join(m.content for m in decision.messages)
@@ -528,22 +611,69 @@ class SpectraBot:
             input_cached_tokens = result.usage.input_cached
             output_tokens = result.usage.output
 
-            reply_text = result.content.strip()
+            raw_reply = result.content.strip()
+            sticker_queries: list[str] = []
+            if self._config.stickers.enabled and raw_reply:
+                reply_text, sticker_queries = extract_sticker_queries(
+                    raw_reply,
+                    max_queries=self._config.stickers.max_stickers_per_turn,
+                )
+            else:
+                reply_text = raw_reply
+
+            resolved_stickers: list[StickerRecord] = []
+            outbound_stickers: list[OutboundSticker] = []
+            if (
+                sticker_queries
+                and self._config.stickers.enabled
+                and self._sticker_store is not None
+            ):
+                prob_hit = (not reply_text) or (
+                    self._rand_fn() < self._config.stickers.send_probability
+                )
+                if prob_hit:
+                    resolved_stickers = (
+                        await self._sticker_store.resolve_stickers_for_queries(
+                            sticker_queries,
+                            group_id=decision.group_id,
+                            user_id=decision.user_id,
+                            jev_client=self._jev_client,
+                            reply_text=reply_text,
+                            recent_messages=[m.content for m in decision.messages[-4:]],
+                        )
+                    )
+                    for rec in resolved_stickers:
+                        uri = load_sticker_base64_uri(
+                            rec,
+                            storage_dir=self._config.stickers.storage_dir,
+                        )
+                        if uri is not None:
+                            outbound_stickers.append(
+                                OutboundSticker(
+                                    file_uri=uri,
+                                    description=rec.description,
+                                )
+                            )
+
             reply_chars = len(reply_text)
-            if not reply_text:
+            if not reply_text and not outbound_stickers:
                 return False
 
             reply_to = (
                 decision.reply_to_msg_id if decision.group_id is not None else None
             )
-            await self._adapter.send_reply(
-                reply_text,
-                group_id=decision.group_id,
-                user_id=decision.user_id,
-                reply_to_msg_id=reply_to,
-                self_id=decision.self_id,
-            )
+            send_kwargs: dict[str, Any] = {
+                "group_id": decision.group_id,
+                "user_id": decision.user_id,
+                "reply_to_msg_id": reply_to,
+                "self_id": decision.self_id,
+            }
+            if outbound_stickers:
+                send_kwargs["stickers"] = outbound_stickers
+            await self._adapter.send_reply(reply_text, **send_kwargs)
             reply_sent = True
+            if resolved_stickers and self._sticker_store is not None:
+                await self._sticker_store.record_used([r.id for r in resolved_stickers])
 
             await self._session_store.record_turn(
                 decision.session_key,
@@ -701,6 +831,13 @@ class SpectraBot:
         self._started = False
         self._shutdown_requested = True
         self._shutdown_event.set()
+
+        if self._bg_tasks:
+            for task in list(self._bg_tasks):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*list(self._bg_tasks), return_exceptions=True)
+            self._bg_tasks.clear()
 
         steps: list[tuple[str, Callable[[], Awaitable[Any]]]] = []
         if self._adapter is not None:

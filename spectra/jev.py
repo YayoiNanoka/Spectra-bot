@@ -31,6 +31,8 @@ from spectra.config import (
     DEFAULT_JEV_RERANK_FALSE_CRITERIA,
     DEFAULT_JEV_RERANK_INSTRUCTIONS,
     DEFAULT_JEV_RERANK_TRUE_CRITERIA,
+    DEFAULT_STICKER_JEV_NONE_CRITERIA,
+    DEFAULT_STICKER_JEV_SELECT_INSTRUCTIONS,
     JevConfig,
     JevPromptsConfig,
 )
@@ -207,6 +209,66 @@ def _degraded_continuity() -> JevContinuityResult:
     return JevContinuityResult(should_continue=False, degraded=True)
 
 
+def _degraded_sticker_select() -> JevStickerSelectResult:
+    return JevStickerSelectResult(selected_index=0, selected_key="c0", degraded=True)
+
+
+def _format_sticker_candidate(index: int, cand: Mapping[str, Any]) -> str:
+    parts = [s for s in (str(cand.get("description") or "").strip(),) if s]
+    if ocr := str(cand.get("ocr_text") or "").strip():
+        parts.append(f"配字:{ocr}")
+    for field, label, cap in (
+        ("emotion_tags", "情绪", 4),
+        ("usage_scenarios", "场景", 3),
+    ):
+        vals = cand.get(field)
+        if isinstance(vals, Sequence) and not isinstance(vals, str | bytes):
+            clean = [str(v).strip() for v in vals if str(v).strip()][:cap]
+            if clean:
+                parts.append(f"{label}:{'/'.join(clean)}")
+    return "；".join(parts) if parts else f"候选表情 {index}"
+
+
+def _parse_sticker_choice(
+    raw_selected: Any,
+    *,
+    valid_keys: tuple[str, ...],
+    protocol: DecisionProtocol,
+) -> tuple[str, float | None] | None:
+    if not isinstance(raw_selected, Mapping):
+        return None
+    if protocol == "openai_decision" and raw_selected.get("type") != "choice":
+        return None
+    valid_set = set(valid_keys)
+
+    probs = raw_selected.get("probabilities")
+    if probs is not None:
+        if not isinstance(probs, Mapping):
+            return None
+        scored: list[tuple[str, float]] = []
+        for key in valid_keys:
+            if key in probs:
+                p = _parse_probability(probs[key])
+                if p is None:
+                    return None
+                scored.append((key, p))
+        if not scored:
+            return None
+        best_key, best_prob = max(scored, key=lambda item: item[1])
+        return best_key, best_prob
+
+    choice = raw_selected.get("choice")
+    if not isinstance(choice, str) or choice not in valid_set:
+        return None
+    raw_conf = raw_selected.get("confidence")
+    if raw_conf is not None:
+        conf = _parse_probability(raw_conf)
+        if conf is None:
+            return None
+        return choice, conf
+    return choice, None
+
+
 @dataclass(slots=True, frozen=True)
 class _NormalizedDecisionResponse:
     """Internal normalized decision response payload."""
@@ -245,6 +307,18 @@ class JevContinuityResult:
     """Normalized outcome of a single-shot Jev episode continuity check."""
 
     should_continue: bool
+    probability: float | None = None
+    model: str = ""
+    input_tokens: int = 0
+    degraded: bool = False
+
+
+@dataclass(slots=True, frozen=True)
+class JevStickerSelectResult:
+    """Normalized outcome of a single-shot Jev sticker selection call."""
+
+    selected_index: int | None
+    selected_key: str
     probability: float | None = None
     model: str = ""
     input_tokens: int = 0
@@ -598,6 +672,88 @@ class JevClient:
 
         return JevContinuityResult(
             should_continue=prob >= threshold_val,
+            probability=prob,
+            model=normalized.model,
+            input_tokens=normalized.input_tokens,
+            degraded=False,
+        )
+
+    async def select_sticker(
+        self,
+        *,
+        query: str,
+        reply_text: str,
+        candidates: Sequence[Mapping[str, Any]],
+        recent_messages: Sequence[str] = (),
+        instructions: str | None = None,
+        none_criteria: str | None = None,
+    ) -> JevStickerSelectResult:
+        """Select the best matching sticker candidate or ``none`` via Jev."""
+        if not candidates:
+            return JevStickerSelectResult(selected_index=None, selected_key="none")
+
+        criteria: dict[str, str] = {
+            f"c{idx}": _format_sticker_candidate(idx, cand)
+            for idx, cand in enumerate(candidates)
+        }
+        criteria["none"] = _prompt_or_default(
+            none_criteria, DEFAULT_STICKER_JEV_NONE_CRITERIA
+        )
+        valid_keys = tuple(criteria.keys())
+
+        state = {
+            "query": query.strip(),
+            "reply_text": reply_text.strip(),
+            "recent_messages": [str(m) for m in recent_messages if str(m).strip()],
+            "candidates": [dict(c) for c in candidates],
+        }
+        questions = {
+            "selected": {
+                "type": "choice",
+                "instructions": _prompt_or_default(
+                    instructions, DEFAULT_STICKER_JEV_SELECT_INSTRUCTIONS
+                ),
+                "criteria": criteria,
+            }
+        }
+
+        normalized = await self._post_decision(
+            state=state,
+            questions=questions,
+            operation="select_sticker",
+        )
+        if normalized is None:
+            return _degraded_sticker_select()
+
+        raw_selected = normalized.answers.get("selected")
+        parsed = _parse_sticker_choice(
+            raw_selected,
+            valid_keys=valid_keys,
+            protocol=self._profile.protocol,
+        )
+        if parsed is None:
+            logger.warning(
+                "Jev select_sticker response has invalid 'selected' value %r; "
+                "degrading.",
+                raw_selected,
+            )
+            return _degraded_sticker_select()
+
+        chosen_key, prob = parsed
+        if chosen_key == "none":
+            return JevStickerSelectResult(
+                selected_index=None,
+                selected_key="none",
+                probability=prob,
+                model=normalized.model,
+                input_tokens=normalized.input_tokens,
+                degraded=False,
+            )
+
+        selected_idx = int(chosen_key[1:])
+        return JevStickerSelectResult(
+            selected_index=selected_idx,
+            selected_key=chosen_key,
             probability=prob,
             model=normalized.model,
             input_tokens=normalized.input_tokens,
