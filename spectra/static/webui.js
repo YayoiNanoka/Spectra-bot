@@ -519,7 +519,7 @@ export const SETTINGS_CATEGORY_GROUPS = [
   {
     id: "companion",
     label: "陪伴与主动行为",
-    keys: ["stickers", "poke", "proactive", "diary", "signature"],
+    keys: ["stickers", "poke", "proactive", "diary", "signature", "affinity"],
   },
   { id: "storage", label: "存储与可观测性", keys: ["db", "logging", "trace"] },
 ];
@@ -6860,6 +6860,121 @@ function renderMemories() {
           : "";
 
       card.appendChild(head);
+
+      const affCfg = data.affinity_config || {};
+      const affMin = Number.isFinite(Number(affCfg.min_score))
+        ? Number(affCfg.min_score)
+        : 0;
+      const affMax = Number.isFinite(Number(affCfg.max_score))
+        ? Number(affCfg.max_score)
+        : 120;
+      const affScore = Number.isFinite(Number(u.affinity_score))
+        ? Number(u.affinity_score)
+        : 20;
+      const affTier = String(u.affinity_tier || "stranger");
+      const affLabel = String(u.affinity_tier_label || "路人");
+      const affLocked = Boolean(u.affinity_locked);
+
+      const affBar = document.createElement("div");
+      affBar.className = "affinity-bar";
+
+      const affLeft = document.createElement("div");
+      affLeft.className = "affinity-info";
+      const tierBadge = document.createElement("span");
+      tierBadge.className = `pill affinity-badge affinity-tier-${affTier}`;
+      tierBadge.textContent = `${affLabel} · ${affScore}/${affMax}`;
+      affLeft.appendChild(tierBadge);
+      const lockBadge = document.createElement("span");
+      lockBadge.className = "pill mono affinity-lock-badge";
+      lockBadge.textContent = "已锁定";
+      if (!affLocked) {
+        lockBadge.classList.add("hidden");
+      }
+      affLeft.appendChild(lockBadge);
+
+      const affControls = document.createElement("div");
+      affControls.className = "affinity-controls";
+      const scoreInput = document.createElement("input");
+      scoreInput.type = "number";
+      scoreInput.className = "affinity-score-input mono";
+      scoreInput.min = String(affMin);
+      scoreInput.max = String(affMax);
+      scoreInput.step = "1";
+      scoreInput.value = String(affScore);
+      scoreInput.setAttribute("aria-label", `用户 ${u.user_id} 好感度分数`);
+
+      const lockLabel = document.createElement("label");
+      lockLabel.className = "affinity-lock-label";
+      const lockInput = document.createElement("input");
+      lockInput.type = "checkbox";
+      lockInput.checked = affLocked;
+      const lockText = document.createElement("span");
+      lockText.textContent = "锁定";
+      lockLabel.append(lockInput, lockText);
+
+      const saveBtn = document.createElement("button");
+      saveBtn.type = "button";
+      saveBtn.className = "btn btn-sm btn-secondary";
+      saveBtn.textContent = "保存";
+      saveBtn.addEventListener("click", async () => {
+        const parsedScore = Number.parseInt(scoreInput.value, 10);
+        if (
+          !Number.isInteger(parsedScore) ||
+          parsedScore < affMin ||
+          parsedScore > affMax
+        ) {
+          showToast(`好感度分值须为 ${affMin}~${affMax} 的整数。`, "danger");
+          return;
+        }
+        saveBtn.disabled = true;
+        try {
+          const resp = await apiFetch(
+            `/api/memories/users/${encodeURIComponent(u.user_id)}/affinity`,
+            {
+              method: "PUT",
+              body: JSON.stringify({
+                affinity_score: parsedScore,
+                affinity_locked: Boolean(lockInput.checked),
+              }),
+            }
+          );
+          const payload = resp.data || {};
+          if (resp.status === 401) {
+            openAuthModal("请输入访问令牌以修改用户好感度。");
+            return;
+          }
+          if (!resp.ok) {
+            showToast(payload.detail || "保存好感度失败。", "danger");
+            return;
+          }
+          u.affinity_score = payload.affinity_score;
+          u.affinity_tier = payload.affinity_tier;
+          u.affinity_tier_label = payload.affinity_tier_label;
+          u.affinity_locked = Boolean(payload.affinity_locked);
+          u.affinity_updated_at = payload.affinity_updated_at ?? null;
+          tierBadge.className = `pill affinity-badge affinity-tier-${u.affinity_tier}`;
+          tierBadge.textContent = `${u.affinity_tier_label} · ${u.affinity_score}/${affMax}`;
+          lockBadge.classList.toggle("hidden", !u.affinity_locked);
+          scoreInput.value = String(u.affinity_score);
+          lockInput.checked = u.affinity_locked;
+          showToast(
+            `已更新用户 ${u.user_id} 好感度：${u.affinity_tier_label} (${u.affinity_score})`,
+            "success"
+          );
+        } catch (err) {
+          showToast(
+            `保存好感度失败：${err instanceof Error ? err.message : String(err)}`,
+            "danger"
+          );
+        } finally {
+          saveBtn.disabled = false;
+        }
+      });
+
+      affControls.append(scoreInput, lockLabel, saveBtn);
+      affBar.append(affLeft, affControls);
+      card.appendChild(affBar);
+
       if (briefText || detailedText) {
         card.appendChild(
           makeProfileField("群聊精简版（公开 ≤100字）", briefText)

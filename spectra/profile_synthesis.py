@@ -12,6 +12,7 @@ from datetime import date, datetime, timedelta
 from typing import Any, Self
 from zoneinfo import ZoneInfo
 
+from spectra.affinity import parse_affinity_delta
 from spectra.config import DEFAULT_GROUP_PROFILE_SYNTHESIS_PROMPT as _DEF_GRP
 from spectra.config import DEFAULT_PRIVATE_PROFILE_SYNTHESIS_PROMPT as _DEF_PRIV
 from spectra.config import AppConfig
@@ -130,6 +131,31 @@ class ProfileSynthesisManager:
             return None
         return _parse_json_object(resp.content)
 
+    async def _apply_affinity_delta(
+        self, uid: str, raw_delta: Any, now_ts: int
+    ) -> None:
+        aff = self._cfg.affinity
+        if not aff.enabled:
+            return
+        delta = parse_affinity_delta(raw_delta, max_delta=aff.max_daily_delta)
+        if delta == 0:
+            return
+        if self._cfg.access.is_owner(uid) and aff.owner_auto_lock:
+            _, locked, updated_at = await self._mem.get_user_affinity(
+                uid, default_score=aff.default_score
+            )
+            if locked or updated_at is None:
+                return
+        await self._mem.adjust_user_affinity(
+            uid,
+            delta,
+            default_score=aff.default_score,
+            min_score=aff.min_score,
+            max_score=aff.max_score,
+            max_delta=aff.max_daily_delta,
+            now=float(now_ts),
+        )
+
     async def run_once(self, *, force: bool = False) -> ProfileSynthesisReport:
         """Run one full sequential pass over groups, then private DM users."""
         async with self._lock:
@@ -235,6 +261,9 @@ class ProfileSynthesisManager:
                     await self._mem.upsert_user_brief_profile(
                         nuid, bt, add_aliases=als, last_msg_id=max_id, now=now_ts
                     )
+                    await self._apply_affinity_delta(
+                        nuid, item.get("affinity_delta"), now_ts
+                    )
                     done_ids.extend(o.id for o in u_map[nuid])
                     bu += 1
         return True, bu, await self._mem.mark_observations_consumed(done_ids)
@@ -282,4 +311,6 @@ class ProfileSynthesisManager:
         await self._mem.upsert_user_detailed_profile(
             uid, _trunc(raw_det, dl), last_msg_id=max(last_id, max_id), now=now_ts
         )
+        if parsed is not None:
+            await self._apply_affinity_delta(uid, parsed.get("affinity_delta"), now_ts)
         return True, await self._mem.mark_observations_consumed([o.id for o in p_obs])

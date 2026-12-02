@@ -1069,6 +1069,7 @@ async def test_e2e_owner_exemption_signature_quota_and_proactive_scheduler(
             daily_owner_limit=3,
         ),
     )
+    cfg.affinity.enabled = False
 
     wall_clock = [float(_ts(2026, 5, 9, 2, 0))]
     mono_clock = [500.0]

@@ -18,6 +18,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Self
 
+from spectra.affinity import AffinitySnapshot
 from spectra.config import AppConfig
 from spectra.jev import EffortLevel, JevClient, JevDecision
 from spectra.messages import MessageRecord, MessageStore
@@ -137,6 +138,9 @@ class EntryGate:
         *,
         on_decision: Callable[[GateDecision], Awaitable[None] | None] | None = None,
         is_group_muted: Callable[[str], bool] | None = None,
+        affinity_resolver: (
+            Callable[[str], Awaitable[AffinitySnapshot] | AffinitySnapshot] | None
+        ) = None,
         clock_fn: Callable[[], float] = time.monotonic,
         sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
         rand_fn: Callable[[], float] = random.random,
@@ -150,6 +154,7 @@ class EntryGate:
         self._on_trigger = on_trigger
         self._on_decision = on_decision
         self._is_group_muted = is_group_muted
+        self._affinity_resolver = affinity_resolver
         self._clock = clock_fn
         self._sleep = sleep_fn
         self._rand = rand_fn
@@ -209,6 +214,24 @@ class EntryGate:
             and (state.debounce_task is None or state.debounce_task.done())
         ):
             self._sessions.pop(session_key, None)
+
+    async def _resolve_affinity(self, user_id: str) -> AffinitySnapshot | None:
+        if not self._config.affinity.enabled or self._affinity_resolver is None:
+            return None
+        try:
+            res = self._affinity_resolver(user_id)
+            if inspect.isawaitable(res):
+                res = await res
+            return res
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning(
+                "Failed to resolve affinity for user %s in EntryGate.",
+                user_id,
+                exc_info=True,
+            )
+            return None
 
     async def _emit_decision(self, decision: GateDecision) -> None:
         if self._on_decision is None:
@@ -504,7 +527,20 @@ class EntryGate:
 
         # 1. Direct wake: private chat or group batch containing @Bot / reply-to-bot.
         gate_cfg = self._config.gate
+        affinity = await self._resolve_affinity(target.user_id)
         if group_id is None or batch_mentioned:
+            if affinity is not None and affinity.tier == "estranged":
+                avoid_prob = self._config.affinity.estranged_avoid_direct_prob
+                if avoid_prob > 0.0 and self._rand() < avoid_prob:
+                    await self._emit_decision(
+                        make_decision(
+                            should_reply=False,
+                            shadow=False,
+                            effort="default",
+                            reason="filtered_affinity_avoid",
+                        )
+                    )
+                    return
             if group_id is not None and batch_mentioned:
                 now_direct = self._clock()
                 if _contains_refusal_keyword(batch, gate_cfg.refusal_keywords):
@@ -567,6 +603,17 @@ class EntryGate:
                     shadow=False,
                     effort="default",
                     reason="filtered_whitelist",
+                )
+            )
+            return
+
+        if affinity is not None and affinity.tier == "estranged":
+            await self._emit_decision(
+                make_decision(
+                    should_reply=False,
+                    shadow=False,
+                    effort="default",
+                    reason="filtered_affinity_avoid",
                 )
             )
             return
@@ -714,6 +761,11 @@ class EntryGate:
                     0.95,
                     effective_threshold + (1.0 - d_factor) * 0.25,
                 )
+            if affinity is not None:
+                offset = float(
+                    self._config.affinity.jev_threshold_offsets.get(affinity.tier, 0.0)
+                )
+                effective_threshold = min(0.98, max(0.05, effective_threshold + offset))
             jev_res = await self._jev_client.evaluate(
                 jev_state,
                 include_should_reply=True,
@@ -785,6 +837,11 @@ class EntryGate:
         if in_hot_window:
             prob = max(prob, gate_cfg.hot_window_prob_boost)
         effective_prob = prob * d_factor
+        if affinity is not None:
+            mult = float(
+                self._config.affinity.active_reply_multipliers.get(affinity.tier, 1.0)
+            )
+            effective_prob = min(1.0, max(0.0, effective_prob * max(0.0, mult)))
         passed = False if effective_prob <= 0.0 else (self._rand() < effective_prob)
         if not passed:
             await self._emit_decision(

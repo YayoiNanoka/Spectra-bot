@@ -12,8 +12,10 @@ from datetime import datetime
 from typing import Any, Self
 from zoneinfo import ZoneInfo
 
+from spectra.affinity import AffinitySnapshot, resolve_user_affinity
 from spectra.config import (
     DEFAULT_STICKER_USAGE_PROMPT,
+    HOT_RELOAD_AFFINITY_FIELDS,
     HOT_RELOAD_NAPCAT_FIELDS,
     AppConfig,
 )
@@ -478,6 +480,12 @@ class SpectraBot:
                 val = list(val)
             setattr(self._config.napcat, field_name, val)
         self._config.access.owner_qq = new_config.access.owner_qq
+        for field_name in HOT_RELOAD_AFFINITY_FIELDS:
+            setattr(
+                self._config.affinity,
+                field_name,
+                getattr(new_config.affinity, field_name),
+            )
 
         new_webui_url = self._config.napcat.webui_url.strip().rstrip("/")
         new_webui_token = self._config.napcat.webui_token
@@ -661,6 +669,7 @@ class SpectraBot:
                 on_trigger=self._handle_trigger,
                 on_decision=self._handle_decision,
                 is_group_muted=self._is_group_muted,
+                affinity_resolver=self._resolve_user_affinity,
                 clock_fn=self._clock_fn,
                 sleep_fn=self._sleep_fn,
                 rand_fn=self._rand_fn,
@@ -670,6 +679,9 @@ class SpectraBot:
                 self._poke_manager = PokeManager(
                     self._config.poke,
                     bot_name=self._config.napcat.bot_name,
+                    affinity_config=self._config.affinity,
+                    affinity_resolver=self._resolve_user_affinity,
+                    is_owner_fn=self._config.access.is_owner,
                     clock_fn=self._clock_fn,
                     rand_fn=self._rand_fn,
                 )
@@ -742,6 +754,7 @@ class SpectraBot:
                     diary_store=self._diary_store,
                     trace_logger=self._trace_logger,
                     trace_payload_store=self._trace_payload_store,
+                    affinity_resolver=self._resolve_user_affinity,
                     tools=self._tools,
                     sleep_fn=self._sleep_fn,
                     wall_clock_fn=self._wall_clock_fn,
@@ -1220,6 +1233,15 @@ class SpectraBot:
                         )
             return delivery
 
+    async def _resolve_user_affinity(self, user_id: str) -> AffinitySnapshot:
+        """Resolve pure behavioral-layer user affinity without creating empty rows."""
+        return await resolve_user_affinity(
+            user_id,
+            memory_store=self._memory_store,
+            access_config=self._config.access,
+            affinity_config=self._config.affinity,
+        )
+
     async def _handle_poke(self, event: InboundPokeEvent) -> None:
         """Route inbound poke events through :class:`PokeManager`."""
         if (
@@ -1245,11 +1267,23 @@ class SpectraBot:
         )
         if outcome == "reversed":
             await self._record_poke_trace(event, details)
+        elif outcome == "filtered_affinity_avoid":
+            await self._record_poke_trace(
+                event,
+                details,
+                reason="filtered_affinity_avoid",
+                should_reply=False,
+                reply_sent=False,
+            )
 
     async def _record_poke_trace(
         self,
         event: InboundPokeEvent,
         details: Mapping[str, Any],
+        *,
+        reason: str = "reverse_poke",
+        should_reply: bool = True,
+        reply_sent: bool = True,
     ) -> None:
         if self._trace_logger is None and self._trace_payload_store is None:
             return
@@ -1276,12 +1310,12 @@ class SpectraBot:
             batch_size=len(batch_ids),
             batch_db_ids=batch_ids,
             batch_mentioned=True,
-            should_reply=True,
+            should_reply=should_reply,
             shadow=False,
-            reason="reverse_poke",
+            reason=reason,
             effort="default",
             decision_latency_ms=0.0,
-            reply_sent=True,
+            reply_sent=reply_sent,
             total_latency_ms=0.0,
             dry_run=dry_run,
             trace_id=new_trace_id(),
@@ -1295,14 +1329,14 @@ class SpectraBot:
             payload = {
                 "gate": {
                     "batch_db_ids": batch_ids,
-                    "reason": "reverse_poke",
+                    "reason": reason,
                     "source": "poke",
                     "sender_name": details.get("sender_name"),
                 },
                 "delivery": {
                     "dry_run": dry_run,
                     "reply_db_id": entry.reply_db_id,
-                    "poke_sent_targets": [event.user_id],
+                    "poke_sent_targets": [event.user_id] if reply_sent else [],
                     "error": None,
                 },
             }

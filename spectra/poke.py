@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
+import inspect
 import json
 import logging
 import random
 import time
 from collections import defaultdict, deque
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import Any
 
-from spectra.config import PokeConfig
+from spectra.affinity import AffinitySnapshot
+from spectra.config import AffinityConfig, PokeConfig
 from spectra.gate import EntryGate
 from spectra.llm import ToolSpec
 from spectra.messages import MessageStore
@@ -44,15 +47,43 @@ class PokeManager:
         config: PokeConfig,
         *,
         bot_name: str = "Spectra",
+        affinity_config: AffinityConfig | None = None,
+        affinity_resolver: (
+            Callable[[str], Awaitable[AffinitySnapshot] | AffinitySnapshot] | None
+        ) = None,
+        is_owner_fn: Callable[[str], bool] | None = None,
         clock_fn: Callable[[], float] = time.monotonic,
         rand_fn: Callable[[], float] = random.random,
     ) -> None:
         self._config = config
         self._bot_name = bot_name
+        self._affinity_config = affinity_config
+        self._affinity_resolver = affinity_resolver
+        self._is_owner_fn = is_owner_fn
         self._clock = clock_fn
         self._rand = rand_fn
         self._outbound_trace: dict[tuple[str, str], deque[float]] = defaultdict(deque)
         self._inbound_last: dict[tuple[str, str], float] = {}
+
+    async def _resolve_affinity(self, user_id: str) -> AffinitySnapshot | None:
+        if self._affinity_resolver is None:
+            return None
+        if self._affinity_config is not None and not self._affinity_config.enabled:
+            return None
+        try:
+            res = self._affinity_resolver(user_id)
+            if inspect.isawaitable(res):
+                res = await res
+            return res
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning(
+                "Failed to resolve affinity for user %s in PokeManager.",
+                user_id,
+                exc_info=True,
+            )
+            return None
 
     def _prune_trace(self, key: tuple[str, str], now: float) -> deque[float]:
         dq = self._outbound_trace[key]
@@ -111,6 +142,24 @@ class PokeManager:
         sender_name = cached_name or event.user_id
 
         prob = self._config.reverse_poke_probability
+        affinity = await self._resolve_affinity(event.user_id)
+        if affinity is not None:
+            is_locked_owner = bool(
+                affinity.locked
+                and self._is_owner_fn is not None
+                and self._is_owner_fn(event.user_id)
+            )
+            if affinity.tier == "estranged" and not is_locked_owner:
+                if details_out is not None:
+                    details_out["sender_name"] = sender_name
+                return "filtered_affinity_avoid"
+            mult_map = (
+                self._affinity_config.poke_reverse_multipliers
+                if self._affinity_config is not None
+                else AffinityConfig().poke_reverse_multipliers
+            )
+            mult = float(mult_map.get(affinity.tier, 1.0))
+            prob = min(0.9, max(0.0, prob * max(0.0, mult)))
         if prob > 0.0 and self._rand() < prob:
             sent = await adapter.send_poke(
                 user_id=event.user_id,

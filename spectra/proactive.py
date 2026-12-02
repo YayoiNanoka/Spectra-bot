@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import random
 import time
@@ -14,6 +15,11 @@ from zoneinfo import ZoneInfo
 
 import aiosqlite
 
+from spectra.affinity import (
+    AffinitySnapshot,
+    resolve_user_affinity,
+    tier_min_score,
+)
 from spectra.config import (
     DEFAULT_PROACTIVE_TURN_PROMPT,
     DEFAULT_STICKER_USAGE_PROMPT,
@@ -150,6 +156,9 @@ class ProactiveChatScheduler:
         diary_store: DiaryStore | None = None,
         trace_logger: TraceLogger | None = None,
         trace_payload_store: TracePayloadStore | None = None,
+        affinity_resolver: (
+            Callable[[str], Awaitable[AffinitySnapshot] | AffinitySnapshot] | None
+        ) = None,
         tools: Sequence[ToolSpec] = (),
         sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
         wall_clock_fn: Callable[[], float] = time.time,
@@ -170,6 +179,7 @@ class ProactiveChatScheduler:
         self._diary_store = diary_store
         self._trace_logger = trace_logger
         self._trace_payload_store = trace_payload_store
+        self._affinity_resolver = affinity_resolver
         self._tools: tuple[ToolSpec, ...] = _merge_tools(tools, ())
         self._sleep_fn = sleep_fn
         self._wall_clock_fn = wall_clock_fn
@@ -202,9 +212,67 @@ class ProactiveChatScheduler:
             _add(raw_uid)
         return targets
 
-    def _sample_interval_sec(self) -> int:
-        low = int(self._config.proactive.min_interval_minutes) * 60
-        high = int(self._config.proactive.max_interval_minutes) * 60
+    async def _resolve_affinity(self, user_id: str) -> AffinitySnapshot | None:
+        if not self._config.affinity.enabled:
+            return None
+        try:
+            if self._affinity_resolver is not None:
+                res = self._affinity_resolver(user_id)
+                if inspect.isawaitable(res):
+                    res = await res
+                return res
+            if self._memory_store is not None:
+                return await resolve_user_affinity(
+                    user_id,
+                    memory_store=self._memory_store,
+                    access_config=self._config.access,
+                    affinity_config=self._config.affinity,
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning(
+                "Failed to resolve affinity for user %s in ProactiveChatScheduler.",
+                user_id,
+                exc_info=True,
+            )
+        return None
+
+    async def resolve_target_users_async(self) -> list[str]:
+        """Return target users including optional affinity-based auto-includes."""
+        targets = self.resolve_target_users()
+        seen = set(targets)
+        aff_cfg = self._config.affinity
+        if not aff_cfg.enabled or self._memory_store is None:
+            return targets
+        min_score = tier_min_score(aff_cfg.proactive_auto_include_min_tier)
+        if min_score is None:
+            return targets
+        candidates = await self._memory_store.list_user_ids_by_min_affinity(min_score)
+        for raw_uid in candidates:
+            uid = str(raw_uid).strip()
+            if not uid or uid in seen:
+                continue
+            if not self._config.access.is_allowed(
+                group_id=None,
+                user_id=uid,
+                self_id="",
+            ):
+                continue
+            seen.add(uid)
+            targets.append(uid)
+        return targets
+
+    def _sample_interval_sec(self, *, multiplier: float = 1.0) -> int:
+        mult = max(0.0, float(multiplier))
+        raw_low = int(
+            round(int(self._config.proactive.min_interval_minutes) * 60 * mult)
+        )
+        raw_high = int(
+            round(int(self._config.proactive.max_interval_minutes) * 60 * mult)
+        )
+        low = max(5 * 60, raw_low)
+        high = max(low, raw_high)
         if high <= low:
             return low
         roll = min(max(float(self._rand_fn()), 0.0), 1.0)
@@ -232,7 +300,17 @@ class ProactiveChatScheduler:
         if not uid:
             return
         ts = int(self._wall_clock_fn()) if now_ts is None else int(now_ts)
-        next_trigger = ts + self._sample_interval_sec()
+        mult = 1.0
+        affinity = await self._resolve_affinity(uid)
+        if affinity is not None:
+            raw_mult = float(
+                self._config.affinity.proactive_interval_multipliers.get(
+                    affinity.tier, 1.0
+                )
+            )
+            if raw_mult > 0.0:
+                mult = raw_mult
+        next_trigger = ts + self._sample_interval_sec(multiplier=mult)
         await self._db.execute(
             """
             INSERT INTO proactive_state (
@@ -255,6 +333,7 @@ class ProactiveChatScheduler:
         *,
         existing: ProactiveStateRecord | None,
         now_ts: int,
+        interval_multiplier: float = 1.0,
     ) -> None:
         last_user_ts = existing.last_user_msg_at if existing is not None else 0
         if last_user_ts <= 0:
@@ -262,7 +341,9 @@ class ProactiveChatScheduler:
             user_times = [r.created_at for r in recent if r.role == "user"]
             if user_times:
                 last_user_ts = max(user_times)
-        next_trigger = now_ts + self._sample_interval_sec()
+        next_trigger = now_ts + self._sample_interval_sec(
+            multiplier=interval_multiplier
+        )
         if existing is None:
             await self._db.execute(
                 """
@@ -290,8 +371,16 @@ class ProactiveChatScheduler:
                 (last_user_ts, next_trigger, now_ts, uid),
             )
 
-    async def _reschedule(self, uid: str, *, now_ts: int) -> None:
-        next_trigger = now_ts + self._sample_interval_sec()
+    async def _reschedule(
+        self,
+        uid: str,
+        *,
+        now_ts: int,
+        interval_multiplier: float = 1.0,
+    ) -> None:
+        next_trigger = now_ts + self._sample_interval_sec(
+            multiplier=interval_multiplier
+        )
         await self._db.execute(
             """
             UPDATE proactive_state
@@ -307,8 +396,11 @@ class ProactiveChatScheduler:
         *,
         next_unanswered: int,
         now_ts: int,
+        interval_multiplier: float = 1.0,
     ) -> None:
-        next_trigger = now_ts + self._sample_interval_sec()
+        next_trigger = now_ts + self._sample_interval_sec(
+            multiplier=interval_multiplier
+        )
         await self._db.execute(
             """
             UPDATE proactive_state
@@ -342,11 +434,26 @@ class ProactiveChatScheduler:
         min_idle_sec = self._config.proactive.idle_before_trigger_minutes * 60
         max_unanswered = self._config.proactive.max_unanswered
 
-        for uid in self.resolve_target_users():
+        for uid in await self.resolve_target_users_async():
+            affinity = await self._resolve_affinity(uid)
+            interval_mult = 1.0
+            if affinity is not None:
+                interval_mult = float(
+                    self._config.affinity.proactive_interval_multipliers.get(
+                        affinity.tier, 1.0
+                    )
+                )
+                if affinity.tier == "estranged" or interval_mult <= 0.0:
+                    continue
             async with self._lock:
                 state = await self.get_state(uid)
                 if state is None or state.next_trigger_at <= 0:
-                    await self._init_cold_state(uid, existing=state, now_ts=ts)
+                    await self._init_cold_state(
+                        uid,
+                        existing=state,
+                        now_ts=ts,
+                        interval_multiplier=interval_mult,
+                    )
                     continue
                 if state.unanswered_count >= max_unanswered:
                     continue
@@ -372,7 +479,9 @@ class ProactiveChatScheduler:
                         "Proactive private check-in failed for user %s.",
                         uid,
                     )
-                    await self._reschedule(uid, now_ts=ts)
+                    await self._reschedule(
+                        uid, now_ts=ts, interval_multiplier=interval_mult
+                    )
                     continue
 
                 if sent:
@@ -380,10 +489,13 @@ class ProactiveChatScheduler:
                         uid,
                         next_unanswered=state.unanswered_count + 1,
                         now_ts=ts,
+                        interval_multiplier=interval_mult,
                     )
                     triggered_users.append(uid)
                 else:
-                    await self._reschedule(uid, now_ts=ts)
+                    await self._reschedule(
+                        uid, now_ts=ts, interval_multiplier=interval_mult
+                    )
 
         return triggered_users
 

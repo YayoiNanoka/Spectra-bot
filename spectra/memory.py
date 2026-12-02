@@ -19,6 +19,7 @@ from typing import Any, Literal
 
 import aiosqlite
 
+from spectra.affinity import clamp_delta, clamp_score
 from spectra.config import MemoryConfig
 from spectra.db import Database
 from spectra.embedding import (
@@ -147,6 +148,11 @@ _MIGRATIONS: tuple[str, ...] = (
     CREATE INDEX idx_obs_grp ON profile_observations(scope, group_id, consumed, id);
     CREATE INDEX idx_obs_usr ON profile_observations(scope, user_id, consumed, id);
     """,
+    """
+    ALTER TABLE user_profiles ADD COLUMN affinity_score INTEGER NOT NULL DEFAULT 20;
+    ALTER TABLE user_profiles ADD COLUMN affinity_locked INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE user_profiles ADD COLUMN affinity_updated_at REAL;
+    """,
 )
 
 _GROUP_PROFILE_COLUMNS = (
@@ -156,7 +162,8 @@ _GROUP_PROFILE_COLUMNS = (
 _USER_PROFILE_COLUMNS = (
     "user_id, aliases, interaction_style, topic_preferences, "
     "relationship, recent_focus, private_notes, updated_at, "
-    "brief_profile, brief_last_msg_id, detailed_profile, detailed_last_msg_id"
+    "brief_profile, brief_last_msg_id, detailed_profile, detailed_last_msg_id, "
+    "affinity_score, affinity_locked, affinity_updated_at"
 )
 _PUBLIC_USER_PROFILE_COLUMNS = (
     "user_id, aliases, interaction_style, topic_preferences, "
@@ -205,6 +212,9 @@ class UserProfile:
     brief_last_msg_id: int = 0
     detailed_profile: str = ""
     detailed_last_msg_id: int = 0
+    affinity_score: int = 20
+    affinity_locked: bool = False
+    affinity_updated_at: float | None = None
 
 
 @dataclass(slots=True, frozen=True)
@@ -471,6 +481,7 @@ def _row_to_group_profile(row: aiosqlite.Row) -> GroupProfile:
 
 
 def _row_to_user_profile(row: aiosqlite.Row) -> UserProfile:
+    raw_aff_ts = row["affinity_updated_at"]
     return UserProfile(
         user_id=str(row["user_id"]),
         aliases=_parse_aliases_json(row["aliases"]),
@@ -484,6 +495,9 @@ def _row_to_user_profile(row: aiosqlite.Row) -> UserProfile:
         brief_last_msg_id=int(row["brief_last_msg_id"]),
         detailed_profile=str(row["detailed_profile"]),
         detailed_last_msg_id=int(row["detailed_last_msg_id"]),
+        affinity_score=int(row["affinity_score"]),
+        affinity_locked=bool(row["affinity_locked"]),
+        affinity_updated_at=(float(raw_aff_ts) if raw_aff_ts is not None else None),
     )
 
 
@@ -1004,6 +1018,9 @@ class MemoryStore:
             brief_last_msg_id=existing.brief_last_msg_id if existing else 0,
             detailed_profile=existing.detailed_profile if existing else "",
             detailed_last_msg_id=existing.detailed_last_msg_id if existing else 0,
+            affinity_score=existing.affinity_score if existing else 20,
+            affinity_locked=existing.affinity_locked if existing else False,
+            affinity_updated_at=existing.affinity_updated_at if existing else None,
         )
 
     async def upsert_user_brief_profile(
@@ -1073,6 +1090,163 @@ class MemoryStore:
             )
         assert updated is not None
         return _row_to_user_profile(updated)
+
+    async def get_user_affinity(
+        self,
+        user_id: str,
+        *,
+        default_score: int = 20,
+    ) -> tuple[int, bool, float | None]:
+        """Read ``(score, locked, updated_at)`` without creating empty profile rows."""
+        norm_uid = _normalize_optional_id(user_id)
+        if norm_uid is None:
+            return int(default_score), False, None
+        row = await self._db.fetchone(
+            """
+            SELECT affinity_score, affinity_locked, affinity_updated_at
+            FROM user_profiles
+            WHERE user_id = ?
+            """,
+            (norm_uid,),
+        )
+        if row is None:
+            return int(default_score), False, None
+        raw_ts = row["affinity_updated_at"]
+        return (
+            int(row["affinity_score"]),
+            bool(row["affinity_locked"]),
+            float(raw_ts) if raw_ts is not None else None,
+        )
+
+    async def adjust_user_affinity(
+        self,
+        user_id: str,
+        delta: int,
+        *,
+        default_score: int = 20,
+        min_score: int = 0,
+        max_score: int = 120,
+        max_delta: int = 3,
+        now: float | None = None,
+    ) -> tuple[int, int, bool]:
+        """Apply a clamped affinity delta; skips locked users and zero deltas."""
+        uid = _require_non_empty(user_id, "user_id")
+        clamped_delta = clamp_delta(delta, max_delta=max_delta)
+        def_score = clamp_score(default_score, min_score=min_score, max_score=max_score)
+        ts_float = time.time() if now is None else float(now)
+
+        async with self._db.transaction() as tx:
+            row = await tx.fetchone(
+                """
+                SELECT affinity_score, affinity_locked
+                FROM user_profiles
+                WHERE user_id = ?
+                """,
+                (uid,),
+            )
+            if row is not None:
+                old_score = int(row["affinity_score"])
+                if bool(row["affinity_locked"]) or clamped_delta == 0:
+                    return old_score, old_score, False
+                new_score = clamp_score(
+                    old_score + clamped_delta,
+                    min_score=min_score,
+                    max_score=max_score,
+                )
+                if new_score == old_score:
+                    return old_score, new_score, False
+                await tx.execute(
+                    """
+                    UPDATE user_profiles
+                    SET affinity_score = ?, affinity_updated_at = ?
+                    WHERE user_id = ?
+                    """,
+                    (new_score, ts_float, uid),
+                )
+                return old_score, new_score, True
+
+            old_score = def_score
+            if clamped_delta == 0:
+                return old_score, old_score, False
+            new_score = clamp_score(
+                old_score + clamped_delta,
+                min_score=min_score,
+                max_score=max_score,
+            )
+            if new_score == old_score:
+                return old_score, new_score, False
+            await tx.execute(
+                """
+                INSERT INTO user_profiles (
+                    user_id, updated_at, affinity_score,
+                    affinity_locked, affinity_updated_at
+                )
+                VALUES (?, ?, ?, 0, ?)
+                """,
+                (uid, int(ts_float), new_score, ts_float),
+            )
+            return old_score, new_score, True
+
+    async def set_user_affinity(
+        self,
+        user_id: str,
+        score: int,
+        *,
+        locked: bool | None = None,
+        min_score: int = 0,
+        max_score: int = 120,
+        now: float | None = None,
+    ) -> UserProfile:
+        """Explicitly set affinity score and optional lock flag (for WebUI)."""
+        uid = _require_non_empty(user_id, "user_id")
+        clamped = clamp_score(score, min_score=min_score, max_score=max_score)
+        ts_float = time.time() if now is None else float(now)
+        ts_int = int(ts_float)
+
+        async with self._db.transaction() as tx:
+            row = await tx.fetchone(
+                "SELECT affinity_locked FROM user_profiles WHERE user_id = ?",
+                (uid,),
+            )
+            if locked is None:
+                eff_locked = bool(row["affinity_locked"]) if row is not None else False
+            else:
+                eff_locked = bool(locked)
+            lock_int = 1 if eff_locked else 0
+            await tx.execute(
+                """
+                INSERT INTO user_profiles (
+                    user_id, updated_at, affinity_score,
+                    affinity_locked, affinity_updated_at
+                )
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    affinity_score = excluded.affinity_score,
+                    affinity_locked = excluded.affinity_locked,
+                    affinity_updated_at = excluded.affinity_updated_at,
+                    updated_at = MAX(user_profiles.updated_at, excluded.updated_at)
+                """,
+                (uid, ts_int, clamped, lock_int, ts_float),
+            )
+            updated = await tx.fetchone(
+                f"SELECT {_USER_PROFILE_COLUMNS} FROM user_profiles WHERE user_id = ?",
+                (uid,),
+            )
+        assert updated is not None
+        return _row_to_user_profile(updated)
+
+    async def list_user_ids_by_min_affinity(self, min_score: int) -> list[str]:
+        """Return user IDs whose stored ``affinity_score`` is ``>= min_score``."""
+        rows = await self._db.fetchall(
+            """
+            SELECT user_id
+            FROM user_profiles
+            WHERE affinity_score >= ?
+            ORDER BY affinity_score DESC, user_id ASC
+            """,
+            (int(min_score),),
+        )
+        return [str(r["user_id"]) for r in rows]
 
     async def render_private_profile(self, user_id: str) -> str:
         """Render a compact Chinese Markdown section for a DM user profile."""
@@ -2144,6 +2318,13 @@ class MemoryStore:
                 "recent_focus": str(r["recent_focus"]),
                 "private_notes": str(r["private_notes"]),
                 "updated_at": int(r["updated_at"]),
+                "affinity_score": int(r["affinity_score"]),
+                "affinity_locked": bool(r["affinity_locked"]),
+                "affinity_updated_at": (
+                    float(r["affinity_updated_at"])
+                    if r["affinity_updated_at"] is not None
+                    else None
+                ),
             }
             for r in usr_rows
         ]

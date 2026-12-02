@@ -139,17 +139,19 @@ DEFAULT_PRIVATE_OBSERVATION_PROMPT = (
 DEFAULT_GROUP_PROFILE_SYNTHESIS_PROMPT = (
     "你是 Spectra-bot 的每日画像综合整理器（群聊模式）。\n"
     "结合已有群画像、本群新增观察、近期群记忆与黑话，以及待更新成员的公开观察与最新简版画像，单次调用同时产出纯群聊画像与成员跨群公开简版画像，只输出合法 JSON：\n"  # noqa: E501
-    '{"group_profile":"纯群聊画像（≤ {group_max_chars} 字）","user_brief_updates":[{"user_id":"成员QQ","brief_profile":"跨群公开简版画像（≤ {brief_max_chars} 字）"}]}\n'  # noqa: E501
+    '{"group_profile":"纯群聊画像（≤ {group_max_chars} 字）","user_brief_updates":[{"user_id":"成员QQ","brief_profile":"跨群公开简版画像（≤ {brief_max_chars} 字）","affinity_delta":0}]}\n'  # noqa: E501
     "格式：1. group_profile 严格用 4 节且严禁塞入单个成员画像：【群定位与氛围】...【常聊话题圈层】...【群体互动习惯】...【边界与禁忌】...\n"  # noqa: E501
     "2. brief_profile 为跨群公开中性描述，严格用 3 槽位：【称呼与性格】...【稳定兴趣】...【互动方式】...\n"  # noqa: E501
-    "3. 仅更新输入中列出的成员，保持精炼去重。"
+    "3. affinity_delta 为可选整数（-3 到 3，默认 0）：仅在当日互动中出现明显友善/默契（+1~+3）或明显冒犯/冷漠/恶意（-1~-3）时给分，无明显好恶变化填 0。\n"  # noqa: E501
+    "4. 仅更新输入中列出的成员，保持精炼去重。"
 )
 
 DEFAULT_PRIVATE_PROFILE_SYNTHESIS_PROMPT = (
     "你是 Spectra-bot 的每日画像综合整理器（私聊深度画像模式）。\n"
     "结合已有私聊深度画像、只读参考的公开简版画像、新增私聊观察与用户记忆，输出整合去重后的私聊深度画像，只输出合法 JSON：\n"  # noqa: E501
-    '{"detailed_profile":"私聊深度画像（≤ {detailed_max_chars} 字）"}\n'
-    "格式：严格用 4 节：【称呼与基本底色】...【稳定兴趣与生活重心】...【沟通偏好与雷区】...【关系定位与专属默契】..."  # noqa: E501
+    '{"detailed_profile":"私聊深度画像（≤ {detailed_max_chars} 字）","affinity_delta":0}\n'  # noqa: E501
+    "格式：严格用 4 节：【称呼与基本底色】...【稳定兴趣与生活重心】...【沟通偏好与雷区】...【关系定位与专属默契】...\n"  # noqa: E501
+    "affinity_delta 为可选整数（-3 到 3，默认 0）：仅在当日私聊出现明显升温/默契（+1~+3）或明显冒犯/疏远（-1~-3）时给分，无明显好恶变化填 0。"  # noqa: E501
 )
 
 DEFAULT_STICKER_USAGE_PROMPT = (
@@ -2557,6 +2559,146 @@ class SignatureConfig(BaseModel):
     )
 
 
+class AffinityConfig(BaseModel):
+    """Pure behavioral-layer user affinity configuration."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+        title="好感度配置",
+        json_schema_extra={
+            "description": (
+                "纯行为层好感度档位参数配置：仅影响回复意愿、拍一拍回拍概率与"
+                "主动私聊频率，绝不注入主对话模型提示词。"
+            )
+        },
+    )
+
+    enabled: bool = Field(
+        default=True,
+        title="启用好感度行为联动",
+        description="是否在门控、拍一拍、主动私聊与每日画像结算中启用好感度系统。",
+    )
+    min_score: int = Field(
+        default=0,
+        ge=0,
+        title="最低好感度分值",
+        description="好感度分值下限（默认 0）。",
+    )
+    max_score: int = Field(
+        default=120,
+        ge=1,
+        title="最高好感度分值",
+        description="好感度分值上限（默认 120）。",
+    )
+    default_score: int = Field(
+        default=20,
+        ge=0,
+        title="默认初始好感度",
+        description="未建档普通用户的默认好感度分值（默认 20，对应路人档）。",
+    )
+    max_daily_delta: int = Field(
+        default=3,
+        ge=0,
+        le=20,
+        title="单次结算最大波动",
+        description=(
+            "每日画像综合结算时单次好感度变化绝对值上限（默认 3，即 [-3, +3]）。"
+        ),
+    )
+    estranged_avoid_direct_prob: float = Field(
+        default=0.5,
+        ge=0.0,
+        le=1.0,
+        allow_inf_nan=False,
+        title="疏离态直接唤醒回避概率",
+        description=(
+            "疏离档（[0, 15)）用户直接 @Bot 或私聊时的已读不回概率（0.0 ~ 1.0）。"
+        ),
+    )
+    owner_default_score: int = Field(
+        default=120,
+        ge=0,
+        title="主人默认好感度",
+        description="主人 QQ 在未手动覆写时的默认好感度分值（默认 120，对应信赖档）。",
+    )
+    owner_auto_lock: bool = Field(
+        default=True,
+        title="主人自动锁定好感度",
+        description="主人未在 WebUI 显式手动解锁时，自动锁定为主人默认分值且永不回避。",
+    )
+    jev_threshold_offsets: dict[str, float] = Field(
+        default_factory=lambda: {
+            "estranged": 1.0,
+            "stranger": 0.0,
+            "familiar": -0.05,
+            "close": -0.10,
+            "trusted": -0.15,
+        },
+        title="各档位 Jev 门槛偏移",
+        description="各好感度档位对群聊 Jev 主动回复阈值的加减偏移（负值更愿意接话）。",
+    )
+    active_reply_multipliers: dict[str, float] = Field(
+        default_factory=lambda: {
+            "estranged": 0.0,
+            "stranger": 1.0,
+            "familiar": 1.25,
+            "close": 1.5,
+            "trusted": 1.8,
+        },
+        title="各档位概率回退倍率",
+        description="非 Jev 概率回退模式下各档位对主动回复概率的乘数倍率。",
+    )
+    poke_reverse_multipliers: dict[str, float] = Field(
+        default_factory=lambda: {
+            "estranged": 0.0,
+            "stranger": 1.0,
+            "familiar": 1.3,
+            "close": 1.7,
+            "trusted": 2.2,
+        },
+        title="各档位回拍概率倍率",
+        description="拍一拍互动中各档位对顺手回拍基础概率的乘数倍率。",
+    )
+    proactive_interval_multipliers: dict[str, float] = Field(
+        default_factory=lambda: {
+            "estranged": 0.0,
+            "stranger": 1.0,
+            "familiar": 0.85,
+            "close": 0.70,
+            "trusted": 0.55,
+        },
+        title="各档位主动私聊间隔倍率",
+        description=(
+            "主动私聊调度中各档位对间隔时间的乘数倍率"
+            "（<=0 表示不主动搭话，越小越频繁）。"
+        ),
+    )
+    proactive_auto_include_min_tier: Literal[
+        "", "estranged", "stranger", "familiar", "close", "trusted"
+    ] = Field(
+        default="",
+        title="自动纳入主动私聊最低档位",
+        description=(
+            "留空表示不自动扩容主动私聊名单；填如 close 时可将达到亲近及以上的"
+            "已知用户自动纳入候选（仍受黑白名单、勿扰时段与未回复上限约束）。"
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _validate_score_bounds(self) -> AffinityConfig:
+        if self.min_score > self.max_score:
+            raise ValueError("affinity.min_score must be <= affinity.max_score.")
+        if not (self.min_score <= self.default_score <= self.max_score):
+            raise ValueError(
+                "affinity.default_score must be within [min_score, max_score]."
+            )
+        if not (self.min_score <= self.owner_default_score <= self.max_score):
+            raise ValueError(
+                "affinity.owner_default_score must be within [min_score, max_score]."
+            )
+        return self
+
+
 class AppConfig(BaseModel):
     """Root application configuration for Spectra-bot."""
 
@@ -2661,6 +2803,11 @@ class AppConfig(BaseModel):
         title="个性签名",
         description="日记联动自动更新 QQ 个性签名与 Agent 主动修改签名的每日限额配置。",
     )
+    affinity: AffinityConfig = Field(
+        default_factory=AffinityConfig,
+        title="好感度系统",
+        description="纯行为层好感度分值档位、每日结算与回复/拍一拍/主动私聊行为参数配置。",
+    )
 
 
 HOT_RELOAD_NAPCAT_FIELDS: frozenset[str] = frozenset(
@@ -2677,9 +2824,13 @@ HOT_RELOAD_NAPCAT_FIELDS: frozenset[str] = frozenset(
     }
 )
 HOT_RELOAD_ACCESS_FIELDS: frozenset[str] = frozenset({"owner_qq"})
+HOT_RELOAD_AFFINITY_FIELDS: frozenset[str] = frozenset(
+    {"enabled", "estranged_avoid_direct_prob"}
+)
 HOT_RELOAD_FIELDS_BY_SECTION: dict[str, frozenset[str]] = {
     "napcat": HOT_RELOAD_NAPCAT_FIELDS,
     "access": HOT_RELOAD_ACCESS_FIELDS,
+    "affinity": HOT_RELOAD_AFFINITY_FIELDS,
 }
 
 
