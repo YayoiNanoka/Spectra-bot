@@ -59,6 +59,7 @@ class _StubAdapter:
 class _CapturingLLM:
     def __init__(self, reply: str = "收到啦") -> None:
         self.reply = reply
+        self.fail_next = False
         self.captured_contexts: list[list[dict[str, Any]]] = []
 
     async def run_tool_loop(
@@ -71,6 +72,9 @@ class _CapturingLLM:
     ) -> AgentResult:
         snapshot = [dict(m) for m in messages]
         self.captured_contexts.append(snapshot)
+        if self.fail_next:
+            self.fail_next = False
+            raise RuntimeError("simulated LLM outage")
         return AgentResult(
             content=self.reply,
             messages=[*snapshot, {"role": "assistant", "content": self.reply}],
@@ -486,3 +490,97 @@ async def test_bot_wires_and_closes_profile_synthesis_manager_cleanly(
 
     assert bot.profile_synthesizer is not None
     assert bot.profile_synthesizer._task is None
+
+
+async def test_bot_failed_llm_turn_does_not_mark_newcomer_injected(
+    tmp_path: Path,
+) -> None:
+    cfg = _make_config(tmp_path, group_top_active_users=1)
+    llm = _CapturingLLM()
+    adapter = _StubAdapter(sent=[])
+    bot = SpectraBot(
+        cfg,
+        llm_client=llm,  # type: ignore[arg-type]
+        adapter=adapter,  # type: ignore[arg-type]
+        sleep_fn=_zero_sleep,
+    )
+    await bot.start()
+    try:
+        assert bot.message_store is not None
+        assert bot.memory_store is not None
+        assert bot.session_store is not None
+
+        base_ts = 1_700_000_000
+        for i in range(3):
+            await bot.message_store.append_message(
+                group_id="g1",
+                user_id="u1",
+                sender_name="阿哲",
+                role="user",
+                content=f"阿哲发言第{i}条测试内容",
+                created_at=base_ts - 200 + i,
+            )
+        await bot.memory_store.upsert_user_brief_profile(
+            "u1", "群里的代码主力", add_aliases=["阿哲"], now=base_ts
+        )
+        await bot.memory_store.upsert_user_brief_profile(
+            "u2", "偶尔冒泡的摄影师", add_aliases=["小陈"], now=base_ts
+        )
+
+        async def _send(uid: str, name: str, content: str, ts: int) -> bool:
+            assert bot.message_store is not None
+            mid = await bot.message_store.append_message(
+                group_id="g1",
+                user_id=uid,
+                sender_name=name,
+                role="user",
+                content=content,
+                created_at=ts,
+            )
+            msg = InboundMessage(
+                db_id=mid,
+                message_id=f"pm-{mid}",
+                group_id="g1",
+                user_id=uid,
+                sender_name=name,
+                content=content,
+                timestamp=ts,
+                is_mentioned_bot=True,
+                starts_with_at_other=False,
+                self_id="bot1",
+            )
+            decision = GateDecision(
+                should_reply=True,
+                reason="direct_mention",
+                session_key="group:g1",
+                group_id="g1",
+                user_id=uid,
+                self_id="bot1",
+                messages=(msg,),
+                reply_to_msg_id=None,
+                batch_mentioned=True,
+                shadow=False,
+                effort="default",
+            )
+            return await bot._handle_trigger(decision)
+
+        # Turn 1: u1 starts episode (Top-1 preloaded: u1)
+        assert await _send("u1", "阿哲", "先开个头", base_ts) is True
+
+        # Turn 2: newcomer u2 speaks, LLM fails -> u2 must NOT be marked injected
+        llm.fail_next = True
+        assert await _send("u2", "小陈", "我也来说一句", base_ts + 30) is False
+        assert "【新加入对话成员印象】" in llm.captured_contexts[-1][-1]["content"]
+        sess_after_fail = await bot.session_store.get_or_create("group:g1")
+        assert sess_after_fail.injected_speaker_ids == ("u1",)
+
+        # Turn 3: u2 speaks again, LLM succeeds -> reminder IS injected and recorded
+        assert await _send("u2", "小陈", "刚刚网络断了重发", base_ts + 60) is True
+        assert "【新加入对话成员印象】" in llm.captured_contexts[-1][-1]["content"]
+        assert (
+            "- 小陈(u2)：偶尔冒泡的摄影师" in llm.captured_contexts[-1][-1]["content"]
+        )
+        sess_after_ok = await bot.session_store.get_or_create("group:g1")
+        assert sess_after_ok.injected_speaker_ids == ("u1", "u2")
+    finally:
+        await bot.close()

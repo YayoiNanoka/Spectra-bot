@@ -863,6 +863,7 @@ class SpectraBot:
 
             turn_tools = self._tools
             poke_sent_targets: list[str] = []
+            pending_injected_ids: list[str] = []
             if (
                 self._config.poke.enabled
                 and self._config.poke.enable_send_poke_tool
@@ -985,11 +986,7 @@ class SpectraBot:
                                 injected_into_context = True
                                 break
                         if injected_into_context and newly_injected_ids:
-                            await self._session_store.record_injected_speakers(
-                                decision.session_key,
-                                newly_injected_ids,
-                                now=batch_ts,
-                            )
+                            pending_injected_ids = newly_injected_ids
 
             if decision.group_id is not None:
                 consume_fn = getattr(self._adapter, "consume_unmute_anchor", None)
@@ -1090,6 +1087,12 @@ class SpectraBot:
                         decision.session_key,
                         message_at=batch_ts,
                     )
+                    if pending_injected_ids:
+                        await self._session_store.record_injected_speakers(
+                            decision.session_key,
+                            pending_injected_ids,
+                            now=batch_ts,
+                        )
                     reply_sent = True
                     return True
                 return False
@@ -1114,6 +1117,12 @@ class SpectraBot:
                 decision.session_key,
                 message_at=batch_ts,
             )
+            if pending_injected_ids:
+                await self._session_store.record_injected_speakers(
+                    decision.session_key,
+                    pending_injected_ids,
+                    now=batch_ts,
+                )
             return True
         except asyncio.CancelledError:
             cancelled = True

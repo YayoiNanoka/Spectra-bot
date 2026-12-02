@@ -5554,6 +5554,10 @@ function renderMemories() {
               "memory-private-box"
             )
           );
+        } else if (legacyPrivate) {
+          card.appendChild(
+            makeProfileField("私聊专属备注", legacyPrivate, "memory-private-box")
+          );
         }
       } else if (hasLegacyPublic || legacyPrivate) {
         if (hasLegacyPublic) {
