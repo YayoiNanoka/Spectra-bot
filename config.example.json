@@ -40,7 +40,9 @@
     },
     "forward_threshold": 1500,
     "dry_run": false,
-    "dry_run_groups": []
+    "dry_run_groups": [],
+    "mute_fallback_cooldown_sec": 600,
+    "unmute_anchor_ttl_sec": 1800
   },
   "vision": {
     "enabled": true,

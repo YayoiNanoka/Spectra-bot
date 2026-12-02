@@ -135,6 +135,7 @@ class EntryGate:
         on_trigger: Callable[[GateDecision], Awaitable[bool | None]] | None = None,
         *,
         on_decision: Callable[[GateDecision], Awaitable[None] | None] | None = None,
+        is_group_muted: Callable[[str], bool] | None = None,
         clock_fn: Callable[[], float] = time.monotonic,
         sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
         rand_fn: Callable[[], float] = random.random,
@@ -147,6 +148,7 @@ class EntryGate:
         self._owns_jev_client = jev_client is None
         self._on_trigger = on_trigger
         self._on_decision = on_decision
+        self._is_group_muted = is_group_muted
         self._clock = clock_fn
         self._sleep = sleep_fn
         self._rand = rand_fn
@@ -229,6 +231,30 @@ class EntryGate:
             return
 
         session_key = _make_session_key(msg.group_id, msg.user_id)
+
+        if (
+            msg.group_id is not None
+            and self._is_group_muted is not None
+            and self._is_group_muted(msg.group_id)
+        ):
+            decision = GateDecision(
+                session_key=session_key,
+                group_id=msg.group_id,
+                user_id=msg.user_id,
+                self_id=msg.self_id,
+                reply_to_msg_id=msg.message_id,
+                messages=(msg,),
+                batch_mentioned=msg.is_mentioned_bot,
+                should_reply=False,
+                shadow=False,
+                effort="default",
+                reason="filtered_group_muted",
+                jev=None,
+                decision_latency_ms=0.0,
+            )
+            await self._emit_decision(decision)
+            return
+
         state = self._sessions.setdefault(session_key, _SessionState())
 
         has_mentioned_pending = any(m.is_mentioned_bot for m in state.pending)
@@ -456,6 +482,22 @@ class EntryGate:
                 jev=jev,
                 decision_latency_ms=latency_ms,
             )
+
+        # 0. Muted group short-circuit (covers groups muted during debounce).
+        if (
+            group_id is not None
+            and self._is_group_muted is not None
+            and self._is_group_muted(group_id)
+        ):
+            await self._emit_decision(
+                make_decision(
+                    should_reply=False,
+                    shadow=False,
+                    effort="default",
+                    reason="filtered_group_muted",
+                )
+            )
+            return
 
         # 1. Direct wake: private chat or group batch containing @Bot / reply-to-bot.
         gate_cfg = self._config.gate

@@ -582,6 +582,24 @@ class NapCatConfig(BaseModel):
             "（不向对应 QQ 群实际发消息，其余流程照常）。"
         ),
     )
+    mute_fallback_cooldown_sec: int = Field(
+        default=600,
+        ge=30,
+        title="禁言未知时长兜底冷却（秒）",
+        description=(
+            "发送群消息触发禁言错误（如 result=120）但无法查询到准确解禁时间时的"
+            "默认静默冷却秒数。"
+        ),
+    )
+    unmute_anchor_ttl_sec: int = Field(
+        default=1800,
+        ge=0,
+        title="解禁状态提示有效时长（秒）",
+        description=(
+            "Bot 自身单人禁言解除后，在首轮恢复发言时向模型注入临时解禁上下文提示的"
+            "有效期（秒，0 表示关闭解禁提示）。"
+        ),
+    )
 
     def is_dry_run(self, group_id: str | None = None) -> bool:
         """Return whether outbound QQ actions are suppressed for ``group_id``."""
