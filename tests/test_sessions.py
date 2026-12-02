@@ -73,6 +73,7 @@ async def test_sessions_migration_schema_and_idempotency() -> None:
             "last_extracted_id",
             "profile_snapshot",
             "updated_at",
+            "injected_speaker_ids_json",
         ]
     finally:
         await db.close()

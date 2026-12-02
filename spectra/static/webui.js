@@ -5436,15 +5436,24 @@ function renderMemories() {
       ts.textContent = `更新于 ${formatBindingTimestamp(g.updated_at)}`;
       head.append(title, ts);
 
-      const grid = document.createElement("div");
-      grid.className = "memory-profile-grid";
-      grid.append(
-        makeProfileField("互动风格", g.interaction_style),
-        makeProfileField("高频话题", g.frequent_topics),
-        makeProfileField("雷区与边界", g.taboos_and_boundaries),
-        makeProfileField("成员印象备注", g.member_notes)
-      );
-      card.append(head, grid);
+      const summaryText =
+        g.summary && String(g.summary).trim() ? String(g.summary).trim() : "";
+      if (summaryText) {
+        const summaryBox = document.createElement("div");
+        summaryBox.className = "memory-summary-block";
+        summaryBox.textContent = summaryText;
+        card.append(head, summaryBox);
+      } else {
+        const grid = document.createElement("div");
+        grid.className = "memory-profile-grid";
+        grid.append(
+          makeProfileField("互动风格", g.interaction_style),
+          makeProfileField("高频话题", g.frequent_topics),
+          makeProfileField("雷区与边界", g.taboos_and_boundaries),
+          makeProfileField("成员印象备注", g.member_notes)
+        );
+        card.append(head, grid);
+      }
       frag.appendChild(card);
     }
   } else if (tab === "jargon") {
@@ -5513,18 +5522,59 @@ function renderMemories() {
       ts.textContent = `更新于 ${formatBindingTimestamp(u.updated_at)}`;
       head.append(left, ts);
 
-      const grid = document.createElement("div");
-      grid.className = "memory-profile-grid";
-      grid.append(
-        makeProfileField("互动风格", u.interaction_style),
-        makeProfileField("话题偏好", u.topic_preferences),
-        makeProfileField("关系定位", u.relationship),
-        makeProfileField("近期关注", u.recent_focus)
+      const briefText =
+        u.brief_profile && String(u.brief_profile).trim()
+          ? String(u.brief_profile).trim()
+          : "";
+      const detailedText =
+        u.detailed_profile && String(u.detailed_profile).trim()
+          ? String(u.detailed_profile).trim()
+          : "";
+      const hasLegacyPublic = Boolean(
+        (u.interaction_style && String(u.interaction_style).trim()) ||
+          (u.topic_preferences && String(u.topic_preferences).trim()) ||
+          (u.relationship && String(u.relationship).trim()) ||
+          (u.recent_focus && String(u.recent_focus).trim())
       );
-      card.append(head, grid);
-      if (u.private_notes && String(u.private_notes).trim()) {
+      const legacyPrivate =
+        u.private_notes && String(u.private_notes).trim()
+          ? String(u.private_notes).trim()
+          : "";
+
+      card.appendChild(head);
+      if (briefText || detailedText) {
         card.appendChild(
-          makeProfileField("私聊专属备注", u.private_notes, "memory-private-box")
+          makeProfileField("群聊精简版（公开 ≤100字）", briefText)
+        );
+        if (detailedText) {
+          card.appendChild(
+            makeProfileField(
+              "私聊详细版（私密 ≤800字）",
+              detailedText,
+              "memory-private-box"
+            )
+          );
+        }
+      } else if (hasLegacyPublic || legacyPrivate) {
+        if (hasLegacyPublic) {
+          const grid = document.createElement("div");
+          grid.className = "memory-profile-grid";
+          grid.append(
+            makeProfileField("互动风格", u.interaction_style),
+            makeProfileField("话题偏好", u.topic_preferences),
+            makeProfileField("关系定位", u.relationship),
+            makeProfileField("近期关注", u.recent_focus)
+          );
+          card.appendChild(grid);
+        }
+        if (legacyPrivate) {
+          card.appendChild(
+            makeProfileField("私聊专属备注", legacyPrivate, "memory-private-box")
+          );
+        }
+      } else {
+        card.appendChild(
+          makeProfileField("群聊精简版（公开 ≤100字）", "")
         );
       }
       frag.appendChild(card);
