@@ -24,7 +24,9 @@ from spectra.config import (
     DEFAULT_JEV_RERANK_TRUE_CRITERIA,
     DEFAULT_MONTAGE_PROMPT_NOTE,
     DEFAULT_PRIVATE_CONSOLIDATION_PROMPT,
+    DEFAULT_VISION_CLASSIFY_PROMPT,
     DEFAULT_VISION_PROMPT,
+    DEFAULT_VISION_STICKER_PROMPT,
     AccessConfig,
     ActiveReplyConfig,
     AppConfig,
@@ -71,6 +73,9 @@ def test_default_config_values() -> None:
     assert cfg.napcat.segmented_reply.content_cleanup_rule == ""
     assert cfg.napcat.forward_threshold == 1500
     assert cfg.vision.enabled is True
+    assert cfg.vision.classify_prompt == DEFAULT_VISION_CLASSIFY_PROMPT
+    assert cfg.vision.sticker_prompt == DEFAULT_VISION_STICKER_PROMPT
+    assert '"sticker"' in cfg.vision.classify_prompt
     assert cfg.vision.prompt == DEFAULT_VISION_PROMPT
     assert cfg.vision.montage_prompt_note == DEFAULT_MONTAGE_PROMPT_NOTE
     assert cfg.vision.max_size == 1280
@@ -629,6 +634,13 @@ def test_model_json_schema_has_webui_metadata() -> None:
 
     # Verify prompt widget and collapsible schema metadata.
     vision_props = defs["VisionConfig"]["properties"]
+    assert vision_props["classify_prompt"]["x_widget"] == "textarea"
+    assert vision_props["classify_prompt"]["x_rows"] == 5
+    assert vision_props["classify_prompt"].get("x_collapsed") is not True
+    for prompt_key in ("sticker_prompt", "meme_prompt", "nsfw_prompt", "other_prompt"):
+        assert vision_props[prompt_key]["x_widget"] == "textarea"
+        assert vision_props[prompt_key]["x_rows"] == 4
+        assert vision_props[prompt_key].get("x_collapsed") is not True
     assert vision_props["prompt"]["x_widget"] == "textarea"
     assert vision_props["prompt"]["x_rows"] == 3
     assert vision_props["montage_prompt_note"]["x_widget"] == "textarea"

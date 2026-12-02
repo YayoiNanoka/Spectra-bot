@@ -176,6 +176,9 @@ class InboundMessage:
         timestamp: Unix timestamp in seconds.
         reply_to_message_id: Quoted OneBot platform message ID from the first
             ``reply`` segment, if present.
+        is_pure_sticker: ``True`` if the message contains no human text or
+            non-sticker segments, and every media segment is either a native
+            sticker or an inbound image classified as ``category="sticker"``.
     """
 
     db_id: int
@@ -189,6 +192,7 @@ class InboundMessage:
     starts_with_at_other: bool
     timestamp: int
     reply_to_message_id: str | None = None
+    is_pure_sticker: bool = False
 
 
 def _extract_inner_summary(summary: str) -> str:
@@ -829,6 +833,8 @@ class NapCatAdapter:
         is_mentioned_bot = False
         starts_with_at_other = False
         saw_substantive_segment = False
+        saw_sticker = False
+        has_non_sticker_content = False
         reply_to_message_id: str | None = None
         tokens: list[tuple[bool, str]] = []
         media_items: list[dict[str, Any]] = []
@@ -868,6 +874,7 @@ class NapCatAdapter:
                     saw_substantive_segment = True
 
             if seg_type == "reply":
+                has_non_sticker_content = True
                 if reply_to_message_id is None:
                     raw_reply_id = data.get("id")
                     if raw_reply_id is not None and not isinstance(raw_reply_id, bool):
@@ -886,6 +893,7 @@ class NapCatAdapter:
                 else:
                     tokens.append((False, "[回复]"))
             elif seg_type == "at":
+                has_non_sticker_content = True
                 qq = str(data.get("qq") or "").strip()
                 if qq.lower() == "all":
                     tokens.append((False, "@全体成员"))
@@ -919,6 +927,7 @@ class NapCatAdapter:
                 )
                 source = str(data.get("url") or data.get("file") or "").strip()
                 if is_sticker:
+                    saw_sticker = True
                     caption: str | None = None
                     media_sha = ""
                     media_mime = ""
@@ -983,13 +992,20 @@ class NapCatAdapter:
                             if caption:
                                 typed_tag = f"[图片: {caption}]"
                                 media_caption = caption
+                    if media_category == "sticker":
+                        saw_sticker = True
+                    else:
+                        has_non_sticker_content = True
                     tokens.append((False, typed_tag or "[图片]"))
                     if media_sha:
-                        media_kind = (
-                            "meme"
-                            if media_category == "meme"
-                            else ("nsfw" if media_category == "nsfw" else "image")
-                        )
+                        if media_category == "sticker":
+                            media_kind = "sticker"
+                        elif media_category == "meme":
+                            media_kind = "meme"
+                        elif media_category == "nsfw":
+                            media_kind = "nsfw"
+                        else:
+                            media_kind = "image"
                         media_items.append(
                             {
                                 "kind": media_kind,
@@ -1000,18 +1016,25 @@ class NapCatAdapter:
                             }
                         )
             elif seg_type == "json":
+                has_non_sticker_content = True
                 tokens.append((False, _format_json_card(data)))
             elif seg_type == "forward":
+                has_non_sticker_content = True
                 tokens.append(
                     (False, await self._resolve_forward_segment(data, routing))
                 )
             elif seg_type == "text":
-                tokens.append((True, str(data.get("text") or "")))
+                text_chunk = str(data.get("text") or "")
+                if text_chunk.strip():
+                    has_non_sticker_content = True
+                tokens.append((True, text_chunk))
             elif seg_type == "markdown":
-                tokens.append(
-                    (True, str(data.get("content") or data.get("markdown") or ""))
-                )
+                md_chunk = str(data.get("content") or data.get("markdown") or "")
+                if md_chunk.strip():
+                    has_non_sticker_content = True
+                tokens.append((True, md_chunk))
             elif seg_type == "mface":
+                saw_sticker = True
                 source = str(data.get("url") or "").strip()
                 caption = None
                 media_sha = ""
@@ -1041,12 +1064,16 @@ class NapCatAdapter:
                         }
                     )
             elif seg_type == "face":
+                has_non_sticker_content = True
                 tokens.append((False, "[表情]"))
             elif seg_type == "record":
+                has_non_sticker_content = True
                 tokens.append((False, "[语音]"))
             elif seg_type == "video":
+                has_non_sticker_content = True
                 tokens.append((False, "[视频]"))
             elif seg_type == "file":
+                has_non_sticker_content = True
                 name = str(
                     data.get("name") or data.get("file_name") or data.get("file") or ""
                 ).strip()
@@ -1055,6 +1082,8 @@ class NapCatAdapter:
         content = _join_tokens(tokens)
         if not content.strip():
             return None
+
+        is_pure_sticker = saw_sticker and not has_non_sticker_content
 
         db_id = await self._message_store.append_message(
             group_id=group_id,
@@ -1079,6 +1108,7 @@ class NapCatAdapter:
             starts_with_at_other=starts_with_at_other,
             timestamp=timestamp,
             reply_to_message_id=reply_to_message_id,
+            is_pure_sticker=is_pure_sticker,
         )
 
         if self._on_message is not None:

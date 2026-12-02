@@ -716,12 +716,15 @@ async def test_image_cache_migration_v1_to_v2(db: Database) -> None:
     await cap.close()
 
 
-async def test_analyze_inbound_image_three_categories_and_degradation(
+async def test_analyze_inbound_image_four_categories_and_degradation(
     db: Database,
 ) -> None:
-    """Verify 3-category JSON parsing, fences, plain-text fallback, and format_tag."""
+    """Verify 4-category JSON parsing, aliases, fences, fallback, and format_tag."""
     responses = iter(
         [
+            '{"category": "sticker", "summary": "流泪猫猫头崩溃委屈", '
+            '"ocr_text": "我裂开了"}',
+            '{"category": "emoji", "summary": "狗子斜眼笑", "ocr_text": ""}',
             '```json\n{"category": "meme", "summary": "熊猫头无奈摊手", '
             '"ocr_text": "我裂开了"}\n```',
             '{"category": "nsfw", "summary": "二次元泳装插画", "ocr_text": ""}',
@@ -744,6 +747,37 @@ async def test_analyze_inbound_image_three_categories_and_degradation(
         return "base64://" + base64.b64encode(_make_static_jpeg(color=c)).decode(
             "ascii"
         )
+
+    sticker = await cap.analyze_inbound_image(_src((16, 17, 18)))
+    assert sticker == ImageCaptionResult(
+        category="sticker", summary="流泪猫猫头崩溃委屈", ocr_text="我裂开了"
+    )
+    assert sticker.format_tag() == "[表情包: 流泪猫猫头崩溃委屈（配字：我裂开了）]"
+    # OCR already contained in summary is not duplicated.
+    assert (
+        ImageCaptionResult(
+            category="sticker",
+            summary="流泪猫猫头配字我裂开了",
+            ocr_text="我裂开了",
+        ).format_tag()
+        == "[表情包: 流泪猫猫头配字我裂开了]"
+    )
+    assert (
+        ImageCaptionResult(
+            category="sticker", summary="", ocr_text="破防了"
+        ).format_tag()
+        == "[表情包: 破防了]"
+    )
+    assert (
+        ImageCaptionResult(category="sticker", summary="", ocr_text="").format_tag()
+        == "[表情包]"
+    )
+    # Alias ("emoji") normalizes to "sticker".
+    sticker_alias = await cap.analyze_inbound_image(_src((19, 20, 21)))
+    assert sticker_alias == ImageCaptionResult(
+        category="sticker", summary="狗子斜眼笑", ocr_text=""
+    )
+    assert sticker_alias.format_tag() == "[表情包: 狗子斜眼笑]"
 
     meme = await cap.analyze_inbound_image(_src((1, 2, 3)))
     assert meme == ImageCaptionResult(
@@ -856,6 +890,24 @@ async def test_analyze_inbound_image_prompt_hash_invalidation_and_fallback(
     ]
     assert "更强调吐槽和反转点" in sent_prompt
 
+    # 2b. Editing sticker_prompt also changes prompt_hash -> cache miss & refresh.
+    cfg_sticker_edited = cfg_edited.model_copy(
+        update={"sticker_prompt": "强调角色神态和斗图情绪"}
+    )
+    cap2b = ImageCaptioner(
+        db,
+        cfg_sticker_edited,
+        openai_client=fake_openai,
+        retry_wait=wait_none(),
+    )
+    r4 = await cap2b.analyze_inbound_image(source)
+    assert r4 == ImageCaptionResult(category="meme", summary="第3次识别")
+    assert call_idx == 3
+    sent_prompt_sticker = fake_openai.chat.completions.calls[-1]["messages"][0][
+        "content"
+    ][0]["text"]
+    assert "强调角色神态和斗图情绪" in sent_prompt_sticker
+
     # 3. Disabling typed classification delegates to legacy caption().
     fake_legacy = _make_fake_openai(lambda _kwargs: _chat_response("传统通用描述"))
     cap_disabled = ImageCaptioner(
@@ -878,4 +930,5 @@ async def test_analyze_inbound_image_prompt_hash_invalidation_and_fallback(
 
     await cap.close()
     await cap2.close()
+    await cap2b.close()
     await cap_disabled.close()

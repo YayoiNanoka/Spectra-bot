@@ -45,6 +45,7 @@ from spectra.config import (
     DEFAULT_VISION_NSFW_PROMPT,
     DEFAULT_VISION_OTHER_PROMPT,
     DEFAULT_VISION_PROMPT,
+    DEFAULT_VISION_STICKER_PROMPT,
     VisionConfig,
 )
 from spectra.db import Database
@@ -569,10 +570,17 @@ def _extract_message_text(content: Any) -> str:
     return ""
 
 
-ImageCategory = Literal["meme", "nsfw", "other"]
+ImageCategory = Literal["sticker", "meme", "nsfw", "other"]
 
-_VALID_CATEGORIES: frozenset[str] = frozenset({"meme", "nsfw", "other"})
+_VALID_CATEGORIES: frozenset[str] = frozenset({"sticker", "meme", "nsfw", "other"})
 _CATEGORY_ALIASES: dict[str, ImageCategory] = {
+    "sticker": "sticker",
+    "表情包": "sticker",
+    "表情": "sticker",
+    "emoji": "sticker",
+    "emote": "sticker",
+    "斗图": "sticker",
+    "反应图": "sticker",
     "meme": "meme",
     "梗图": "meme",
     "搞笑": "meme",
@@ -597,7 +605,7 @@ _FENCE_RE = re.compile(r"^\s*```(?:json)?\s*(.*?)\s*```\s*$", re.DOTALL | re.IGN
 
 @dataclass(slots=True, frozen=True)
 class ImageCaptionResult:
-    """Structured 3-category vision analysis result for an inbound image."""
+    """Structured 4-category vision analysis result for an inbound image."""
 
     category: ImageCategory
     summary: str
@@ -607,6 +615,14 @@ class ImageCaptionResult:
         """Render the context tag injected into inbound message text."""
         summary = _normalize_caption(self.summary)
         ocr = _normalize_caption(self.ocr_text)
+        if self.category == "sticker":
+            if summary:
+                if ocr and ocr not in summary:
+                    return f"[表情包: {summary}（配字：{ocr}）]"
+                return f"[表情包: {summary}]"
+            if ocr:
+                return f"[表情包: {ocr}]"
+            return "[表情包]"
         if self.category == "meme":
             if summary:
                 if ocr and ocr not in summary:
@@ -862,12 +878,14 @@ class ImageCaptioner:
         classify = (
             self._config.classify_prompt.strip() or DEFAULT_VISION_CLASSIFY_PROMPT
         )
+        sticker = self._config.sticker_prompt.strip() or DEFAULT_VISION_STICKER_PROMPT
         meme = self._config.meme_prompt.strip() or DEFAULT_VISION_MEME_PROMPT
         nsfw = self._config.nsfw_prompt.strip() or DEFAULT_VISION_NSFW_PROMPT
         other = self._config.other_prompt.strip() or DEFAULT_VISION_OTHER_PROMPT
         assembled = (
             f"{classify}\n\n"
             "分类描述规则：\n"
+            f"- sticker：{sticker}\n"
             f"- meme：{meme}\n"
             f"- nsfw：{nsfw}\n"
             f"- other：{other}"
@@ -1387,7 +1405,7 @@ class ImageCaptioner:
         return cap
 
     async def analyze_inbound_image(self, source: str) -> ImageCaptionResult | None:
-        """Analyze an inbound non-sticker image into ``meme`` / ``nsfw`` / ``other``.
+        """Analyze an inbound image into ``sticker`` / ``meme`` / ``nsfw`` / ``other``.
 
         When ``enable_typed_classification`` is disabled, delegates to
         :meth:`caption` and wraps the result as ``category="other"``.

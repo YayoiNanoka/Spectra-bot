@@ -66,7 +66,10 @@ def _is_pure_media_chatter(batch: Sequence[InboundMessage]) -> bool:
     """Return ``True`` if every message in ``batch`` is solely stickers/images."""
     if not batch:
         return False
-    return all(_PURE_MEDIA_TAG_RE.sub("", msg.content).strip() == "" for msg in batch)
+    return all(
+        msg.is_pure_sticker or _PURE_MEDIA_TAG_RE.sub("", msg.content).strip() == ""
+        for msg in batch
+    )
 
 
 @dataclass(slots=True, frozen=True)

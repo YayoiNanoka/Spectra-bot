@@ -1108,6 +1108,7 @@ assert.equal(montageSchema.x_collapsed, true);
 
 for (const [k, expectedRows] of [
   ["classify_prompt", 5],
+  ["sticker_prompt", 4],
   ["meme_prompt", 4],
   ["nsfw_prompt", 4],
   ["other_prompt", 4],
@@ -1129,7 +1130,13 @@ assert.deepEqual(
   collapsedLeafEntries.map(([k]) => k),
   ["montage_prompt_note"],
 );
-for (const k of ["classify_prompt", "meme_prompt", "nsfw_prompt", "other_prompt"]) {{
+for (const k of [
+  "classify_prompt",
+  "sticker_prompt",
+  "meme_prompt",
+  "nsfw_prompt",
+  "other_prompt",
+]) {{
   assert.equal(regularEntries.some(([entryKey]) => entryKey === k), true);
 }}
 assert.equal(

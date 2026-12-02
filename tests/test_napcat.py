@@ -1253,3 +1253,175 @@ async def test_inbound_typed_image_tags_and_stickers_unchanged(
     )
     assert msg_ph is not None
     assert msg_ph.content == "[擦边/色图]"
+    assert msg_ph.is_pure_sticker is False
+
+
+async def test_inbound_album_image_classified_as_sticker_media_and_pure_sticker_flag(
+    store: MessageStore,
+) -> None:
+    """Album image (sub_type=0) classified as sticker sets media & is_pure_sticker."""
+
+    class _FourCatFakeCaptioner:
+        async def caption_with_media(self, source: str) -> tuple[str | None, str, str]:
+            if source == "https://img/native_sticker.gif":
+                return "小狗点头", "a" * 64, "image/gif"
+            return None, "", ""
+
+        async def analyze_inbound_image_with_media(
+            self, source: str
+        ) -> tuple[ImageCaptionResult | None, str, str]:
+            if source == "https://img/album_sticker.jpg":
+                return (
+                    ImageCaptionResult(
+                        category="sticker",
+                        summary="流泪猫猫头崩溃委屈",
+                        ocr_text="我裂开了",
+                    ),
+                    "b" * 64,
+                    "image/jpeg",
+                )
+            if source == "https://img/meme.jpg":
+                return (
+                    ImageCaptionResult(
+                        category="meme",
+                        summary="多格反转吐槽梗图",
+                        ocr_text="",
+                    ),
+                    "c" * 64,
+                    "image/jpeg",
+                )
+            if source == "https://img/other.jpg":
+                return (
+                    ImageCaptionResult(
+                        category="other",
+                        summary="报错截图",
+                        ocr_text="TypeError",
+                    ),
+                    "d" * 64,
+                    "image/png",
+                )
+            return None, "", ""
+
+    adapter, _, _ = _make_adapter(store, captioner=_FourCatFakeCaptioner())
+
+    # 1. Single album image (sub_type=0) classified as sticker -> pure sticker.
+    msg_sticker = await adapter.handle_event(
+        {
+            "self_id": 99999,
+            "message_type": "group",
+            "group_id": 123456,
+            "user_id": 10001,
+            "message_id": 9101,
+            "sender": {"nickname": "Alice"},
+            "message": [
+                {
+                    "type": "image",
+                    "data": {"url": "https://img/album_sticker.jpg", "sub_type": 0},
+                },
+            ],
+        }
+    )
+    assert msg_sticker is not None
+    assert msg_sticker.content == "[表情包: 流泪猫猫头崩溃委屈（配字：我裂开了）]"
+    assert msg_sticker.is_pure_sticker is True
+    recent = await store.get_group_messages("123456", limit=1)
+    assert len(recent) == 1
+    assert recent[0].media == [
+        {
+            "kind": "sticker",
+            "sha256": "b" * 64,
+            "caption": "流泪猫猫头崩溃委屈",
+            "category": "sticker",
+            "mime_type": "image/jpeg",
+        }
+    ]
+
+    # 2. Album sticker + native sticker + whitespace-only text -> still pure sticker.
+    msg_combo_stickers = await adapter.handle_event(
+        {
+            "self_id": 99999,
+            "message_type": "group",
+            "group_id": 123456,
+            "user_id": 10001,
+            "message_id": 9102,
+            "sender": {"nickname": "Alice"},
+            "message": [
+                {"type": "text", "data": {"text": "   "}},
+                {
+                    "type": "image",
+                    "data": {"url": "https://img/album_sticker.jpg", "sub_type": 0},
+                },
+                {
+                    "type": "image",
+                    "data": {"url": "https://img/native_sticker.gif", "sub_type": 1},
+                },
+            ],
+        }
+    )
+    assert msg_combo_stickers is not None
+    assert msg_combo_stickers.is_pure_sticker is True
+
+    # 3. Album sticker + human text -> NOT pure sticker.
+    msg_with_text = await adapter.handle_event(
+        {
+            "self_id": 99999,
+            "message_type": "group",
+            "group_id": 123456,
+            "user_id": 10001,
+            "message_id": 9103,
+            "sender": {"nickname": "Alice"},
+            "message": [
+                {"type": "text", "data": {"text": "太离谱了"}},
+                {
+                    "type": "image",
+                    "data": {"url": "https://img/album_sticker.jpg", "sub_type": 0},
+                },
+            ],
+        }
+    )
+    assert msg_with_text is not None
+    assert msg_with_text.is_pure_sticker is False
+
+    # 4. Album sticker + meme image -> NOT pure sticker.
+    msg_with_meme = await adapter.handle_event(
+        {
+            "self_id": 99999,
+            "message_type": "group",
+            "group_id": 123456,
+            "user_id": 10001,
+            "message_id": 9104,
+            "sender": {"nickname": "Alice"},
+            "message": [
+                {
+                    "type": "image",
+                    "data": {"url": "https://img/album_sticker.jpg", "sub_type": 0},
+                },
+                {
+                    "type": "image",
+                    "data": {"url": "https://img/meme.jpg", "sub_type": 0},
+                },
+            ],
+        }
+    )
+    assert msg_with_meme is not None
+    assert msg_with_meme.is_pure_sticker is False
+
+    # 5. Ordinary other image -> NOT pure sticker.
+    msg_other = await adapter.handle_event(
+        {
+            "self_id": 99999,
+            "message_type": "group",
+            "group_id": 123456,
+            "user_id": 10001,
+            "message_id": 9105,
+            "sender": {"nickname": "Alice"},
+            "message": [
+                {
+                    "type": "image",
+                    "data": {"url": "https://img/other.jpg", "sub_type": 0},
+                },
+            ],
+        }
+    )
+    assert msg_other is not None
+    assert msg_other.is_pure_sticker is False
