@@ -7,7 +7,13 @@ from typing import Any
 
 import pytest
 
-from spectra.config import AccessConfig, AppConfig, NapCatConfig, SegmentedReplyConfig
+from spectra.config import (
+    AccessConfig,
+    AppConfig,
+    NapCatConfig,
+    SegmentedReplyConfig,
+    VisionConfig,
+)
 from spectra.db import Database
 from spectra.messages import MessageStore
 from spectra.napcat import (
@@ -16,6 +22,7 @@ from spectra.napcat import (
     NapCatAdapter,
     OutboundSticker,
 )
+from spectra.vision import ImageCaptionResult
 
 
 class _FakeCaptioner:
@@ -1157,3 +1164,92 @@ async def test_outbound_stickers_poke_longnick_and_custom_faces(
 
     faces = await adapter.fetch_custom_face_detail(count=16, self_id="99999")
     assert faces == [{"url": "https://face/1.gif"}, {"url": "https://face/2.png"}]
+
+
+async def test_inbound_typed_image_tags_and_stickers_unchanged(
+    store: MessageStore,
+) -> None:
+    class _TypedFakeCaptioner:
+        def __init__(self) -> None:
+            self.caption_calls: list[str] = []
+            self.typed_calls: list[str] = []
+
+        async def caption(self, source: str) -> str | None:
+            self.caption_calls.append(source)
+            return "猫猫比心" if source == "https://img/sticker.gif" else None
+
+        async def analyze_inbound_image(self, source: str) -> ImageCaptionResult | None:
+            self.typed_calls.append(source)
+            mapping: dict[str, ImageCaptionResult] = {
+                "https://img/meme.jpg": ImageCaptionResult(
+                    category="meme", summary="熊猫头摊手", ocr_text="摆烂了"
+                ),
+                "https://img/nsfw.jpg": ImageCaptionResult(
+                    category="nsfw", summary="二次元泳装插画"
+                ),
+                "https://img/other.jpg": ImageCaptionResult(
+                    category="other", summary="游戏结算界面", ocr_text="MVP 12/1/8"
+                ),
+            }
+            return mapping.get(source)
+
+    captioner = _TypedFakeCaptioner()
+    adapter, _, _ = _make_adapter(
+        store,
+        config=AppConfig(vision=VisionConfig(nsfw_mode="sanitized")),
+        captioner=captioner,
+    )
+    msg = await adapter.handle_event(
+        {
+            "self_id": 99999,
+            "message_type": "group",
+            "group_id": 123456,
+            "user_id": 10001,
+            "message_id": 9001,
+            "sender": {"nickname": "Alice"},
+            "message": [
+                {"type": "image", "data": {"url": "https://img/meme.jpg"}},
+                {"type": "image", "data": {"url": "https://img/nsfw.jpg"}},
+                {"type": "image", "data": {"url": "https://img/other.jpg"}},
+                {
+                    "type": "image",
+                    "data": {"url": "https://img/sticker.gif", "sub_type": 1},
+                },
+            ],
+        }
+    )
+    assert msg is not None
+    assert msg.content == (
+        "[梗图: 熊猫头摊手（配字：摆烂了）] "
+        "[擦边/色图: 二次元泳装插画] "
+        "[图片: 游戏结算界面（图中文字：MVP 12/1/8）] "
+        "[表情包: 猫猫比心]"
+    )
+    assert captioner.typed_calls == [
+        "https://img/meme.jpg",
+        "https://img/nsfw.jpg",
+        "https://img/other.jpg",
+    ]
+    assert captioner.caption_calls == ["https://img/sticker.gif"]
+
+    # nsfw_mode="placeholder" omits nsfw summary cleanly.
+    adapter_ph, _, _ = _make_adapter(
+        store,
+        config=AppConfig(vision=VisionConfig(nsfw_mode="placeholder")),
+        captioner=captioner,
+    )
+    msg_ph = await adapter_ph.handle_event(
+        {
+            "self_id": 99999,
+            "message_type": "group",
+            "group_id": 123456,
+            "user_id": 10001,
+            "message_id": 9002,
+            "sender": {"nickname": "Alice"},
+            "message": [
+                {"type": "image", "data": {"url": "https://img/nsfw.jpg"}},
+            ],
+        }
+    )
+    assert msg_ph is not None
+    assert msg_ph.content == "[擦边/色图]"

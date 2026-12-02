@@ -29,6 +29,7 @@ from spectra.vision import (
     MODEL_IMAGE_MAX_BYTES,
     MODEL_IMAGE_MAX_INPUT_BYTES,
     ImageCaptioner,
+    ImageCaptionResult,
     prepare_image_sync,
 )
 
@@ -659,3 +660,222 @@ async def test_load_image_bytes_and_analyze_image_bytes(db: Database) -> None:
     assert "4×4" in p_with
     assert p_without == "分析动图"
     await cap.close()
+
+
+async def test_image_cache_migration_v1_to_v2(db: Database) -> None:
+    """Upgrading v1 image_cache adds new columns and invalidates stale rows."""
+    await db.migrate("image_cache", vision._MIGRATIONS[:1])
+    img_bytes = _make_static_jpeg(color=(42, 84, 126))
+    digest = vision.hashlib.sha256(img_bytes).hexdigest()
+    await db.execute(
+        "INSERT INTO image_cache (sha256, caption, updated_at) VALUES (?, ?, ?)",
+        (digest, "旧版缓存描述", 1700000000),
+    )
+
+    fake_openai = _make_fake_openai(
+        lambda _kwargs: _chat_response(
+            '{"category": "meme", "summary": "新版梗图描述", "ocr_text": "离谱"}'
+        )
+    )
+    cap = ImageCaptioner(
+        db,
+        VisionConfig(enabled=True, api_key="sk-test"),
+        openai_client=fake_openai,
+        retry_wait=wait_none(),
+    )
+    await cap.init()
+
+    # Migrated v1 row has empty defaults before refresh.
+    row_before = await db.fetchone(
+        "SELECT category, ocr_text, prompt_hash FROM image_cache WHERE sha256 = ?",
+        (digest,),
+    )
+    assert row_before is not None
+    assert row_before["category"] == ""
+    assert row_before["ocr_text"] == ""
+    assert row_before["prompt_hash"] == ""
+
+    # Reading via analyze_inbound_image detects prompt_hash mismatch and refreshes.
+    source = "base64://" + base64.b64encode(img_bytes).decode("ascii")
+    result = await cap.analyze_inbound_image(source)
+    assert result == ImageCaptionResult(
+        category="meme", summary="新版梗图描述", ocr_text="离谱"
+    )
+    assert len(fake_openai.chat.completions.calls) == 1
+
+    row_after = await db.fetchone(
+        "SELECT caption, category, ocr_text, prompt_hash "
+        "FROM image_cache WHERE sha256 = ?",
+        (digest,),
+    )
+    assert row_after is not None
+    assert row_after["caption"] == "新版梗图描述"
+    assert row_after["category"] == "meme"
+    assert row_after["ocr_text"] == "离谱"
+    assert len(str(row_after["prompt_hash"])) == 16
+    await cap.close()
+
+
+async def test_analyze_inbound_image_three_categories_and_degradation(
+    db: Database,
+) -> None:
+    """Verify 3-category JSON parsing, fences, plain-text fallback, and format_tag."""
+    responses = iter(
+        [
+            '```json\n{"category": "meme", "summary": "熊猫头无奈摊手", '
+            '"ocr_text": "我裂开了"}\n```',
+            '{"category": "nsfw", "summary": "二次元泳装插画", "ocr_text": ""}',
+            '{"category": "other", "summary": "游戏结算面板", '
+            '"ocr_text": "MVP 12/1/8"}',
+            '{"category": "unknown_type", "summary": "街角咖啡馆照片", "ocr_text": ""}',
+            "纯文本降级描述（非 JSON）",
+        ]
+    )
+    fake_openai = _make_fake_openai(lambda _kwargs: _chat_response(next(responses)))
+    cap = ImageCaptioner(
+        db,
+        VisionConfig(enabled=True, api_key="sk-test"),
+        openai_client=fake_openai,
+        retry_wait=wait_none(),
+    )
+    await cap.init()
+
+    def _src(c: tuple[int, int, int]) -> str:
+        return "base64://" + base64.b64encode(_make_static_jpeg(color=c)).decode(
+            "ascii"
+        )
+
+    meme = await cap.analyze_inbound_image(_src((1, 2, 3)))
+    assert meme == ImageCaptionResult(
+        category="meme", summary="熊猫头无奈摊手", ocr_text="我裂开了"
+    )
+    assert meme.format_tag() == "[梗图: 熊猫头无奈摊手（配字：我裂开了）]"
+    # OCR already contained in summary is not duplicated.
+    assert (
+        ImageCaptionResult(
+            category="meme", summary="熊猫头写着我裂开了", ocr_text="我裂开了"
+        ).format_tag()
+        == "[梗图: 熊猫头写着我裂开了]"
+    )
+    assert (
+        ImageCaptionResult(category="meme", summary="", ocr_text="").format_tag()
+        == "[梗图]"
+    )
+
+    nsfw = await cap.analyze_inbound_image(_src((4, 5, 6)))
+    assert nsfw == ImageCaptionResult(
+        category="nsfw", summary="二次元泳装插画", ocr_text=""
+    )
+    assert nsfw.format_tag(nsfw_mode="sanitized") == "[擦边/色图: 二次元泳装插画]"
+    assert nsfw.format_tag(nsfw_mode="raw") == "[擦边/色图: 二次元泳装插画]"
+    assert nsfw.format_tag(nsfw_mode="placeholder") == "[擦边/色图]"
+    assert (
+        ImageCaptionResult(category="nsfw", summary="").format_tag(
+            nsfw_mode="sanitized"
+        )
+        == "[擦边/色图]"
+    )
+
+    other = await cap.analyze_inbound_image(_src((7, 8, 9)))
+    assert other == ImageCaptionResult(
+        category="other", summary="游戏结算面板", ocr_text="MVP 12/1/8"
+    )
+    assert other.format_tag() == "[图片: 游戏结算面板（图中文字：MVP 12/1/8）]"
+    assert (
+        ImageCaptionResult(category="other", summary="", ocr_text="").format_tag()
+        == "[图片]"
+    )
+
+    unknown = await cap.analyze_inbound_image(_src((10, 11, 12)))
+    assert unknown == ImageCaptionResult(
+        category="other", summary="街角咖啡馆照片", ocr_text=""
+    )
+    assert unknown.format_tag() == "[图片: 街角咖啡馆照片]"
+
+    plain = await cap.analyze_inbound_image(_src((13, 14, 15)))
+    assert plain == ImageCaptionResult(
+        category="other", summary="纯文本降级描述（非 JSON）", ocr_text=""
+    )
+    assert plain.format_tag() == "[图片: 纯文本降级描述（非 JSON）]"
+    await cap.close()
+
+
+async def test_analyze_inbound_image_prompt_hash_invalidation_and_fallback(
+    db: Database,
+) -> None:
+    """Editing prompts invalidates cache; disabling typed mode falls back."""
+    call_idx = 0
+
+    def handler(_kwargs: dict[str, Any]) -> Any:
+        nonlocal call_idx
+        call_idx += 1
+        return _chat_response(
+            json.dumps(
+                {
+                    "category": "meme",
+                    "summary": f"第{call_idx}次识别",
+                    "ocr_text": "",
+                },
+                ensure_ascii=False,
+            )
+        )
+
+    fake_openai = _make_fake_openai(handler)
+    cfg = VisionConfig(enabled=True, api_key="sk-test")
+    cap = ImageCaptioner(
+        db,
+        cfg,
+        openai_client=fake_openai,
+        retry_wait=wait_none(),
+    )
+    await cap.init()
+
+    source = "base64://" + base64.b64encode(
+        _make_static_jpeg(color=(77, 88, 99))
+    ).decode("ascii")
+
+    # 1. First call populates cache; second identical call hits cache.
+    r1 = await cap.analyze_inbound_image(source)
+    r2 = await cap.analyze_inbound_image(source)
+    assert r1 == r2 == ImageCaptionResult(category="meme", summary="第1次识别")
+    assert call_idx == 1
+
+    # 2. Editing meme_prompt changes prompt_hash -> immediate cache miss & refresh.
+    cfg_edited = cfg.model_copy(update={"meme_prompt": "更强调吐槽和反转点"})
+    cap2 = ImageCaptioner(
+        db,
+        cfg_edited,
+        openai_client=fake_openai,
+        retry_wait=wait_none(),
+    )
+    r3 = await cap2.analyze_inbound_image(source)
+    assert r3 == ImageCaptionResult(category="meme", summary="第2次识别")
+    assert call_idx == 2
+    sent_prompt = fake_openai.chat.completions.calls[-1]["messages"][0]["content"][0][
+        "text"
+    ]
+    assert "更强调吐槽和反转点" in sent_prompt
+
+    # 3. Disabling typed classification delegates to legacy caption().
+    fake_legacy = _make_fake_openai(lambda _kwargs: _chat_response("传统通用描述"))
+    cap_disabled = ImageCaptioner(
+        db,
+        VisionConfig(
+            enabled=True,
+            api_key="sk-test",
+            enable_typed_classification=False,
+        ),
+        openai_client=fake_legacy,
+        retry_wait=wait_none(),
+    )
+    r_legacy = await cap_disabled.analyze_inbound_image(source)
+    assert r_legacy == ImageCaptionResult(category="other", summary="传统通用描述")
+    assert len(fake_legacy.chat.completions.calls) == 1
+    assert (
+        fake_legacy.chat.completions.calls[0]["messages"][0]["content"][0]["text"]
+        == DEFAULT_VISION_PROMPT
+    )
+
+    await cap.close()
+    await cap2.close()
+    await cap_disabled.close()

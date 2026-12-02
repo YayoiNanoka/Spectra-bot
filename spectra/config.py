@@ -23,6 +23,32 @@ DEFAULT_MONTAGE_PROMPT_NOTE = (
     "（注：这是一张动图或动态表情包按时间顺序均匀抽取的4×4帧网格图，"
     "请结合整体动作变化和文字内容进行简短描述。）"
 )
+DEFAULT_VISION_CLASSIFY_PROMPT = (
+    "请先判断这张图片的类别，仅可归类为以下三类之一："
+    '"meme"（搞笑梗图、沙雕图、小漫画、情绪配字玩梗图）、'
+    '"nsfw"（色图、擦边图、泳装/内衣/性感挑逗类图片）、'
+    '"other"（其他一切非梗图非擦边图片，包括游戏/聊天/新闻/公告/报错截图、'
+    "日常照片、风景实物等）。\n"
+    "严格按照下方对应类别的描述规则，仅输出一个合法 JSON 对象，"
+    "不要包含 Markdown 代码块或任何额外说明：\n"
+    '{"category": "meme|nsfw|other", '
+    '"summary": "按对应类别规则生成的中文描述", '
+    '"ocr_text": "图中关键文字，无则留空字符串"}'
+)
+DEFAULT_VISION_MEME_PROMPT = (
+    "重点提炼笑点、梗文化或反转点、情绪态度与图内关键配字（约 30~60 字），"
+    "不要机械罗列无关的背景角落细节。"
+)
+DEFAULT_VISION_NSFW_PROMPT = (
+    "用克制、非露骨的中性词简短概括画面主题与画风"
+    "（例如二次元泳装插画、性感风格照片等，25 字以内），"
+    "严禁输出露骨生理词汇，避免触发下游对话模型内容安全风控。"
+)
+DEFAULT_VISION_OTHER_PROMPT = (
+    "若为游戏界面、聊天记录、公告新闻或报错等信息截图，"
+    "优先完整准确提取关键文字、数值与核心要点（60~120 字）；"
+    "若为日常照片、风景或实物，简洁客观描述主体与场景（30~50 字）。"
+)
 
 DEFAULT_JEV_REPLY_INSTRUCTIONS = (
     "结合 `recent_messages` 的上下文，"
@@ -600,10 +626,64 @@ class VisionConfig(BaseModel):
         title="识图模型名称",
         description="用于生成图片与表情包描述的模型标识符。",
     )
+    enable_typed_classification: bool = Field(
+        default=True,
+        title="启用入站图片三分类处理",
+        description=(
+            "开启后单次调用视觉模型将普通图片分为 meme（梗图）、nsfw（色图/擦边）"
+            "与 other（其他）三类并按对应提示词生成差异化描述；"
+            "关闭则回退为传统通用识图提示词。"
+        ),
+    )
+    nsfw_mode: Literal["sanitized", "placeholder", "raw"] = Field(
+        default="sanitized",
+        title="NSFW 图片上下文模式",
+        description=(
+            "识别为色图/擦边图时注入对话上下文的方式："
+            "sanitized 为中性脱敏概括，placeholder 为极简占位标签，raw 保留模型描述。"
+        ),
+    )
+    classify_prompt: str = Field(
+        default=DEFAULT_VISION_CLASSIFY_PROMPT,
+        title="三分类总判断提示词",
+        description=(
+            "入站图片三分类的总判断指令与 JSON 输出格式约定（留空则回退内置默认值）。"
+        ),
+        json_schema_extra={"x_widget": "textarea", "x_rows": 5},
+    )
+    meme_prompt: str = Field(
+        default=DEFAULT_VISION_MEME_PROMPT,
+        title="Meme（梗图）识图提示词",
+        description=(
+            "当图片归类为 meme（搞笑梗图/小漫画/沙雕图）时使用的描述规则"
+            "（留空则回退内置默认值）。"
+        ),
+        json_schema_extra={"x_widget": "textarea", "x_rows": 4},
+    )
+    nsfw_prompt: str = Field(
+        default=DEFAULT_VISION_NSFW_PROMPT,
+        title="NSFW（色图/擦边）识图提示词",
+        description=(
+            "当图片归类为 nsfw（色图/擦边/性感挑逗图）时使用的描述规则"
+            "（留空则回退内置默认值）。"
+        ),
+        json_schema_extra={"x_widget": "textarea", "x_rows": 4},
+    )
+    other_prompt: str = Field(
+        default=DEFAULT_VISION_OTHER_PROMPT,
+        title="其他图片（截图/照片等）识图提示词",
+        description=(
+            "当图片归类为 other（游戏/聊天/新闻/报错截图、日常照片、风景实物等）"
+            "时使用的描述规则（留空则回退内置默认值）。"
+        ),
+        json_schema_extra={"x_widget": "textarea", "x_rows": 4},
+    )
     prompt: str = Field(
         default=DEFAULT_VISION_PROMPT,
-        title="识图提示词",
-        description="随每张图片一并发送给视觉模型的描述指令。",
+        title="通用识图提示词（回退 / 表情包）",
+        description=(
+            "关闭三分类处理时的回退识图指令，以及入站表情包（动画表情）识图时使用的提示词。"
+        ),
         json_schema_extra={"x_widget": "textarea", "x_rows": 3},
     )
     montage_prompt_note: str = Field(

@@ -13,13 +13,16 @@ import binascii
 import copy
 import hashlib
 import io
+import json
 import logging
 import math
 import os
+import re
 import ssl
 import time
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlparse
 from urllib.request import url2pathname
 
@@ -37,6 +40,10 @@ from tenacity.wait import wait_base
 
 from spectra.config import (
     DEFAULT_MONTAGE_PROMPT_NOTE,
+    DEFAULT_VISION_CLASSIFY_PROMPT,
+    DEFAULT_VISION_MEME_PROMPT,
+    DEFAULT_VISION_NSFW_PROMPT,
+    DEFAULT_VISION_OTHER_PROMPT,
     DEFAULT_VISION_PROMPT,
     VisionConfig,
 )
@@ -52,6 +59,11 @@ _MIGRATIONS: tuple[str, ...] = (
         caption TEXT NOT NULL,
         updated_at INTEGER NOT NULL
     );
+    """,
+    """
+    ALTER TABLE image_cache ADD COLUMN category TEXT NOT NULL DEFAULT '';
+    ALTER TABLE image_cache ADD COLUMN ocr_text TEXT NOT NULL DEFAULT '';
+    ALTER TABLE image_cache ADD COLUMN prompt_hash TEXT NOT NULL DEFAULT '';
     """,
 )
 
@@ -383,6 +395,125 @@ def _extract_message_text(content: Any) -> str:
     return ""
 
 
+ImageCategory = Literal["meme", "nsfw", "other"]
+
+_VALID_CATEGORIES: frozenset[str] = frozenset({"meme", "nsfw", "other"})
+_CATEGORY_ALIASES: dict[str, ImageCategory] = {
+    "meme": "meme",
+    "梗图": "meme",
+    "搞笑": "meme",
+    "沙雕": "meme",
+    "comic": "meme",
+    "funny": "meme",
+    "nsfw": "nsfw",
+    "色图": "nsfw",
+    "擦边": "nsfw",
+    "r18": "nsfw",
+    "ecchi": "nsfw",
+    "explicit": "nsfw",
+    "other": "other",
+    "其他": "other",
+    "screenshot": "other",
+    "photo": "other",
+    "normal": "other",
+    "general": "other",
+}
+_FENCE_RE = re.compile(r"^\s*```(?:json)?\s*(.*?)\s*```\s*$", re.DOTALL | re.IGNORECASE)
+
+
+@dataclass(slots=True, frozen=True)
+class ImageCaptionResult:
+    """Structured 3-category vision analysis result for an inbound image."""
+
+    category: ImageCategory
+    summary: str
+    ocr_text: str = ""
+
+    def format_tag(self, *, nsfw_mode: str = "sanitized") -> str:
+        """Render the context tag injected into inbound message text."""
+        summary = _normalize_caption(self.summary)
+        ocr = _normalize_caption(self.ocr_text)
+        if self.category == "meme":
+            if summary:
+                if ocr and ocr not in summary:
+                    return f"[梗图: {summary}（配字：{ocr}）]"
+                return f"[梗图: {summary}]"
+            if ocr:
+                return f"[梗图: {ocr}]"
+            return "[梗图]"
+        if self.category == "nsfw":
+            if nsfw_mode == "placeholder":
+                return "[擦边/色图]"
+            if summary:
+                return f"[擦边/色图: {summary}]"
+            return "[擦边/色图]"
+        if summary:
+            if ocr and ocr not in summary:
+                return f"[图片: {summary}（图中文字：{ocr}）]"
+            return f"[图片: {summary}]"
+        if ocr:
+            return f"[图片: {ocr}]"
+        return "[图片]"
+
+
+def _compute_prompt_hash(*parts: str) -> str:
+    """Return a stable 16-hex-char fingerprint for effective vision prompts."""
+    digest = hashlib.sha256()
+    for part in parts:
+        digest.update(part.encode("utf-8"))
+        digest.update(b"\x00")
+    return digest.hexdigest()[:16]
+
+
+def _normalize_category(raw: Any) -> ImageCategory:
+    key = str(raw or "").strip().lower()
+    return _CATEGORY_ALIASES.get(key, "other")
+
+
+def _strip_json_fences(raw: str) -> str:
+    text = raw.strip()
+    match = _FENCE_RE.match(text)
+    if match:
+        return match.group(1).strip()
+    return text
+
+
+def _parse_typed_caption(raw: str) -> ImageCaptionResult | None:
+    """Parse VLM JSON response into :class:`ImageCaptionResult`.
+
+    Gracefully degrades plain non-JSON text to ``category="other"``.
+    """
+    cleaned = _strip_json_fences(raw)
+    if not cleaned:
+        return None
+    parsed: Any = None
+    try:
+        parsed = json.loads(cleaned)
+    except json.JSONDecodeError:
+        start = cleaned.find("{")
+        end = cleaned.rfind("}")
+        if start != -1 and end > start:
+            try:
+                parsed = json.loads(cleaned[start : end + 1])
+            except json.JSONDecodeError:
+                parsed = None
+    if isinstance(parsed, dict):
+        category = _normalize_category(parsed.get("category"))
+        summary = _normalize_caption(str(parsed.get("summary") or ""))
+        ocr_text = _normalize_caption(str(parsed.get("ocr_text") or ""))
+        if not summary and not ocr_text and category != "nsfw":
+            return None
+        return ImageCaptionResult(
+            category=category,
+            summary=summary,
+            ocr_text=ocr_text,
+        )
+    fallback = _normalize_caption(raw)
+    if not fallback:
+        return None
+    return ImageCaptionResult(category="other", summary=fallback)
+
+
 class ImageCaptioner:
     """Downloads, preprocesses, caches, and captions images via an OpenAI vision model.
 
@@ -420,7 +551,10 @@ class ImageCaptioner:
             min=0.5,
             max=4.0,
         )
-        self._inflight: dict[str, asyncio.Task[str | None]] = {}
+        self._inflight: dict[tuple[str, str], asyncio.Task[str | None]] = {}
+        self._typed_inflight: dict[
+            tuple[str, str], asyncio.Task[ImageCaptionResult | None]
+        ] = {}
 
     @property
     def compat(self) -> OpenAICompatProfile:
@@ -531,23 +665,126 @@ class ImageCaptioner:
 
         raise ValueError(f"Unsupported image source scheme: {scheme!r}")
 
-    async def _get_cached_caption(self, digest: str) -> str | None:
+    def _legacy_prompt_hash(self) -> str:
+        base_prompt = self._config.prompt.strip() or DEFAULT_VISION_PROMPT
+        montage_note = (
+            self._config.montage_prompt_note.strip() or DEFAULT_MONTAGE_PROMPT_NOTE
+        )
+        return _compute_prompt_hash("legacy", base_prompt, montage_note)
+
+    def _build_typed_prompt(self, *, is_montage: bool) -> str:
+        classify = (
+            self._config.classify_prompt.strip() or DEFAULT_VISION_CLASSIFY_PROMPT
+        )
+        meme = self._config.meme_prompt.strip() or DEFAULT_VISION_MEME_PROMPT
+        nsfw = self._config.nsfw_prompt.strip() or DEFAULT_VISION_NSFW_PROMPT
+        other = self._config.other_prompt.strip() or DEFAULT_VISION_OTHER_PROMPT
+        assembled = (
+            f"{classify}\n\n"
+            "分类描述规则：\n"
+            f"- meme：{meme}\n"
+            f"- nsfw：{nsfw}\n"
+            f"- other：{other}"
+        )
+        if is_montage:
+            montage_note = (
+                self._config.montage_prompt_note.strip() or DEFAULT_MONTAGE_PROMPT_NOTE
+            )
+            return f"{assembled}\n{montage_note}"
+        return assembled
+
+    def _typed_prompt_hash(self) -> str:
+        montage_note = (
+            self._config.montage_prompt_note.strip() or DEFAULT_MONTAGE_PROMPT_NOTE
+        )
+        return _compute_prompt_hash(
+            "typed",
+            self._build_typed_prompt(is_montage=False),
+            montage_note,
+        )
+
+    async def _get_cached_caption(self, digest: str, prompt_hash: str) -> str | None:
         row = await self._db.fetchone(
-            "SELECT caption FROM image_cache WHERE sha256 = ?",
+            "SELECT caption, prompt_hash FROM image_cache WHERE sha256 = ?",
             (digest,),
         )
-        return str(row["caption"]) if row is not None else None
+        if row is None or str(row["prompt_hash"]) != prompt_hash:
+            return None
+        return str(row["caption"])
 
-    async def _store_cached_caption(self, digest: str, caption: str) -> None:
+    async def _store_cached_caption(
+        self,
+        digest: str,
+        caption: str,
+        prompt_hash: str,
+    ) -> None:
         await self._db.execute(
             """
-            INSERT INTO image_cache (sha256, caption, updated_at)
-            VALUES (?, ?, ?)
+            INSERT INTO image_cache (
+                sha256, caption, updated_at, category, ocr_text, prompt_hash
+            )
+            VALUES (?, ?, ?, '', '', ?)
             ON CONFLICT(sha256) DO UPDATE SET
                 caption = excluded.caption,
-                updated_at = excluded.updated_at
+                updated_at = excluded.updated_at,
+                category = excluded.category,
+                ocr_text = excluded.ocr_text,
+                prompt_hash = excluded.prompt_hash
             """,
-            (digest, caption, int(time.time())),
+            (digest, caption, int(time.time()), prompt_hash),
+        )
+
+    async def _get_cached_typed_result(
+        self,
+        digest: str,
+        prompt_hash: str,
+    ) -> ImageCaptionResult | None:
+        row = await self._db.fetchone(
+            """
+            SELECT caption, category, ocr_text, prompt_hash
+            FROM image_cache
+            WHERE sha256 = ?
+            """,
+            (digest,),
+        )
+        if row is None or str(row["prompt_hash"]) != prompt_hash:
+            return None
+        raw_cat = str(row["category"])
+        if raw_cat not in _VALID_CATEGORIES:
+            return None
+        return ImageCaptionResult(
+            category=raw_cat,  # type: ignore[arg-type]
+            summary=str(row["caption"]),
+            ocr_text=str(row["ocr_text"]),
+        )
+
+    async def _store_cached_typed_result(
+        self,
+        digest: str,
+        result: ImageCaptionResult,
+        prompt_hash: str,
+    ) -> None:
+        await self._db.execute(
+            """
+            INSERT INTO image_cache (
+                sha256, caption, updated_at, category, ocr_text, prompt_hash
+            )
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(sha256) DO UPDATE SET
+                caption = excluded.caption,
+                updated_at = excluded.updated_at,
+                category = excluded.category,
+                ocr_text = excluded.ocr_text,
+                prompt_hash = excluded.prompt_hash
+            """,
+            (
+                digest,
+                result.summary,
+                int(time.time()),
+                result.category,
+                result.ocr_text,
+                prompt_hash,
+            ),
         )
 
     async def _request_caption(self, data_url: str, prompt: str) -> str:
@@ -590,9 +827,14 @@ class ImageCaptioner:
                 return _extract_message_text(response.choices[0].message.content)
         return ""
 
-    async def _caption_uncached(self, digest: str, raw_bytes: bytes) -> str | None:
+    async def _caption_uncached(
+        self,
+        digest: str,
+        raw_bytes: bytes,
+        prompt_hash: str,
+    ) -> str | None:
         try:
-            cached = await self._get_cached_caption(digest)
+            cached = await self._get_cached_caption(digest, prompt_hash)
             if cached is not None:
                 return cached
 
@@ -612,7 +854,7 @@ class ImageCaptioner:
             caption = _normalize_caption(raw_caption)
             if not caption:
                 return None
-            await self._store_cached_caption(digest, caption)
+            await self._store_cached_caption(digest, caption, prompt_hash)
             return caption
         except (
             UnidentifiedImageError,
@@ -625,6 +867,46 @@ class ImageCaptioner:
             return None
         except Exception as exc:
             logger.warning("Unexpected error captioning image: %s", exc)
+            return None
+
+    async def _analyze_typed_uncached(
+        self,
+        digest: str,
+        raw_bytes: bytes,
+        prompt_hash: str,
+    ) -> ImageCaptionResult | None:
+        try:
+            cached = await self._get_cached_typed_result(digest, prompt_hash)
+            if cached is not None:
+                return cached
+
+            prepared_bytes, mime_type, is_montage = await asyncio.to_thread(
+                prepare_image_sync,
+                raw_bytes,
+                self._config.max_size,
+            )
+            encoded = base64.b64encode(prepared_bytes).decode("ascii")
+            data_url = f"data:{mime_type};base64,{encoded}"
+            prompt = self._build_typed_prompt(is_montage=is_montage)
+            raw_text = await self._request_caption(data_url, prompt)
+            result = _parse_typed_caption(raw_text)
+            if result is None:
+                return None
+            await self._store_cached_typed_result(digest, result, prompt_hash)
+            return result
+        except (
+            UnidentifiedImageError,
+            Image.DecompressionBombError,
+            openai.OpenAIError,
+            OSError,
+            ValueError,
+        ) as exc:
+            logger.warning(
+                "Failed to analyze inbound image (%s): %s", type(exc).__name__, exc
+            )
+            return None
+        except Exception as exc:
+            logger.warning("Unexpected error analyzing inbound image: %s", exc)
             return None
 
     async def load_image_bytes(self, source: str) -> bytes:
@@ -715,21 +997,76 @@ class ImageCaptioner:
             return None
 
         digest = hashlib.sha256(raw_bytes).hexdigest()
-        cached = await self._get_cached_caption(digest)
+        prompt_hash = self._legacy_prompt_hash()
+        cached = await self._get_cached_caption(digest, prompt_hash)
         if cached is not None:
             return cached
 
-        task = self._inflight.get(digest)
+        inflight_key = (digest, prompt_hash)
+        task = self._inflight.get(inflight_key)
         if task is None:
-            task = asyncio.create_task(self._caption_uncached(digest, raw_bytes))
-            self._inflight[digest] = task
+            task = asyncio.create_task(
+                self._caption_uncached(digest, raw_bytes, prompt_hash)
+            )
+            self._inflight[inflight_key] = task
 
             def _cleanup(
                 finished: asyncio.Task[str | None],
-                key: str = digest,
+                key: tuple[str, str] = inflight_key,
             ) -> None:
                 if self._inflight.get(key) is finished:
                     self._inflight.pop(key, None)
+
+            task.add_done_callback(_cleanup)
+
+        return await task
+
+    async def analyze_inbound_image(self, source: str) -> ImageCaptionResult | None:
+        """Analyze an inbound non-sticker image into ``meme`` / ``nsfw`` / ``other``.
+
+        When ``enable_typed_classification`` is disabled, delegates to
+        :meth:`caption` and wraps the result as ``category="other"``.
+        """
+        if not self._config.enabled or not self._config.api_key.strip():
+            return None
+
+        if not self._config.enable_typed_classification:
+            cap = await self.caption(source)
+            if not cap:
+                return None
+            return ImageCaptionResult(category="other", summary=cap)
+
+        try:
+            raw_bytes = await self._load_source_bytes(source)
+        except Exception as exc:
+            logger.warning(
+                "Failed to load image source (%s): %s", type(exc).__name__, exc
+            )
+            return None
+
+        if not raw_bytes:
+            return None
+
+        digest = hashlib.sha256(raw_bytes).hexdigest()
+        prompt_hash = self._typed_prompt_hash()
+        cached = await self._get_cached_typed_result(digest, prompt_hash)
+        if cached is not None:
+            return cached
+
+        inflight_key = (digest, prompt_hash)
+        task = self._typed_inflight.get(inflight_key)
+        if task is None:
+            task = asyncio.create_task(
+                self._analyze_typed_uncached(digest, raw_bytes, prompt_hash)
+            )
+            self._typed_inflight[inflight_key] = task
+
+            def _cleanup(
+                finished: asyncio.Task[ImageCaptionResult | None],
+                key: tuple[str, str] = inflight_key,
+            ) -> None:
+                if self._typed_inflight.get(key) is finished:
+                    self._typed_inflight.pop(key, None)
 
             task.add_done_callback(_cleanup)
 
