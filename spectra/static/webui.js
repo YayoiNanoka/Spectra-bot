@@ -5462,7 +5462,7 @@ function renderNapcatCard() {
     if (uin) {
       const avatar = mkNcEl("img", "napcat-avatar");
       avatar.alt = nick;
-      setAvatarImage(avatar, "user", uin);
+      bindAvatarImgSrc(avatar, "user", uin);
       profile.appendChild(avatar);
     }
     const meta = mkNcEl("div", "napcat-account-meta");

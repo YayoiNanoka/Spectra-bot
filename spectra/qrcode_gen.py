@@ -169,15 +169,15 @@ def _build_base_matrix(version: int) -> tuple[list[list[bool]], list[list[bool]]
                     dr in (0, 6) or dc in (0, 6) or (2 <= dr <= 4 and 2 <= dc <= 4)
                 )
                 _set(top + dr, left + dc, dark)
-    for i in range(8, size - 8):
-        _set(6, i, i % 2 == 0)
-        _set(i, 6, i % 2 == 0)
     for cy in _ALIGNMENT_CENTERS[version]:
         for cx in _ALIGNMENT_CENTERS[version]:
             if not fn[cy][cx]:
                 for dr in range(-2, 3):
                     for dc in range(-2, 3):
                         _set(cy + dr, cx + dc, max(abs(dr), abs(dc)) != 1)
+    for i in range(8, size - 8):
+        _set(6, i, i % 2 == 0)
+        _set(i, 6, i % 2 == 0)
     for i in range(9):
         if i != 6:
             _set(8, i, False)

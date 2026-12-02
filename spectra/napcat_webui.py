@@ -37,7 +37,9 @@ def compute_napcat_auth_hash(token: str) -> str:
 
 def _is_unauthorized(status_code: int, code: Any, message: str) -> bool:
     low = message.lower()
-    return status_code == 401 or code == -1 or "unauthorized" in low
+    return status_code == 401 or any(
+        kw in low for kw in ("unauthorized", "token", "credential")
+    )
 
 
 class NapCatWebUIClient:

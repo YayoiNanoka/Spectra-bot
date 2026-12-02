@@ -17,6 +17,7 @@ from spectra.messages import MessageStore
 from spectra.napcat import NapCatAdapter
 from spectra.napcat_webui import NapCatWebUIClient, NapCatWebUIError
 from spectra.qrcode_gen import (
+    _ALIGNMENT_CENTERS,
     build_qr_blocks,
     encode_qr_matrix,
     render_qr_png,
@@ -57,6 +58,10 @@ def test_qrcode_gen_structure_rs_syndromes_and_png(url: str, ecc: str) -> None:
     _assert_finder(matrix, 0, size - 7)
     _assert_finder(matrix, size - 7, 0)
     assert matrix[4 * version + 9][8] is True
+    if version >= 7:
+        mid = _ALIGNMENT_CENTERS[version][1]
+        for cy, cx in ((6, mid), (mid, 6)):
+            assert matrix[cy][cx] is True and matrix[cy - 1][cx - 1] is False
 
     png = render_qr_png(url, scale=4, border=2, ecc=ecc)  # type: ignore[arg-type]
     assert png.startswith(b"\x89PNG\r\n\x1a\n")
@@ -108,7 +113,7 @@ async def test_napcat_webui_client_auth_retry_and_endpoints() -> None:
                 "data": ["10001", {"uin": "20002", "nickName": "Alt"}],
             },
             "/api/QQLogin/GetQuickLoginQQ": {"code": 0, "data": "10001"},
-            "/api/QQLogin/SetQuickLogin": {"code": 0, "data": None},
+            "/api/QQLogin/SetQuickLogin": {"code": -1, "message": "already online"},
             "/api/QQLogin/SetQuickLoginQQ": {"code": 0, "data": None},
             "/api/QQLogin/RestartNapCat": {"code": 0, "data": {"restarting": True}},
         }
@@ -126,7 +131,9 @@ async def test_napcat_webui_client_auth_retry_and_endpoints() -> None:
         assert (await nc.refresh_qrcode())["qrcodeurl"].endswith("fallback=1")
         assert [x["uin"] for x in await nc.get_quick_login_list()] == ["10001", "20002"]
         assert await nc.get_auto_login_qq() == "10001"
-        await nc.set_quick_login("10001")
+        with pytest.raises(NapCatWebUIError, match="already online"):
+            await nc.set_quick_login("10001")
+        assert login_count == 2  # code=-1 business error must NOT re-login/retry
         await nc.set_auto_login_qq("")
         assert (await nc.restart_napcat())["restarting"] is True
         await nc.close()

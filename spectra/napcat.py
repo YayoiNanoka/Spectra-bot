@@ -2093,7 +2093,8 @@ class NapCatAdapter:
                 self._quick_login_attempted_in_outage = True
                 return "aborted_login_error"
             if phase in {"qrcode_scanned", "reconnecting", "initializing"}:
-                self._quick_login_attempted_in_outage = True
+                if phase == "qrcode_scanned":
+                    self._quick_login_attempted_in_outage = True
                 return "aborted_transitional_phase"
 
             target_uin = napcat_cfg.auto_quick_login_account.strip()
