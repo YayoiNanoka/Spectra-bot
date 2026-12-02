@@ -32,10 +32,12 @@ from spectra.memory import (
 )
 from spectra.messages import MessageStore
 from spectra.napcat import (
+    GroupMutedError,
     InboundMessage,
     InboundPokeEvent,
     NapCatAdapter,
     OutboundSticker,
+    UnmuteAnchor,
     sanitize_outbound_reply_text,
 )
 from spectra.personas import EffectivePersona, PersonaStore
@@ -61,6 +63,41 @@ from spectra.vision import ImageCaptioner
 from spectra.web_search import WebSearchToolkit
 
 logger = logging.getLogger(__name__)
+
+
+def _format_mute_duration(duration_sec: int) -> str:
+    """Format a mute duration in seconds as a natural concise Chinese phrase."""
+    if duration_sec <= 0:
+        return ""
+    if duration_sec >= 86400 and duration_sec % 86400 == 0:
+        return f"{duration_sec // 86400}天"
+    if duration_sec >= 3600 and duration_sec % 3600 == 0:
+        return f"{duration_sec // 3600}小时"
+    if duration_sec >= 60 and duration_sec % 60 == 0:
+        return f"{duration_sec // 60}分钟"
+    if duration_sec >= 60:
+        mins, secs = divmod(duration_sec, 60)
+        return f"{mins}分{secs}秒"
+    return f"{duration_sec}秒"
+
+
+def _format_unmute_reminder(anchor: UnmuteAnchor) -> str:
+    """Format a one-shot ephemeral ``<system_reminder>`` for post-unmute turns."""
+    op = anchor.operator_name.strip() or "管理员"
+    dur = _format_mute_duration(anchor.duration_sec)
+    if dur:
+        body = (
+            f"【群状态提示】你此前在当前群被{op}禁言了{dur}，"
+            "刚刚解除禁言并恢复发言；无需刻意强行提起或刷屏，"
+            "如语境合适可按自身人设自然带出一句反应。"
+        )
+    else:
+        body = (
+            f"【群状态提示】你此前在当前群被{op}禁言，"
+            "刚刚解除禁言并恢复发言；无需刻意强行提起或刷屏，"
+            "如语境合适可按自身人设自然带出一句反应。"
+        )
+    return f"<system_reminder>\n{body}\n</system_reminder>"
 
 
 def _merge_tools(
@@ -427,6 +464,7 @@ class SpectraBot:
                 jev_client=self._jev_client,
                 on_trigger=self._handle_trigger,
                 on_decision=self._handle_decision,
+                is_group_muted=self._is_group_muted,
                 clock_fn=self._clock_fn,
                 sleep_fn=self._sleep_fn,
                 rand_fn=self._rand_fn,
@@ -449,6 +487,7 @@ class SpectraBot:
                     on_poke=self._handle_poke,
                     on_self_connected=self._handle_self_connected,
                     sleep_fn=self._sleep_fn,
+                    wall_clock_fn=self._wall_clock_fn,
                 )
             elif isinstance(self._adapter, NapCatAdapter):
                 if self._adapter._on_message is None:
@@ -557,6 +596,13 @@ class SpectraBot:
             or self._message_store is None
         ):
             return
+        if event.group_id is not None and self._is_group_muted(event.group_id):
+            logger.debug(
+                "Skipping inbound poke in muted group (group=%s, user=%s)",
+                event.group_id,
+                event.user_id,
+            )
+            return
         await self._poke_manager.handle_inbound_poke(
             event,
             adapter=self._adapter,
@@ -599,6 +645,15 @@ class SpectraBot:
         if callable(adapter_fn):
             return bool(adapter_fn(group_id))
         return self._config.napcat.is_dry_run(group_id)
+
+    def _is_group_muted(self, group_id: str | None) -> bool:
+        """Return whether ``group_id`` is muted and not bypassed by dry-run."""
+        if group_id is None or self._is_dry_run(group_id):
+            return False
+        adapter_fn = getattr(self._adapter, "is_group_muted", None)
+        if callable(adapter_fn):
+            return bool(adapter_fn(group_id))
+        return False
 
     async def _handle_decision(self, decision: GateDecision) -> None:
         """Record filtered and shadow decisions immediately to the trace log."""
@@ -839,6 +894,20 @@ class SpectraBot:
                                 }
                                 break
 
+            if decision.group_id is not None:
+                consume_fn = getattr(self._adapter, "consume_unmute_anchor", None)
+                anchor = consume_fn(decision.group_id) if callable(consume_fn) else None
+                if anchor is not None:
+                    unmute_reminder = _format_unmute_reminder(anchor)
+                    for idx in range(len(context_messages) - 1, prefix_len - 1, -1):
+                        if context_messages[idx].get("role") == "user":
+                            base_text = str(context_messages[idx].get("content") or "")
+                            context_messages[idx] = {
+                                **context_messages[idx],
+                                "content": f"{base_text}\n\n{unmute_reminder}",
+                            }
+                            break
+
             llm_model = self._config.llm.model
             llm_started = self._clock_fn()
             try:
@@ -952,6 +1021,16 @@ class SpectraBot:
         except asyncio.CancelledError:
             cancelled = True
             raise
+        except GroupMutedError as exc:
+            logger.warning(
+                "Aborted reply because group is muted "
+                "(session=%s, group=%s, muted_until=%s)",
+                decision.session_key,
+                exc.group_id,
+                exc.muted_until,
+            )
+            error = str(exc) or type(exc).__name__
+            return False
         except Exception as exc:
             logger.exception(
                 "Failed to process triggered decision (session=%s, reason=%s)",
