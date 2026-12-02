@@ -1232,8 +1232,8 @@ def create_webui_app(
             )
 
         before_cfg: AppConfig | None = None
-        try:
-            async with write_lock:
+        async with write_lock:
+            try:
                 try:
                     before_cfg = await asyncio.to_thread(
                         load_config, resolved_config_path
@@ -1246,25 +1246,25 @@ def create_webui_app(
                 ):
                     before_cfg = None
                 await asyncio.to_thread(save_config, cfg, resolved_config_path)
-        except OSError as exc:
-            logger.warning("Failed to save configuration file: %s", exc)
-            return (
-                jsonify(
-                    {
-                        "saved": False,
-                        "error": "Write Error",
-                        "detail": f"无法保存配置文件：{exc}",
-                    }
-                ),
-                500,
-            )
+            except OSError as exc:
+                logger.warning("Failed to save configuration file: %s", exc)
+                return (
+                    jsonify(
+                        {
+                            "saved": False,
+                            "error": "Write Error",
+                            "detail": f"无法保存配置文件：{exc}",
+                        }
+                    ),
+                    500,
+                )
 
-        if on_config_saved is not None:
-            await on_config_saved(cfg)
-        elif napcat_webui is not None:
-            update_fn = getattr(napcat_webui, "update_config", None)
-            if callable(update_fn):
-                await update_fn(cfg.napcat)
+            if on_config_saved is not None:
+                await on_config_saved(cfg)
+            elif napcat_webui is not None:
+                update_fn = getattr(napcat_webui, "update_config", None)
+                if callable(update_fn):
+                    await update_fn(cfg.napcat)
 
         restart_required = (
             True
@@ -2791,36 +2791,36 @@ def create_webui_app(
                 )
             normalized_groups = [item.strip() for item in raw_groups if item.strip()]
 
-        try:
-            async with write_lock:
+        async with write_lock:
+            try:
                 cfg = await asyncio.to_thread(load_config, resolved_config_path)
                 cfg.napcat.dry_run = raw_dry_run
                 if normalized_groups is not None:
                     cfg.napcat.dry_run_groups = normalized_groups
                 await asyncio.to_thread(save_config, cfg, resolved_config_path)
-        except (ValidationError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-            return (
-                jsonify(
-                    {
-                        "error": "Config Invalid",
-                        "detail": f"当前配置文件无效，无法切换静默测试：{exc}",
-                    }
-                ),
-                422,
-            )
-        except OSError as exc:
-            return (
-                jsonify(
-                    {
-                        "error": "Write Error",
-                        "detail": f"无法保存配置文件：{exc}",
-                    }
-                ),
-                500,
-            )
+            except (ValidationError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                return (
+                    jsonify(
+                        {
+                            "error": "Config Invalid",
+                            "detail": f"当前配置文件无效，无法切换静默测试：{exc}",
+                        }
+                    ),
+                    422,
+                )
+            except OSError as exc:
+                return (
+                    jsonify(
+                        {
+                            "error": "Write Error",
+                            "detail": f"无法保存配置文件：{exc}",
+                        }
+                    ),
+                    500,
+                )
 
-        if on_config_saved is not None:
-            await on_config_saved(cfg)
+            if on_config_saved is not None:
+                await on_config_saved(cfg)
 
         return (
             jsonify(

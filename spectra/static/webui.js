@@ -4398,7 +4398,10 @@ async function handleSave() {
       state.configExists = true;
       state.savedConfig = deepClone(res.data.config);
       state.draftConfig = deepClone(res.data.config);
-      state.restartRequired = Boolean(res.data.restart_required);
+      const saveRequiresRestart = Boolean(res.data.restart_required);
+      state.restartRequired = Boolean(
+        state.restartRequired || saveRequiresRestart
+      );
       syncDryRunState(
         Boolean(state.savedConfig?.napcat?.dry_run),
         Array.isArray(state.savedConfig?.napcat?.dry_run_groups)
@@ -4414,7 +4417,7 @@ async function handleSave() {
       renderForm();
       const cfgPathLabel = state.meta?.config_path || "config.json";
       showToast(
-        state.restartRequired
+        saveRequiresRestart
           ? `配置已保存到 ${cfgPathLabel}，部分变更需重启 Spectra-bot 生效。`
           : `配置已保存到 ${cfgPathLabel} 并立即生效（无需重启）。`,
         "success",
