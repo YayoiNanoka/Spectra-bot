@@ -85,7 +85,7 @@ uv run python -m spectra --config config.json --log-level DEBUG
 | 配置节 | 必填 | 干嘛用的 |
 | --- | --- | --- |
 | `llm` | 必填 | 主对话模型（OpenAI 兼容 API），支持主模型/兜底模型、重试与工具调用上限。 |
-| `napcat` | 必填 | 反向 WebSocket 监听地址（默认 `0.0.0.0:6199`）、分段回复、Dry-Run 静默开关、禁言冷却等。 |
+| `napcat` | 必填 | 反向 WebSocket 监听地址（默认 `0.0.0.0:6199`）、分段回复、Dry-Run 静默开关、群禁言感知、心跳自动重连与 NapCat 管理地址（支持 WebUI 扫码登录）等。 |
 | `access` | 推荐 | 主人 QQ（`owner_qq`）、管理员、忽略用户（默认忽略 Q 群管家）以及群聊/私聊黑白名单。 |
 | `vision` | 可选 | 看图和表情包识别；不开可以把 `vision.enabled` 设为 `false`。 |
 | `embedding` | 可选 | 向量嵌入模型，用于长期记忆与表情包语义检索；未填 `api_key` 时相关检索自动跳过。 |
