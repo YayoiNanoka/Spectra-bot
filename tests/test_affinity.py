@@ -182,6 +182,15 @@ async def test_memory_store_affinity_migration_lock_and_no_empty_rows(
         for forbidden in ("好感", "80", "亲近", "affinity"):
             assert forbidden not in pub_entry[1] and forbidden not in priv_md
 
+        # Existing row with affinity_updated_at IS NULL uses custom default_score.
+        await store.upsert_user_brief_profile("20003", "新朋友")
+        assert (await store.get_user_affinity("20003", default_score=50))[0] == 50
+        assert await store.adjust_user_affinity("20003", 2, default_score=50) == (
+            50,
+            52,
+            True,
+        )
+
 
 class _FakeSynthLLM:
     def __init__(self, responses: list[str]) -> None:
@@ -290,6 +299,22 @@ async def test_profile_synthesis_piggybacks_affinity_delta(tmp_path: Path) -> No
             "g1", ["30001"]
         )
         assert "好感" not in group_snap and "25" not in group_snap
+
+        # owner_auto_lock=False with existing profile row (affinity_updated_at IS NULL):
+        # +1 stays at 120 (not 21!), then -2 drops cleanly from 120 to 118.
+        cfg.affinity.owner_auto_lock = False
+        await mem_store.upsert_user_brief_profile("99999", "主人画像")
+        await mgr._apply_affinity_delta("99999", 1, 1_700_000_200)
+        assert (
+            await resolve_user_affinity(
+                "99999",
+                memory_store=mem_store,
+                access_config=cfg.access,
+                affinity_config=cfg.affinity,
+            )
+        ).score == 120
+        await mgr._apply_affinity_delta("99999", -2, 1_700_000_201)
+        assert (await mem_store.get_user_affinity("99999", default_score=120))[0] == 118
 
 
 class _FakeJevClient:
@@ -574,6 +599,13 @@ async def test_webui_affinity_api(tmp_path: Path) -> None:
         ).status_code == 401
 
         hdr = {"Authorization": "Bearer secret-tok"}
+        assert (
+            await client.put(
+                "/api/memories/users/20002/affinity",
+                headers={**hdr, "Origin": "https://evil.example"},
+                json={"affinity_score": 50, "affinity_locked": False},
+            )
+        ).status_code == 403
         for path, payload in (
             (
                 "/api/memories/users/abc/affinity",

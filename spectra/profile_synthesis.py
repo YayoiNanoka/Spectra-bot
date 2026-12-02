@@ -140,16 +140,18 @@ class ProfileSynthesisManager:
         delta = parse_affinity_delta(raw_delta, max_delta=aff.max_daily_delta)
         if delta == 0:
             return
-        if self._cfg.access.is_owner(uid) and aff.owner_auto_lock:
+        is_owner = self._cfg.access.is_owner(uid)
+        base_default = aff.owner_default_score if is_owner else aff.default_score
+        if is_owner and aff.owner_auto_lock:
             _, locked, updated_at = await self._mem.get_user_affinity(
-                uid, default_score=aff.default_score
+                uid, default_score=base_default
             )
             if locked or updated_at is None:
                 return
         await self._mem.adjust_user_affinity(
             uid,
             delta,
-            default_score=aff.default_score,
+            default_score=base_default,
             min_score=aff.min_score,
             max_score=aff.max_score,
             max_delta=aff.max_daily_delta,

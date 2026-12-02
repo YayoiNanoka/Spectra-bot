@@ -1112,10 +1112,12 @@ class MemoryStore:
         if row is None:
             return int(default_score), False, None
         raw_ts = row["affinity_updated_at"]
+        if raw_ts is None:
+            return int(default_score), bool(row["affinity_locked"]), None
         return (
             int(row["affinity_score"]),
             bool(row["affinity_locked"]),
-            float(raw_ts) if raw_ts is not None else None,
+            float(raw_ts),
         )
 
     async def adjust_user_affinity(
@@ -1138,14 +1140,18 @@ class MemoryStore:
         async with self._db.transaction() as tx:
             row = await tx.fetchone(
                 """
-                SELECT affinity_score, affinity_locked
+                SELECT affinity_score, affinity_locked, affinity_updated_at
                 FROM user_profiles
                 WHERE user_id = ?
                 """,
                 (uid,),
             )
             if row is not None:
-                old_score = int(row["affinity_score"])
+                old_score = (
+                    def_score
+                    if row["affinity_updated_at"] is None
+                    else int(row["affinity_score"])
+                )
                 if bool(row["affinity_locked"]) or clamped_delta == 0:
                     return old_score, old_score, False
                 new_score = clamp_score(

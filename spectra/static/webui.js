@@ -6917,7 +6917,10 @@ function renderMemories() {
       saveBtn.className = "btn btn-sm btn-secondary";
       saveBtn.textContent = "保存";
       saveBtn.addEventListener("click", async () => {
-        const parsedScore = Number.parseInt(scoreInput.value, 10);
+        const rawScore = String(scoreInput.value || "").trim();
+        const parsedScore = /^-?\d+$/.test(rawScore)
+          ? Number.parseInt(rawScore, 10)
+          : Number.NaN;
         if (
           !Number.isInteger(parsedScore) ||
           parsedScore < affMin ||

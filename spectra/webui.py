@@ -2387,6 +2387,9 @@ def create_webui_app(
             if cfg.access.is_owner(uid) and updated_at is None:
                 eff_score = aff_cfg.owner_default_score
                 eff_locked = aff_cfg.owner_auto_lock
+            elif updated_at is None:
+                eff_score = aff_cfg.default_score
+                eff_locked = bool(raw_u.get("affinity_locked", False))
             else:
                 eff_score = int(raw_u.get("affinity_score", aff_cfg.default_score))
                 eff_locked = bool(raw_u.get("affinity_locked", False))
@@ -2427,9 +2430,9 @@ def create_webui_app(
 
     @app.put("/api/memories/users/<user_id>/affinity")
     async def _put_user_affinity(user_id: str) -> Response | tuple[Response, int]:
-        denied = _check_auth()
-        if denied is not None:
-            return denied
+        for guard in (_check_same_origin(), _check_auth()):
+            if guard is not None:
+                return guard
         uid = str(user_id or "").strip()
         if not uid or not uid.isdigit():
             return _json_err(400, "Bad Request", "user_id 必须为纯数字 QQ 号。")
