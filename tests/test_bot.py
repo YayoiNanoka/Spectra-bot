@@ -1146,6 +1146,7 @@ async def test_bot_wires_web_search_tools_deduplicates_and_manages_lifecycle(
                 "web_search_tavily",
                 "send_poke",
                 "read_diary",
+                "set_signature",
                 "recall_memory",
             ]
             assert len(rpc_calls) == 1

@@ -279,6 +279,16 @@ DEFAULT_DIARY_SUPERVISOR_SUMMARY_PROMPT = (
     "有深刻情感触动或重要约定选 heart。"
 )
 
+DEFAULT_DIARY_SIGNATURE_PROMPT = (
+    "请以你的人设口吻，将今天的心情与公开日记内容提炼为一句自然真实的 QQ 个性签名，"
+    "总字数严格控制在 {max_length} 字以内。\n"
+    "要求：\n"
+    "1. 只输出这一句个性签名纯文本，不要包含引号、换行、前缀说明、"
+    "Markdown 或表情包标记。\n"
+    "2. 表达自然的心情、状态或生活碎片，贴合人设语气。\n"
+    "3. 严禁出现任何用户的昵称、真实姓名、QQ号或私聊秘密。"
+)
+
 
 class DatabaseConfig(BaseModel):
     """SQLite database storage and retention configuration."""
@@ -2161,6 +2171,93 @@ class DiaryConfig(BaseModel):
     )
 
 
+class SignaturePromptsConfig(BaseModel):
+    """Customizable prompt templates for QQ personal signature generation."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+        title="个性签名提示词配置",
+        json_schema_extra={
+            "description": "自定义日记结算后自动提炼 QQ 个性签名的提示词模板。"
+        },
+    )
+
+    diary_signature_prompt: str = Field(
+        default=DEFAULT_DIARY_SIGNATURE_PROMPT,
+        title="日记提炼签名提示词",
+        description=(
+            "将今日心情与公开日记提炼为单行 QQ 个性签名的提示词，"
+            "支持 {max_length} 占位符。"
+        ),
+        json_schema_extra={"x_widget": "textarea", "x_rows": 6},
+    )
+
+
+class SignatureConfig(BaseModel):
+    """QQ personal signature auto-update and tool quota configuration."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+        title="个性签名配置",
+        json_schema_extra={
+            "description": (
+                "日记联动自动更新 QQ 个性签名与 Agent 修改签名的每日限额配置。"
+            )
+        },
+    )
+
+    enabled: bool = Field(
+        default=True,
+        title="启用个性签名管理",
+        description="是否启用 QQ 个性签名自动联动更新与 Agent 修改签名工具。",
+    )
+    update_after_diary: bool = Field(
+        default=True,
+        title="日记结算后自动更新签名",
+        description=(
+            "是否在每日日记生成完成后，仅依据公开日记与心情自动提炼并更新 QQ 签名。"
+        ),
+    )
+    max_length: int = Field(
+        default=30,
+        ge=4,
+        le=80,
+        title="个性签名最大字数",
+        description="QQ 个性签名清洗截断后的最大字符数限制（4~80）。",
+    )
+    enable_set_signature_tool: bool = Field(
+        default=True,
+        title="开放 Agent 修改签名工具",
+        description=(
+            "是否向对话模型暴露 set_signature 工具，允许其在单轮内主动修改 QQ 签名。"
+        ),
+    )
+    daily_self_limit: int = Field(
+        default=2,
+        ge=0,
+        le=20,
+        title="普通对话每日自改上限",
+        description=(
+            "非主人触发时机器人每天通过工具主动修改个签的最大次数（0 表示禁止）。"
+        ),
+    )
+    daily_owner_limit: int = Field(
+        default=10,
+        ge=0,
+        le=50,
+        title="主人触发每日修改上限",
+        description=(
+            "主人要求或触发时机器人每天通过工具修改个签的最大次数（0 表示禁止）。"
+        ),
+    )
+    prompts: SignaturePromptsConfig = Field(
+        default_factory=SignaturePromptsConfig,
+        title="高级个性签名提示词",
+        description="折叠高级项：自定义日记自动提炼 QQ 个性签名的提示词模板。",
+        json_schema_extra={"x_collapsed": True},
+    )
+
+
 class AppConfig(BaseModel):
     """Root application configuration for Spectra-bot."""
 
@@ -2254,6 +2351,11 @@ class AppConfig(BaseModel):
         default_factory=DiaryConfig,
         title="每日日记",
         description="多会话加权子代理与总编日记生成、遗忘曲线模糊印象与主人早报推送配置。",
+    )
+    signature: SignatureConfig = Field(
+        default_factory=SignatureConfig,
+        title="个性签名",
+        description="日记联动自动更新 QQ 个性签名与 Agent 主动修改签名的每日限额配置。",
     )
 
 

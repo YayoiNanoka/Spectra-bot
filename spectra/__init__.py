@@ -19,6 +19,8 @@ from spectra.config import (
     ProactivePromptsConfig,
     SegmentedReplyConfig,
     SessionConfig,
+    SignatureConfig,
+    SignaturePromptsConfig,
     StickerConfig,
     StickerPromptsConfig,
     TraceConfig,
@@ -132,6 +134,11 @@ from spectra.sessions import (
     SessionRecord,
     SessionStore,
 )
+from spectra.signature import (
+    SignatureManager,
+    SignatureRecord,
+    build_set_signature_tool,
+)
 from spectra.stickers import (
     StickerRecord,
     StickerSearchHit,
@@ -225,6 +232,10 @@ __all__ = [
     "SessionDiaryRecord",
     "SessionRecord",
     "SessionStore",
+    "SignatureConfig",
+    "SignatureManager",
+    "SignaturePromptsConfig",
+    "SignatureRecord",
     "SpectraBot",
     "StickerConfig",
     "StickerPromptsConfig",
@@ -252,6 +263,7 @@ __all__ = [
     "build_read_diary_tool",
     "build_recall_memory_tool",
     "build_send_poke_tool",
+    "build_set_signature_tool",
     "clean_assistant_text",
     "cosine_similarity",
     "diary_date_for_dt",

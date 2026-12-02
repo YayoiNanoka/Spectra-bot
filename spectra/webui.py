@@ -9,11 +9,14 @@ import importlib.resources
 import ipaddress
 import json
 import logging
+import re
 import socket
 from collections.abc import Callable
+from datetime import date, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Self
 from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo
 
 from hypercorn.asyncio import serve as hypercorn_serve
 from hypercorn.config import Config as HypercornConfig
@@ -24,6 +27,13 @@ from quart import Quart, Response, jsonify, request
 
 from spectra.config import AppConfig, WebUIConfig, load_config, save_config
 from spectra.db import Database
+from spectra.diary import (
+    DailyDiaryRecord,
+    DiaryManager,
+    DiaryStore,
+    SessionDiaryRecord,
+    diary_date_for_dt,
+)
 from spectra.embedding import EmbeddingClient
 from spectra.personas import (
     SYSTEM_DEFAULT_PERSONA_ID,
@@ -452,6 +462,67 @@ def _resolve_pack_dir(raw_pack_dir: str, config_path: Path) -> Path | None:
     return None
 
 
+_DIARY_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _is_valid_diary_date(raw: str) -> bool:
+    """Return whether ``raw`` is a valid ``YYYY-MM-DD`` calendar date."""
+    if not _DIARY_DATE_RE.match(raw):
+        return False
+    try:
+        date.fromisoformat(raw)
+    except ValueError:
+        return False
+    return True
+
+
+def _serialize_daily_summary(rec: DailyDiaryRecord) -> dict[str, Any]:
+    """Serialize summary metadata for a :class:`DailyDiaryRecord`."""
+    return {
+        "diary_date": rec.diary_date,
+        "title": rec.title,
+        "mood": rec.mood,
+        "tier": rec.tier,
+        "session_count": rec.session_count,
+        "brief_pushed_at": rec.brief_pushed_at,
+        "signature_text": rec.signature_text,
+        "created_at": rec.created_at,
+        "updated_at": rec.updated_at,
+    }
+
+
+def _serialize_daily_detail(rec: DailyDiaryRecord) -> dict[str, Any]:
+    """Serialize full fields for a :class:`DailyDiaryRecord`."""
+    return {
+        **_serialize_daily_summary(rec),
+        "public_diary": rec.public_diary,
+        "private_diary": rec.private_diary,
+        "owner_brief": rec.owner_brief,
+    }
+
+
+def _serialize_session_diary(rec: SessionDiaryRecord) -> dict[str, Any]:
+    """Serialize a :class:`SessionDiaryRecord` for the WebUI diary view."""
+    return {
+        "id": rec.id,
+        "diary_date": rec.diary_date,
+        "session_key": rec.session_key,
+        "group_id": rec.group_id,
+        "user_id": rec.user_id,
+        "is_private": rec.group_id is None,
+        "user_msg_count": rec.user_msg_count,
+        "bot_msg_count": rec.bot_msg_count,
+        "worth_score": rec.worth_score,
+        "weight": rec.weight,
+        "mood": rec.mood,
+        "summary": rec.summary,
+        "highlights": list(rec.highlights),
+        "unspoken_thought": rec.unspoken_thought,
+        "owner_watch_item": rec.owner_watch_item,
+        "created_at": rec.created_at,
+    }
+
+
 def create_webui_app(
     webui_config: WebUIConfig,
     *,
@@ -460,6 +531,8 @@ def create_webui_app(
     max_body_bytes: int = MAX_CONFIG_BODY_BYTES,
     persona_store: PersonaStore | None = None,
     sticker_store: StickerStore | None = None,
+    diary_store: DiaryStore | None = None,
+    diary_manager: DiaryManager | None = None,
     adapter: NapCatAdapter | None = None,
 ) -> Quart:
     """Build the Quart ASGI application for the Spectra-bot Config WebUI.
@@ -489,6 +562,7 @@ def create_webui_app(
     owned_captioner: ImageCaptioner | None = None
     owned_embedding_client: EmbeddingClient | None = None
     owned_sticker_store: StickerStore | None = None
+    owned_diary_store: DiaryStore | None = None
     import_task: asyncio.Task[None] | None = None
     import_job: dict[str, Any] = {
         "running": False,
@@ -575,9 +649,30 @@ def create_webui_app(
             owned_sticker_store = store
             return store
 
+    async def _get_diary_store() -> DiaryStore:
+        nonlocal owned_diary_store
+        if diary_store is not None:
+            return diary_store
+        if owned_diary_store is not None:
+            return owned_diary_store
+        async with store_lock:
+            if owned_diary_store is not None:
+                return owned_diary_store
+            cfg = await asyncio.to_thread(
+                _load_standalone_app_config,
+                resolved_config_path,
+            )
+            db_path = _resolve_relative_path(cfg.db.path, resolved_config_path.parent)
+            db = await _ensure_owned_db(db_path)
+            store = DiaryStore(db, cfg)
+            await store.init()
+            owned_diary_store = store
+            return store
+
     async def _close_owned_resources() -> None:
         nonlocal owned_db, owned_persona_store, owned_captioner
-        nonlocal owned_embedding_client, owned_sticker_store, import_task
+        nonlocal owned_embedding_client, owned_sticker_store, owned_diary_store
+        nonlocal import_task
         task = import_task
         import_task = None
         if task is not None and not task.done():
@@ -590,6 +685,7 @@ def create_webui_app(
             owned_captioner = None
             owned_embedding_client = None
             owned_sticker_store = None
+            owned_diary_store = None
             owned_persona_store = None
             owned_db = None
         if captioner is not None:
@@ -1382,6 +1478,188 @@ def create_webui_app(
             200,
         )
 
+    @app.get("/api/diaries")
+    async def _list_diaries() -> Response | tuple[Response, int]:
+        denied = _check_auth()
+        if denied is not None:
+            return denied
+        raw_limit = request.args.get("limit", "30").strip()
+        try:
+            limit = int(raw_limit) if raw_limit else 30
+        except ValueError:
+            return (
+                jsonify(
+                    {
+                        "error": "Bad Request",
+                        "detail": "limit 参数必须为 1~90 之间的整数。",
+                    }
+                ),
+                400,
+            )
+        limit = max(1, min(90, limit))
+        store = await _get_diary_store()
+        rows = await store.list_recent_daily_diaries(limit=limit)
+        return (
+            jsonify(
+                {
+                    "diaries": [_serialize_daily_summary(r) for r in rows],
+                    "can_generate": diary_manager is not None,
+                }
+            ),
+            200,
+        )
+
+    @app.get("/api/diaries/<diary_date>")
+    async def _get_diary(diary_date: str) -> Response | tuple[Response, int]:
+        denied = _check_auth()
+        if denied is not None:
+            return denied
+        target = diary_date.strip()
+        if not _is_valid_diary_date(target):
+            return (
+                jsonify(
+                    {
+                        "error": "Bad Request",
+                        "detail": "日期格式无效，请使用 YYYY-MM-DD。",
+                    }
+                ),
+                400,
+            )
+        store = await _get_diary_store()
+        daily = await store.get_daily_diary(target)
+        sessions = await store.get_session_diaries(target)
+        if daily is None and not sessions:
+            return (
+                jsonify(
+                    {
+                        "error": "Not Found",
+                        "detail": "未找到该日期的日记记录。",
+                    }
+                ),
+                404,
+            )
+        return (
+            jsonify(
+                {
+                    "diary": (
+                        _serialize_daily_detail(daily) if daily is not None else None
+                    ),
+                    "sessions": [_serialize_session_diary(s) for s in sessions],
+                }
+            ),
+            200,
+        )
+
+    @app.post("/api/diaries/generate")
+    async def _generate_diary() -> Response | tuple[Response, int]:
+        csrf_denied = _check_same_origin()
+        if csrf_denied is not None:
+            return csrf_denied
+        denied = _check_auth()
+        if denied is not None:
+            return denied
+        if diary_manager is None:
+            return (
+                jsonify(
+                    {
+                        "error": "Bad Request",
+                        "detail": (
+                            "当前仅启动了独立配置台，未连接机器人运行时，"
+                            "无法在线生成日记。"
+                        ),
+                    }
+                ),
+                400,
+            )
+
+        raw_body = await request.get_data()
+        payload: dict[str, Any] = {}
+        if raw_body.strip():
+            try:
+                parsed = json.loads(
+                    raw_body.decode("utf-8"),
+                    parse_constant=_reject_json_constant,
+                )
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+                return (
+                    jsonify(
+                        {
+                            "error": "Bad Request",
+                            "detail": f"请求体 JSON 无效：{exc}",
+                        }
+                    ),
+                    400,
+                )
+            if not isinstance(parsed, dict):
+                return (
+                    jsonify(
+                        {
+                            "error": "Bad Request",
+                            "detail": "请求体必须是 JSON 对象。",
+                        }
+                    ),
+                    400,
+                )
+            payload = parsed
+
+        target_date = str(payload.get("diary_date") or "").strip()
+        if not target_date:
+            cfg = getattr(diary_manager, "_config", None)
+            if not isinstance(cfg, AppConfig):
+                cfg = await asyncio.to_thread(
+                    _load_standalone_app_config,
+                    resolved_config_path,
+                )
+            target_date = diary_date_for_dt(
+                datetime.now(ZoneInfo(cfg.session.timezone)),
+                cfg.diary.settle_hour,
+                cfg.diary.settle_minute,
+            )
+        elif not _is_valid_diary_date(target_date):
+            return (
+                jsonify(
+                    {
+                        "error": "Bad Request",
+                        "detail": "日期格式无效，请使用 YYYY-MM-DD。",
+                    }
+                ),
+                400,
+            )
+
+        force = bool(payload.get("force", True))
+        try:
+            rec = await diary_manager.generate_for_date(target_date, force=force)
+        except Exception as exc:
+            logger.warning("Online diary generation failed (%s): %s", target_date, exc)
+            return (
+                jsonify(
+                    {
+                        "error": "Diary Generation Error",
+                        "detail": f"生成日记失败：{exc}",
+                    }
+                ),
+                500,
+            )
+        store = await _get_diary_store()
+        daily = await store.get_daily_diary(target_date)
+        effective_daily = daily if daily is not None else rec
+        sessions = await store.get_session_diaries(target_date)
+        return (
+            jsonify(
+                {
+                    "generated": rec is not None,
+                    "diary_date": target_date,
+                    "diary": (
+                        _serialize_daily_detail(effective_daily)
+                        if effective_daily is not None
+                        else None
+                    ),
+                    "sessions": [_serialize_session_diary(s) for s in sessions],
+                }
+            ),
+            200,
+        )
+
     return app
 
 
@@ -1410,6 +1688,8 @@ class WebUIServer:
         port: int | None = None,
         persona_store: PersonaStore | None = None,
         sticker_store: StickerStore | None = None,
+        diary_store: DiaryStore | None = None,
+        diary_manager: DiaryManager | None = None,
         adapter: NapCatAdapter | None = None,
     ) -> None:
         self._config = config
@@ -1428,6 +1708,8 @@ class WebUIServer:
             bot_running=bot_running,
             persona_store=persona_store,
             sticker_store=sticker_store,
+            diary_store=diary_store,
+            diary_manager=diary_manager,
             adapter=adapter,
         )
         self._shutdown_event = asyncio.Event()
