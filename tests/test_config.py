@@ -28,6 +28,7 @@ from spectra.config import (
     AccessConfig,
     ActiveReplyConfig,
     AppConfig,
+    DiaryConfig,
     EmbeddingConfig,
     GateConfig,
     JevConfig,
@@ -791,3 +792,33 @@ def test_proactive_config_defaults_and_validation() -> None:
 
     with pytest.raises(ValidationError):
         ProactiveConfig(min_interval_minutes=120, max_interval_minutes=60)
+
+
+def test_diary_config_defaults_and_validation() -> None:
+    cfg = DiaryConfig()
+    assert cfg.enabled is True
+    assert cfg.settle_hour == 4
+    assert cfg.settle_minute == 0
+    assert cfg.samples_per_hour == 4
+    assert cfg.max_digest_chars == 6000
+    assert cfg.min_user_messages == 3
+    assert cfg.jev_worth_threshold == 0.45
+    assert cfg.owner_weight_bonus == 0.35
+    assert cfg.private_weight_bonus == 0.20
+    assert cfg.max_sessions_per_day == 12
+    assert cfg.subagent_concurrency == 3
+    assert cfg.catchup_days == 3
+    assert cfg.push_brief_to_owner is True
+    assert cfg.push_brief_hour == 8
+    assert cfg.push_brief_minute == 30
+    assert cfg.inject_fuzzy_impression is True
+    assert cfg.fuzzy_recall_days == 14
+    assert cfg.enable_read_diary_tool is True
+    assert cfg.tick_interval_sec == 60.0
+
+    with pytest.raises(ValidationError):
+        DiaryConfig(settle_hour=24)
+    with pytest.raises(ValidationError):
+        DiaryConfig(jev_worth_threshold=1.5)
+    with pytest.raises(ValidationError):
+        DiaryConfig(tick_interval_sec=0.0)

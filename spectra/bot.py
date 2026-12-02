@@ -7,11 +7,20 @@ import logging
 import random
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from datetime import datetime
 from typing import Any, Self
+from zoneinfo import ZoneInfo
 
 from spectra.config import DEFAULT_STICKER_USAGE_PROMPT, AppConfig
 from spectra.consolidation import MemoryConsolidator
 from spectra.db import Database
+from spectra.diary import (
+    DailyDiaryRecord,
+    DiaryManager,
+    DiaryStore,
+    build_read_diary_tool,
+    diary_date_for_dt,
+)
 from spectra.embedding import EmbeddingClient
 from spectra.gate import EntryGate, GateDecision
 from spectra.jev import JevClient
@@ -145,6 +154,11 @@ class SpectraBot:
         sticker_store: StickerStore | None = None,
         poke_manager: PokeManager | None = None,
         proactive_scheduler: ProactiveChatScheduler | None = None,
+        diary_store: DiaryStore | None = None,
+        diary_manager: DiaryManager | None = None,
+        on_daily_diary_created: (
+            Callable[[DailyDiaryRecord], Awaitable[None]] | None
+        ) = None,
         consolidator: MemoryConsolidator | None = None,
         on_episode_closed: Callable[[ClosedEpisode], Awaitable[None]] | None = None,
         tools: Sequence[ToolSpec] = (),
@@ -172,6 +186,9 @@ class SpectraBot:
         self._sticker_store = sticker_store
         self._poke_manager = poke_manager
         self._proactive_scheduler = proactive_scheduler
+        self._diary_store = diary_store
+        self._diary_manager = diary_manager
+        self._on_daily_diary_created = on_daily_diary_created
         self._consolidator = consolidator
         self._owns_consolidator = consolidator is None
         self._on_episode_closed = on_episode_closed
@@ -283,6 +300,16 @@ class SpectraBot:
     def proactive_scheduler(self) -> ProactiveChatScheduler | None:
         """Return the active :class:`ProactiveChatScheduler`, if initialized."""
         return self._proactive_scheduler
+
+    @property
+    def diary_store(self) -> DiaryStore | None:
+        """Return the active :class:`DiaryStore`, if initialized."""
+        return self._diary_store
+
+    @property
+    def diary_manager(self) -> DiaryManager | None:
+        """Return the active :class:`DiaryManager`, if initialized."""
+        return self._diary_manager
 
     @property
     def consolidator(self) -> MemoryConsolidator | None:
@@ -421,6 +448,14 @@ class SpectraBot:
                 if self._adapter._on_self_connected is None:
                     self._adapter._on_self_connected = self._handle_self_connected
 
+            if self._diary_store is None:
+                self._diary_store = DiaryStore(
+                    self._db,
+                    self._config,
+                    wall_clock_fn=self._wall_clock_fn,
+                )
+            await self._diary_store.init()
+
             if self._proactive_scheduler is None:
                 self._proactive_scheduler = ProactiveChatScheduler(
                     self._db,
@@ -434,6 +469,7 @@ class SpectraBot:
                     sticker_store=self._sticker_store,
                     jev_client=self._jev_client,
                     poke_manager=self._poke_manager,
+                    diary_store=self._diary_store,
                     tools=self._tools,
                     sleep_fn=self._sleep_fn,
                     wall_clock_fn=self._wall_clock_fn,
@@ -442,6 +478,24 @@ class SpectraBot:
             await self._proactive_scheduler.init()
             if self._config.proactive.enabled:
                 self._proactive_scheduler.start()
+
+            if self._diary_manager is None:
+                self._diary_manager = DiaryManager(
+                    self._db,
+                    self._config,
+                    diary_store=self._diary_store,
+                    message_store=self._message_store,
+                    persona_store=self._persona_store,
+                    llm_client=self._llm_client,
+                    memory_store=self._memory_store,
+                    jev_client=self._jev_client,
+                    adapter=self._adapter,
+                    on_daily_diary_created=self._on_daily_diary_created,
+                    sleep_fn=asyncio.sleep,
+                    wall_clock_fn=self._wall_clock_fn,
+                )
+            if self._config.diary.enabled:
+                self._diary_manager.start()
 
             self._started = True
         except BaseException:
@@ -610,6 +664,34 @@ class SpectraBot:
             min_keep_id = min(m.db_id for m in decision.messages)
             up_to_id = max(m.db_id for m in decision.messages)
             batch_ts = max(int(m.timestamp) for m in decision.messages)
+            is_owner = decision.group_id is None and self._config.access.is_owner(
+                decision.user_id
+            )
+            if (
+                self._config.diary.enabled
+                and self._config.diary.inject_fuzzy_impression
+                and self._diary_store is not None
+            ):
+                today_dt = datetime.fromtimestamp(
+                    batch_ts,
+                    tz=ZoneInfo(self._config.session.timezone),
+                )
+                today_date = diary_date_for_dt(
+                    today_dt,
+                    self._config.diary.settle_hour,
+                    self._config.diary.settle_minute,
+                )
+                impression = await self._diary_store.render_fuzzy_impression(
+                    group_id=decision.group_id,
+                    is_owner=is_owner,
+                    today_date=today_date,
+                )
+                if impression:
+                    effective_system_prompt = (
+                        f"{effective_system_prompt}\n\n{impression}"
+                        if effective_system_prompt
+                        else impression
+                    )
             context_messages = await self._session_store.build_context(
                 session_key=decision.session_key,
                 group_id=decision.group_id,
@@ -658,6 +740,17 @@ class SpectraBot:
                     user_id=decision.user_id,
                 )
                 turn_tools = _merge_tools(turn_tools, (collect_tool,))
+            if (
+                self._config.diary.enabled
+                and self._config.diary.enable_read_diary_tool
+                and self._diary_store is not None
+            ):
+                diary_tool = build_read_diary_tool(
+                    self._diary_store,
+                    group_id=decision.group_id,
+                    is_owner=is_owner,
+                )
+                turn_tools = _merge_tools(turn_tools, (diary_tool,))
             if self._config.memory.enabled and self._memory_store is not None:
                 active_speaker_ids = await self._collect_active_speaker_ids(
                     decision=decision,
@@ -960,6 +1053,8 @@ class SpectraBot:
             self._bg_tasks.clear()
 
         steps: list[tuple[str, Callable[[], Awaitable[Any]]]] = []
+        if self._diary_manager is not None:
+            steps.append(("diary_manager", self._diary_manager.close))
         if self._proactive_scheduler is not None:
             steps.append(("proactive_scheduler", self._proactive_scheduler.close))
         if self._adapter is not None:

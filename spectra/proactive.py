@@ -20,6 +20,11 @@ from spectra.config import (
     AppConfig,
 )
 from spectra.db import Database
+from spectra.diary import (
+    DiaryStore,
+    build_read_diary_tool,
+    diary_date_for_dt,
+)
 from spectra.jev import JevClient
 from spectra.llm import LLMClient, ToolSpec
 from spectra.memory import MemoryStore, build_recall_memory_tool
@@ -127,6 +132,7 @@ class ProactiveChatScheduler:
         sticker_store: StickerStore | None = None,
         jev_client: JevClient | None = None,
         poke_manager: PokeManager | None = None,
+        diary_store: DiaryStore | None = None,
         tools: Sequence[ToolSpec] = (),
         sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
         wall_clock_fn: Callable[[], float] = time.time,
@@ -143,6 +149,7 @@ class ProactiveChatScheduler:
         self._sticker_store = sticker_store
         self._jev_client = jev_client
         self._poke_manager = poke_manager
+        self._diary_store = diary_store
         self._tools: tuple[ToolSpec, ...] = _merge_tools(tools, ())
         self._sleep_fn = sleep_fn
         self._wall_clock_fn = wall_clock_fn
@@ -406,6 +413,29 @@ class ProactiveChatScheduler:
                         else rendered_profile
                     )
 
+        is_owner = self._config.access.is_owner(uid)
+        if (
+            self._config.diary.enabled
+            and self._config.diary.inject_fuzzy_impression
+            and self._diary_store is not None
+        ):
+            today_date = diary_date_for_dt(
+                local_dt,
+                self._config.diary.settle_hour,
+                self._config.diary.settle_minute,
+            )
+            impression = await self._diary_store.render_fuzzy_impression(
+                group_id=None,
+                is_owner=is_owner,
+                today_date=today_date,
+            )
+            if impression:
+                effective_system_prompt = (
+                    f"{effective_system_prompt}\n\n{impression}"
+                    if effective_system_prompt
+                    else impression
+                )
+
         context_messages = await self._session_store.build_context(
             session_key=session_key,
             group_id=None,
@@ -462,6 +492,17 @@ class ProactiveChatScheduler:
                 on_sent=poke_sent_targets.append,
             )
             turn_tools = _merge_tools(turn_tools, (poke_tool,))
+        if (
+            self._config.diary.enabled
+            and self._config.diary.enable_read_diary_tool
+            and self._diary_store is not None
+        ):
+            diary_tool = build_read_diary_tool(
+                self._diary_store,
+                group_id=None,
+                is_owner=is_owner,
+            )
+            turn_tools = _merge_tools(turn_tools, (diary_tool,))
         if self._config.memory.enabled and self._memory_store is not None:
             recall_tool = build_recall_memory_tool(
                 self._memory_store,

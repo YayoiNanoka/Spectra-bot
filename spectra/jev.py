@@ -19,6 +19,9 @@ from typing import Any, Literal, Self
 import httpx
 
 from spectra.config import (
+    DEFAULT_DIARY_JEV_WORTH_FALSE,
+    DEFAULT_DIARY_JEV_WORTH_INSTRUCTIONS,
+    DEFAULT_DIARY_JEV_WORTH_TRUE,
     DEFAULT_JEV_CONTINUITY_FALSE_CRITERIA,
     DEFAULT_JEV_CONTINUITY_INSTRUCTIONS,
     DEFAULT_JEV_CONTINUITY_TRUE_CRITERIA,
@@ -362,6 +365,11 @@ class JevClient:
     def profile(self) -> DecisionEndpointProfile:
         """Return the full resolved :class:`DecisionEndpointProfile`."""
         return self._profile
+
+    @property
+    def is_configured(self) -> bool:
+        """Return whether this client has a usable Jev decision endpoint."""
+        return bool(self._config.is_configured and self._endpoint)
 
     def _get_http_client(self) -> httpx.AsyncClient:
         if self._http_client is None:
@@ -763,6 +771,71 @@ class JevClient:
             input_tokens=normalized.input_tokens,
             degraded=False,
         )
+
+    async def evaluate_diary_worth(
+        self,
+        sessions: Sequence[Mapping[str, Any]],
+        *,
+        instructions: str,
+        true_desc: str,
+        false_desc: str,
+    ) -> dict[int, float] | None:
+        """Score session digests for diary worthiness in one batched Jev call.
+
+        Returns ``{index: probability}`` on success or ``None`` when
+        unconfigured, empty, or degraded so callers can fall back cleanly.
+        """
+        if not sessions or not self.is_configured:
+            return None
+
+        template = _prompt_or_default(
+            instructions,
+            DEFAULT_DIARY_JEV_WORTH_INSTRUCTIONS,
+        )
+        true_criteria = _prompt_or_default(true_desc, DEFAULT_DIARY_JEV_WORTH_TRUE)
+        false_criteria = _prompt_or_default(false_desc, DEFAULT_DIARY_JEV_WORTH_FALSE)
+        questions = {
+            f"s{i}": {
+                "type": "noul",
+                "instructions": template.replace("{index}", str(i)),
+                "criteria": {
+                    "true": true_criteria,
+                    "false": false_criteria,
+                },
+            }
+            for i in range(len(sessions))
+        }
+        normalized = await self._post_decision(
+            state={"sessions": [dict(item) for item in sessions]},
+            questions=questions,
+            operation="evaluate_diary_worth",
+        )
+        if normalized is None:
+            return None
+
+        scores: dict[int, float] = {}
+        for idx in range(len(sessions)):
+            key = f"s{idx}"
+            if key not in normalized.answers:
+                logger.warning(
+                    "Jev evaluate_diary_worth missing %r answer; degrading.",
+                    key,
+                )
+                return None
+            raw_answer = normalized.answers[key]
+            prob = _parse_predicate_answer(
+                raw_answer,
+                protocol=self._profile.protocol,
+            )
+            if prob is None:
+                logger.warning(
+                    "Jev evaluate_diary_worth invalid %r value %r; degrading.",
+                    key,
+                    raw_answer,
+                )
+                return None
+            scores[idx] = prob
+        return scores
 
     def _parse_evaluate_answers(
         self,

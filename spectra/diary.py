@@ -1,0 +1,995 @@
+"""Multi-session weighted supervisor diary kernel, store, and recall tool."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import math
+import re
+import time
+from collections import defaultdict
+from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta
+from typing import Any, Literal
+from zoneinfo import ZoneInfo
+
+import aiosqlite
+
+from spectra.config import (
+    DEFAULT_DIARY_JEV_WORTH_FALSE,
+    DEFAULT_DIARY_JEV_WORTH_INSTRUCTIONS,
+    DEFAULT_DIARY_JEV_WORTH_TRUE,
+    DEFAULT_DIARY_SUBAGENT_SESSION_PROMPT,
+    DEFAULT_DIARY_SUPERVISOR_SUMMARY_PROMPT,
+    AppConfig,
+)
+from spectra.db import Database
+from spectra.jev import JevClient
+from spectra.llm import LLMClient, ToolSpec
+from spectra.memory import MemoryStore
+from spectra.messages import MessageRecord, MessageStore, _row_to_record
+from spectra.napcat import NapCatAdapter
+from spectra.personas import PersonaStore
+
+logger = logging.getLogger(__name__)
+
+DiaryTier = Literal["normal", "important", "heart"]
+_VALID_TIERS: frozenset[str] = frozenset({"normal", "important", "heart"})
+_JSON_FENCE_RE = re.compile(
+    r"^\s*```(?:json)?\s*\n?(.*?)\n?\s*```\s*$",
+    re.DOTALL | re.IGNORECASE,
+)
+
+_MIGRATIONS: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS diary_meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS session_diaries (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        diary_date TEXT NOT NULL,
+        session_key TEXT NOT NULL,
+        group_id TEXT,
+        user_id TEXT NOT NULL,
+        user_msg_count INTEGER NOT NULL,
+        bot_msg_count INTEGER NOT NULL,
+        worth_score REAL NOT NULL,
+        weight REAL NOT NULL,
+        mood TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        highlights_json TEXT NOT NULL,
+        unspoken_thought TEXT NOT NULL,
+        owner_watch_item TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        UNIQUE(diary_date, session_key)
+    );
+    CREATE INDEX IF NOT EXISTS idx_session_diaries_date_weight
+        ON session_diaries (diary_date, weight DESC);
+    CREATE TABLE IF NOT EXISTS daily_diaries (
+        diary_date TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        mood TEXT NOT NULL,
+        tier TEXT NOT NULL CHECK (tier IN ('normal', 'important', 'heart')),
+        public_diary TEXT NOT NULL,
+        private_diary TEXT NOT NULL,
+        owner_brief TEXT NOT NULL,
+        session_count INTEGER NOT NULL DEFAULT 0,
+        brief_pushed_at INTEGER NOT NULL DEFAULT 0,
+        signature_text TEXT NOT NULL DEFAULT '',
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+    );
+    """,
+)
+
+_SESSION_COLUMNS = (
+    "id, diary_date, session_key, group_id, user_id, user_msg_count, "
+    "bot_msg_count, worth_score, weight, mood, summary, highlights_json, "
+    "unspoken_thought, owner_watch_item, created_at"
+)
+_DAILY_COLUMNS = (
+    "diary_date, title, mood, tier, public_diary, private_diary, owner_brief, "
+    "session_count, brief_pushed_at, signature_text, created_at, updated_at"
+)
+
+
+@dataclass(slots=True, frozen=True)
+class SessionDiaryRecord:
+    """Immutable row from the ``session_diaries`` table."""
+
+    id: int
+    diary_date: str
+    session_key: str
+    group_id: str | None
+    user_id: str
+    user_msg_count: int
+    bot_msg_count: int
+    worth_score: float
+    weight: float
+    mood: str
+    summary: str
+    highlights: tuple[str, ...]
+    unspoken_thought: str
+    owner_watch_item: str
+    created_at: int
+
+
+@dataclass(slots=True, frozen=True)
+class DailyDiaryRecord:
+    """Immutable row from the ``daily_diaries`` table."""
+
+    diary_date: str
+    title: str
+    mood: str
+    tier: DiaryTier
+    public_diary: str
+    private_diary: str
+    owner_brief: str
+    session_count: int
+    brief_pushed_at: int
+    signature_text: str
+    created_at: int
+    updated_at: int
+
+
+def diary_date_for_dt(dt: datetime, settle_hour: int, settle_minute: int) -> str:
+    """Return the ``YYYY-MM-DD`` diary day owning ``dt`` under the settle cutoff."""
+    if (dt.hour, dt.minute) < (settle_hour, settle_minute):
+        return (dt.date() - timedelta(days=1)).isoformat()
+    return dt.date().isoformat()
+
+
+def diary_window_bounds(
+    diary_date: str,
+    *,
+    tz: ZoneInfo,
+    settle_hour: int,
+    settle_minute: int,
+) -> tuple[int, int]:
+    """Return half-open Unix timestamps ``[start_ts, end_ts)`` for ``diary_date``."""
+    d0 = date.fromisoformat(diary_date)
+    d1 = d0 + timedelta(days=1)
+    t0 = datetime(d0.year, d0.month, d0.day, settle_hour, settle_minute, tzinfo=tz)
+    t1 = datetime(d1.year, d1.month, d1.day, settle_hour, settle_minute, tzinfo=tz)
+    return int(t0.timestamp()), int(t1.timestamp())
+
+
+def _sample_uniform(items: Sequence[MessageRecord], limit: int) -> list[MessageRecord]:
+    n = len(items)
+    if n <= limit:
+        return list(items)
+    if limit <= 1:
+        return [items[0]]
+    return [items[round(i * (n - 1) / (limit - 1))] for i in range(limit)]
+
+
+def build_hourly_digest(
+    records: Sequence[MessageRecord],
+    *,
+    bot_name: str,
+    tz: ZoneInfo,
+    samples_per_hour: int,
+    max_chars: int,
+) -> str:
+    """Build an hourly bucketed, uniformly sampled digest truncated to ``max_chars``."""
+    if not records or max_chars <= 0:
+        return ""
+    buckets: dict[tuple[date, int], list[MessageRecord]] = defaultdict(list)
+    for rec in sorted(records, key=lambda r: (r.created_at, r.id)):
+        dt = datetime.fromtimestamp(rec.created_at, tz=tz)
+        buckets[(dt.date(), dt.hour)].append(rec)
+
+    selected: list[MessageRecord] = []
+    for key in sorted(buckets):
+        b = buckets[key]
+        bots = [r for r in b if r.role == "assistant"]
+        users = _sample_uniform(
+            [r for r in b if r.role == "user"], max(1, samples_per_hour)
+        )
+        selected.extend(sorted([*bots, *users], key=lambda r: (r.created_at, r.id)))
+
+    lines: list[str] = []
+    for rec in selected:
+        text = " ".join(rec.content.splitlines()).strip()
+        if not text:
+            continue
+        dt = datetime.fromtimestamp(rec.created_at, tz=tz)
+        who = (
+            (rec.sender_name.strip() or bot_name.strip() or "Bot")
+            if rec.role == "assistant"
+            else (rec.sender_name.strip() or rec.user_id)
+        )
+        lines.append(f"[{dt.strftime('%H:%M')} {who}]: {text}")
+
+    joined = "\n".join(lines)
+    if len(joined) <= max_chars:
+        return joined
+    return (
+        joined[:max_chars] if max_chars <= 1 else joined[: max_chars - 1].rstrip() + "…"
+    )
+
+
+def _parse_json_object(raw: str) -> dict[str, Any] | None:
+    text = raw.strip()
+    if not text:
+        return None
+    m = _JSON_FENCE_RE.match(text)
+    if m is not None:
+        text = m.group(1).strip()
+    for chunk in (text, text[text.find("{") : text.rfind("}") + 1]):
+        if not chunk.startswith("{"):
+            continue
+        try:
+            parsed = json.loads(chunk)
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            continue
+    return None
+
+
+def _clean_str(value: Any, default: str = "") -> str:
+    return default if value is None else (str(value).strip() or default)
+
+
+def _clean_highlights(value: Any) -> tuple[str, ...]:
+    if not isinstance(value, Sequence) or isinstance(value, str | bytes):
+        return ()
+    return tuple(str(x).strip() for x in value if str(x).strip())[:8]
+
+
+def _row_to_session(row: aiosqlite.Row) -> SessionDiaryRecord:
+    try:
+        raw_hl = json.loads(str(row["highlights_json"]))
+    except Exception:
+        raw_hl = []
+    return SessionDiaryRecord(
+        id=int(row["id"]),
+        diary_date=str(row["diary_date"]),
+        session_key=str(row["session_key"]),
+        group_id=row["group_id"],
+        user_id=str(row["user_id"]),
+        user_msg_count=int(row["user_msg_count"]),
+        bot_msg_count=int(row["bot_msg_count"]),
+        worth_score=float(row["worth_score"]),
+        weight=float(row["weight"]),
+        mood=str(row["mood"]),
+        summary=str(row["summary"]),
+        highlights=_clean_highlights(raw_hl),
+        unspoken_thought=str(row["unspoken_thought"]),
+        owner_watch_item=str(row["owner_watch_item"]),
+        created_at=int(row["created_at"]),
+    )
+
+
+def _row_to_daily(row: aiosqlite.Row) -> DailyDiaryRecord:
+    raw_tier = str(row["tier"])
+    tier: DiaryTier = raw_tier if raw_tier in _VALID_TIERS else "normal"  # type: ignore[assignment]
+    return DailyDiaryRecord(
+        diary_date=str(row["diary_date"]),
+        title=str(row["title"]),
+        mood=str(row["mood"]),
+        tier=tier,
+        public_diary=str(row["public_diary"]),
+        private_diary=str(row["private_diary"]),
+        owner_brief=str(row["owner_brief"]),
+        session_count=int(row["session_count"]),
+        brief_pushed_at=int(row["brief_pushed_at"]),
+        signature_text=str(row["signature_text"]),
+        created_at=int(row["created_at"]),
+        updated_at=int(row["updated_at"]),
+    )
+
+
+class DiaryStore:
+    """SQLite store for session notes, daily diaries, and fuzzy recall blocks."""
+
+    def __init__(
+        self,
+        db: Database,
+        config: AppConfig,
+        *,
+        wall_clock_fn: Callable[[], float] = time.time,
+    ) -> None:
+        self._db = db
+        self._config = config
+        self._wall_clock_fn = wall_clock_fn
+
+    def _tz(self) -> ZoneInfo:
+        return ZoneInfo(self._config.session.timezone)
+
+    async def init(self) -> None:
+        """Apply diary migrations and record ``started_date`` on first startup."""
+        await self._db.migrate("diary", _MIGRATIONS)
+        now_dt = datetime.fromtimestamp(self._wall_clock_fn(), tz=self._tz())
+        started = diary_date_for_dt(
+            now_dt, self._config.diary.settle_hour, self._config.diary.settle_minute
+        )
+        await self._db.execute(
+            "INSERT OR IGNORE INTO diary_meta (key, value) VALUES ('started_date', ?)",
+            (started,),
+        )
+
+    async def get_meta(self, key: str) -> str | None:
+        row = await self._db.fetchone(
+            "SELECT value FROM diary_meta WHERE key = ?", (key,)
+        )
+        return str(row["value"]) if row is not None else None
+
+    async def set_meta(self, key: str, value: str) -> None:
+        await self._db.execute(
+            "INSERT INTO diary_meta (key, value) VALUES (?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (key, value),
+        )
+
+    async def get_started_date(self) -> str | None:
+        return await self.get_meta("started_date")
+
+    async def get_empty_dates(self) -> set[str]:
+        raw = await self.get_meta("empty_dates_json")
+        if not raw:
+            return set()
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            return set()
+        return (
+            {str(d) for d in parsed if isinstance(d, str)}
+            if isinstance(parsed, list)
+            else set()
+        )
+
+    async def mark_empty_date(self, diary_date: str) -> None:
+        dates = await self.get_empty_dates()
+        if diary_date not in dates:
+            dates.add(diary_date)
+            await self.set_meta(
+                "empty_dates_json", json.dumps(sorted(dates)[-90:], ensure_ascii=False)
+            )
+
+    async def upsert_session_diary(self, **kw: Any) -> SessionDiaryRecord:
+        ts = (
+            int(self._wall_clock_fn())
+            if kw.get("created_at") is None
+            else int(kw["created_at"])
+        )
+        hl_json = json.dumps(list(kw["highlights"]), ensure_ascii=False)
+        params = (
+            kw["diary_date"],
+            kw["session_key"],
+            kw["group_id"],
+            str(kw["user_id"]),
+            int(kw["user_msg_count"]),
+            int(kw["bot_msg_count"]),
+            float(kw["worth_score"]),
+            float(kw["weight"]),
+            kw["mood"],
+            kw["summary"],
+            hl_json,
+            kw["unspoken_thought"],
+            kw["owner_watch_item"],
+            ts,
+        )
+        await self._db.execute(
+            "INSERT INTO session_diaries (diary_date, session_key, group_id, user_id, "
+            "user_msg_count, bot_msg_count, worth_score, weight, mood, summary, "
+            "highlights_json, unspoken_thought, owner_watch_item, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(diary_date, session_key) DO UPDATE SET "
+            "group_id=excluded.group_id, user_id=excluded.user_id, "
+            "user_msg_count=excluded.user_msg_count, "
+            "bot_msg_count=excluded.bot_msg_count, worth_score=excluded.worth_score, "
+            "weight=excluded.weight, mood=excluded.mood, summary=excluded.summary, "
+            "highlights_json=excluded.highlights_json, "
+            "unspoken_thought=excluded.unspoken_thought, "
+            "owner_watch_item=excluded.owner_watch_item, "
+            "created_at=excluded.created_at",
+            params,
+        )
+        row = await self._db.fetchone(
+            f"SELECT {_SESSION_COLUMNS} FROM session_diaries "
+            "WHERE diary_date = ? AND session_key = ?",
+            (kw["diary_date"], kw["session_key"]),
+        )
+        assert row is not None
+        return _row_to_session(row)
+
+    async def get_session_diaries(self, diary_date: str) -> list[SessionDiaryRecord]:
+        rows = await self._db.fetchall(
+            f"SELECT {_SESSION_COLUMNS} FROM session_diaries "
+            "WHERE diary_date = ? ORDER BY weight DESC, id ASC",
+            (diary_date,),
+        )
+        return [_row_to_session(row) for row in rows]
+
+    async def upsert_daily_diary(
+        self,
+        *,
+        diary_date: str,
+        title: str,
+        mood: str,
+        tier: DiaryTier,
+        public_diary: str,
+        private_diary: str,
+        owner_brief: str,
+        session_count: int,
+        now_ts: int | None = None,
+    ) -> DailyDiaryRecord:
+        ts = int(self._wall_clock_fn()) if now_ts is None else int(now_ts)
+        safe_tier: DiaryTier = tier if tier in _VALID_TIERS else "normal"
+        await self._db.execute(
+            "INSERT INTO daily_diaries (diary_date, title, mood, tier, public_diary, "
+            "private_diary, owner_brief, session_count, brief_pushed_at, "
+            "signature_text, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, '', ?, ?) "
+            "ON CONFLICT(diary_date) DO UPDATE SET title=excluded.title, "
+            "mood=excluded.mood, tier=excluded.tier, "
+            "public_diary=excluded.public_diary, private_diary=excluded.private_diary, "
+            "owner_brief=excluded.owner_brief, session_count=excluded.session_count, "
+            "updated_at=excluded.updated_at",
+            (
+                diary_date,
+                title,
+                mood,
+                safe_tier,
+                public_diary,
+                private_diary,
+                owner_brief,
+                int(session_count),
+                ts,
+                ts,
+            ),
+        )
+        rec = await self.get_daily_diary(diary_date)
+        assert rec is not None
+        return rec
+
+    async def get_daily_diary(self, diary_date: str) -> DailyDiaryRecord | None:
+        row = await self._db.fetchone(
+            f"SELECT {_DAILY_COLUMNS} FROM daily_diaries WHERE diary_date = ?",
+            (diary_date,),
+        )
+        return _row_to_daily(row) if row is not None else None
+
+    async def list_recent_daily_diaries(
+        self, *, limit: int = 14, before_date: str | None = None
+    ) -> list[DailyDiaryRecord]:
+        if before_date is not None:
+            rows = await self._db.fetchall(
+                f"SELECT {_DAILY_COLUMNS} FROM daily_diaries "
+                "WHERE diary_date < ? ORDER BY diary_date DESC LIMIT ?",
+                (before_date, int(limit)),
+            )
+        else:
+            rows = await self._db.fetchall(
+                f"SELECT {_DAILY_COLUMNS} FROM daily_diaries "
+                "ORDER BY diary_date DESC LIMIT ?",
+                (int(limit),),
+            )
+        return [_row_to_daily(row) for row in rows]
+
+    async def mark_brief_pushed(self, diary_date: str, pushed_at: int) -> None:
+        await self._db.execute(
+            "UPDATE daily_diaries SET brief_pushed_at = ?, updated_at = ? "
+            "WHERE diary_date = ?",
+            (int(pushed_at), int(pushed_at), diary_date),
+        )
+
+    async def set_signature_text(
+        self, diary_date: str, signature_text: str, *, now_ts: int | None = None
+    ) -> None:
+        ts = int(self._wall_clock_fn()) if now_ts is None else int(now_ts)
+        await self._db.execute(
+            "UPDATE daily_diaries SET signature_text = ?, updated_at = ? "
+            "WHERE diary_date = ?",
+            (signature_text.strip(), ts, diary_date),
+        )
+
+    async def render_fuzzy_impression(
+        self, *, group_id: str | None, is_owner: bool, today_date: str
+    ) -> str:
+        """Render a forgetting-curve diary impression respecting privacy rules."""
+        today = date.fromisoformat(today_date)
+        recall_days = self._config.diary.fuzzy_recall_days
+        earliest = (today - timedelta(days=recall_days)).isoformat()
+        rows = await self._db.fetchall(
+            f"SELECT {_DAILY_COLUMNS} FROM daily_diaries "
+            "WHERE diary_date >= ? AND diary_date <= ? ORDER BY diary_date DESC",
+            (earliest, today_date),
+        )
+        if not rows:
+            return ""
+
+        allow_private = group_id is None and is_owner
+        lines: list[str] = []
+        for row in rows:
+            rec = _row_to_daily(row)
+            days_ago = (today - date.fromisoformat(rec.diary_date)).days
+            if days_ago < 0 or days_ago > recall_days:
+                continue
+            hdr = f"{rec.diary_date}（心情：{rec.mood}）《{rec.title}》"
+            if days_ago <= 2:
+                entry = f"- {hdr}：{rec.public_diary.strip()[:120]}"
+                if allow_private and rec.private_diary.strip():
+                    entry += f"｜私密心事：{rec.private_diary.strip()[:100]}"
+                lines.append(entry)
+            elif days_ago <= 7:
+                if rec.tier in ("important", "heart"):
+                    lines.append(f"- {hdr}：{rec.public_diary.strip()[:70]}")
+                else:
+                    lines.append(f"- {hdr}")
+            elif rec.tier in ("important", "heart"):
+                lines.append(f"- {hdr}")
+
+        if not lines:
+            return ""
+        return (
+            "[近期日记印象]\n"
+            + "\n".join(lines)
+            + "\n（以上仅为近几天的模糊印象；如需细节可调用 read_diary 工具。）"
+        )
+
+
+def build_read_diary_tool(
+    store: DiaryStore, *, group_id: str | None, is_owner: bool
+) -> ToolSpec:
+    """Build a privacy-isolated ``read_diary`` :class:`ToolSpec`."""
+    allow_private = group_id is None and is_owner
+
+    async def _read_diary(date: Any = "", **_ignored: Any) -> str:
+        target = str(date or "").strip()
+        if not target:
+            diaries = await store.list_recent_daily_diaries(limit=14)
+            items = [
+                {
+                    "diary_date": d.diary_date,
+                    "title": d.title,
+                    "mood": d.mood,
+                    "tier": d.tier,
+                }
+                for d in diaries
+            ]
+            return json.dumps({"recent_diaries": items}, ensure_ascii=False)
+
+        rec = await store.get_daily_diary(target)
+        if rec is None:
+            return json.dumps(
+                {"found": False, "diary_date": target}, ensure_ascii=False
+            )
+        res: dict[str, Any] = {
+            "found": True,
+            "diary_date": rec.diary_date,
+            "title": rec.title,
+            "mood": rec.mood,
+            "tier": rec.tier,
+            "public_diary": rec.public_diary,
+        }
+        if allow_private:
+            res["private_diary"] = rec.private_diary
+        return json.dumps(res, ensure_ascii=False)
+
+    return ToolSpec(
+        name="read_diary",
+        description=(
+            "翻看自己写过的每日日记。date 留空返回近期目录，传入 YYYY-MM-DD 返回正文。"
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "date": {
+                    "type": "string",
+                    "description": "要查阅的日记日期（YYYY-MM-DD），留空列出近期目录。",
+                }
+            },
+            "additionalProperties": False,
+        },
+        handler=_read_diary,
+    )
+
+
+class DiaryManager:
+    """Orchestrates two-stage weighted diary generation, catch-up, and owner brief."""
+
+    def __init__(
+        self,
+        db: Database,
+        config: AppConfig,
+        *,
+        diary_store: DiaryStore,
+        message_store: MessageStore,
+        persona_store: PersonaStore,
+        llm_client: LLMClient,
+        memory_store: MemoryStore | None = None,
+        jev_client: JevClient | None = None,
+        adapter: NapCatAdapter | None = None,
+        on_daily_diary_created: Callable[[DailyDiaryRecord], Awaitable[None]]
+        | None = None,
+        sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        wall_clock_fn: Callable[[], float] = time.time,
+    ) -> None:
+        self._db = db
+        self._config = config
+        self._store = diary_store
+        self._message_store = message_store
+        self._persona_store = persona_store
+        self._llm_client = llm_client
+        self._memory_store = memory_store
+        self._jev_client = jev_client
+        self._adapter = adapter
+        self._on_daily_diary_created = on_daily_diary_created
+        self._sleep_fn = sleep_fn
+        self._wall_clock_fn = wall_clock_fn
+        self._lock = asyncio.Lock()
+        self._task: asyncio.Task[None] | None = None
+        self._closed = False
+        self._empty_dates_cache: set[str] | None = None
+
+    def _tz(self) -> ZoneInfo:
+        return ZoneInfo(self._config.session.timezone)
+
+    async def _fetch_window_messages(
+        self, start_ts: int, end_ts: int
+    ) -> list[MessageRecord]:
+        rows = await self._db.fetchall(
+            "SELECT id, group_id, user_id, sender_name, role, content, created_at, "
+            "platform_message_id, reply_to_message_id FROM messages "
+            "WHERE created_at >= ? AND created_at < ? ORDER BY created_at ASC, id ASC",
+            (int(start_ts), int(end_ts)),
+        )
+        return [_row_to_record(r) for r in rows]
+
+    async def _run_subagent(
+        self,
+        diary_date: str,
+        cand: dict[str, Any],
+        *,
+        worth_score: float,
+        weight: float,
+        sem: asyncio.Semaphore,
+    ) -> SessionDiaryRecord:
+        async with sem:
+            gid, uid, skey = cand["group_id"], cand["user_id"], cand["session_key"]
+            persona = await self._persona_store.resolve_effective_persona(
+                group_id=gid,
+                user_id=uid,
+                default_persona_id=self._config.session.default_persona_id,
+            )
+            profile = ""
+            if self._memory_store is not None and self._config.memory.enabled:
+                profile = (
+                    await self._memory_store.render_group_profile(gid)
+                    if gid is not None
+                    else await self._memory_store.render_private_profile(uid)
+                ).strip()
+            task_prompt = (
+                self._config.diary.prompts.subagent_session_prompt.strip()
+                or DEFAULT_DIARY_SUBAGENT_SESSION_PROMPT
+            )
+            sys_parts = [p for p in (persona.system_prompt.strip(), task_prompt) if p]
+            scene = "公开群聊" if gid is not None else "私密单聊"
+            user_parts = [f"日期：{diary_date}", f"会话类型：{scene}（{skey}）"]
+            if profile:
+                user_parts.append(f"【记忆画像】\n{profile}")
+            user_parts.append(f"【今日对话摘要】\n{cand['digest']}")
+
+            resp = await self._llm_client.complete(
+                [
+                    {"role": "system", "content": "\n\n".join(sys_parts)},
+                    {"role": "user", "content": "\n\n".join(user_parts)},
+                ],
+                effort="default",
+                session_key=f"diary-sub:{diary_date}:{skey}",
+            )
+            parsed = _parse_json_object(resp.content) or {}
+            fallback_sum = resp.content.strip()[:260] or "今天在这个会话里聊了一会儿。"
+            return await self._store.upsert_session_diary(
+                diary_date=diary_date,
+                session_key=skey,
+                group_id=gid,
+                user_id=uid,
+                user_msg_count=cand["user_msgs"],
+                bot_msg_count=cand["bot_msgs"],
+                worth_score=worth_score,
+                weight=weight,
+                mood=_clean_str(parsed.get("mood"), "平静"),
+                summary=_clean_str(parsed.get("summary"), fallback_sum),
+                highlights=_clean_highlights(parsed.get("highlights")),
+                unspoken_thought=_clean_str(parsed.get("unspoken_thought")),
+                owner_watch_item=_clean_str(parsed.get("owner_watch_item")),
+            )
+
+    async def _run_supervisor(
+        self, diary_date: str, session_notes: Sequence[SessionDiaryRecord]
+    ) -> DailyDiaryRecord:
+        owner_qq = self._config.access.owner_qq.strip()
+        persona = await self._persona_store.resolve_effective_persona(
+            group_id=None,
+            user_id="",
+            default_persona_id=self._config.session.default_persona_id,
+        )
+        sup_prompt = (
+            self._config.diary.prompts.supervisor_summary_prompt.strip()
+            or DEFAULT_DIARY_SUPERVISOR_SUMMARY_PROMPT
+        )
+        sys_parts = [p for p in (persona.system_prompt.strip(), sup_prompt) if p]
+        recent = await self._store.list_recent_daily_diaries(
+            limit=3, before_date=diary_date
+        )
+        sections: list[str] = [f"日期：{diary_date}"]
+        if recent:
+            recent_lines = [
+                f"- {r.diary_date}（心情：{r.mood}）《{r.title}》" for r in recent
+            ]
+            sections.append("【近几日日记参考】\n" + "\n".join(recent_lines))
+
+        blocks: list[str] = []
+        for idx, note in enumerate(session_notes, start=1):
+            tag = (
+                "[公开群聊]"
+                if note.group_id is not None
+                else "[私密单聊-严禁写入公开日记]"
+            )
+            if note.group_id is None and owner_qq and note.user_id == owner_qq:
+                tag += "[主人私聊]"
+            hl = "；".join(note.highlights) if note.highlights else "无"
+            lines = [
+                f"{idx}. {tag} 权重={note.weight:.3f} 心情={note.mood}",
+                f"   摘要：{note.summary}",
+                f"   亮点：{hl}",
+            ]
+            if note.unspoken_thought:
+                lines.append(f"   心里话：{note.unspoken_thought}")
+            if note.owner_watch_item:
+                lines.append(f"   主人关注点：{note.owner_watch_item}")
+            blocks.append("\n".join(lines))
+        sections.append("【今日各会话笔记（按权重降序）】\n" + "\n\n".join(blocks))
+
+        resp = await self._llm_client.complete(
+            [
+                {"role": "system", "content": "\n\n".join(sys_parts)},
+                {"role": "user", "content": "\n\n".join(sections)},
+            ],
+            effort="default",
+            session_key=f"diary-sup:{diary_date}",
+        )
+        parsed = _parse_json_object(resp.content) or {}
+        fallback = resp.content.strip()[:500] or session_notes[0].summary
+        raw_tier = _clean_str(parsed.get("tier"), "normal").lower()
+        tier: DiaryTier = raw_tier if raw_tier in _VALID_TIERS else "normal"  # type: ignore[assignment]
+        pub = _clean_str(parsed.get("public_diary"), fallback)
+        return await self._store.upsert_daily_diary(
+            diary_date=diary_date,
+            title=_clean_str(parsed.get("title"), f"{diary_date} 日记"),
+            mood=_clean_str(parsed.get("mood"), session_notes[0].mood or "平静"),
+            tier=tier,
+            public_diary=pub,
+            private_diary=_clean_str(parsed.get("private_diary"), pub),
+            owner_brief=_clean_str(parsed.get("owner_brief")),
+            session_count=len(session_notes),
+        )
+
+    async def generate_for_date(
+        self, diary_date: str, *, force: bool = False
+    ) -> DailyDiaryRecord | None:
+        """Generate (or fetch) the daily diary for ``diary_date`` under a lock."""
+        async with self._lock:
+            if not force:
+                existing = await self._store.get_daily_diary(diary_date)
+                if existing is not None:
+                    return existing
+
+            cfg = self._config.diary
+            tz = self._tz()
+            start_ts, end_ts = diary_window_bounds(
+                diary_date,
+                tz=tz,
+                settle_hour=cfg.settle_hour,
+                settle_minute=cfg.settle_minute,
+            )
+            messages = await self._fetch_window_messages(start_ts, end_ts)
+            if not messages:
+                return None
+
+            grouped: dict[str, list[MessageRecord]] = defaultdict(list)
+            for rec in messages:
+                skey = (
+                    f"group:{rec.group_id}"
+                    if rec.group_id is not None
+                    else f"private:{rec.user_id}"
+                )
+                grouped[skey].append(rec)
+
+            owner_qq = self._config.access.owner_qq.strip()
+            candidates: list[dict[str, Any]] = []
+            for session_key, recs in grouped.items():
+                gid = recs[0].group_id
+                uid = recs[0].user_id if gid is None else ""
+                user_msgs = sum(1 for r in recs if r.role == "user")
+                bot_msgs = sum(1 for r in recs if r.role == "assistant")
+                is_owner_dm = bool(gid is None and owner_qq and uid == owner_qq)
+                if user_msgs < (1 if is_owner_dm else cfg.min_user_messages):
+                    continue
+                digest = build_hourly_digest(
+                    recs,
+                    bot_name=self._config.napcat.bot_name,
+                    tz=tz,
+                    samples_per_hour=cfg.samples_per_hour,
+                    max_chars=cfg.max_digest_chars,
+                )
+                if digest:
+                    candidates.append(
+                        {
+                            "session_key": session_key,
+                            "group_id": gid,
+                            "user_id": uid,
+                            "user_msgs": user_msgs,
+                            "bot_msgs": bot_msgs,
+                            "is_owner_dm": is_owner_dm,
+                            "has_owner": is_owner_dm
+                            or bool(
+                                owner_qq
+                                and any(
+                                    r.role == "user" and r.user_id == owner_qq
+                                    for r in recs
+                                )
+                            ),
+                            "digest": digest,
+                        }
+                    )
+            if not candidates:
+                return None
+
+            worth_scores: dict[int, float] | None = None
+            if self._jev_client is not None:
+                p = cfg.prompts
+                worth_scores = await self._jev_client.evaluate_diary_worth(
+                    [
+                        {
+                            "session_key": c["session_key"],
+                            "is_private": c["group_id"] is None,
+                            "user_msgs": c["user_msgs"],
+                            "bot_msgs": c["bot_msgs"],
+                            "digest": c["digest"][:1200],
+                        }
+                        for c in candidates
+                    ],
+                    instructions=(
+                        p.jev_worth_instructions.strip()
+                        or DEFAULT_DIARY_JEV_WORTH_INSTRUCTIONS
+                    ),
+                    true_desc=p.jev_worth_true.strip() or DEFAULT_DIARY_JEV_WORTH_TRUE,
+                    false_desc=p.jev_worth_false.strip()
+                    or DEFAULT_DIARY_JEV_WORTH_FALSE,
+                )
+
+            weighted: list[tuple[float, float, dict[str, Any]]] = []
+            for idx, c in enumerate(candidates):
+                score = (
+                    float(worth_scores[idx])
+                    if worth_scores is not None and idx in worth_scores
+                    else min(1.0, 0.35 + 0.05 * c["user_msgs"] + 0.08 * c["bot_msgs"])
+                )
+                if not c["is_owner_dm"] and score < cfg.jev_worth_threshold:
+                    continue
+                w = round(
+                    score
+                    + min(0.30, math.log1p(c["bot_msgs"]) * 0.10)
+                    + (cfg.owner_weight_bonus if c["has_owner"] else 0.0)
+                    + (cfg.private_weight_bonus if c["group_id"] is None else 0.0),
+                    3,
+                )
+                weighted.append((w, score, c))
+            if not weighted:
+                return None
+
+            weighted.sort(
+                key=lambda it: (it[0], it[1], it[2]["user_msgs"]), reverse=True
+            )
+            sem = asyncio.Semaphore(cfg.subagent_concurrency)
+            results = await asyncio.gather(
+                *(
+                    self._run_subagent(diary_date, c, worth_score=s, weight=w, sem=sem)
+                    for w, s, c in weighted[: cfg.max_sessions_per_day]
+                ),
+                return_exceptions=True,
+            )
+            notes: list[SessionDiaryRecord] = []
+            for item in results:
+                if isinstance(item, asyncio.CancelledError):
+                    raise item
+                if isinstance(item, BaseException):
+                    logger.warning("Diary subagent failed for %s: %s", diary_date, item)
+                else:
+                    notes.append(item)
+            if not notes:
+                return None
+
+            notes.sort(key=lambda n: n.weight, reverse=True)
+            daily = await self._run_supervisor(diary_date, notes)
+            if self._on_daily_diary_created is not None:
+                try:
+                    await self._on_daily_diary_created(daily)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.exception(
+                        "Unhandled error in on_daily_diary_created (%s).", diary_date
+                    )
+            return daily
+
+    async def run_once(self, *, now_ts: int | None = None) -> list[DailyDiaryRecord]:
+        """Run one settle + catch-up + owner-brief tick."""
+        cfg = self._config.diary
+        if not cfg.enabled:
+            return []
+        ts = int(self._wall_clock_fn()) if now_ts is None else int(now_ts)
+        local_dt = datetime.fromtimestamp(ts, tz=self._tz())
+        today_diary = date.fromisoformat(
+            diary_date_for_dt(local_dt, cfg.settle_hour, cfg.settle_minute)
+        )
+        started_date = await self._store.get_started_date()
+        if self._empty_dates_cache is None:
+            self._empty_dates_cache = await self._store.get_empty_dates()
+
+        generated: list[DailyDiaryRecord] = []
+        for delta in range(cfg.catchup_days, 0, -1):
+            target = (today_diary - timedelta(days=delta)).isoformat()
+            if (started_date is not None and target < started_date) or (
+                target in self._empty_dates_cache
+            ):
+                continue
+            if await self._store.get_daily_diary(target) is not None:
+                continue
+            rec = await self.generate_for_date(target)
+            if rec is None:
+                self._empty_dates_cache.add(target)
+                await self._store.mark_empty_date(target)
+            else:
+                generated.append(rec)
+
+        owner_qq = self._config.access.owner_qq.strip()
+        if (
+            cfg.push_brief_to_owner
+            and owner_qq
+            and self._adapter is not None
+            and (local_dt.hour, local_dt.minute)
+            >= (cfg.push_brief_hour, cfg.push_brief_minute)
+        ):
+            yesterday = (today_diary - timedelta(days=1)).isoformat()
+            rec = await self._store.get_daily_diary(yesterday)
+            if rec is not None and rec.owner_brief.strip() and rec.brief_pushed_at == 0:
+                await self._adapter.send_reply(
+                    rec.owner_brief.strip(), group_id=None, user_id=owner_qq
+                )
+                await self._store.mark_brief_pushed(yesterday, ts)
+        return generated
+
+    def start(self) -> None:
+        """Start the periodic background diary scheduler if not already running."""
+        if self._task is None or self._task.done():
+            self._closed = False
+            self._task = asyncio.create_task(self._loop(), name="spectra-diary-manager")
+
+    async def _loop(self) -> None:
+        while not self._closed:
+            await self._sleep_fn(self._config.diary.tick_interval_sec)
+            if self._closed:
+                break
+            try:
+                await self.run_once()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("Unhandled error in diary manager tick.")
+
+    async def close(self) -> None:
+        """Cancel and await the background diary scheduler task."""
+        self._closed = True
+        task, self._task = self._task, None
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
