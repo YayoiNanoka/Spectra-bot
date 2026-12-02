@@ -593,6 +593,13 @@ class SpectraBot:
         self._bg_tasks.add(task)
         task.add_done_callback(self._bg_tasks.discard)
 
+    def _is_dry_run(self, group_id: str | None = None) -> bool:
+        """Return whether outbound QQ actions are suppressed for ``group_id``."""
+        adapter_fn = getattr(self._adapter, "is_dry_run", None)
+        if callable(adapter_fn):
+            return bool(adapter_fn(group_id))
+        return self._config.napcat.is_dry_run(group_id)
+
     async def _handle_decision(self, decision: GateDecision) -> None:
         """Record filtered and shadow decisions immediately to the trace log."""
         if decision.should_reply:
@@ -602,6 +609,7 @@ class SpectraBot:
         entry = TraceEntry.from_decision(
             decision,
             total_latency_ms=decision.decision_latency_ms,
+            dry_run=self._is_dry_run(decision.group_id),
         )
         await self._trace_logger.write(entry)
 
@@ -998,6 +1006,7 @@ class SpectraBot:
                     new_episode=new_episode,
                     continuity_reason=continuity_reason,
                     continuity_probability=continuity_probability,
+                    dry_run=self._is_dry_run(decision.group_id),
                 )
                 await self._trace_logger.write(entry)
 

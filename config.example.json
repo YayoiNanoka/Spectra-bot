@@ -38,7 +38,9 @@
       ],
       "content_cleanup_rule": ""
     },
-    "forward_threshold": 1500
+    "forward_threshold": 1500,
+    "dry_run": false,
+    "dry_run_groups": []
   },
   "vision": {
     "enabled": true,
