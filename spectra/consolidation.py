@@ -60,7 +60,8 @@ _LEADING_KIND_TAG_RE = re.compile(
     re.IGNORECASE,
 )
 _LEADING_SCENE_RE = re.compile(
-    r"^(?:在本群中?|在群里|群里|在私聊中?|私聊中|在私聊里)"
+    r"^(?:在本群中?|在群里|在私聊中?|私聊中|在私聊里"
+    r"|群里(?=[，,：:\s]|表示|提到|说|称|聊到|$))"
     r"(?:(?:表示|提到|说|称|聊到)[，,：:\s]*)?[，,：:\s]*"
 )
 
@@ -902,7 +903,7 @@ class MemoryConsolidator:
             resp = await self._llm_client.complete(
                 msgs,
                 effort="default",
-                session_key=f"spectra:consolidate:obs:{episode.session_key}",
+                session_key=f"spectra:consolidate:{episode.session_key}",
             )
         except asyncio.CancelledError:
             raise

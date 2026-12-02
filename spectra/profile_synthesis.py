@@ -8,7 +8,7 @@ import logging
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any, Self
 from zoneinfo import ZoneInfo
 
@@ -60,6 +60,7 @@ class ProfileSynthesisManager:
         self._tz = ZoneInfo(config.session.timezone)
         self._lock = asyncio.Lock()
         self._task: asyncio.Task[None] | None = None
+        self._last_scheduled_date: date | None = None
         self._closed = False
 
     async def __aenter__(self) -> Self:
@@ -69,17 +70,20 @@ class ProfileSynthesisManager:
     async def __aexit__(self, *args: object) -> None:
         await self.close()
 
-    def _seconds_until_next_run(self, now_ts: float) -> float:
+    def _next_run_target(self, now_ts: float) -> tuple[date, float]:
         m, dt = self._cfg.memory, datetime.fromtimestamp(now_ts, tz=self._tz)
-        t = dt.replace(
-            hour=m.profile_synthesis_hour,
-            minute=m.profile_synthesis_minute,
-            second=0,
-            microsecond=0,
-        )
-        return max(
-            1.0, ((t + timedelta(days=1) if t <= dt else t) - dt).total_seconds()
-        )
+        d = dt.date()
+        if self._last_scheduled_date is not None and d <= self._last_scheduled_date:
+            d = self._last_scheduled_date + timedelta(days=1)
+        h, mn = m.profile_synthesis_hour, m.profile_synthesis_minute
+        t = datetime(d.year, d.month, d.day, h, mn, tzinfo=self._tz)
+        if t.timestamp() <= now_ts:
+            d += timedelta(days=1)
+            t = datetime(d.year, d.month, d.day, h, mn, tzinfo=self._tz)
+        return d, max(1.0, t.timestamp() - now_ts)
+
+    def _seconds_until_next_run(self, now_ts: float) -> float:
+        return self._next_run_target(now_ts)[1]
 
     def start(self) -> None:
         if self._task is None or self._task.done():
@@ -88,9 +92,11 @@ class ProfileSynthesisManager:
 
     async def _loop(self) -> None:
         while not self._closed:
-            await self._sleep_fn(self._seconds_until_next_run(self._time_fn()))
+            target_date, delay = self._next_run_target(self._time_fn())
+            await self._sleep_fn(delay)
             if self._closed:
                 break
+            self._last_scheduled_date = target_date
             try:
                 await self.run_once()
             except asyncio.CancelledError:
@@ -168,7 +174,6 @@ class ProfileSynthesisManager:
             if not force and not (pub and pub.brief_profile) and len(uo) < min_uo:
                 continue
             sel_uids.add(uid)
-            done_ids.extend(o.id for o in uo)
             obs_als[uid] = [a for o in uo for a in o.aliases]
             sel_users.append(
                 {
@@ -179,6 +184,8 @@ class ProfileSynthesisManager:
                     "observations": [o.note for o in uo],
                 }
             )
+        if not g_obs and not sel_users:
+            return False, 0, 0
         mems = await self._mem.list_active_memories(
             group_id=gid, active_speaker_ids=list(sel_uids), limit=30
         )
@@ -223,6 +230,7 @@ class ProfileSynthesisManager:
                     await self._mem.upsert_user_brief_profile(
                         nuid, bt, add_aliases=als, last_msg_id=max_id, now=now_ts
                     )
+                    done_ids.extend(o.id for o in u_map[nuid])
                     bu += 1
         return True, bu, await self._mem.mark_observations_consumed(done_ids)
 

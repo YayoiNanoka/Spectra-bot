@@ -150,7 +150,7 @@ async def test_group_episode_consolidation_full_pipeline_and_privacy_guardrails(
     embed_client, embed_http = _make_embedding_client(
         {
             "小明改喝美式咖啡了": [1.0, 0.0, 0.0],
-            "约好 2026-05-08 周五晚八点开黑": [0.0, 1.0, 0.0],
+            "群里约好 2026-05-08 周五晚八点开黑": [0.0, 1.0, 0.0],
             "小红打算下个月学 Rust": [0.0, 0.0, 1.0],
         }
     )
@@ -381,10 +381,12 @@ async def test_group_episode_consolidation_full_pipeline_and_privacy_guardrails(
             )
             by_content = {m.content: m for m in active_g1}
             assert (
-                by_content["约好 2026-05-08 周五晚八点开黑"].visibility == "group_only"
+                by_content["群里约好 2026-05-08 周五晚八点开黑"].visibility
+                == "group_only"
             )
             assert (
-                by_content["约好 2026-05-08 周五晚八点开黑"].event_time == "2026-05-08"
+                by_content["群里约好 2026-05-08 周五晚八点开黑"].event_time
+                == "2026-05-08"
             )
             assert by_content["小红打算下个月学 Rust"].visibility == "group_only"
             assert by_content["小红打算下个月学 Rust"].owner_user_id == "u2"
@@ -773,7 +775,7 @@ async def test_consolidation_anti_tampering_malformed_ops_and_safe_degradation()
             # Valid op landed with owner_user_id=None and visibility="group_only".
             g1_mems = await mem_store.list_active_memories(group_id="g1")
             assert len(g1_mems) == 1
-            assert g1_mems[0].content == "今天讨论了代码重构"
+            assert g1_mems[0].content == "群里今天讨论了代码重构"
             assert g1_mems[0].owner_user_id is None
             assert g1_mems[0].visibility == "group_only"
             assert (await sess_store.get_or_create("group:g1")).last_extracted_id == id1
@@ -803,7 +805,7 @@ async def test_consolidation_empty_episode_fifo_serialization_cleanup_and_close(
         session_key: str | None = None,
     ) -> Any:
         user_content = messages[0]["content"]
-        if session_key and ":obs:" not in session_key:
+        if "已有活跃记忆" in messages[1]["content"]:
             if "EPISODE_ONE_MARKER" in user_content:
                 execution_order.append(1)
                 ep1_started.set()

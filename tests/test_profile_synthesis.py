@@ -45,18 +45,21 @@ async def _msg(ms: MessageStore, gid: str | None, uid: str, txt: str, ts: int) -
 async def test_pr31_migration_two_call_and_sequential_synthesis() -> None:
     assert _clean_memory_content("2026-04-20 下午，在群里 [偏好] 爱拿铁") == "爱拿铁"
     assert _clean_memory_content("[事实] 2026-05-01 在私聊中提到：换工作") == "换工作"
+    assert _clean_memory_content("群里人大多喜欢二次元") == "群里人大多喜欢二次元"
+    assert _clean_memory_content("群里，今天讨论了重构") == "今天讨论了重构"
     assert _clean_memory_content("2026-04-20 在群里") == ""
     assert not is_effective_profile_message("[表情包: 哈哈] 哈哈")
     assert not is_effective_profile_message("[图片: 风景] [梗图: 摸鱼] ...")
     assert is_effective_profile_message("[表情] 今天晚上一起去吃火锅吧")
 
-    cons_reqs, seen_grp, seen_priv = [], [], []
+    cons_reqs, cons_hdrs, seen_grp, seen_priv = [], [], [], []
 
     def handler(req: httpx.Request) -> httpx.Response:
         body = json.loads(req.content)
         s0, s1 = body["messages"][0]["content"], body["messages"][1]["content"]
         if "上下文 A" in s0:
             cons_reqs.append(body)
+            cons_hdrs.append(dict(req.headers))
             if len(cons_reqs) == 1:
                 b = {"action": "add", "owner_user_id": "u1", "visibility": "public"}
                 c1 = "2026-05-04 在群里 [偏好] 爱冰美式"
@@ -129,7 +132,9 @@ async def test_pr31_migration_two_call_and_sequential_synthesis() -> None:
             ep = ClosedEpisode("group:g2", "g2", "u1", 1, m1, m3, 1700003600)
             res = await c.consolidate_episode(ep)
             assert res.memories_added == 1 and res.observations_added == 2
-            assert len(cons_reqs) == 2
+            h0 = {k: v for k, v in cons_hdrs[0].items() if k != "content-length"}
+            h1 = {k: v for k, v in cons_hdrs[1].items() if k != "content-length"}
+            assert len(cons_reqs) == 2 and h0 == h1
             assert cons_reqs[0]["messages"][0] == cons_reqs[1]["messages"][0]
             mems = await mem.list_active_memories(
                 group_id="g2", active_speaker_ids=["u1"]
@@ -158,7 +163,19 @@ async def test_pr31_migration_two_call_and_sequential_synthesis() -> None:
 
             await _seed("g_low", 199, 20, 0, 1000)
             await _seed("gA", 200, 18, 2, 3000)
+            # u_omit has 2 obs in gA but LLM omits u_omit -> must stay unconsumed!
+            for i in range(2):
+                await add_obs(
+                    "user_public", group_id="gA", user_id="u_omit", note=f"om{i}"
+                )
             await _seed("gB", 200, 18, 2, 4000)
+            # g_empty has 200 msgs & 20 1-obs users (no g_obs, no sel_users) -> skip!
+            for i in range(200):
+                await _msg(ms, "g_empty", f"p{i % 20}", f"空组有效消息{i}条", 4500 + i)
+            for i in range(20):
+                await add_obs(
+                    "user_public", group_id="g_empty", user_id=f"p{i}", note=f"e{i}"
+                )
             for i in range(30):
                 await _msg(ms, None, "u_s", f"私聊有效消息{i}条", 5000 + i)
             for i in range(5):
@@ -182,7 +199,19 @@ async def test_pr31_migration_two_call_and_sequential_synthesis() -> None:
             async with asyncio.timeout(2.0):
                 await ran.wait()
             await mgr.close()
+            # Same-day early wakeup must target next day, never double-fire.
+            assert sleeps[1] == 1800.0 + 86400.0
+            # DST spring-forward (2026-03-07 04:30 -> 03-08 04:00 NY = 22.5h real).
+            ny = ZoneInfo("America/New_York")
+            ny_cfg = AppConfig(session=SessionConfig(timezone="America/New_York"))
+            ny_mgr = ProfileSynthesisManager(**{**kw, "config": ny_cfg})
+            t_dst = datetime(2026, 3, 7, 4, 30, tzinfo=ny).timestamp()
+            assert ny_mgr._seconds_until_next_run(t_dst) == 22.5 * 3600
             assert len(await mem.list_unconsumed_group_observations("g_low")) == 20
+            assert len(await mem.list_unconsumed_group_observations("g_empty")) == 20
+            assert [
+                o.user_id for o in await mem.list_unconsumed_group_observations("gA")
+            ] == ["u_omit", "u_omit"]
             assert [p["group_id"] for p in seen_grp] == ["gA", "gB"]
             assert seen_grp[0]["users_to_update"][0]["existing_brief_profile"] == ""
             assert seen_grp[1]["users_to_update"][0]["existing_brief_profile"] == "gA"
