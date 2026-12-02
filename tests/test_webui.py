@@ -2540,3 +2540,168 @@ async def test_webui_chats_trace_inspector_static_shell(tmp_path: Path) -> None:
     assert ".chat-episode-band" in css_text
     assert ".chat-resizer" in css_text
     assert ".chat-media-list" in css_text
+
+
+async def test_webui_usage_overview_and_drawer_scroll_contracts(
+    tmp_path: Path,
+) -> None:
+    cfg_path = tmp_path / "usage_shell.json"
+    save_config(AppConfig(db={"path": tmp_path / "usage_shell.db"}), cfg_path)
+    app = create_webui_app(WebUIConfig(), config_path=cfg_path)
+    client = app.test_client()
+
+    html_text = await (await client.get("/")).get_data(as_text=True)
+    for snippet in (
+        'data-page="usage"',
+        'id="page-usage"',
+        'id="usage-window-tabs"',
+        'data-usage-window="today"',
+        'data-usage-window="7d"',
+        'data-usage-window="30d"',
+        'data-usage-window="all"',
+        'id="usage-kind-tabs"',
+        'data-usage-kind="all"',
+        'data-usage-kind="llm"',
+        'data-usage-kind="vision"',
+        'data-usage-kind="embedding"',
+        'data-usage-kind="jev"',
+        'id="usage-kpi-grid"',
+        'id="usage-trend-chart"',
+        'id="usage-model-table"',
+        'id="usage-scene-table"',
+        'id="overview-muted-groups"',
+        'id="overview-kpi-grid"',
+    ):
+        assert snippet in html_text
+
+    js_text = await (await client.get("/static/webui.js")).get_data(as_text=True)
+    css_text = await (await client.get("/static/webui.css")).get_data(as_text=True)
+    assert "/api/usage" in js_text
+    assert "stripRedundantMediaText" in js_text
+    assert "formatUptimeDuration" in js_text
+    assert "formatMuteRemaining" in js_text
+    assert "今日模型用量" in js_text
+    assert "群禁言：正常（无禁言群）" in js_text
+    assert "innerHTML" not in js_text
+    assert "res.json()" not in js_text
+
+    # Trace drawer scroll chain CSS checks
+    assert "overscroll-behavior: contain" in css_text
+    assert ".chat-drawer-body > *" in css_text
+    assert "max-height: 100%" in css_text
+    assert ".usage-chart-bars" in css_text
+    assert ".overview-muted-list" in css_text
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node runtime not available")
+def test_frontend_usage_formatters_and_media_dedup_in_node() -> None:
+    webui_js = (
+        Path(__file__).resolve().parent.parent / "spectra" / "static" / "webui.js"
+    )
+    script = f"""
+import assert from "node:assert/strict";
+import {{
+  stripRedundantMediaText,
+  formatUptimeDuration,
+  formatMuteRemaining,
+  formatCompactNumber,
+  formatCacheHitRate,
+  formatUsageSceneLabel,
+}} from {json.dumps(webui_js.as_uri())};
+
+// 1. Pure image / sticker message -> text completely stripped
+assert.equal(
+  stripRedundantMediaText(
+    "[图片: 一只橘猫趴在键盘上]",
+    [{{ kind: "image", sha256: "abc", caption: "一只橘猫趴在键盘上" }}]
+  ),
+  ""
+);
+assert.equal(
+  stripRedundantMediaText(
+    "[表情包：柴犬露齿笑。]",
+    [{{ kind: "sticker", sticker_id: 7, caption: "柴犬露齿笑" }}]
+  ),
+  ""
+);
+assert.equal(
+  stripRedundantMediaText(
+    "[动画表情: 开心挥手]",
+    [{{ kind: "sticker", sticker_id: 9, caption: "开心挥手" }}]
+  ),
+  ""
+);
+
+// 2. Mixed text + image -> user text preserved, redundant tag stripped
+assert.equal(
+  stripRedundantMediaText(
+    "快看这张图 [图片: 一只橘猫趴在键盘上]",
+    [{{ kind: "image", sha256: "abc", caption: "一只橘猫趴在键盘上" }}]
+  ),
+  "快看这张图"
+);
+assert.equal(
+  stripRedundantMediaText(
+    "[回复 小明: 哈哈] [表情包: 无语叹气]",
+    [{{ kind: "sticker", sticker_id: 2, caption: "无语叹气" }}]
+  ),
+  "[回复 小明: 哈哈]"
+);
+
+// 3. Nested brackets [ERROR], slashes/parens, and multi-image messages
+assert.equal(
+  stripRedundantMediaText(
+    "[图片: 终端报错 [ERROR] 连接失败]",
+    [{{ kind: "image", sha256: "e1", caption: "终端报错 [ERROR] 连接失败" }}]
+  ),
+  ""
+);
+assert.equal(
+  stripRedundantMediaText(
+    "[图片: 终端截图（图中文字：[ERROR] timeout）]",
+    [{{ kind: "image", sha256: "e2", caption: "终端截图" }}]
+  ),
+  ""
+);
+assert.equal(
+  stripRedundantMediaText(
+    "看这两张 [图片: 日志 (a/b) [WARN]]\\n还有 [梗图: 柴犬 [系统提示] 表情]",
+    [
+      {{ kind: "image", sha256: "m1", caption: "日志 (a/b) [WARN]" }},
+      {{ kind: "meme", sha256: "m2", caption: "柴犬 [系统提示] 表情" }},
+    ]
+  ),
+  "看这两张\\n还有"
+);
+
+// 4. Legacy message without media -> untouched
+assert.equal(
+  stripRedundantMediaText("[图片: 历史老消息描述]", []),
+  "[图片: 历史老消息描述]"
+);
+assert.equal(
+  stripRedundantMediaText("[表情包: 历史老表情]", null),
+  "[表情包: 历史老表情]"
+);
+
+// 4. Uptime & mute countdown & usage formatters
+assert.equal(formatUptimeDuration(null), "仅配置模式");
+assert.equal(formatUptimeDuration(98100), "已运行 1 天 3 小时 15 分");
+assert.equal(formatUptimeDuration(2530), "已运行 42 分 10 秒");
+assert.equal(formatMuteRemaining(null), "直至解禁");
+assert.equal(formatMuteRemaining(750), "剩余 12 分 30 秒");
+assert.equal(formatCompactNumber(12400), "12.4K");
+assert.equal(formatCompactNumber(1200000), "1.2M");
+assert.equal(formatCacheHitRate(null), "—");
+assert.equal(formatCacheHitRate(0.625), "62.5%");
+assert.equal(formatUsageSceneLabel("chat_reply"), "主聊天回复");
+assert.equal(formatUsageSceneLabel("jev_gate"), "Jev 群聊门控");
+assert.equal(formatUsageSceneLabel("custom_scene"), "custom_scene");
+"""
+    res = subprocess.run(
+        ["node", "--input-type=module", "-e", script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, f"Node test failed:\n{res.stderr}\n{res.stdout}"

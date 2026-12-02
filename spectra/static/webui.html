@@ -65,6 +65,10 @@
           <span class="rail-nav-icon" aria-hidden="true">&#9776;</span>
           <span class="rail-nav-label">日志与遥测</span>
         </button>
+        <button id="mode-usage" class="rail-nav-item" type="button" role="tab" aria-selected="false" data-page="usage">
+          <span class="rail-nav-icon" aria-hidden="true">&#9636;</span>
+          <span class="rail-nav-label">用量统计</span>
+        </button>
       </nav>
 
       <div class="app-rail-footer">
@@ -112,6 +116,10 @@
         <div id="overview-kpi-grid" class="overview-kpi-grid">
           <div class="loading-state">正在加载系统概览数据...</div>
         </div>
+
+        <section id="overview-muted-groups" class="overview-panel overview-muted-panel" aria-label="各群禁言状态">
+          <div class="loading-state">正在加载群禁言状态...</div>
+        </section>
 
         <article id="overview-napcat-card" class="overview-panel napcat-panel">
           <div class="loading-state">正在加载 QQ 账号与 NapCat 连接状态...</div>
@@ -545,6 +553,71 @@
               <div class="loading-state">正在加载决策遥测...</div>
             </div>
           </div>
+        </section>
+
+        <section id="page-usage" class="editor-view hidden" data-page="usage">
+          <div class="persona-header">
+            <div>
+              <h2 class="section-heading">多模型用量统计</h2>
+              <p class="section-desc">
+                按时间窗与模型类型统计主对话 LLM、视觉识图、向量 Embedding 与 Jev 决策的请求量、Token 与缓存命中率。
+              </p>
+            </div>
+            <div class="persona-header-actions">
+              <span id="usage-timezone-pill" class="pill mono">时区：--</span>
+              <button id="btn-usage-refresh" class="btn btn-secondary" type="button">刷新</button>
+            </div>
+          </div>
+
+          <div class="usage-filters-bar">
+            <div id="usage-window-tabs" class="view-toggle" role="tablist" aria-label="时间窗筛选">
+              <button class="toggle-btn active" type="button" role="tab" aria-selected="true" data-usage-window="today">今日</button>
+              <button class="toggle-btn" type="button" role="tab" aria-selected="false" data-usage-window="7d">近 7 天</button>
+              <button class="toggle-btn" type="button" role="tab" aria-selected="false" data-usage-window="30d">近 30 天</button>
+              <button class="toggle-btn" type="button" role="tab" aria-selected="false" data-usage-window="all">全部</button>
+            </div>
+            <div id="usage-kind-tabs" class="view-toggle usage-kind-tabs" role="tablist" aria-label="模型类型筛选">
+              <button class="toggle-btn active" type="button" role="tab" aria-selected="true" data-usage-kind="all">全部</button>
+              <button class="toggle-btn" type="button" role="tab" aria-selected="false" data-usage-kind="llm">主对话 LLM</button>
+              <button class="toggle-btn" type="button" role="tab" aria-selected="false" data-usage-kind="vision">视觉识图</button>
+              <button class="toggle-btn" type="button" role="tab" aria-selected="false" data-usage-kind="embedding">向量 Embedding</button>
+              <button class="toggle-btn" type="button" role="tab" aria-selected="false" data-usage-kind="jev">Jev 决策</button>
+            </div>
+          </div>
+
+          <div id="usage-kpi-grid" class="usage-kpi-grid">
+            <div class="loading-state">正在加载用量统计数据...</div>
+          </div>
+
+          <article id="usage-chart-panel" class="overview-panel usage-panel">
+            <div class="overview-panel-head">
+              <h3 class="overview-panel-title">用量趋势</h3>
+              <span id="usage-chart-metric-pill" class="pill mono">按总 Token</span>
+            </div>
+            <div id="usage-trend-chart" class="usage-trend-chart">
+              <div class="loading-state">正在加载趋势图...</div>
+            </div>
+          </article>
+
+          <article id="usage-model-panel" class="overview-panel usage-panel">
+            <div class="overview-panel-head">
+              <h3 class="overview-panel-title">按模型汇总</h3>
+              <span id="usage-model-count" class="pill mono">0 项</span>
+            </div>
+            <div id="usage-model-table" class="usage-table-wrap">
+              <div class="loading-state">正在加载按模型汇总...</div>
+            </div>
+          </article>
+
+          <article id="usage-scene-panel" class="overview-panel usage-panel">
+            <div class="overview-panel-head">
+              <h3 class="overview-panel-title">按场景拆分</h3>
+              <span id="usage-scene-count" class="pill mono">0 项</span>
+            </div>
+            <div id="usage-scene-table" class="usage-table-wrap">
+              <div class="loading-state">正在加载按场景拆分...</div>
+            </div>
+          </article>
         </section>
 
         <section id="settings-view" class="editor-view settings-view hidden">
