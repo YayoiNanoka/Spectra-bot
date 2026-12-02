@@ -104,19 +104,25 @@ def test_astrbot_constants() -> None:
     assert MODEL_IMAGE_MAX_BYTES == 512 * 1024
 
 
-def test_prepare_image_animated_gif_3x3_montage() -> None:
+def test_prepare_image_animated_gif_4x4_montage() -> None:
     colors = [
         (255, 0, 0),
+        (230, 25, 0),
         (200, 50, 0),
+        (175, 75, 0),
         (150, 100, 0),
+        (125, 125, 0),
         (100, 150, 0),
+        (75, 175, 0),
         (50, 200, 0),
         (0, 255, 0),
-        (0, 200, 50),
-        (0, 150, 100),
-        (0, 100, 150),
-        (0, 50, 200),
-        (0, 20, 230),
+        (0, 220, 35),
+        (0, 180, 75),
+        (0, 140, 115),
+        (0, 100, 155),
+        (0, 60, 195),
+        (0, 30, 225),
+        (0, 10, 245),
         (0, 0, 255),
     ]
     gif_bytes = _make_animated_gif(colors, size=(600, 400))
@@ -129,12 +135,14 @@ def test_prepare_image_animated_gif_3x3_montage() -> None:
     with Image.open(io.BytesIO(prepared)) as out:
         assert out.format == "JPEG"
         assert max(out.size) <= 1280
-        cell_w = out.width // 3
-        cell_h = out.height // 3
+        cell_w = out.width // 4
+        cell_h = out.height // 4
         r0, g0, b0 = out.getpixel((cell_w // 2, cell_h // 2))
         assert r0 > 200 and g0 < 60 and b0 < 60
-        r8, g8, b8 = out.getpixel((cell_w * 2 + cell_w // 2, cell_h * 2 + cell_h // 2))
-        assert b8 > 200 and r8 < 60 and g8 < 60
+        r15, g15, b15 = out.getpixel(
+            (cell_w * 3 + cell_w // 2, cell_h * 3 + cell_h // 2)
+        )
+        assert b15 > 200 and r15 < 60 and g15 < 60
 
 
 def test_prepare_image_small_gif_no_upscale_and_white_unused_cells() -> None:
@@ -147,8 +155,8 @@ def test_prepare_image_small_gif_no_upscale_and_white_unused_cells() -> None:
     assert mime_type == "image/jpeg"
 
     with Image.open(io.BytesIO(prepared)) as out:
-        assert out.size == (120, 90)
-        r, g, b = out.getpixel((100, 75))
+        assert out.size == (160, 120)
+        r, g, b = out.getpixel((140, 105))
         assert r > 245 and g > 245 and b > 245
 
 
@@ -200,7 +208,7 @@ def test_prepare_image_two_frame_and_transparent_palette_gif() -> None:
     assert is_montage is True
     assert mime_type == "image/jpeg"
     with Image.open(io.BytesIO(prepared)) as out:
-        assert out.size == (90, 90)
+        assert out.size == (120, 120)
         r0, g0, b0 = out.getpixel((15, 15))
         assert r0 > 200 and g0 < 60 and b0 < 60
         r1, g1, b1 = out.getpixel((45, 15))
@@ -234,7 +242,7 @@ def test_prepare_image_two_frame_and_transparent_palette_gif() -> None:
     assert p_montage is True
     assert p_mime == "image/jpeg"
     with Image.open(io.BytesIO(p_prepared)) as out:
-        assert out.size == (90, 90)
+        assert out.size == (120, 120)
         cr, cg, cb = out.getpixel((2, 2))
         assert cr > 240 and cg > 240 and cb > 240
         mr, mg, mb = out.getpixel((15, 15))
@@ -396,7 +404,7 @@ async def test_caption_retries_transient_error_and_falls_back_gracefully(
     sent_prompt = fake_flaky.chat.completions.calls[-1]["messages"][0]["content"][0][
         "text"
     ]
-    assert "3×3" in sent_prompt
+    assert "4×4" in sent_prompt
 
     def always_fail(_kwargs: dict[str, Any]) -> Any:
         raise openai.APIConnectionError(request=dummy_request)
@@ -606,3 +614,48 @@ async def test_caption_custom_prompts_and_whitespace_fallback(db: Database) -> N
         fallback_gif_prompt == f"{DEFAULT_VISION_PROMPT}\n{DEFAULT_MONTAGE_PROMPT_NOTE}"
     )
     await fallback_cap.close()
+
+
+async def test_load_image_bytes_and_analyze_image_bytes(db: Database) -> None:
+    assert vision.ANIMATED_MONTAGE_GRID == 4
+    assert vision.ANIMATED_MONTAGE_FRAME_COUNT == 16
+
+    jpeg_bytes = _make_static_jpeg(64, 48, color=(12, 34, 56))
+    gif_bytes = _make_animated_gif(
+        [(255, 0, 0), (0, 255, 0), (0, 0, 255)], size=(32, 24)
+    )
+    source = "base64://" + base64.b64encode(jpeg_bytes).decode("ascii")
+
+    # load_image_bytes works even when config.enabled is False.
+    disabled_cap = ImageCaptioner(db, VisionConfig(enabled=False, api_key=""))
+    assert await disabled_cap.load_image_bytes(source) == jpeg_bytes
+    assert await disabled_cap.analyze_image_bytes(jpeg_bytes, prompt="p") is None
+    await disabled_cap.close()
+
+    # analyze_image_bytes preserves raw JSON braces and controls montage note.
+    fake_openai = _make_fake_openai(
+        lambda _kwargs: _chat_response('  {"mood": "[开心]"}  ')
+    )
+    cap = ImageCaptioner(
+        db,
+        VisionConfig(enabled=True, api_key="sk-test"),
+        openai_client=fake_openai,
+        retry_wait=wait_none(),
+    )
+    await cap.init()
+    raw_json = await cap.analyze_image_bytes(jpeg_bytes, prompt="输出JSON")
+    assert raw_json == '{"mood": "[开心]"}'
+
+    await cap.analyze_image_bytes(
+        gif_bytes, prompt="分析动图", include_montage_note=True
+    )
+    await cap.analyze_image_bytes(
+        gif_bytes, prompt="分析动图", include_montage_note=False
+    )
+    p_with = fake_openai.chat.completions.calls[1]["messages"][0]["content"][0]["text"]
+    p_without = fake_openai.chat.completions.calls[2]["messages"][0]["content"][0][
+        "text"
+    ]
+    assert "4×4" in p_with
+    assert p_without == "分析动图"
+    await cap.close()

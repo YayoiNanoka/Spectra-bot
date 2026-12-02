@@ -547,7 +547,7 @@ async def test_e2e_group_rich_message_gif_vision_cache_llm_tool_loop_segmented_r
         ]
         assert len(text_parts) == 1
         assert config.vision.prompt in text_parts[0]
-        assert "3×3" in text_parts[0]
+        assert "4×4" in text_parts[0]
         assert len(image_parts) == 1
         assert image_parts[0].startswith("data:image/jpeg;base64,")
 
@@ -556,18 +556,16 @@ async def test_e2e_group_rich_message_gif_vision_cache_llm_tool_loop_segmented_r
         assert len(montage_bytes) < MODEL_IMAGE_MAX_BYTES
         with Image.open(io.BytesIO(montage_bytes)) as montage_img:
             assert montage_img.format == "JPEG"
-            assert montage_img.size == (3 * frame_w, 3 * frame_h)
+            assert montage_img.size == (4 * frame_w, 4 * frame_h)
             with montage_img.convert("RGB") as rgb:
                 cell0 = rgb.getpixel((frame_w // 2, frame_h // 2))
-                cell5 = rgb.getpixel(
-                    (2 * frame_w + frame_w // 2, frame_h + frame_h // 2)
-                )
-                cell8_unused = rgb.getpixel(
-                    (2 * frame_w + frame_w // 2, 2 * frame_h + frame_h // 2)
+                cell5 = rgb.getpixel((frame_w + frame_w // 2, frame_h + frame_h // 2))
+                cell15_unused = rgb.getpixel(
+                    (3 * frame_w + frame_w // 2, 3 * frame_h + frame_h // 2)
                 )
             assert cell0[0] > 180 and cell0[1] < 80 and cell0[2] < 80
             assert cell5[0] < 80 and cell5[1] > 160 and cell5[2] > 180
-            assert all(ch > 240 for ch in cell8_unused)
+            assert all(ch > 240 for ch in cell15_unused)
 
         # Verify OneBot RPC resolved both quoted message and @UserA group card.
         get_msg_calls = [

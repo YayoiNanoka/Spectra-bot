@@ -720,3 +720,35 @@ def test_access_matrix_private_blacklist_and_whitelist() -> None:
     assert wl.is_allowed(group_id=None, user_id="1", self_id="999") is True
     assert wl.is_allowed(group_id=None, user_id="3", self_id="999") is True
     assert wl.is_allowed(group_id=None, user_id="4", self_id="999") is False
+
+
+def test_access_owner_qq_and_admin_helpers() -> None:
+    cfg = AccessConfig(
+        owner_qq=" 88888 ",
+        admin_users=["77777"],
+        group_mode="blacklist",
+        private_mode="whitelist",
+        private_blacklist=["88888", "77777", "10001"],
+        private_whitelist=["20002"],
+    )
+    assert cfg.is_owner("88888") is True
+    assert cfg.is_owner("77777") is False
+    assert cfg.is_admin("88888") is True
+    assert cfg.is_admin("77777") is True
+    assert cfg.is_admin("10001") is False
+
+    # Owner inherits full admin exemptions in both private and group chats.
+    assert cfg.is_allowed(group_id=None, user_id="88888", self_id="999") is True
+    assert cfg.is_allowed(group_id="100", user_id="88888", self_id="999") is True
+    assert cfg.is_allowed(group_id="100", user_id="10001", self_id="999") is False
+
+    # Empty owner_qq never matches anyone.
+    empty_owner = AccessConfig(owner_qq="  ")
+    assert empty_owner.is_owner("") is False
+    assert empty_owner.is_owner("88888") is False
+
+    # VisionConfig enforces 4x4 montage defaults and max_size >= 4.
+    v = VisionConfig()
+    assert "4×4" in v.montage_prompt_note
+    with pytest.raises(ValidationError):
+        VisionConfig(max_size=3)

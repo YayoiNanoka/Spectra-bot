@@ -1,4 +1,4 @@
-"""Vision image captioner with AstrBot-aligned 3x3 animated montage and SQLite cache.
+"""Vision image captioner with 4x4 animated montage and SQLite cache.
 
 Image preprocessing, constants, and byte-budget encoding directly follow
 AstrBot's ``media_utils.py``. Owns the ``image_cache`` SQLite table via
@@ -59,7 +59,7 @@ _MIGRATIONS: tuple[str, ...] = (
 IMAGE_COMPRESS_DEFAULT_MAX_SIZE = 1280
 MODEL_IMAGE_MAX_INPUT_BYTES = 64 * 1024 * 1024
 MODEL_IMAGE_MAX_BYTES = 512 * 1024
-ANIMATED_MONTAGE_GRID = 3
+ANIMATED_MONTAGE_GRID = 4
 ANIMATED_MONTAGE_FRAME_COUNT = ANIMATED_MONTAGE_GRID * ANIMATED_MONTAGE_GRID
 
 _MONTAGE_PROMPT_NOTE = DEFAULT_MONTAGE_PROMPT_NOTE
@@ -196,7 +196,7 @@ def _encode_image_frame_bytes(
 
 
 def _extract_animation_montage_sync(image: Image.Image, max_size: int) -> bytes:
-    """Tile evenly spaced animation frames into one white 3x3 JPEG preview.
+    """Tile evenly spaced animation frames into one white 4x4 JPEG preview.
 
     Directly mirrors AstrBot's ``_extract_animation_montage_sync``.
 
@@ -281,7 +281,7 @@ def prepare_image_sync(
     """Decode and prepare raw image bytes for vision model submission.
 
     Directly mirrors AstrBot's ``_prepare_model_image_sync``. Animated images
-    become a white 3x3 JPEG montage; compliant static PNG/JPEG images below
+    become a white 4x4 JPEG montage; compliant static PNG/JPEG images below
     ``MODEL_IMAGE_MAX_BYTES`` with normal EXIF orientation pass through as-is;
     other static images are oriented, downscaled, and re-encoded strictly below
     ``MODEL_IMAGE_MAX_BYTES``.
@@ -625,6 +625,66 @@ class ImageCaptioner:
             return None
         except Exception as exc:
             logger.warning("Unexpected error captioning image: %s", exc)
+            return None
+
+    async def load_image_bytes(self, source: str) -> bytes:
+        """Load raw image bytes from URL, data URI, ``base64://``, or ``file://``.
+
+        Works even when ``config.enabled`` is ``False``.
+        """
+        return await self._load_source_bytes(source)
+
+    async def analyze_image_bytes(
+        self,
+        raw_bytes: bytes,
+        *,
+        prompt: str,
+        include_montage_note: bool = True,
+    ) -> str | None:
+        """Run the vision model on raw image bytes with a custom prompt.
+
+        Prepares the image (generating a 4x4 JPEG montage for animated inputs),
+        optionally appends ``montage_prompt_note``, and returns the raw
+        ``.strip()``ped model output without bracket normalization (preserving
+        JSON responses).
+        """
+        if not self._config.enabled or not self._config.api_key.strip():
+            return None
+        if not raw_bytes:
+            return None
+        try:
+            prepared_bytes, mime_type, is_montage = await asyncio.to_thread(
+                prepare_image_sync,
+                raw_bytes,
+                self._config.max_size,
+            )
+            encoded = base64.b64encode(prepared_bytes).decode("ascii")
+            data_url = f"data:{mime_type};base64,{encoded}"
+            base_prompt = prompt.strip()
+            if is_montage and include_montage_note:
+                montage_note = (
+                    self._config.montage_prompt_note.strip()
+                    or DEFAULT_MONTAGE_PROMPT_NOTE
+                )
+                full_prompt = (
+                    f"{base_prompt}\n{montage_note}" if base_prompt else montage_note
+                )
+            else:
+                full_prompt = base_prompt
+            raw_text = await self._request_caption(data_url, full_prompt)
+            stripped = raw_text.strip()
+            return stripped or None
+        except (
+            UnidentifiedImageError,
+            Image.DecompressionBombError,
+            openai.OpenAIError,
+            OSError,
+            ValueError,
+        ) as exc:
+            logger.warning("Failed to analyze image (%s): %s", type(exc).__name__, exc)
+            return None
+        except Exception as exc:
+            logger.warning("Unexpected error analyzing image: %s", exc)
             return None
 
     async def caption(self, source: str) -> str | None:
