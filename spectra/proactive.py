@@ -29,13 +29,18 @@ from spectra.jev import JevClient
 from spectra.llm import LLMClient, ToolSpec
 from spectra.memory import MemoryStore, build_recall_memory_tool
 from spectra.messages import MessageStore
-from spectra.napcat import NapCatAdapter, OutboundSticker
+from spectra.napcat import (
+    NapCatAdapter,
+    OutboundSticker,
+    sanitize_outbound_reply_text,
+)
 from spectra.personas import PersonaStore
 from spectra.poke import (
     POKE_OUTBOUND_ACTION_TEXT,
     PokeManager,
     build_send_poke_tool,
 )
+from spectra.sanitizer import clean_assistant_text
 from spectra.sessions import SessionStore
 from spectra.stickers import (
     StickerRecord,
@@ -519,7 +524,7 @@ class ProactiveChatScheduler:
             session_key=session_key,
         )
 
-        raw_reply = result.content.strip()
+        raw_reply = clean_assistant_text(result.content)
         sticker_queries: list[str] = []
         if self._config.stickers.enabled and raw_reply:
             reply_text, sticker_queries = extract_sticker_queries(
@@ -528,6 +533,7 @@ class ProactiveChatScheduler:
             )
         else:
             reply_text = raw_reply
+        reply_text = sanitize_outbound_reply_text(reply_text)
 
         resolved_stickers: list[StickerRecord] = []
         outbound_stickers: list[OutboundSticker] = []

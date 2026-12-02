@@ -36,6 +36,7 @@ from spectra.napcat import (
     InboundPokeEvent,
     NapCatAdapter,
     OutboundSticker,
+    sanitize_outbound_reply_text,
 )
 from spectra.personas import EffectivePersona, PersonaStore
 from spectra.poke import (
@@ -45,6 +46,7 @@ from spectra.poke import (
 )
 from spectra.proactive import ProactiveChatScheduler
 from spectra.prompts import PromptLoader
+from spectra.sanitizer import clean_assistant_text
 from spectra.sessions import ClosedEpisode, SessionStore
 from spectra.signature import SignatureManager, build_set_signature_tool
 from spectra.stickers import (
@@ -849,7 +851,7 @@ class SpectraBot:
             input_cached_tokens = result.usage.input_cached
             output_tokens = result.usage.output
 
-            raw_reply = result.content.strip()
+            raw_reply = clean_assistant_text(result.content)
             sticker_queries: list[str] = []
             if self._config.stickers.enabled and raw_reply:
                 reply_text, sticker_queries = extract_sticker_queries(
@@ -858,6 +860,7 @@ class SpectraBot:
                 )
             else:
                 reply_text = raw_reply
+            reply_text = sanitize_outbound_reply_text(reply_text)
 
             resolved_stickers: list[StickerRecord] = []
             outbound_stickers: list[OutboundSticker] = []

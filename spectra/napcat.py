@@ -39,6 +39,23 @@ _HALLUCINATED_POKE_RE = re.compile(r"[\[【]\s*(?:拍一拍|拍了拍|戳一戳)
 _HALLUCINATED_ACTION_RE = re.compile(r"[\[【]\s*动作[:：][^\]】]*[\]】]")
 
 
+def sanitize_outbound_reply_text(
+    text: str,
+    *,
+    has_stickers: bool = False,
+) -> str:
+    """Strip leaked markup and hallucinated sticker/poke/action tags from a reply."""
+    cleaned = clean_assistant_text(text)
+    if cleaned:
+        cleaned = _HALLUCINATED_STICKER_RE.sub("", cleaned)
+        cleaned = _HALLUCINATED_POKE_RE.sub("", cleaned)
+        cleaned = _HALLUCINATED_ACTION_RE.sub("", cleaned)
+        if has_stickers:
+            cleaned = _ECHOED_STICKER_TAG_RE.sub("", cleaned)
+        cleaned = clean_assistant_text(cleaned)
+    return cleaned
+
+
 @dataclass(slots=True, frozen=True)
 class OutboundSticker:
     """Outbound sticker attachment sent alongside or instead of text bubbles."""
@@ -1090,14 +1107,7 @@ class NapCatAdapter:
             ``None`` if both cleaned text and ``stickers`` are empty.
         """
         sticker_list = list(stickers)
-        cleaned = clean_assistant_text(text)
-        if cleaned:
-            cleaned = _HALLUCINATED_STICKER_RE.sub("", cleaned)
-            cleaned = _HALLUCINATED_POKE_RE.sub("", cleaned)
-            cleaned = _HALLUCINATED_ACTION_RE.sub("", cleaned)
-            if sticker_list:
-                cleaned = _ECHOED_STICKER_TAG_RE.sub("", cleaned)
-            cleaned = clean_assistant_text(cleaned)
+        cleaned = sanitize_outbound_reply_text(text, has_stickers=bool(sticker_list))
         if not cleaned and not sticker_list:
             return None
 
