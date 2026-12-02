@@ -12,6 +12,8 @@ from spectra.config import (
     GateConfig,
     JevConfig,
     LLMConfig,
+    LoggingConfig,
+    LogLevel,
     MemoryConfig,
     NapCatConfig,
     PokeConfig,
@@ -72,6 +74,15 @@ from spectra.llm import (
     ToolCall,
     ToolSpec,
     sanitize_messages,
+)
+from spectra.log_system import (
+    LogEntry,
+    RingBufferLogHandler,
+    SecretRedactingFilter,
+    close_logging,
+    read_log_file_tail,
+    redact_secrets,
+    setup_logging,
 )
 from spectra.memory import (
     GroupProfile,
@@ -148,7 +159,7 @@ from spectra.stickers import (
     extract_sticker_queries,
     load_sticker_base64_uri,
 )
-from spectra.trace import TraceEntry, TraceLogger
+from spectra.trace import TraceEntry, TraceLogger, read_recent_traces
 from spectra.vision import ImageCaptioner
 from spectra.web_search import WebSearchToolkit
 from spectra.webui import WebUIServer
@@ -199,6 +210,9 @@ __all__ = [
     "LLMConfig",
     "LLMError",
     "LLMResponse",
+    "LogEntry",
+    "LogLevel",
+    "LoggingConfig",
     "MaxToolStepsExceededError",
     "MemoryConfig",
     "MemoryConsolidator",
@@ -226,7 +240,9 @@ __all__ = [
     "ProactiveStateRecord",
     "PromptLoader",
     "PublicUserProfile",
+    "RingBufferLogHandler",
     "SYSTEM_DEFAULT_PERSONA_ID",
+    "SecretRedactingFilter",
     "SegmentedReplyConfig",
     "SessionConfig",
     "SessionDiaryRecord",
@@ -265,6 +281,7 @@ __all__ = [
     "build_send_poke_tool",
     "build_set_signature_tool",
     "clean_assistant_text",
+    "close_logging",
     "cosine_similarity",
     "diary_date_for_dt",
     "diary_window_bounds",
@@ -277,6 +294,9 @@ __all__ = [
     "load_sticker_base64_uri",
     "normalize_decision_answers",
     "pack_normalized_vector",
+    "read_log_file_tail",
+    "read_recent_traces",
+    "redact_secrets",
     "resolve_decision_endpoint",
     "resolve_decision_profile",
     "resolve_embedding_endpoint",
@@ -285,6 +305,7 @@ __all__ = [
     "resolve_openai_compat",
     "sanitize_messages",
     "save_config",
+    "setup_logging",
     "should_omit_empty_tool_parameters",
     "should_send_embedding_dimensions",
     "unpack_vector",

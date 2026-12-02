@@ -166,9 +166,21 @@
       "private_consolidation_prompt": "你是 Spectra-bot 的后台长期记忆整理器（私聊模式）。\n你的任务是阅读一段已结束的一对一私聊对话片段，并结合已有用户画像与现有活跃记忆，提取值得长期沉淀的增量更新。\n\n你必须**只输出一个合法 JSON 对象**，不要输出任何额外说明文字。JSON 结构严格如下：\n{\n  \"group_profile_patch\": null,\n  \"user_profile_patches\": [\n    {\n      \"user_id\": \"当前私聊对象的 QQ 号\",\n      \"add_aliases\": [],\n      \"interaction_style\": null,\n      \"topic_preferences\": null,\n      \"relationship\": null,\n      \"recent_focus\": null,\n      \"private_notes\": string|null\n    }\n  ],\n  \"memory_ops\": [\n    {\n      \"action\": \"add\",\n      \"kind\": \"fact|preference|event|promise\",\n      \"content\": \"简洁、独立可理解的中文记忆陈述\",\n      \"owner_user_id\": \"当前私聊对象的 QQ 号\",\n      \"visibility\": \"private\",\n      \"confidence\": 0.75,\n      \"event_time\": \"YYYY-MM-DD 或 null\"\n    },\n    {\"action\": \"reinforce\", \"target_id\": 123},\n    {\n      \"action\": \"supersede\",\n      \"target_id\": 123,\n      \"kind\": \"fact|preference|event|promise\",\n      \"content\": \"更新后的完整中文记忆陈述\",\n      \"owner_user_id\": \"当前私聊对象的 QQ 号\",\n      \"visibility\": \"private\",\n      \"confidence\": 0.85,\n      \"event_time\": \"YYYY-MM-DD 或 null\"\n    }\n  ],\n  \"jargon_ops\": []\n}\n\n关键约束：\n1. 私聊模式下 group_profile_patch 必须为 null，jargon_ops 必须为空列表 []。\n2. 为防止私聊内容泄露到群聊公开画像，私聊模式下 add_aliases 必须为空列表 []，且\n   interaction_style、topic_preferences、relationship、recent_focus 必须为 null；\n   所有在私聊中观察到的昵称/称呼、性格风格、话题偏好、关系变化、近期关注与私密心事，\n   必须统一整理进 private_notes（为 null 表示保留原值不变）。\n3. 所有新增或替换记忆均视为该私聊对象的私有记忆（visibility=\"private\"）。\n4. reinforce 与 supersede 的 target_id 必须严格来自 existing_memories 中的 id。\n5. 若对话出现“今天/昨天/明天/下周五”等相对时间，必须依据消息前的\n   [YYYY-MM-DD HH:MM] 换算为绝对日期 YYYY-MM-DD 填入 event_time（否则填 null）。\n6. 宁缺毋滥：无长期价值的一次性寒暄不要写入记忆。"
     }
   },
+  "logging": {
+    "level": "INFO",
+    "console_enabled": true,
+    "file_enabled": true,
+    "file_path": "data/logs/spectra.log",
+    "max_bytes": 10485760,
+    "backup_count": 5,
+    "ring_buffer_size": 1000,
+    "suppress_noisy_loggers": true
+  },
   "trace": {
     "enabled": true,
-    "path": "data/traces.jsonl"
+    "path": "data/traces.jsonl",
+    "max_bytes": 20971520,
+    "backup_count": 5
   },
   "web_search": {
     "enabled": false,

@@ -30,6 +30,7 @@ from spectra.config import (
 )
 from spectra.db import Database
 from spectra.embedding import EmbeddingResult, pack_normalized_vector
+from spectra.log_system import RingBufferLogHandler
 from spectra.personas import PersonaStore
 from spectra.stickers import StickerStore
 from spectra.webui import WebUIServer, create_webui_app
@@ -546,15 +547,17 @@ def test_main_dispatches_webui_only_flag(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     cfg_path = tmp_path / "config.json"
-    called_with: list[Path] = []
+    called_with: list[tuple[Path, Any]] = []
 
-    async def fake_run_webui_only(path: Path) -> None:
-        called_with.append(path)
+    async def fake_run_webui_only(path: Path, *, log_buffer: Any = None) -> None:
+        called_with.append((path, log_buffer))
 
     monkeypatch.setattr("spectra.__main__._run_webui_only", fake_run_webui_only)
     rc = main(["--webui-only", "--config", str(cfg_path)])
     assert rc == 0
-    assert called_with == [cfg_path]
+    assert len(called_with) == 1
+    assert called_with[0][0] == cfg_path
+    assert isinstance(called_with[0][1], RingBufferLogHandler)
 
 
 async def test_run_bot_starts_and_closes_webui_when_enabled(
@@ -613,6 +616,7 @@ async def test_run_bot_starts_and_closes_webui_when_enabled(
             diary_store: Any = None,
             diary_manager: Any = None,
             adapter: Any = None,
+            log_buffer: Any = None,
         ) -> None:
             assert bot_running is True
             assert config_path == cfg_path
@@ -1934,3 +1938,141 @@ async def test_standalone_webui_diary_store_lifecycle(tmp_path: Path) -> None:
             assert resp.json() == {"diaries": [], "can_generate": False}
 
     assert (tmp_path / "data" / "standalone_diaries.db").is_file()
+
+
+async def test_logs_and_traces_webui_endpoints_auth_csrf_and_fallback(
+    tmp_path: Path,
+) -> None:
+    cfg_path = tmp_path / "config.json"
+    log_path = tmp_path / "data" / "logs" / "spectra.log"
+    trace_path = tmp_path / "data" / "traces.jsonl"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    log_path.write_text(
+        "2026-06-01 12:00:00 INFO [spectra.disk] 磁盘历史日志\n"
+        "2026-06-01 12:00:01 ERROR [spectra.disk] 磁盘报错 sk-secret12345678\n",
+        encoding="utf-8",
+    )
+    trace_path.write_text(
+        json.dumps(
+            {
+                "timestamp": "2026-06-01T12:00:00.000+00:00",
+                "session_key": "group:999",
+                "reason": "jev_reply",
+                "should_reply": True,
+                "shadow": False,
+                "reply_sent": True,
+                "jev_reply_probability": 0.91,
+                "effort": "high",
+                "llm_model": "gpt-4o",
+                "tool_calls": ["recall_memory"],
+                "total_latency_ms": 120.5,
+                "error": None,
+            }
+        )
+        + "\n"
+        + json.dumps(
+            {
+                "timestamp": "2026-06-01T12:00:05.000+00:00",
+                "session_key": "private:42",
+                "reason": "llm_error",
+                "should_reply": True,
+                "shadow": False,
+                "reply_sent": False,
+                "total_latency_ms": 80.0,
+                "error": "upstream timeout",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    save_config(
+        AppConfig(
+            logging={"file_path": Path("data/logs/spectra.log")},
+            trace={"enabled": True, "path": Path("data/traces.jsonl")},
+            webui={"auth_token": "logs-secret-token"},
+        ),
+        cfg_path,
+    )
+
+    buf = RingBufferLogHandler(capacity=50)
+    buf.emit(
+        logging.LogRecord(
+            name="spectra.mem",
+            level=logging.INFO,
+            pathname=__file__,
+            lineno=1,
+            msg="内存日志首条",
+            args=(),
+            exc_info=None,
+        )
+    )
+    buf.emit(
+        logging.LogRecord(
+            name="spectra.mem",
+            level=logging.WARNING,
+            pathname=__file__,
+            lineno=2,
+            msg="内存告警 Bearer secret_val",
+            args=(),
+            exc_info=None,
+        )
+    )
+
+    app = create_webui_app(
+        WebUIConfig(auth_token="logs-secret-token"),
+        config_path=cfg_path,
+        log_buffer=buf,
+    )
+    client = app.test_client()
+    headers = {"Authorization": "Bearer logs-secret-token"}
+
+    # HTML includes new logs tab & view
+    html = await (await client.get("/")).get_data(as_text=True)
+    assert 'id="mode-logs"' in html
+    assert 'id="logs-view"' in html
+
+    # Auth enforced
+    assert (await client.get("/api/logs")).status_code == 401
+    assert (await client.post("/api/logs/clear")).status_code == 401
+    assert (await client.get("/api/traces")).status_code == 401
+
+    # Memory query + incremental after_seq
+    resp = await client.get("/api/logs?after_seq=1&level=WARNING", headers=headers)
+    assert resp.status_code == 200
+    data = await resp.get_json()
+    assert data["source"] == "memory"
+    assert data["head_seq"] == 2
+    assert len(data["items"]) == 1
+    assert "secret_val" not in data["items"][0]["message"]
+    assert "Bearer ***" in data["items"][0]["message"]
+
+    # CSRF enforced on POST /api/logs/clear
+    csrf_resp = await client.post(
+        "/api/logs/clear",
+        headers={**headers, "Origin": "https://evil.example"},
+    )
+    assert csrf_resp.status_code == 403
+
+    clear_resp = await client.post("/api/logs/clear", headers=headers)
+    assert clear_resp.status_code == 200
+    assert (await clear_resp.get_json()) == {"cleared": True}
+
+    # Auto falls back to file when memory buffer is empty
+    fb_resp = await client.get("/api/logs?source=auto&level=ERROR", headers=headers)
+    assert fb_resp.status_code == 200
+    fb_data = await fb_resp.get_json()
+    assert fb_data["source"] == "file"
+    assert len(fb_data["items"]) == 1
+    assert "sk-secret12345678" not in fb_data["items"][0]["message"]
+    assert "sk-***" in fb_data["items"][0]["message"]
+
+    # Traces endpoint + filtering
+    tr_resp = await client.get("/api/traces?only_errors=true", headers=headers)
+    assert tr_resp.status_code == 200
+    tr_data = await tr_resp.get_json()
+    assert tr_data["enabled"] is True
+    assert tr_data["stats"]["total"] == 2
+    assert tr_data["stats"]["replied_count"] == 1
+    assert tr_data["stats"]["error_count"] == 1
+    assert len(tr_data["entries"]) == 1
+    assert tr_data["entries"][0]["error"] == "upstream timeout"

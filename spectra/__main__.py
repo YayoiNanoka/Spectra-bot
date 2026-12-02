@@ -14,7 +14,14 @@ from pathlib import Path
 from pydantic import ValidationError
 
 from spectra.bot import SpectraBot
-from spectra.config import AppConfig, WebUIConfig, load_config, save_config
+from spectra.config import (
+    AppConfig,
+    LoggingConfig,
+    WebUIConfig,
+    load_config,
+    save_config,
+)
+from spectra.log_system import RingBufferLogHandler, close_logging, setup_logging
 from spectra.webui import WebUIServer
 
 logger = logging.getLogger(__name__)
@@ -73,11 +80,38 @@ def _init_config(path: Path) -> int:
     return 0
 
 
-def _configure_logging(level: str) -> None:
-    logging.basicConfig(
-        level=getattr(logging, level.upper(), logging.INFO),
-        format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
-        datefmt="%Y-%m-%d %H:%M:%S",
+def _load_logging_config_safe(config_path: Path) -> LoggingConfig:
+    """Load :class:`LoggingConfig` safely, falling back to defaults on error."""
+    if not config_path.exists():
+        return LoggingConfig()
+    try:
+        return load_config(config_path).logging
+    except (ValidationError, UnicodeDecodeError, json.JSONDecodeError, OSError):
+        pass
+    try:
+        raw = json.loads(
+            config_path.read_text(encoding="utf-8"),
+            parse_constant=lambda token: (_ for _ in ()).throw(
+                ValueError(f"Invalid JSON constant: {token}")
+            ),
+        )
+        if isinstance(raw, dict) and isinstance(raw.get("logging"), dict):
+            return LoggingConfig.model_validate(raw["logging"])
+    except (
+        ValidationError,
+        UnicodeDecodeError,
+        json.JSONDecodeError,
+        ValueError,
+        OSError,
+    ):
+        pass
+    return LoggingConfig()
+
+
+def _has_explicit_log_level(argv: Sequence[str] | None) -> bool:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    return any(
+        token == "--log-level" or token.startswith("--log-level=") for token in raw_argv
     )
 
 
@@ -131,6 +165,7 @@ async def _run_webui_only(
     host: str | None = None,
     port: int | None = None,
     ready_callback: object | None = None,
+    log_buffer: RingBufferLogHandler | None = None,
 ) -> None:
     webui_cfg = _load_webui_config_for_standalone(config_path)
     server = WebUIServer(
@@ -139,6 +174,7 @@ async def _run_webui_only(
         bot_running=False,
         host=host,
         port=port,
+        log_buffer=log_buffer,
     )
     loop = asyncio.get_running_loop()
     installed_signals: list[signal.Signals] = []
@@ -164,7 +200,11 @@ async def _run_webui_only(
                 pass
 
 
-async def _run_bot(config_path: Path) -> None:
+async def _run_bot(
+    config_path: Path,
+    *,
+    log_buffer: RingBufferLogHandler | None = None,
+) -> None:
     config = load_config(config_path)
     bot = SpectraBot(config)
     webui: WebUIServer | None = None
@@ -205,6 +245,7 @@ async def _run_bot(config_path: Path) -> None:
                 diary_store=bot.diary_store,
                 diary_manager=bot.diary_manager,
                 adapter=bot.adapter,
+                log_buffer=log_buffer,
             )
             await webui.start()
         if webui is None:
@@ -250,14 +291,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.init_config:
         return _init_config(args.config)
 
-    _configure_logging(args.log_level)
+    logging_cfg = _load_logging_config_safe(args.config)
+    cli_level_override = args.log_level if _has_explicit_log_level(argv) else None
+    log_buffer = setup_logging(logging_cfg, cli_level_override=cli_level_override)
     try:
         if args.webui_only:
-            asyncio.run(_run_webui_only(args.config))
+            asyncio.run(_run_webui_only(args.config, log_buffer=log_buffer))
         else:
-            asyncio.run(_run_bot(args.config))
+            asyncio.run(_run_bot(args.config, log_buffer=log_buffer))
     except KeyboardInterrupt:
         return 0
+    finally:
+        close_logging()
     return 0
 
 

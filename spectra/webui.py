@@ -35,6 +35,7 @@ from spectra.diary import (
     diary_date_for_dt,
 )
 from spectra.embedding import EmbeddingClient
+from spectra.log_system import RingBufferLogHandler, read_log_file_tail
 from spectra.personas import (
     SYSTEM_DEFAULT_PERSONA_ID,
     PersonaExistsError,
@@ -42,6 +43,7 @@ from spectra.personas import (
     PersonaStore,
 )
 from spectra.stickers import StickerRecord, StickerStore
+from spectra.trace import read_recent_traces
 from spectra.vision import ImageCaptioner
 
 if TYPE_CHECKING:
@@ -534,6 +536,7 @@ def create_webui_app(
     diary_store: DiaryStore | None = None,
     diary_manager: DiaryManager | None = None,
     adapter: NapCatAdapter | None = None,
+    log_buffer: RingBufferLogHandler | None = None,
 ) -> Quart:
     """Build the Quart ASGI application for the Spectra-bot Config WebUI.
 
@@ -1660,6 +1663,146 @@ def create_webui_app(
             200,
         )
 
+    @app.get("/api/logs")
+    async def _get_logs() -> Response | tuple[Response, int]:
+        denied = _check_auth()
+        if denied is not None:
+            return denied
+        try:
+            after_seq = max(0, int(request.args.get("after_seq", "0")))
+        except ValueError:
+            after_seq = 0
+        try:
+            limit = max(1, min(500, int(request.args.get("limit", "200"))))
+        except ValueError:
+            limit = 200
+        level = request.args.get("level", "").strip().upper()
+        if level not in {"", "DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}:
+            level = ""
+        logger_substr = request.args.get("logger", "").strip()
+        q = request.args.get("q", "").strip()
+        source = request.args.get("source", "auto").strip().lower()
+        if source not in {"auto", "memory", "file"}:
+            source = "auto"
+
+        cfg = await asyncio.to_thread(
+            _load_standalone_app_config,
+            resolved_config_path,
+        )
+        log_path = _resolve_relative_path(
+            cfg.logging.file_path,
+            resolved_config_path.parent,
+        )
+
+        use_memory = source == "memory" or (source == "auto" and log_buffer is not None)
+        if (
+            source == "auto"
+            and log_buffer is not None
+            and len(log_buffer) == 0
+            and log_path.exists()
+        ):
+            use_memory = False
+
+        if use_memory:
+            if log_buffer is not None:
+                items, head_seq = log_buffer.query(
+                    after_seq=after_seq,
+                    min_level=level,
+                    logger_substr=logger_substr,
+                    q=q,
+                    limit=limit,
+                )
+            else:
+                items, head_seq = [], 0
+            actual_source = "memory"
+        else:
+            items = await asyncio.to_thread(
+                read_log_file_tail,
+                log_path,
+                min_level=level,
+                logger_substr=logger_substr,
+                q=q,
+                limit=limit,
+            )
+            head_seq = items[-1]["seq"] if items else 0
+            actual_source = "file"
+
+        return (
+            jsonify(
+                {
+                    "items": items,
+                    "head_seq": head_seq,
+                    "source": actual_source,
+                    "file_path": str(log_path),
+                }
+            ),
+            200,
+        )
+
+    @app.post("/api/logs/clear")
+    async def _clear_logs() -> Response | tuple[Response, int]:
+        csrf_denied = _check_same_origin()
+        if csrf_denied is not None:
+            return csrf_denied
+        denied = _check_auth()
+        if denied is not None:
+            return denied
+        if log_buffer is not None:
+            log_buffer.clear()
+        return jsonify({"cleared": True}), 200
+
+    @app.get("/api/traces")
+    async def _get_traces() -> Response | tuple[Response, int]:
+        denied = _check_auth()
+        if denied is not None:
+            return denied
+        session_key = request.args.get("session_key", "").strip()
+        reason = request.args.get("reason", "").strip()
+        only_replied = request.args.get("only_replied", "false").strip().lower() in {
+            "true",
+            "1",
+            "yes",
+        }
+        only_errors = request.args.get("only_errors", "false").strip().lower() in {
+            "true",
+            "1",
+            "yes",
+        }
+        q = request.args.get("q", "").strip()
+        try:
+            limit = max(1, min(300, int(request.args.get("limit", "100"))))
+        except ValueError:
+            limit = 100
+
+        cfg = await asyncio.to_thread(
+            _load_standalone_app_config,
+            resolved_config_path,
+        )
+        trace_path = _resolve_relative_path(
+            cfg.trace.path,
+            resolved_config_path.parent,
+        )
+        result = await asyncio.to_thread(
+            read_recent_traces,
+            trace_path,
+            session_key=session_key,
+            reason=reason,
+            only_replied=only_replied,
+            only_errors=only_errors,
+            q=q,
+            limit=limit,
+        )
+        return (
+            jsonify(
+                {
+                    "enabled": cfg.trace.enabled,
+                    "path": str(trace_path),
+                    **result,
+                }
+            ),
+            200,
+        )
+
     return app
 
 
@@ -1691,6 +1834,7 @@ class WebUIServer:
         diary_store: DiaryStore | None = None,
         diary_manager: DiaryManager | None = None,
         adapter: NapCatAdapter | None = None,
+        log_buffer: RingBufferLogHandler | None = None,
     ) -> None:
         self._config = config
         self._config_path = Path(config_path)
@@ -1711,6 +1855,7 @@ class WebUIServer:
             diary_store=diary_store,
             diary_manager=diary_manager,
             adapter=adapter,
+            log_buffer=log_buffer,
         )
         self._shutdown_event = asyncio.Event()
         self._ready_event = asyncio.Event()

@@ -43,6 +43,11 @@ const ENUM_LABELS = {
   anysearch: "AnySearch 搜索 (anysearch)",
   deepseek: "DeepSeek 搜索 (deepseek)",
   serpapi: "SerpApi (Google) 搜索 (serpapi)",
+  DEBUG: "调试 (DEBUG)",
+  INFO: "信息 (INFO)",
+  WARNING: "警告 (WARNING)",
+  ERROR: "错误 (ERROR)",
+  CRITICAL: "严重 (CRITICAL)",
 };
 
 /* ---------- Pure Exported Schema & Widget Helpers ---------- */
@@ -762,7 +767,7 @@ const state = {
   configExists: true,
   corruptedRecovery: null, // { detail, errors } when disk config is invalid
   activeSection: null,
-  viewMode: "visual", // "visual" | "personas" | "stickers" | "diaries" | "raw"
+  viewMode: "visual", // "visual" | "personas" | "stickers" | "diaries" | "logs" | "raw"
   searchQuery: "",
   errorsByPath: new Map(), // "a.b.c" -> string[]
   widgetParseErrors: new Map(), // "a.b.c" -> string (live local widget error)
@@ -792,6 +797,16 @@ const state = {
   selectedDiaryDetail: null,
   selectedDiarySessions: [],
   diaryGenerating: false,
+  logsSubTab: "runtime", // "runtime" | "traces"
+  logsAutoRefresh: false,
+  logsPollTimer: null,
+  logsFilterTimer: null,
+  logsItems: [],
+  logsSource: "",
+  logsFilePath: "",
+  tracesEntries: [],
+  tracesStats: null,
+  tracesEnabled: true,
   rawErrors: [],
   saving: false,
   restartRequired: false,
@@ -815,6 +830,7 @@ function initElements() {
     modePersonas: document.getElementById("mode-personas"),
     modeStickers: document.getElementById("mode-stickers"),
     modeDiaries: document.getElementById("mode-diaries"),
+    modeLogs: document.getElementById("mode-logs"),
     modeRaw: document.getElementById("mode-raw"),
     btnDefaults: document.getElementById("btn-defaults"),
     btnReload: document.getElementById("btn-reload"),
@@ -831,7 +847,27 @@ function initElements() {
     personasView: document.getElementById("personas-view"),
     stickersView: document.getElementById("stickers-view"),
     diariesView: document.getElementById("diaries-view"),
+    logsView: document.getElementById("logs-view"),
     rawView: document.getElementById("raw-view"),
+    logsTabRuntime: document.getElementById("logs-tab-runtime"),
+    logsTabTraces: document.getElementById("logs-tab-traces"),
+    logsAutoRefresh: document.getElementById("logs-auto-refresh"),
+    btnLogsRefresh: document.getElementById("btn-logs-refresh"),
+    logsRuntimePane: document.getElementById("logs-runtime-pane"),
+    logsTracesPane: document.getElementById("logs-traces-pane"),
+    logsLevelFilter: document.getElementById("logs-level-filter"),
+    logsLoggerFilter: document.getElementById("logs-logger-filter"),
+    logsQueryFilter: document.getElementById("logs-query-filter"),
+    logsSourcePill: document.getElementById("logs-source-pill"),
+    btnLogsClear: document.getElementById("btn-logs-clear"),
+    logsConsole: document.getElementById("logs-console"),
+    tracesStatsBar: document.getElementById("traces-stats-bar"),
+    tracesSessionFilter: document.getElementById("traces-session-filter"),
+    tracesReasonFilter: document.getElementById("traces-reason-filter"),
+    tracesQueryFilter: document.getElementById("traces-query-filter"),
+    tracesOnlyReplied: document.getElementById("traces-only-replied"),
+    tracesOnlyErrors: document.getElementById("traces-only-errors"),
+    tracesList: document.getElementById("traces-list"),
     diaryGenDate: document.getElementById("diary-gen-date"),
     btnDiaryGenerate: document.getElementById("btn-diary-generate"),
     btnDiaryRefresh: document.getElementById("btn-diary-refresh"),
@@ -2681,8 +2717,9 @@ function applyViewModeDom(targetMode) {
   const isPersonas = targetMode === "personas";
   const isStickers = targetMode === "stickers";
   const isDiaries = targetMode === "diaries";
+  const isLogs = targetMode === "logs";
   const isRaw = targetMode === "raw";
-  const isSubManager = isPersonas || isStickers || isDiaries;
+  const isSubManager = isPersonas || isStickers || isDiaries || isLogs;
 
   els.modeVisual.classList.toggle("active", isVisual);
   els.modeVisual.setAttribute("aria-selected", String(isVisual));
@@ -2698,6 +2735,10 @@ function applyViewModeDom(targetMode) {
     els.modeDiaries.classList.toggle("active", isDiaries);
     els.modeDiaries.setAttribute("aria-selected", String(isDiaries));
   }
+  if (els.modeLogs) {
+    els.modeLogs.classList.toggle("active", isLogs);
+    els.modeLogs.setAttribute("aria-selected", String(isLogs));
+  }
   els.modeRaw.classList.toggle("active", isRaw);
   els.modeRaw.setAttribute("aria-selected", String(isRaw));
 
@@ -2710,6 +2751,9 @@ function applyViewModeDom(targetMode) {
   }
   if (els.diariesView) {
     els.diariesView.classList.toggle("hidden", !isDiaries);
+  }
+  if (els.logsView) {
+    els.logsView.classList.toggle("hidden", !isLogs);
   }
   els.rawView.classList.toggle("hidden", !isRaw);
 
@@ -2736,6 +2780,9 @@ function switchViewMode(targetMode) {
   if (prevMode === "stickers" && targetMode !== "stickers") {
     stopStickerPolling();
   }
+  if (prevMode === "logs" && targetMode !== "logs") {
+    stopLogsPolling();
+  }
 
   if (prevMode === "raw" && targetMode === "visual") {
     const parsed = parseRawEditorJson();
@@ -2754,7 +2801,8 @@ function switchViewMode(targetMode) {
     prevMode === "raw" &&
     (targetMode === "personas" ||
       targetMode === "stickers" ||
-      targetMode === "diaries")
+      targetMode === "diaries" ||
+      targetMode === "logs")
   ) {
     const parsed = parseRawEditorJson();
     if (parsed.ok) {
@@ -2789,6 +2837,11 @@ function switchViewMode(targetMode) {
     void loadStickers();
   } else if (targetMode === "diaries") {
     void loadDiaries();
+  } else if (targetMode === "logs") {
+    void refreshActiveLogsView();
+    if (state.logsAutoRefresh) {
+      startLogsPolling();
+    }
   }
 }
 
@@ -4327,12 +4380,15 @@ async function loadDiaryDetail(diaryDate) {
   renderDiaryList();
   try {
     const res = await apiFetch(`/api/diaries/${encodeURIComponent(diaryDate)}`);
+    const data = res.data || {};
+    if (res.status === 401) {
+      openAuthModal("请输入访问令牌以查看日记。");
+      return;
+    }
     if (!res.ok) {
-      const data = await res.json().catch(() => ({}));
       showToast(data.detail || "加载日记详情失败。", "danger");
       return;
     }
-    const data = await res.json();
     state.selectedDiaryDetail = data.diary || null;
     state.selectedDiarySessions = Array.isArray(data.sessions) ? data.sessions : [];
     renderDiaryDetail();
@@ -4347,14 +4403,20 @@ async function loadDiaryDetail(diaryDate) {
 async function loadDiaries(preferredDate = "") {
   try {
     const res = await apiFetch("/api/diaries?limit=30");
+    const data = res.data || {};
+    if (res.status === 401) {
+      openAuthModal("请输入访问令牌以查看日记。");
+      return;
+    }
     if (!res.ok) {
-      const data = await res.json().catch(() => ({}));
       showToast(data.detail || "加载日记列表失败。", "danger");
       return;
     }
-    const data = await res.json();
     state.diaries = Array.isArray(data.diaries) ? data.diaries : [];
     state.diaryCanGenerate = Boolean(data.can_generate);
+    if (els.btnDiaryGenerate) {
+      els.btnDiaryGenerate.disabled = !state.diaryCanGenerate || state.diaryGenerating;
+    }
     const target =
       preferredDate && state.diaries.some((d) => d.diary_date === preferredDate)
         ? preferredDate
@@ -4390,7 +4452,7 @@ async function handleGenerateDiary() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ diary_date: dateVal, force: true }),
     });
-    const data = await res.json().catch(() => ({}));
+    const data = res.data || {};
     if (!res.ok) {
       showToast(data.detail || "生成日记失败。", "danger");
       return;
@@ -4412,6 +4474,289 @@ async function handleGenerateDiary() {
       els.btnDiaryGenerate.textContent = "立即生成/重算";
       els.btnDiaryGenerate.disabled = !state.diaryCanGenerate;
     }
+  }
+}
+
+/* ---------- Logs & Trace Viewer ---------- */
+
+function stopLogsPolling() {
+  if (state.logsPollTimer !== null) {
+    window.clearInterval(state.logsPollTimer);
+    state.logsPollTimer = null;
+  }
+}
+
+function startLogsPolling() {
+  stopLogsPolling();
+  if (!state.logsAutoRefresh || state.viewMode !== "logs") return;
+  state.logsPollTimer = window.setInterval(() => {
+    if (state.viewMode !== "logs") {
+      stopLogsPolling();
+      return;
+    }
+    void refreshActiveLogsView();
+  }, 3000);
+}
+
+function switchLogsSubTab(subTab) {
+  state.logsSubTab = subTab === "traces" ? "traces" : "runtime";
+  const isRuntime = state.logsSubTab === "runtime";
+  if (els.logsTabRuntime) {
+    els.logsTabRuntime.classList.toggle("active", isRuntime);
+    els.logsTabRuntime.setAttribute("aria-selected", String(isRuntime));
+  }
+  if (els.logsTabTraces) {
+    els.logsTabTraces.classList.toggle("active", !isRuntime);
+    els.logsTabTraces.setAttribute("aria-selected", String(!isRuntime));
+  }
+  if (els.logsRuntimePane) {
+    els.logsRuntimePane.classList.toggle("hidden", !isRuntime);
+  }
+  if (els.logsTracesPane) {
+    els.logsTracesPane.classList.toggle("hidden", isRuntime);
+  }
+  void refreshActiveLogsView();
+}
+
+function scheduleLogsFilterRefresh() {
+  if (state.logsFilterTimer !== null) {
+    window.clearTimeout(state.logsFilterTimer);
+  }
+  state.logsFilterTimer = window.setTimeout(() => {
+    void refreshActiveLogsView();
+  }, 250);
+}
+
+async function refreshActiveLogsView() {
+  if (state.logsSubTab === "traces") {
+    await loadTraces();
+  } else {
+    await loadRuntimeLogs();
+  }
+}
+
+function renderRuntimeLogs() {
+  if (!els.logsConsole) return;
+  if (els.logsSourcePill) {
+    const srcLabel = state.logsSource === "memory" ? "内存缓冲" : "日志文件";
+    els.logsSourcePill.textContent = `来源：${srcLabel}（${state.logsItems.length} 条）`;
+    els.logsSourcePill.title = state.logsFilePath || "";
+  }
+  els.logsConsole.textContent = "";
+  if (state.logsItems.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "loading-state";
+    empty.textContent = "暂无匹配的运行日志。";
+    els.logsConsole.appendChild(empty);
+    return;
+  }
+  const frag = document.createDocumentFragment();
+  for (const item of state.logsItems) {
+    const row = document.createElement("div");
+    row.className = "log-row";
+
+    const ts = document.createElement("span");
+    ts.className = "log-ts";
+    ts.textContent = item.timestamp || "";
+
+    const lvl = document.createElement("span");
+    const lvlName = String(item.level || "INFO").toUpperCase();
+    lvl.className = `log-lvl log-lvl-${lvlName}`;
+    lvl.textContent = lvlName;
+
+    const mod = document.createElement("span");
+    mod.className = "log-logger";
+    mod.textContent = item.logger_name || "";
+    mod.title = item.logger_name || "";
+
+    const msg = document.createElement("span");
+    msg.className = "log-msg";
+    msg.textContent = item.message || "";
+
+    row.append(ts, lvl, mod, msg);
+    frag.appendChild(row);
+  }
+  els.logsConsole.appendChild(frag);
+  els.logsConsole.scrollTop = els.logsConsole.scrollHeight;
+}
+
+async function loadRuntimeLogs() {
+  try {
+    const params = new URLSearchParams({ limit: "200" });
+    const level = els.logsLevelFilter?.value.trim() || "";
+    const logger = els.logsLoggerFilter?.value.trim() || "";
+    const q = els.logsQueryFilter?.value.trim() || "";
+    if (level) params.set("level", level);
+    if (logger) params.set("logger", logger);
+    if (q) params.set("q", q);
+    const res = await apiFetch(`/api/logs?${params.toString()}`);
+    const data = res.data || {};
+    if (res.status === 401) {
+      openAuthModal("请输入访问令牌以查看运行日志。");
+      return;
+    }
+    if (!res.ok) {
+      showToast(data.detail || "加载运行日志失败。", "danger");
+      return;
+    }
+    state.logsItems = Array.isArray(data.items) ? data.items : [];
+    state.logsSource = data.source || "file";
+    state.logsFilePath = data.file_path || "";
+    renderRuntimeLogs();
+  } catch (err) {
+    showToast(
+      `加载运行日志失败：${err instanceof Error ? err.message : String(err)}`,
+      "danger"
+    );
+  }
+}
+
+async function handleClearLogs() {
+  try {
+    const res = await apiFetch("/api/logs/clear", { method: "POST" });
+    const data = res.data || {};
+    if (!res.ok) {
+      showToast(data.detail || "清空日志缓冲失败。", "danger");
+      return;
+    }
+    showToast("已清空内存日志缓冲。", "success");
+    await loadRuntimeLogs();
+  } catch (err) {
+    showToast(
+      `清空日志缓冲失败：${err instanceof Error ? err.message : String(err)}`,
+      "danger"
+    );
+  }
+}
+
+function renderTraces() {
+  if (els.tracesStatsBar) {
+    els.tracesStatsBar.textContent = "";
+    const st = state.tracesStats || {};
+    const pills = [
+      `总数：${st.total ?? 0}`,
+      `已回复：${st.replied_count ?? 0}`,
+      `已过滤：${st.filtered_count ?? 0}`,
+      `Shadow：${st.shadow_count ?? 0}`,
+      `异常：${st.error_count ?? 0}`,
+      `平均耗时：${Number(st.avg_latency_ms || 0).toFixed(1)} ms`,
+    ];
+    for (const label of pills) {
+      els.tracesStatsBar.appendChild(makeDiaryBadge(label, "pill mono"));
+    }
+  }
+  if (!els.tracesList) return;
+  els.tracesList.textContent = "";
+  if (state.tracesEntries.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "loading-state";
+    empty.textContent = state.tracesEnabled
+      ? "暂无匹配的决策遥测记录。"
+      : "当前配置未启用追踪日志（trace.enabled = false）。";
+    els.tracesList.appendChild(empty);
+    return;
+  }
+  const frag = document.createDocumentFragment();
+  for (const item of state.tracesEntries) {
+    const card = document.createElement("div");
+    card.className = item.error ? "trace-card trace-card-error" : "trace-card";
+
+    const top = document.createElement("div");
+    top.className = "diary-meta-row";
+    const left = document.createElement("div");
+    left.className = "diary-meta-row";
+    left.append(
+      makeDiaryBadge(item.timestamp || "", "pill mono"),
+      makeDiaryBadge(item.session_key || "-", "pill mono"),
+      makeDiaryBadge(
+        item.reason || "-",
+        item.reply_sent
+          ? "persona-badge persona-badge-accent"
+          : "persona-badge"
+      )
+    );
+    const right = document.createElement("div");
+    right.className = "diary-meta-row";
+    if (item.jev_reply_probability != null) {
+      right.appendChild(
+        makeDiaryBadge(
+          `Jev ${Number(item.jev_reply_probability).toFixed(2)}`,
+          "pill mono"
+        )
+      );
+    }
+    if (item.effort) {
+      right.appendChild(makeDiaryBadge(`effort:${item.effort}`, "pill mono"));
+    }
+    if (item.total_latency_ms != null) {
+      right.appendChild(
+        makeDiaryBadge(`${Number(item.total_latency_ms).toFixed(1)} ms`, "pill mono")
+      );
+    }
+    top.append(left, right);
+    card.appendChild(top);
+
+    const meta = document.createElement("div");
+    meta.className = "diary-meta-row";
+    if (item.llm_model) {
+      meta.appendChild(makeDiaryBadge(`模型：${item.llm_model}`, "pill mono"));
+    }
+    const tools = Array.isArray(item.tool_calls) ? item.tool_calls : [];
+    if (tools.length > 0) {
+      meta.appendChild(makeDiaryBadge(`工具：${tools.join(", ")}`, "pill mono"));
+    }
+    const inTok = (item.input_other_tokens || 0) + (item.input_cached_tokens || 0);
+    const outTok = item.output_tokens || 0;
+    if (inTok > 0 || outTok > 0) {
+      meta.appendChild(
+        makeDiaryBadge(`Token：入 ${inTok} / 出 ${outTok}`, "pill mono")
+      );
+    }
+    if (meta.childNodes.length > 0) {
+      card.appendChild(meta);
+    }
+    if (item.error) {
+      const errEl = document.createElement("div");
+      errEl.className = "trace-err-text mono";
+      errEl.textContent = `错误：${item.error}`;
+      card.appendChild(errEl);
+    }
+    frag.appendChild(card);
+  }
+  els.tracesList.appendChild(frag);
+}
+
+async function loadTraces() {
+  try {
+    const params = new URLSearchParams({ limit: "100" });
+    const sk = els.tracesSessionFilter?.value.trim() || "";
+    const reason = els.tracesReasonFilter?.value.trim() || "";
+    const q = els.tracesQueryFilter?.value.trim() || "";
+    if (sk) params.set("session_key", sk);
+    if (reason) params.set("reason", reason);
+    if (q) params.set("q", q);
+    if (els.tracesOnlyReplied?.checked) params.set("only_replied", "true");
+    if (els.tracesOnlyErrors?.checked) params.set("only_errors", "true");
+
+    const res = await apiFetch(`/api/traces?${params.toString()}`);
+    const data = res.data || {};
+    if (res.status === 401) {
+      openAuthModal("请输入访问令牌以查看决策遥测。");
+      return;
+    }
+    if (!res.ok) {
+      showToast(data.detail || "加载决策遥测失败。", "danger");
+      return;
+    }
+    state.tracesEnabled = data.enabled !== false;
+    state.tracesEntries = Array.isArray(data.entries) ? data.entries : [];
+    state.tracesStats = data.stats || null;
+    renderTraces();
+  } catch (err) {
+    showToast(
+      `加载决策遥测失败：${err instanceof Error ? err.message : String(err)}`,
+      "danger"
+    );
   }
 }
 
@@ -4455,7 +4800,67 @@ function bindEvents() {
   if (els.modeDiaries) {
     els.modeDiaries.addEventListener("click", () => switchViewMode("diaries"));
   }
+  if (els.modeLogs) {
+    els.modeLogs.addEventListener("click", () => switchViewMode("logs"));
+  }
   els.modeRaw.addEventListener("click", () => switchViewMode("raw"));
+
+  if (els.logsTabRuntime) {
+    els.logsTabRuntime.addEventListener("click", () => switchLogsSubTab("runtime"));
+  }
+  if (els.logsTabTraces) {
+    els.logsTabTraces.addEventListener("click", () => switchLogsSubTab("traces"));
+  }
+  if (els.logsAutoRefresh) {
+    els.logsAutoRefresh.addEventListener("change", () => {
+      state.logsAutoRefresh = els.logsAutoRefresh.checked;
+      if (state.logsAutoRefresh) {
+        startLogsPolling();
+      } else {
+        stopLogsPolling();
+      }
+    });
+  }
+  if (els.btnLogsRefresh) {
+    els.btnLogsRefresh.addEventListener("click", () => {
+      void refreshActiveLogsView();
+    });
+  }
+  if (els.btnLogsClear) {
+    els.btnLogsClear.addEventListener("click", () => {
+      void handleClearLogs();
+    });
+  }
+  if (els.logsLevelFilter) {
+    els.logsLevelFilter.addEventListener("change", () => {
+      void loadRuntimeLogs();
+    });
+  }
+  if (els.logsLoggerFilter) {
+    els.logsLoggerFilter.addEventListener("input", scheduleLogsFilterRefresh);
+  }
+  if (els.logsQueryFilter) {
+    els.logsQueryFilter.addEventListener("input", scheduleLogsFilterRefresh);
+  }
+  if (els.tracesSessionFilter) {
+    els.tracesSessionFilter.addEventListener("input", scheduleLogsFilterRefresh);
+  }
+  if (els.tracesReasonFilter) {
+    els.tracesReasonFilter.addEventListener("input", scheduleLogsFilterRefresh);
+  }
+  if (els.tracesQueryFilter) {
+    els.tracesQueryFilter.addEventListener("input", scheduleLogsFilterRefresh);
+  }
+  if (els.tracesOnlyReplied) {
+    els.tracesOnlyReplied.addEventListener("change", () => {
+      void loadTraces();
+    });
+  }
+  if (els.tracesOnlyErrors) {
+    els.tracesOnlyErrors.addEventListener("change", () => {
+      void loadTraces();
+    });
+  }
 
   if (els.btnDiaryRefresh) {
     els.btnDiaryRefresh.addEventListener("click", () => {
@@ -4636,6 +5041,10 @@ function bindEvents() {
         await loadPersonas();
       } else if (state.viewMode === "stickers") {
         await loadStickers();
+      } else if (state.viewMode === "diaries") {
+        await loadDiaries();
+      } else if (state.viewMode === "logs") {
+        await refreshActiveLogsView();
       }
       closeAuthModal();
       showToast("身份验证成功。", "success");
@@ -4686,7 +5095,12 @@ function bindEvents() {
         void handleSavePersona();
         return;
       }
-      if (state.viewMode === "personas" || state.viewMode === "stickers") {
+      if (
+        state.viewMode === "personas" ||
+        state.viewMode === "stickers" ||
+        state.viewMode === "diaries" ||
+        state.viewMode === "logs"
+      ) {
         return;
       }
       if (state.promptModal) {
@@ -4700,6 +5114,8 @@ function bindEvents() {
       !state.stickerModal &&
       state.viewMode !== "personas" &&
       state.viewMode !== "stickers" &&
+      state.viewMode !== "diaries" &&
+      state.viewMode !== "logs" &&
       document.activeElement?.tagName !== "INPUT" &&
       document.activeElement?.tagName !== "TEXTAREA" &&
       document.activeElement?.tagName !== "SELECT"
