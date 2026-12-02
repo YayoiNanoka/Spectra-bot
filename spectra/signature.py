@@ -154,6 +154,12 @@ class SignatureManager:
         cfg = self._config.signature
         if not cfg.enabled or not cfg.update_after_diary or self._adapter is None:
             return None
+        if not diary.public_diary.strip():
+            logger.info(
+                "Skipping signature update for %s: public_diary is empty.",
+                diary.diary_date,
+            )
+            return None
 
         persona = await self._persona_store.resolve_effective_persona(
             group_id=None,

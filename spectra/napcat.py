@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
 import json
 import logging
@@ -486,6 +487,9 @@ class NapCatAdapter:
         self._self_muted_groups: dict[str, GroupMuteState] = {}
         self._whole_muted_groups: dict[str, GroupMuteState] = {}
         self._unmute_anchors: dict[str, UnmuteAnchor] = {}
+        self._db: Any | None = getattr(message_store, "_db", None)
+        self._mute_table_ready: bool = False
+        self._bg_mute_tasks: set[asyncio.Task[Any]] = set()
         self._shutdown_event = asyncio.Event()
         self._last_self_id: str | None = None
         self._last_heartbeat_at: float | None = None
@@ -1181,6 +1185,105 @@ class NapCatAdapter:
                 )
         return poke_event
 
+    async def _ensure_mute_table(self) -> bool:
+        if self._db is None:
+            return False
+        if not self._mute_table_ready:
+            await self._db.execute(
+                "CREATE TABLE IF NOT EXISTS group_mutes ("
+                "group_id TEXT NOT NULL, kind TEXT NOT NULL, muted_until REAL, "
+                "duration_sec INTEGER NOT NULL DEFAULT 0, "
+                "muted_at REAL NOT NULL DEFAULT 0, "
+                "operator_id TEXT NOT NULL DEFAULT '', "
+                "operator_name TEXT NOT NULL DEFAULT '', "
+                "PRIMARY KEY (group_id, kind))"
+            )
+            self._mute_table_ready = True
+        return True
+
+    async def init_mute_store(self) -> None:
+        """Initialize ``group_mutes`` table and restore unexpired mute states."""
+        if not await self._ensure_mute_table():
+            return
+        assert self._db is not None
+        await self._db.execute(
+            "DELETE FROM group_mutes "
+            "WHERE kind = 'self' AND muted_until IS NOT NULL AND muted_until <= ?",
+            (float(self._wall_clock()),),
+        )
+        rows = await self._db.fetchall(
+            "SELECT group_id, kind, muted_until, duration_sec, muted_at, "
+            "operator_id, operator_name FROM group_mutes"
+        )
+        for row in rows:
+            gid, kind = str(row["group_id"] or "").strip(), str(row["kind"] or "")
+            if not gid or kind not in ("self", "whole"):
+                continue
+            raw_until = row["muted_until"]
+            state = GroupMuteState(
+                group_id=gid,
+                kind="whole" if kind == "whole" else "self",
+                muted_until=float(raw_until) if raw_until is not None else None,
+                operator_id=str(row["operator_id"] or ""),
+                operator_name=str(row["operator_name"] or ""),
+                duration_sec=int(row["duration_sec"] or 0),
+                muted_at=float(row["muted_at"] or 0.0),
+            )
+            target = (
+                self._whole_muted_groups
+                if state.kind == "whole"
+                else self._self_muted_groups
+            )
+            target[gid] = state
+
+    async def _persist_group_mute(self, state: GroupMuteState) -> None:
+        if self._db is None:
+            return
+        try:
+            if not await self._ensure_mute_table():
+                return
+            await self._db.execute(
+                "INSERT OR REPLACE INTO group_mutes ("
+                "group_id, kind, muted_until, duration_sec, muted_at, "
+                "operator_id, operator_name) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    state.group_id,
+                    state.kind,
+                    state.muted_until,
+                    int(state.duration_sec),
+                    float(state.muted_at),
+                    state.operator_id,
+                    state.operator_name,
+                ),
+            )
+        except Exception:
+            logger.warning(
+                "Failed to persist group mute (%s)", state.group_id, exc_info=True
+            )
+
+    async def _delete_group_mute(self, group_id: str, kind: str) -> None:
+        if self._db is None:
+            return
+        try:
+            if await self._ensure_mute_table():
+                await self._db.execute(
+                    "DELETE FROM group_mutes WHERE group_id = ? AND kind = ?",
+                    (group_id, kind),
+                )
+        except Exception:
+            logger.warning("Failed to delete group mute (%s)", group_id, exc_info=True)
+
+    def _schedule_delete_group_mute(self, group_id: str, kind: str) -> None:
+        if self._db is None:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        task = loop.create_task(self._delete_group_mute(group_id, kind))
+        self._bg_mute_tasks.add(task)
+        task.add_done_callback(self._bg_mute_tasks.discard)
+
     async def handle_group_ban_event(
         self,
         event: Mapping[str, Any],
@@ -1235,6 +1338,10 @@ class NapCatAdapter:
                     muted_at=now,
                 )
                 self._whole_muted_groups[group_id] = state
+                await self._persist_group_mute(state)
+                if self._whole_muted_groups.get(group_id) is not state:
+                    await self._delete_group_mute(group_id, "whole")
+                    return None
                 logger.info(
                     "Recorded whole-group mute (group=%s, operator=%s)",
                     group_id,
@@ -1243,15 +1350,6 @@ class NapCatAdapter:
                 return state
 
             if self_id and user_id == self_id:
-                _, routing = self._build_routing(self_id)
-                op_name = ""
-                if operator_id:
-                    resolved = await self._resolve_member_name(
-                        group_id,
-                        operator_id,
-                        routing,
-                    )
-                    op_name = resolved or ""
                 muted_until = (now + duration) if duration > 0 else None
                 self._unmute_anchors.pop(group_id, None)
                 state = GroupMuteState(
@@ -1259,15 +1357,49 @@ class NapCatAdapter:
                     kind="self",
                     muted_until=muted_until,
                     operator_id=operator_id,
-                    operator_name=op_name,
+                    operator_name="",
                     duration_sec=duration,
                     muted_at=now,
                 )
+                # Write mute state synchronously before any await so a quick
+                # lift_ban arriving while resolving operator_name cannot be
+                # overwritten by a stale ban write.
                 self._self_muted_groups[group_id] = state
+                await self._persist_group_mute(state)
+                if self._self_muted_groups.get(group_id) is not state:
+                    await self._delete_group_mute(group_id, "self")
+                    return None
+                if operator_id:
+                    _, routing = self._build_routing(self_id)
+                    resolved = await self._resolve_member_name(
+                        group_id,
+                        operator_id,
+                        routing,
+                    )
+                    current = self._self_muted_groups.get(group_id)
+                    if resolved and current is not None and current.muted_at == now:
+                        updated = GroupMuteState(
+                            group_id=current.group_id,
+                            kind=current.kind,
+                            muted_until=current.muted_until,
+                            operator_id=current.operator_id,
+                            operator_name=resolved,
+                            duration_sec=current.duration_sec,
+                            muted_at=current.muted_at,
+                        )
+                        self._self_muted_groups[group_id] = updated
+                        await self._persist_group_mute(updated)
+                        if self._self_muted_groups.get(group_id) is not updated:
+                            await self._delete_group_mute(group_id, "self")
+                            return None
+                        state = updated
+                current = self._self_muted_groups.get(group_id)
+                if current is None or current.muted_at != now:
+                    return None
                 logger.info(
                     "Recorded bot self-mute (group=%s, operator=%s, duration=%ds)",
                     group_id,
-                    op_name or operator_id or "unknown",
+                    state.operator_name or operator_id or "unknown",
                     duration,
                 )
                 return state
@@ -1277,11 +1409,13 @@ class NapCatAdapter:
         if sub_type in {"lift_ban", "whole_lift_ban"}:
             if user_id == "0" or sub_type == "whole_lift_ban":
                 self._whole_muted_groups.pop(group_id, None)
+                await self._delete_group_mute(group_id, "whole")
                 logger.info("Cleared whole-group mute (group=%s)", group_id)
                 return None
 
             if self_id and user_id == self_id:
                 existing = self._self_muted_groups.pop(group_id, None)
+                await self._delete_group_mute(group_id, "self")
                 ttl = self._config.napcat.unmute_anchor_ttl_sec
                 if ttl > 0:
                     self._unmute_anchors[group_id] = UnmuteAnchor(
@@ -1305,6 +1439,7 @@ class NapCatAdapter:
         now = self._wall_clock()
         if state.muted_until is not None and now >= state.muted_until:
             self._self_muted_groups.pop(gid, None)
+            self._schedule_delete_group_mute(gid, "self")
             ttl = self._config.napcat.unmute_anchor_ttl_sec
             if ttl > 0:
                 self._unmute_anchors[gid] = UnmuteAnchor(
@@ -1448,6 +1583,7 @@ class NapCatAdapter:
                     )
                     self._unmute_anchors.pop(gid, None)
                     self._self_muted_groups[gid] = state
+                    await self._persist_group_mute(state)
                     return state
 
         try:
@@ -1484,6 +1620,7 @@ class NapCatAdapter:
                 )
                 self._unmute_anchors.pop(gid, None)
                 self._whole_muted_groups[gid] = state
+                await self._persist_group_mute(state)
                 return state
 
         cooldown = self._config.napcat.mute_fallback_cooldown_sec
@@ -1496,6 +1633,7 @@ class NapCatAdapter:
         )
         self._unmute_anchors.pop(gid, None)
         self._self_muted_groups[gid] = state
+        await self._persist_group_mute(state)
         return state
 
     def _build_routing(self, self_id: str | None) -> tuple[str | None, dict[str, Any]]:
@@ -1785,6 +1923,44 @@ class NapCatAdapter:
         napcat_cfg = self._config.napcat
         collected_ids: list[str] = []
 
+        async def _persist_outbound(
+            persisted_text: str,
+            persisted_stickers: Sequence[OutboundSticker],
+        ) -> int | None:
+            if not persist or (not persisted_text and not persisted_stickers):
+                return None
+            persisted_content = (
+                persisted_text
+                if persisted_text
+                else " ".join(
+                    f"[动画表情: {s.description}]" if s.description else "[动画表情]"
+                    for s in persisted_stickers
+                )
+            )
+            persisted_user_id = (
+                (resolved_self_id or "bot") if group_id is not None else str(user_id)
+            )
+            outbound_media: list[dict[str, Any]] = []
+            for s in persisted_stickers:
+                media_entry: dict[str, Any] = {
+                    "kind": "sticker",
+                    "caption": (s.description or s.summary or "").strip(),
+                    "category": "sticker",
+                }
+                if s.sticker_id is not None:
+                    media_entry["sticker_id"] = int(s.sticker_id)
+                outbound_media.append(media_entry)
+            return await self._message_store.append_message(
+                group_id=group_id,
+                user_id=persisted_user_id,
+                sender_name=napcat_cfg.bot_name,
+                role="assistant",
+                content=persisted_content,
+                platform_message_id=collected_ids[0] if collected_ids else None,
+                extra_platform_ids=collected_ids,
+                media=outbound_media or None,
+            )
+
         if self.is_dry_run(group_id):
             preview = cleaned.replace("\n", "\\n")
             if len(preview) > 80:
@@ -1803,60 +1979,101 @@ class NapCatAdapter:
             seg_cfg = napcat_cfg.segmented_reply
             use_segmented = seg_cfg.enable if segmented is None else segmented
             sent_any = False
+            sent_pieces: list[str] = []
+            sent_stickers: list[OutboundSticker] = []
 
-            if cleaned:
-                if len(cleaned) > napcat_cfg.forward_threshold:
-                    uin = (
-                        resolved_self_id
-                        if resolved_self_id and resolved_self_id.isdigit()
-                        else "10000"
-                    )
-                    nodes = [
-                        {
-                            "type": "node",
-                            "data": {
-                                "name": napcat_cfg.bot_name,
-                                "uin": uin,
-                                "content": [
-                                    {"type": "text", "data": {"text": cleaned}}
-                                ],
-                            },
-                        }
-                    ]
-                    try:
-                        if group_id is not None:
-                            resp = await self._call_action(
-                                "send_group_forward_msg",
-                                group_id=_maybe_int(group_id),
-                                messages=nodes,
-                                **routing,
-                            )
-                        else:
-                            resp = await self._call_action(
-                                "send_private_forward_msg",
-                                user_id=_maybe_int(user_id),
-                                messages=nodes,
-                                **routing,
-                            )
-                        sent_id = _extract_platform_message_id(resp)
-                        if sent_id is not None:
-                            collected_ids.append(sent_id)
-                    except Exception as exc:
-                        if group_id is not None and _is_mute_action_error(exc):
-                            state = await self._sync_group_mute_from_api(
-                                group_id,
-                                resolved_self_id,
-                            )
-                            raise GroupMutedError(
-                                group_id,
-                                state.muted_until,
-                            ) from exc
-                        logger.warning(
-                            "Forward message failed (%s); "
-                            "falling back to single message.",
-                            exc,
+            try:
+                if cleaned:
+                    if len(cleaned) > napcat_cfg.forward_threshold:
+                        uin = (
+                            resolved_self_id
+                            if resolved_self_id and resolved_self_id.isdigit()
+                            else "10000"
                         )
-                        fallback_id = await self._send_segments(
+                        nodes = [
+                            {
+                                "type": "node",
+                                "data": {
+                                    "name": napcat_cfg.bot_name,
+                                    "uin": uin,
+                                    "content": [
+                                        {"type": "text", "data": {"text": cleaned}}
+                                    ],
+                                },
+                            }
+                        ]
+                        try:
+                            if group_id is not None:
+                                resp = await self._call_action(
+                                    "send_group_forward_msg",
+                                    group_id=_maybe_int(group_id),
+                                    messages=nodes,
+                                    **routing,
+                                )
+                            else:
+                                resp = await self._call_action(
+                                    "send_private_forward_msg",
+                                    user_id=_maybe_int(user_id),
+                                    messages=nodes,
+                                    **routing,
+                                )
+                            sent_id = _extract_platform_message_id(resp)
+                            if sent_id is not None:
+                                collected_ids.append(sent_id)
+                        except Exception as exc:
+                            if group_id is not None and _is_mute_action_error(exc):
+                                state = await self._sync_group_mute_from_api(
+                                    group_id,
+                                    resolved_self_id,
+                                )
+                                raise GroupMutedError(
+                                    group_id,
+                                    state.muted_until,
+                                ) from exc
+                            logger.warning(
+                                "Forward message failed (%s); "
+                                "falling back to single message.",
+                                exc,
+                            )
+                            fallback_id = await self._send_segments(
+                                group_id=group_id,
+                                user_id=user_id,
+                                segments=self._build_text_segments(
+                                    cleaned,
+                                    reply_to_msg_id=reply_to_msg_id,
+                                ),
+                                routing=routing,
+                            )
+                            if fallback_id is not None:
+                                collected_ids.append(fallback_id)
+                        sent_pieces.append(cleaned)
+                    elif (
+                        use_segmented
+                        and len(cleaned) <= seg_cfg.words_count_threshold
+                        and "```" not in cleaned
+                    ):
+                        pieces = self._split_reply_text(cleaned)
+                        for idx, piece in enumerate(pieces):
+                            if idx > 0:
+                                delay = _calc_segment_interval(piece, seg_cfg)
+                                await self._sleep(delay)
+                                self._ensure_group_not_muted(group_id)
+                            sent_id = await self._send_segments(
+                                group_id=group_id,
+                                user_id=user_id,
+                                segments=self._build_text_segments(
+                                    piece,
+                                    reply_to_msg_id=reply_to_msg_id
+                                    if idx == 0
+                                    else None,
+                                ),
+                                routing=routing,
+                            )
+                            if sent_id is not None:
+                                collected_ids.append(sent_id)
+                            sent_pieces.append(piece)
+                    else:
+                        sent_id = await self._send_segments(
                             group_id=group_id,
                             user_id=user_id,
                             segments=self._build_text_segments(
@@ -1865,103 +2082,58 @@ class NapCatAdapter:
                             ),
                             routing=routing,
                         )
-                        if fallback_id is not None:
-                            collected_ids.append(fallback_id)
-                elif (
-                    use_segmented
-                    and len(cleaned) <= seg_cfg.words_count_threshold
-                    and "```" not in cleaned
-                ):
-                    pieces = self._split_reply_text(cleaned)
-                    for idx, piece in enumerate(pieces):
-                        if idx > 0:
-                            delay = _calc_segment_interval(piece, seg_cfg)
-                            await self._sleep(delay)
-                            self._ensure_group_not_muted(group_id)
-                        sent_id = await self._send_segments(
-                            group_id=group_id,
-                            user_id=user_id,
-                            segments=self._build_text_segments(
-                                piece,
-                                reply_to_msg_id=reply_to_msg_id if idx == 0 else None,
-                            ),
-                            routing=routing,
-                        )
                         if sent_id is not None:
                             collected_ids.append(sent_id)
-                else:
+                        sent_pieces.append(cleaned)
+                    sent_any = True
+
+                for sticker in sticker_list:
+                    if use_segmented and sent_any:
+                        delay = _calc_segment_interval(
+                            sticker.description or sticker.summary,
+                            seg_cfg,
+                        )
+                        await self._sleep(delay)
+                    self._ensure_group_not_muted(group_id)
                     sent_id = await self._send_segments(
                         group_id=group_id,
                         user_id=user_id,
-                        segments=self._build_text_segments(
-                            cleaned,
-                            reply_to_msg_id=reply_to_msg_id,
-                        ),
+                        segments=[
+                            self.build_sticker_segment(
+                                sticker.file_uri,
+                                summary=sticker.summary,
+                            )
+                        ],
                         routing=routing,
                     )
                     if sent_id is not None:
                         collected_ids.append(sent_id)
-                sent_any = True
-
-            for sticker in sticker_list:
-                if use_segmented and sent_any:
-                    delay = _calc_segment_interval(
-                        sticker.description or sticker.summary,
-                        seg_cfg,
-                    )
-                    await self._sleep(delay)
-                self._ensure_group_not_muted(group_id)
-                sent_id = await self._send_segments(
-                    group_id=group_id,
-                    user_id=user_id,
-                    segments=[
-                        self.build_sticker_segment(
-                            sticker.file_uri,
-                            summary=sticker.summary,
+                    sent_stickers.append(sticker)
+                    sent_any = True
+            except Exception as exc:
+                if sent_pieces or sent_stickers:
+                    if platform_ids_out is not None and collected_ids:
+                        platform_ids_out.extend(collected_ids)
+                    try:
+                        await _persist_outbound(
+                            "\n".join(sent_pieces),
+                            sent_stickers,
                         )
-                    ],
-                    routing=routing,
-                )
-                if sent_id is not None:
-                    collected_ids.append(sent_id)
-                sent_any = True
+                    except Exception:
+                        logger.warning(
+                            "Failed to persist partially sent outbound reply "
+                            "(group=%s, user=%s).",
+                            group_id,
+                            user_id,
+                            exc_info=True,
+                        )
+                    with contextlib.suppress(Exception):
+                        exc.partial_sent = True  # type: ignore[attr-defined]
+                raise
 
         if platform_ids_out is not None and collected_ids:
             platform_ids_out.extend(collected_ids)
-        if not persist:
-            return None
-
-        persisted_content = (
-            cleaned
-            if cleaned
-            else " ".join(
-                f"[动画表情: {s.description}]" if s.description else "[动画表情]"
-                for s in sticker_list
-            )
-        )
-        persisted_user_id = (
-            (resolved_self_id or "bot") if group_id is not None else str(user_id)
-        )
-        outbound_media: list[dict[str, Any]] = []
-        for s in sticker_list:
-            media_entry: dict[str, Any] = {
-                "kind": "sticker",
-                "caption": (s.description or s.summary or "").strip(),
-                "category": "sticker",
-            }
-            if s.sticker_id is not None:
-                media_entry["sticker_id"] = int(s.sticker_id)
-            outbound_media.append(media_entry)
-        return await self._message_store.append_message(
-            group_id=group_id,
-            user_id=persisted_user_id,
-            sender_name=napcat_cfg.bot_name,
-            role="assistant",
-            content=persisted_content,
-            platform_message_id=collected_ids[0] if collected_ids else None,
-            extra_platform_ids=collected_ids,
-            media=outbound_media or None,
-        )
+        return await _persist_outbound(cleaned, sticker_list)
 
     async def handle_heartbeat_event(self, event: Mapping[str, Any]) -> None:
         """Process OneBot v11 ``meta_event.heartbeat`` payloads."""
@@ -2205,6 +2377,9 @@ class NapCatAdapter:
         """Signal server shutdown and close all active reverse WebSocket clients."""
         self._shutdown_event.set()
         await self.stop_watchdog()
+        if self._bg_mute_tasks:
+            await asyncio.gather(*list(self._bg_mute_tasks), return_exceptions=True)
+            self._bg_mute_tasks.clear()
         await self._close_reverse_ws_connections()
 
     async def _close_reverse_ws_connections(

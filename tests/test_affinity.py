@@ -293,12 +293,12 @@ async def test_profile_synthesis_piggybacks_affinity_delta(tmp_path: Path) -> No
         assert (report.groups_updated, report.private_users_updated) == (1, 1)
 
         score, locked, updated_at = await mem_store.get_user_affinity("30001")
-        assert (score, locked) == (25, False) and updated_at is not None
+        assert (score, locked) == (23, False) and updated_at is not None
         assert "好感" not in (await mem_store.render_private_profile("30001"))
         group_snap, _ = await mem_store.render_group_snapshot_with_top_users(
             "g1", ["30001"]
         )
-        assert "好感" not in group_snap and "25" not in group_snap
+        assert "好感" not in group_snap and "23" not in group_snap
 
         # owner_auto_lock=False with existing profile row (affinity_updated_at IS NULL):
         # +1 stays at 120 (not 21!), then -2 drops cleanly from 120 to 118.

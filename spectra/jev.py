@@ -475,7 +475,12 @@ class JevClient:
             raise
         except Exception as exc:
             await _report_error()
-            logger.warning("Jev %s request failed (%s); degrading.", operation, exc)
+            logger.warning(
+                "Jev %s request failed (%s: %s); degrading.",
+                operation,
+                type(exc).__name__,
+                exc,
+            )
             return None
 
         if response.status_code < 200 or response.status_code >= 300:

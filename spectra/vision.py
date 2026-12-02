@@ -546,13 +546,43 @@ def _is_ssl_error(exc: BaseException) -> bool:
     return False
 
 
+_CAPTION_CHAR_COUNT_SUFFIX_RE = re.compile(r"[（(]\s*(?:约|共)?\s*\d+\s*字\s*[）)]\s*$")
+_VLM_REFUSAL_MARKERS: tuple[str, ...] = (
+    "无法协助描述",
+    "无法描述此图",
+    "无法描述该图",
+    "无法处理此图",
+    "无法满足该请求",
+    "抱歉，我无法",
+    "抱歉,我无法",
+    "i cannot assist",
+    "i can't assist",
+    "sorry, i can't",
+    "sorry, i cannot",
+    "i'm sorry, i can't",
+    "i'm sorry, i cannot",
+    "cannot describe this image",
+    "can't describe this image",
+    "unable to describe this image",
+)
+
+
+def _is_vlm_refusal(text: str) -> bool:
+    """Return ``True`` when ``text`` looks like a VLM safety refusal message."""
+    low = " ".join(text.split()).strip().lower()
+    if not low:
+        return False
+    return any(marker in low for marker in _VLM_REFUSAL_MARKERS)
+
+
 def _normalize_caption(raw: str) -> str:
-    """Collapse whitespace/newlines and strip outer bracket wrappers."""
+    """Collapse whitespace/newlines, strip outer brackets and char-count suffixes."""
     text = " ".join(raw.split()).strip()
     while len(text) >= 2 and (
         (text[0] == "[" and text[-1] == "]") or (text[0] == "【" and text[-1] == "】")
     ):
         text = text[1:-1].strip()
+    text = _CAPTION_CHAR_COUNT_SUFFIX_RE.sub("", text).strip()
     return text
 
 
@@ -922,6 +952,9 @@ class ImageCaptioner:
         caption: str,
         prompt_hash: str,
     ) -> None:
+        if _is_vlm_refusal(caption):
+            logger.info("Skipping image_cache write for VLM refusal caption.")
+            return
         await self._db.execute(
             """
             INSERT INTO image_cache (
@@ -968,6 +1001,9 @@ class ImageCaptioner:
         result: ImageCaptionResult,
         prompt_hash: str,
     ) -> None:
+        if _is_vlm_refusal(result.summary):
+            logger.info("Skipping image_cache write for VLM refusal typed summary.")
+            return
         await self._db.execute(
             """
             INSERT INTO image_cache (

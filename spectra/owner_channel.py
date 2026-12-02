@@ -264,6 +264,7 @@ class OwnerChannel:
         session_store: SessionStore | None = None,
         trace_logger: TraceLogger | None = None,
         trace_payload_store: TracePayloadStore | None = None,
+        consolidator_enqueue: Callable[[Any], Any] | None = None,
         wall_clock_fn: Callable[[], float] = time.time,
     ) -> None:
         self._config = config
@@ -271,6 +272,7 @@ class OwnerChannel:
         self._session_store = session_store
         self._trace_logger = trace_logger
         self._trace_payload_store = trace_payload_store
+        self._consolidator_enqueue = consolidator_enqueue
         self._wall_clock_fn = wall_clock_fn
 
         self._transports: dict[str, OwnerTransport] = {}
@@ -286,6 +288,7 @@ class OwnerChannel:
         session_store: SessionStore | None = None,
         trace_logger: TraceLogger | None = None,
         trace_payload_store: TracePayloadStore | None = None,
+        consolidator_enqueue: Callable[[Any], Any] | None = None,
     ) -> None:
         """Bind or update runtime store/logger dependencies after construction."""
         if config is not None:
@@ -298,6 +301,8 @@ class OwnerChannel:
             self._trace_logger = trace_logger
         if trace_payload_store is not None:
             self._trace_payload_store = trace_payload_store
+        if consolidator_enqueue is not None:
+            self._consolidator_enqueue = consolidator_enqueue
 
     def register_transport(
         self,
@@ -579,10 +584,11 @@ class OwnerChannel:
                 delivery = replace(delivery, message_db_id=db_id)
 
             if msg.sync_session and self._session_store is not None and owner_qq:
-                await self._session_store.record_turn(
+                await self._session_store.record_proactive_turn(
                     f"private:{owner_qq}",
-                    message_at=now_ts,
                     message_id=db_id,
+                    now=now_ts,
+                    consolidator_enqueue=self._consolidator_enqueue,
                 )
 
         if msg.record_trace:
