@@ -6,6 +6,7 @@ incremental schema migrations.
 
 from __future__ import annotations
 
+import re
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -61,6 +62,22 @@ _SELECT_COLUMNS = (
     "id, group_id, user_id, sender_name, role, content, created_at, "
     "platform_message_id, reply_to_message_id"
 )
+_MEDIA_TAG_RE = re.compile(
+    r"\[(?:表情包|图片|梗图|擦边/色图|表情)(?:\s*[:：][^\]]*)?\]"
+)
+_NON_CONTENT_RE = re.compile(
+    r"[\s\.,!?;:\"'`~\-_=+\(\)\[\]\{\}<>/\\|@#$%^&*"
+    r"，。！？、；：“”‘’（）【】《》…—～·]+"
+)
+
+
+def is_effective_profile_message(content: str, *, min_chars: int = 5) -> bool:
+    """Return whether ``content`` carries enough non-media text for profile gating."""
+    if not isinstance(content, str) or not content:
+        return False
+    without_media = _MEDIA_TAG_RE.sub("", content)
+    cleaned = _NON_CONTENT_RE.sub("", without_media)
+    return len(cleaned) >= max(1, int(min_chars))
 
 
 @dataclass(slots=True, frozen=True)
@@ -451,6 +468,62 @@ class MessageStore:
                 (str(user_id), after_id, limit),
             )
         return [_row_to_record(row) for row in rows]
+
+    async def _count_effective_after(
+        self, sql: str, params: tuple[object, ...], after: int, min_chars: int
+    ) -> tuple[int, int]:
+        rows = await self._db.fetchall(sql, params)
+        eff = sum(
+            is_effective_profile_message(str(r["content"]), min_chars=min_chars)
+            for r in rows
+        )
+        return eff, max((int(r["id"]) for r in rows), default=after)
+
+    async def count_effective_group_messages_after(
+        self, group_id: str, after_msg_id: int, *, min_chars: int = 5
+    ) -> tuple[int, int]:
+        after = max(0, int(after_msg_id))
+        sql = (
+            "SELECT id,content FROM messages WHERE group_id=? AND id>? AND role='user'"
+        )
+        return await self._count_effective_after(
+            sql, (str(group_id), after), after, min_chars
+        )
+
+    async def count_effective_private_messages_after(
+        self, user_id: str, after_msg_id: int, *, min_chars: int = 5
+    ) -> tuple[int, int]:
+        after = max(0, int(after_msg_id))
+        sql = (
+            "SELECT id,content FROM messages "
+            "WHERE group_id IS NULL AND user_id=? AND id>? AND role='user'"
+        )
+        return await self._count_effective_after(
+            sql, (str(user_id), after), after, min_chars
+        )
+
+    async def list_top_active_group_users(
+        self, group_id: str, *, since_ts: int, limit: int = 10, min_chars: int = 5
+    ) -> list[str]:
+        if int(limit) <= 0:
+            return []
+        rows = await self._db.fetchall(
+            "SELECT user_id, content, created_at FROM messages "
+            "WHERE group_id = ? AND role = 'user' AND created_at >= ? ORDER BY id ASC",
+            (str(group_id), int(since_ts)),
+        )
+        counts: dict[str, int] = {}
+        last_seen: dict[str, int] = {}
+        for row in rows:
+            uid = str(row["user_id"]).strip()
+            if uid and is_effective_profile_message(
+                str(row["content"]), min_chars=min_chars
+            ):
+                counts[uid] = counts.get(uid, 0) + 1
+                last_seen[uid] = max(last_seen.get(uid, 0), int(row["created_at"]))
+        return sorted(counts, key=lambda u: (-counts[u], -last_seen[u], u))[
+            : int(limit)
+        ]
 
     async def cleanup_expired_messages(
         self,

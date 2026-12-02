@@ -44,7 +44,7 @@ async def test_memory_store_migrations_and_group_profile_crud() -> None:
             "SELECT version FROM _migrations WHERE module = 'memory'"
         )
         assert row is not None
-        assert int(row["version"]) == 1
+        assert int(row["version"]) == 2
 
         assert await store.get_group_profile("10001") is None
         assert await store.get_group_profile("   ") is None

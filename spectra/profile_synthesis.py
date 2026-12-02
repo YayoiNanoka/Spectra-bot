@@ -1,0 +1,280 @@
+"""Daily sequential profile synthesis engine backed by ``profile_observations``."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import time
+from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta
+from typing import Any, Self
+from zoneinfo import ZoneInfo
+
+from spectra.config import DEFAULT_GROUP_PROFILE_SYNTHESIS_PROMPT as _DEF_GRP
+from spectra.config import DEFAULT_PRIVATE_PROFILE_SYNTHESIS_PROMPT as _DEF_PRIV
+from spectra.config import AppConfig
+from spectra.consolidation import _parse_json_object
+from spectra.llm import LLMClient
+from spectra.memory import MemoryStore, ProfileObservation
+from spectra.messages import MessageStore
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(slots=True, frozen=True)
+class ProfileSynthesisReport:
+    """Summary counters returned by :meth:`ProfileSynthesisManager.run_once`."""
+
+    groups_evaluated: int = 0
+    groups_updated: int = 0
+    groups_skipped: int = 0
+    user_briefs_updated: int = 0
+    private_users_evaluated: int = 0
+    private_users_updated: int = 0
+    private_users_skipped: int = 0
+    observations_consumed: int = 0
+
+
+def _trunc(text: str, limit: int) -> str:
+    s = text.strip()
+    return s if len(s) <= limit else s[:limit].rstrip()
+
+
+class ProfileSynthesisManager:
+    """Scheduled sequential synthesizer for group and 2-tier user profiles."""
+
+    def __init__(
+        self,
+        *,
+        config: AppConfig,
+        message_store: MessageStore,
+        memory_store: MemoryStore,
+        llm_client: LLMClient,
+        time_fn: Callable[[], float] = time.time,
+        sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    ) -> None:
+        self._cfg, self._msg, self._mem = config, message_store, memory_store
+        self._llm, self._time_fn, self._sleep_fn = llm_client, time_fn, sleep_fn
+        self._tz = ZoneInfo(config.session.timezone)
+        self._lock = asyncio.Lock()
+        self._task: asyncio.Task[None] | None = None
+        self._last_scheduled_date: date | None = None
+        self._closed = False
+
+    async def __aenter__(self) -> Self:
+        self.start()
+        return self
+
+    async def __aexit__(self, *args: object) -> None:
+        await self.close()
+
+    def _next_run_target(self, now_ts: float) -> tuple[date, float]:
+        m, dt = self._cfg.memory, datetime.fromtimestamp(now_ts, tz=self._tz)
+        d = dt.date()
+        if self._last_scheduled_date is not None and d <= self._last_scheduled_date:
+            d = self._last_scheduled_date + timedelta(days=1)
+        h, mn = m.profile_synthesis_hour, m.profile_synthesis_minute
+        t = datetime(d.year, d.month, d.day, h, mn, tzinfo=self._tz)
+        if t.timestamp() <= now_ts:
+            d += timedelta(days=1)
+            t = datetime(d.year, d.month, d.day, h, mn, tzinfo=self._tz)
+        return d, max(1.0, t.timestamp() - now_ts)
+
+    def _seconds_until_next_run(self, now_ts: float) -> float:
+        return self._next_run_target(now_ts)[1]
+
+    def start(self) -> None:
+        if self._task is None or self._task.done():
+            self._closed = False
+            self._task = asyncio.create_task(self._loop(), name="spectra-profile-synth")
+
+    async def _loop(self) -> None:
+        while not self._closed:
+            target_date, delay = self._next_run_target(self._time_fn())
+            await self._sleep_fn(delay)
+            if self._closed:
+                break
+            self._last_scheduled_date = target_date
+            try:
+                await self.run_once()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("Unhandled error in profile synthesis scheduler.")
+
+    async def close(self) -> None:
+        self._closed = True
+        task, self._task = self._task, None
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    async def _call_json(
+        self, sys_p: str, payload: dict[str, Any], skey: str
+    ) -> dict[str, Any] | None:
+        body = json.dumps(payload, ensure_ascii=False)
+        msgs = [{"role": "system", "content": sys_p}, {"role": "user", "content": body}]
+        try:
+            resp = await self._llm.complete(msgs, effort="default", session_key=skey)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("Profile synthesis LLM failed (%s): %s", skey, exc)
+            return None
+        return _parse_json_object(resp.content)
+
+    async def run_once(self, *, force: bool = False) -> ProfileSynthesisReport:
+        """Run one full sequential pass over groups, then private DM users."""
+        async with self._lock:
+            m = self._cfg.memory
+            if not force and (not m.enabled or not m.profile_synthesis_enabled):
+                return ProfileSynthesisReport()
+            now_ts = int(self._time_fn())
+            ge = gu = gs = bu = pe = pu = ps = oc = 0
+            for gid in await self._mem.list_groups_with_unconsumed_observations():
+                ge += 1
+                ok, nb, no = await self._synth_group(gid, force, now_ts)
+                gu, bu, oc, gs = (
+                    (gu + 1, bu + nb, oc + no, gs) if ok else (gu, bu, oc, gs + 1)
+                )  # noqa: E501
+            for (
+                uid
+            ) in await self._mem.list_private_users_with_unconsumed_observations():  # noqa: E501
+                pe += 1
+                ok, no = await self._synth_private(uid, force, now_ts)
+                pu, oc, ps = (pu + 1, oc + no, ps) if ok else (pu, oc, ps + 1)
+            return ProfileSynthesisReport(ge, gu, gs, bu, pe, pu, ps, oc)
+
+    async def _synth_group(
+        self, gid: str, force: bool, now_ts: int
+    ) -> tuple[bool, int, int]:
+        m, cur = self._cfg.memory, await self._mem.get_group_profile(gid)
+        last_id = cur.last_source_msg_id if cur else 0
+        eff, max_id = await self._msg.count_effective_group_messages_after(
+            gid, last_id, min_chars=m.profile_min_message_chars
+        )
+        obs = await self._mem.list_unconsumed_group_observations(gid)
+        low = (
+            eff < m.min_group_messages_for_profile
+            or len(obs) < m.min_group_observations_for_profile
+        )
+        if not obs or (not force and low):
+            return False, 0, 0
+        g_obs = [o for o in obs if o.scope == "group"]
+        u_map: dict[str, list[ProfileObservation]] = {}
+        for o in obs:
+            if o.scope == "user_public" and o.user_id:
+                u_map.setdefault(o.user_id, []).append(o)
+        sel_users, sel_uids, obs_als, done_ids = [], set(), {}, [o.id for o in g_obs]
+        for uid, uo in u_map.items():
+            pub = await self._mem.get_public_user_profile(uid)
+            min_uo = m.min_user_observations_for_profile
+            if not force and not (pub and pub.brief_profile) and len(uo) < min_uo:
+                continue
+            sel_uids.add(uid)
+            obs_als[uid] = [a for o in uo for a in o.aliases]
+            sel_users.append(
+                {
+                    "user_id": uid,
+                    "aliases": list(pub.aliases) if pub else [],
+                    "observed_aliases": obs_als[uid],
+                    "existing_brief_profile": pub.brief_profile if pub else "",
+                    "observations": [o.note for o in uo],
+                }
+            )
+        if not g_obs and not sel_users:
+            return False, 0, 0
+        mems = await self._mem.list_active_memories(
+            group_id=gid, active_speaker_ids=list(sel_uids), limit=30
+        )
+        jrg = await self._mem.list_group_jargon(gid, limit=30)
+        cur_txt = (
+            cur.summary or await self._mem.render_group_profile(gid) if cur else ""
+        )
+        payload = {
+            "group_id": gid,
+            "existing_group_profile": cur_txt,
+            "group_observations": [o.note for o in g_obs],
+            "recent_group_memories": [
+                {"kind": x.kind, "content": x.content, "owner_user_id": x.owner_user_id}
+                for x in mems
+            ],
+            "recent_group_jargon": [
+                {"term": j.term, "meaning": j.meaning} for j in jrg
+            ],
+            "users_to_update": sel_users,
+        }
+        gl, bl = m.group_profile_max_chars, m.user_brief_profile_max_chars
+        tpl = m.prompts.group_profile_synthesis_prompt.strip() or _DEF_GRP
+        sys_p = tpl.replace("{group_max_chars}", str(gl)).replace(
+            "{brief_max_chars}", str(bl)
+        )
+        parsed = await self._call_json(sys_p, payload, f"spectra:profile_synth:g:{gid}")
+        raw_gp = parsed.get("group_profile") if parsed else None
+        if not isinstance(raw_gp, str) or not raw_gp.strip():
+            return False, 0, 0
+        await self._mem.upsert_group_profile_summary(
+            gid, _trunc(raw_gp, gl), last_source_msg_id=max(last_id, max_id), now=now_ts
+        )
+        bu = 0
+        for item in parsed.get("user_brief_updates") or () if parsed else ():
+            if not isinstance(item, Mapping):
+                continue
+            uid, brief = item.get("user_id"), item.get("brief_profile")
+            if isinstance(uid, str) and isinstance(brief, str) and brief.strip():
+                nuid = uid.strip()
+                if nuid in sel_uids:
+                    als, bt = obs_als.get(nuid, ()), _trunc(brief, bl)
+                    await self._mem.upsert_user_brief_profile(
+                        nuid, bt, add_aliases=als, last_msg_id=max_id, now=now_ts
+                    )
+                    done_ids.extend(o.id for o in u_map[nuid])
+                    bu += 1
+        return True, bu, await self._mem.mark_observations_consumed(done_ids)
+
+    async def _synth_private(
+        self, uid: str, force: bool, now_ts: int
+    ) -> tuple[bool, int]:
+        m, cur = self._cfg.memory, await self._mem.get_user_profile(uid)
+        last_id = cur.detailed_last_msg_id if cur else 0
+        eff, max_id = await self._msg.count_effective_private_messages_after(
+            uid, last_id, min_chars=m.profile_min_message_chars
+        )
+        p_obs = await self._mem.list_unconsumed_private_observations(uid)
+        low = (
+            eff < m.min_private_messages_for_profile
+            or len(p_obs) < m.min_private_observations_for_profile
+        )
+        if not p_obs or (not force and low):
+            return False, 0
+        mems = await self._mem.list_active_memories(
+            group_id=None, user_id=uid, limit=30
+        )
+        payload = {
+            "user_id": uid,
+            "existing_detailed_profile": (
+                cur.detailed_profile or cur.private_notes if cur else ""
+            ),
+            "public_brief_profile_readonly": cur.brief_profile if cur else "",
+            "private_observations": [o.note for o in p_obs],
+            "user_memories": [
+                {"kind": x.kind, "content": x.content, "visibility": x.visibility}
+                for x in mems
+            ],
+        }
+        dl = m.user_detailed_profile_max_chars
+        tpl = m.prompts.private_profile_synthesis_prompt.strip() or _DEF_PRIV
+        parsed = await self._call_json(
+            tpl.replace("{detailed_max_chars}", str(dl)),
+            payload,
+            f"spectra:profile_synth:p:{uid}",
+        )
+        raw_det = parsed.get("detailed_profile") if parsed else None
+        if not isinstance(raw_det, str) or not raw_det.strip():
+            return False, 0
+        await self._mem.upsert_user_detailed_profile(
+            uid, _trunc(raw_det, dl), last_msg_id=max(last_id, max_id), now=now_ts
+        )
+        return True, await self._mem.mark_observations_consumed([o.id for o in p_obs])

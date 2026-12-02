@@ -35,11 +35,13 @@ logger = logging.getLogger(__name__)
 MemoryKind = Literal["fact", "preference", "event", "promise"]
 MemoryVisibility = Literal["public", "group_only", "private"]
 MemoryStatus = Literal["active", "superseded", "deleted"]
+ObservationScope = Literal["group", "user_public", "user_private"]
 
 _VALID_MEMORY_KINDS: frozenset[str] = frozenset(
     {"fact", "preference", "event", "promise"}
 )
 _VALID_VISIBILITIES: frozenset[str] = frozenset({"public", "group_only", "private"})
+_VALID_OBS_SCOPES: frozenset[str] = frozenset({"group", "user_public", "user_private"})
 
 _ASCII_WORD_CHAR_RE = re.compile(r"^[A-Za-z0-9_]$")
 _ASCII_TOKEN_RE = re.compile(r"[a-z0-9_+#]{2,}")
@@ -124,19 +126,45 @@ _MIGRATIONS: tuple[str, ...] = (
     CREATE INDEX idx_group_jargon_group_conf
         ON group_jargon(group_id, confidence DESC, evidence_count DESC);
     """,
+    """
+    ALTER TABLE group_profiles ADD COLUMN summary TEXT NOT NULL DEFAULT '';
+    ALTER TABLE group_profiles ADD COLUMN last_source_msg_id INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE user_profiles ADD COLUMN brief_profile TEXT NOT NULL DEFAULT '';
+    ALTER TABLE user_profiles ADD COLUMN brief_last_msg_id INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE user_profiles ADD COLUMN detailed_profile TEXT NOT NULL DEFAULT '';
+    ALTER TABLE user_profiles
+        ADD COLUMN detailed_last_msg_id INTEGER NOT NULL DEFAULT 0;
+    CREATE TABLE profile_observations (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        scope TEXT NOT NULL CHECK (scope IN ('group', 'user_public', 'user_private')),
+        group_id TEXT, user_id TEXT,
+        aliases_json TEXT NOT NULL DEFAULT '[]'
+            CHECK (json_valid(aliases_json) AND json_type(aliases_json) = 'array'),
+        note TEXT NOT NULL CHECK (length(trim(note)) > 0),
+        source_episode_id INTEGER, created_at INTEGER NOT NULL,
+        consumed INTEGER NOT NULL DEFAULT 0 CHECK (consumed IN (0, 1))
+    );
+    CREATE INDEX idx_obs_grp ON profile_observations(scope, group_id, consumed, id);
+    CREATE INDEX idx_obs_usr ON profile_observations(scope, user_id, consumed, id);
+    """,
 )
 
 _GROUP_PROFILE_COLUMNS = (
     "group_id, interaction_style, frequent_topics, "
-    "taboos_and_boundaries, member_notes, updated_at"
+    "taboos_and_boundaries, member_notes, updated_at, summary, last_source_msg_id"
 )
 _USER_PROFILE_COLUMNS = (
     "user_id, aliases, interaction_style, topic_preferences, "
-    "relationship, recent_focus, private_notes, updated_at"
+    "relationship, recent_focus, private_notes, updated_at, "
+    "brief_profile, brief_last_msg_id, detailed_profile, detailed_last_msg_id"
 )
 _PUBLIC_USER_PROFILE_COLUMNS = (
     "user_id, aliases, interaction_style, topic_preferences, "
-    "relationship, recent_focus, updated_at"
+    "relationship, recent_focus, updated_at, brief_profile, brief_last_msg_id"
+)
+_PROFILE_OBS_COLUMNS = (
+    "id, scope, group_id, user_id, aliases_json, note, "
+    "source_episode_id, created_at, consumed"
 )
 _MEMORY_ITEM_COLUMNS = (
     "id, kind, content, owner_user_id, source_group_id, visibility, "
@@ -157,11 +185,13 @@ class GroupProfile:
     taboos_and_boundaries: str
     member_notes: str
     updated_at: int
+    summary: str = ""
+    last_source_msg_id: int = 0
 
 
 @dataclass(slots=True, frozen=True)
 class UserProfile:
-    """Immutable row from ``user_profiles`` including private DM notes."""
+    """Immutable row from ``user_profiles`` including private DM fields."""
 
     user_id: str
     aliases: tuple[str, ...]
@@ -171,11 +201,15 @@ class UserProfile:
     recent_focus: str
     private_notes: str
     updated_at: int
+    brief_profile: str = ""
+    brief_last_msg_id: int = 0
+    detailed_profile: str = ""
+    detailed_last_msg_id: int = 0
 
 
 @dataclass(slots=True, frozen=True)
 class PublicUserProfile:
-    """Public projection of ``user_profiles`` without ``private_notes``."""
+    """Public projection of ``user_profiles`` excluding all private fields."""
 
     user_id: str
     aliases: tuple[str, ...]
@@ -184,6 +218,23 @@ class PublicUserProfile:
     relationship: str
     recent_focus: str
     updated_at: int
+    brief_profile: str = ""
+    brief_last_msg_id: int = 0
+
+
+@dataclass(slots=True, frozen=True)
+class ProfileObservation:
+    """Immutable row from ``profile_observations``."""
+
+    id: int
+    scope: ObservationScope
+    group_id: str | None
+    user_id: str | None
+    aliases: tuple[str, ...]
+    note: str
+    source_episode_id: int | None
+    created_at: int
+    consumed: bool
 
 
 @dataclass(slots=True, frozen=True)
@@ -414,6 +465,8 @@ def _row_to_group_profile(row: aiosqlite.Row) -> GroupProfile:
         taboos_and_boundaries=str(row["taboos_and_boundaries"]),
         member_notes=str(row["member_notes"]),
         updated_at=int(row["updated_at"]),
+        summary=str(row["summary"]),
+        last_source_msg_id=int(row["last_source_msg_id"]),
     )
 
 
@@ -427,6 +480,10 @@ def _row_to_user_profile(row: aiosqlite.Row) -> UserProfile:
         recent_focus=str(row["recent_focus"]),
         private_notes=str(row["private_notes"]),
         updated_at=int(row["updated_at"]),
+        brief_profile=str(row["brief_profile"]),
+        brief_last_msg_id=int(row["brief_last_msg_id"]),
+        detailed_profile=str(row["detailed_profile"]),
+        detailed_last_msg_id=int(row["detailed_last_msg_id"]),
     )
 
 
@@ -439,6 +496,23 @@ def _row_to_public_user_profile(row: aiosqlite.Row) -> PublicUserProfile:
         relationship=str(row["relationship"]),
         recent_focus=str(row["recent_focus"]),
         updated_at=int(row["updated_at"]),
+        brief_profile=str(row["brief_profile"]),
+        brief_last_msg_id=int(row["brief_last_msg_id"]),
+    )
+
+
+def _row_to_profile_observation(r: aiosqlite.Row) -> ProfileObservation:
+    ep = r["source_episode_id"]
+    return ProfileObservation(
+        int(r["id"]),
+        r["scope"],
+        r["group_id"],
+        r["user_id"],
+        _parse_aliases_json(r["aliases_json"]),
+        str(r["note"]),
+        int(ep) if ep is not None else None,
+        int(r["created_at"]),
+        bool(r["consumed"]),
     )
 
 
@@ -714,13 +788,44 @@ class MemoryStore:
             taboos_and_boundaries=next_taboos,
             member_notes=next_notes,
             updated_at=ts,
+            summary=existing.summary if existing else "",
+            last_source_msg_id=existing.last_source_msg_id if existing else 0,
         )
+
+    async def upsert_group_profile_summary(
+        self,
+        group_id: str,
+        summary: str,
+        *,
+        last_source_msg_id: int,
+        now: int | None = None,
+    ) -> GroupProfile:
+        gid = _require_non_empty(group_id, "group_id")
+        msg_id = _validate_non_negative_int(last_source_msg_id, "last_source_msg_id")
+        ts = _resolve_timestamp(now)
+        async with self._db.transaction() as tx:
+            await tx.execute(
+                "INSERT INTO group_profiles"
+                "(group_id,summary,last_source_msg_id,updated_at) VALUES(?,?,?,?) "
+                "ON CONFLICT(group_id) DO UPDATE SET summary=excluded.summary,"
+                "last_source_msg_id=MAX(group_profiles.last_source_msg_id,"
+                "excluded.last_source_msg_id),updated_at=excluded.updated_at",
+                (gid, summary.strip(), msg_id, ts),
+            )
+            row = await tx.fetchone(
+                f"SELECT {_GROUP_PROFILE_COLUMNS} FROM group_profiles WHERE group_id=?",
+                (gid,),
+            )
+        assert row is not None
+        return _row_to_group_profile(row)
 
     async def render_group_profile(self, group_id: str) -> str:
         """Render a compact Chinese Markdown section for the group profile."""
         profile = await self.get_group_profile(group_id)
         if profile is None:
             return ""
+        if profile.summary:
+            return f"## 当前群聊画像\n{profile.summary}"
         lines: list[str] = []
         if profile.interaction_style:
             lines.append(f"- 相处风格：{profile.interaction_style}")
@@ -879,16 +984,92 @@ class MemoryStore:
             recent_focus=next_focus,
             private_notes=next_private,
             updated_at=ts,
+            brief_profile=existing.brief_profile if existing else "",
+            brief_last_msg_id=existing.brief_last_msg_id if existing else 0,
+            detailed_profile=existing.detailed_profile if existing else "",
+            detailed_last_msg_id=existing.detailed_last_msg_id if existing else 0,
         )
+
+    async def upsert_user_brief_profile(
+        self,
+        user_id: str,
+        brief_profile: str,
+        *,
+        add_aliases: Sequence[str] = (),
+        last_msg_id: int = 0,
+        now: int | None = None,
+    ) -> PublicUserProfile:
+        """Upsert public ``brief_profile`` & aliases (NEVER touches private cols)."""
+        uid = _require_non_empty(user_id, "user_id")
+        if isinstance(add_aliases, (str, bytes, bytearray)):
+            raise TypeError("add_aliases must be a sequence of strings.")
+        msg_id = _validate_non_negative_int(last_msg_id, "last_msg_id")
+        ts = _resolve_timestamp(now)
+        sel = (
+            f"SELECT {_PUBLIC_USER_PROFILE_COLUMNS} FROM user_profiles "
+            "WHERE user_id = ?"
+        )
+        async with self._db.transaction() as tx:
+            row = await tx.fetchone(sel, (uid,))
+            prev_als = _row_to_public_user_profile(row).aliases if row else ()
+            als_json = json.dumps(
+                _dedupe_aliases([*prev_als, *add_aliases]), ensure_ascii=False
+            )
+            await tx.execute(
+                "INSERT INTO user_profiles "
+                "(user_id, aliases, brief_profile, brief_last_msg_id, updated_at) "
+                "VALUES (?, ?, ?, ?, ?) ON CONFLICT(user_id) DO UPDATE SET "
+                "aliases=excluded.aliases, brief_profile=excluded.brief_profile, "
+                "brief_last_msg_id="
+                "MAX(user_profiles.brief_last_msg_id, excluded.brief_last_msg_id), "
+                "updated_at=excluded.updated_at",
+                (uid, als_json, brief_profile.strip(), msg_id, ts),
+            )
+            updated = await tx.fetchone(sel, (uid,))
+        assert updated is not None
+        return _row_to_public_user_profile(updated)
+
+    async def upsert_user_detailed_profile(
+        self,
+        user_id: str,
+        detailed_profile: str,
+        *,
+        last_msg_id: int = 0,
+        now: int | None = None,
+    ) -> UserProfile:
+        """Upsert private ``detailed_profile`` (NEVER touches public cols)."""
+        uid = _require_non_empty(user_id, "user_id")
+        msg_id = _validate_non_negative_int(last_msg_id, "last_msg_id")
+        ts = _resolve_timestamp(now)
+        async with self._db.transaction() as tx:
+            await tx.execute(
+                "INSERT INTO user_profiles "
+                "(user_id, detailed_profile, detailed_last_msg_id, updated_at) "
+                "VALUES (?, ?, ?, ?) ON CONFLICT(user_id) DO UPDATE SET "
+                "detailed_profile=excluded.detailed_profile, detailed_last_msg_id="
+                "MAX(user_profiles.detailed_last_msg_id, "
+                "excluded.detailed_last_msg_id), updated_at=excluded.updated_at",
+                (uid, detailed_profile.strip(), msg_id, ts),
+            )
+            updated = await tx.fetchone(
+                f"SELECT {_USER_PROFILE_COLUMNS} FROM user_profiles WHERE user_id = ?",
+                (uid,),
+            )
+        assert updated is not None
+        return _row_to_user_profile(updated)
 
     async def render_private_profile(self, user_id: str) -> str:
         """Render a compact Chinese Markdown section for a DM user profile."""
         profile = await self.get_user_profile(user_id)
         if profile is None:
             return ""
+        if profile.detailed_profile:
+            return f"## 当前私聊对象画像\n{profile.detailed_profile}"
         lines: list[str] = []
         if profile.aliases:
             lines.append(f"- 昵称/别名：{'、'.join(profile.aliases)}")
+        if profile.brief_profile:
+            lines.append(f"- 公开简版画像：{profile.brief_profile}")
         if profile.interaction_style:
             lines.append(f"- 相处风格：{profile.interaction_style}")
         if profile.topic_preferences:
@@ -899,15 +1080,20 @@ class MemoryStore:
             lines.append(f"- 近期关注：{profile.recent_focus}")
         if profile.private_notes:
             lines.append(f"- 私聊备注：{profile.private_notes}")
-        if not lines:
-            return ""
-        return "## 当前私聊对象画像\n" + "\n".join(lines)
+        return "## 当前私聊对象画像\n" + "\n".join(lines) if lines else ""
+
+    async def render_public_user_brief(self, user_id: str) -> str:
+        """Render a compact public brief line for ``user_id`` (public SQL only)."""
+        return await self.render_public_user_hint(user_id)
 
     async def render_public_user_hint(self, user_id: str) -> str:
         """Render a public user hint using :meth:`get_public_user_profile` only."""
         profile = await self.get_public_user_profile(user_id)
         if profile is None:
             return ""
+        if profile.brief_profile:
+            alias_s = f"（{'、'.join(profile.aliases)}）" if profile.aliases else ""
+            return f"- 用户 {profile.user_id}{alias_s}：{profile.brief_profile}"
         parts: list[str] = []
         if profile.aliases:
             parts.append(f"别名：{'、'.join(profile.aliases)}")
@@ -919,9 +1105,104 @@ class MemoryStore:
             parts.append(f"关系：{profile.relationship}")
         if profile.recent_focus:
             parts.append(f"近期关注：{profile.recent_focus}")
-        if not parts:
-            return ""
-        return f"- 用户 {profile.user_id}：{'；'.join(parts)}"
+        return f"- 用户 {profile.user_id}：{'；'.join(parts)}" if parts else ""
+
+    async def add_profile_observation(
+        self,
+        scope: ObservationScope,
+        *,
+        note: str,
+        group_id: str | None = None,
+        user_id: str | None = None,
+        aliases: Sequence[str] = (),
+        source_episode_id: int | None = None,
+        now: int | None = None,
+    ) -> int:
+        """Insert a single unconsumed profile observation and return its ID."""
+        if scope not in _VALID_OBS_SCOPES:
+            raise ValueError(f"Invalid observation scope: {scope!r}")
+        if isinstance(aliases, (str, bytes, bytearray)):
+            raise TypeError("aliases must be a sequence of strings.")
+        norm_note = _require_non_empty(note, "note")
+        gid, uid = _normalize_optional_id(group_id), _normalize_optional_id(user_id)
+        ep = _validate_optional_int(source_episode_id, "source_episode_id")
+        bad = (
+            (scope == "group" and not gid)
+            or (scope == "user_public" and (not gid or not uid))
+            or (scope == "user_private" and not uid)
+        )
+        if bad:
+            raise ValueError(f"{scope} observation missing required group_id/user_id.")
+        if scope == "user_private":
+            gid = None
+        als = _dedupe_aliases(aliases) if scope == "user_public" else []
+        als_j, ts = json.dumps(als, ensure_ascii=False), _resolve_timestamp(now)
+        sql = (
+            "INSERT INTO profile_observations (scope,group_id,user_id,aliases_json,"
+            "note,source_episode_id,created_at,consumed) VALUES (?,?,?,?,?,?,?,0)"
+        )
+        return (
+            await self._db.execute(sql, (scope, gid, uid, als_j, norm_note, ep, ts))
+        ).lastrowid
+
+    async def _fetch_obs(
+        self, where: str, params: tuple[Any, ...], limit: int
+    ) -> list[ProfileObservation]:
+        sql = (
+            f"SELECT {_PROFILE_OBS_COLUMNS} FROM profile_observations "
+            f"WHERE {where} AND consumed=0 ORDER BY id ASC LIMIT ?"
+        )
+        lim = _validate_positive_int(limit, "limit")
+        return [
+            _row_to_profile_observation(r)
+            for r in await self._db.fetchall(sql, (*params, lim))
+        ]
+
+    async def list_unconsumed_group_observations(
+        self, group_id: str, *, limit: int = 200
+    ) -> list[ProfileObservation]:
+        gid = _normalize_optional_id(group_id)
+        if not gid:
+            return []
+        w = "scope IN ('group','user_public') AND group_id=?"
+        return await self._fetch_obs(w, (gid,), limit)
+
+    async def list_unconsumed_private_observations(
+        self, user_id: str, *, limit: int = 200
+    ) -> list[ProfileObservation]:
+        uid = _normalize_optional_id(user_id)
+        if not uid:
+            return []
+        return await self._fetch_obs(
+            "scope='user_private' AND user_id=?", (uid,), limit
+        )
+
+    async def _distinct_obs_col(self, col: str, scope_sql: str) -> list[str]:
+        rows = await self._db.fetchall(
+            f"SELECT DISTINCT {col} AS v FROM profile_observations "
+            f"WHERE {scope_sql} AND {col} IS NOT NULL AND consumed = 0 ORDER BY {col}"
+        )
+        return [str(r["v"]) for r in rows]
+
+    async def list_groups_with_unconsumed_observations(self) -> list[str]:
+        return await self._distinct_obs_col(
+            "group_id", "scope IN ('group', 'user_public')"
+        )
+
+    async def list_private_users_with_unconsumed_observations(self) -> list[str]:
+        return await self._distinct_obs_col("user_id", "scope = 'user_private'")
+
+    async def mark_observations_consumed(self, obs_ids: Sequence[int]) -> int:
+        ids = [
+            i
+            for i in obs_ids
+            if isinstance(i, int) and not isinstance(i, bool) and i > 0
+        ]
+        if not ids:
+            return 0
+        ph = ",".join("?" * len(ids))
+        sql = f"UPDATE profile_observations SET consumed=1 WHERE id IN({ph}) AND consumed=0"  # noqa: E501
+        return (await self._db.execute(sql, tuple(ids))).rowcount
 
     # ------------------------------------------------------------------
     # Memory items
@@ -1692,12 +1973,13 @@ class MemoryStore:
         if like_pat:
             grp_where.append(
                 "(LOWER(group_id) LIKE ? ESCAPE '\\' "
+                "OR LOWER(summary) LIKE ? ESCAPE '\\' "
                 "OR LOWER(interaction_style) LIKE ? ESCAPE '\\' "
                 "OR LOWER(frequent_topics) LIKE ? ESCAPE '\\' "
                 "OR LOWER(taboos_and_boundaries) LIKE ? ESCAPE '\\' "
                 "OR LOWER(member_notes) LIKE ? ESCAPE '\\')"
             )
-            grp_params.extend([like_pat] * 5)
+            grp_params.extend([like_pat] * 6)
         grp_sql = f"SELECT {_GROUP_PROFILE_COLUMNS} FROM group_profiles"
         if grp_where:
             grp_sql += " WHERE " + " AND ".join(grp_where)
@@ -1707,6 +1989,7 @@ class MemoryStore:
         groups = [
             {
                 "group_id": str(r["group_id"]),
+                "summary": str(r["summary"]),
                 "interaction_style": str(r["interaction_style"]),
                 "frequent_topics": str(r["frequent_topics"]),
                 "taboos_and_boundaries": str(r["taboos_and_boundaries"]),
@@ -1758,13 +2041,15 @@ class MemoryStore:
             usr_where.append(
                 "(LOWER(user_id) LIKE ? ESCAPE '\\' "
                 "OR LOWER(aliases) LIKE ? ESCAPE '\\' "
+                "OR LOWER(brief_profile) LIKE ? ESCAPE '\\' "
+                "OR LOWER(detailed_profile) LIKE ? ESCAPE '\\' "
                 "OR LOWER(interaction_style) LIKE ? ESCAPE '\\' "
                 "OR LOWER(topic_preferences) LIKE ? ESCAPE '\\' "
                 "OR LOWER(relationship) LIKE ? ESCAPE '\\' "
                 "OR LOWER(recent_focus) LIKE ? ESCAPE '\\' "
                 "OR LOWER(private_notes) LIKE ? ESCAPE '\\')"
             )
-            usr_params.extend([like_pat] * 7)
+            usr_params.extend([like_pat] * 9)
         usr_sql = f"SELECT {_USER_PROFILE_COLUMNS} FROM user_profiles"
         if usr_where:
             usr_sql += " WHERE " + " AND ".join(usr_where)
@@ -1775,6 +2060,8 @@ class MemoryStore:
             {
                 "user_id": str(r["user_id"]),
                 "aliases": list(_parse_aliases_json(r["aliases"])),
+                "brief_profile": str(r["brief_profile"]),
+                "detailed_profile": str(r["detailed_profile"]),
                 "interaction_style": str(r["interaction_style"]),
                 "topic_preferences": str(r["topic_preferences"]),
                 "relationship": str(r["relationship"]),
