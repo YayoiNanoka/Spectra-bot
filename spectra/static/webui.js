@@ -849,6 +849,11 @@ const state = {
   selectedDiarySessions: [],
   diaryGenerating: false,
   overviewData: null,
+  usageWindow: "today", // "today" | "7d" | "30d" | "all"
+  usageKind: "all", // "all" | "llm" | "vision" | "embedding" | "jev"
+  usageData: null,
+  usageLoading: false,
+  usageReqSeq: 0,
   napcatStatus: null,
   napcatLoading: false,
   napcatBusy: false,
@@ -929,6 +934,7 @@ function initElements() {
     modeDiaries: document.getElementById("mode-diaries"),
     modeMemories: document.getElementById("mode-memories"),
     modeLogs: document.getElementById("mode-logs"),
+    modeUsage: document.getElementById("mode-usage"),
     modeSettings: document.getElementById("mode-settings"),
     modeVisual: document.getElementById("mode-visual"),
     modeRaw: document.getElementById("mode-raw"),
@@ -950,6 +956,7 @@ function initElements() {
     diariesView: document.getElementById("diaries-view"),
     memoriesView: document.getElementById("memories-view"),
     logsView: document.getElementById("logs-view"),
+    usageView: document.getElementById("page-usage"),
     settingsView: document.getElementById("settings-view"),
     visualView: document.getElementById("visual-view"),
     rawView: document.getElementById("raw-view"),
@@ -957,9 +964,21 @@ function initElements() {
     chatDryRunToggle: document.getElementById("chat-dry-run-toggle"),
     btnOverviewRefresh: document.getElementById("btn-overview-refresh"),
     overviewKpiGrid: document.getElementById("overview-kpi-grid"),
+    overviewMutedGroups: document.getElementById("overview-muted-groups"),
     overviewNapcatCard: document.getElementById("overview-napcat-card"),
     overviewLatestDiary: document.getElementById("overview-latest-diary"),
     overviewFeatures: document.getElementById("overview-features"),
+    usageTimezonePill: document.getElementById("usage-timezone-pill"),
+    btnUsageRefresh: document.getElementById("btn-usage-refresh"),
+    usageWindowTabs: document.getElementById("usage-window-tabs"),
+    usageKindTabs: document.getElementById("usage-kind-tabs"),
+    usageKpiGrid: document.getElementById("usage-kpi-grid"),
+    usageChartMetricPill: document.getElementById("usage-chart-metric-pill"),
+    usageTrendChart: document.getElementById("usage-trend-chart"),
+    usageModelCount: document.getElementById("usage-model-count"),
+    usageModelTable: document.getElementById("usage-model-table"),
+    usageSceneCount: document.getElementById("usage-scene-count"),
+    usageSceneTable: document.getElementById("usage-scene-table"),
     btnChatsRefresh: document.getElementById("btn-chats-refresh"),
     chatTypeAll: document.getElementById("chat-type-all"),
     chatTypeGroup: document.getElementById("chat-type-group"),
@@ -2944,6 +2963,7 @@ function applyPageDom() {
     ["diaries", els.modeDiaries, els.diariesView],
     ["memories", els.modeMemories, els.memoriesView],
     ["logs", els.modeLogs, els.logsView],
+    ["usage", els.modeUsage, els.usageView],
     ["settings", els.modeSettings, els.settingsView],
   ];
 
@@ -3078,6 +3098,8 @@ function switchPage(targetPage) {
     if (state.logsAutoRefresh) {
       startLogsPolling();
     }
+  } else if (targetPage === "usage") {
+    void loadUsage();
   }
 }
 
@@ -5079,6 +5101,98 @@ const OVERVIEW_FEATURE_ITEMS = [
   { key: "web_search_enabled", label: "联网搜索", section: "web_search" },
 ];
 
+export const USAGE_SCENE_LABELS = {
+  chat_reply: "主聊天回复",
+  owner_notify: "主人通知",
+  proactive: "主动私聊",
+  memory_extract: "记忆提取",
+  profile_observe: "画像观察",
+  profile_synthesis: "凌晨画像合成",
+  diary_session: "日记片段",
+  diary_summary: "日记汇总",
+  signature: "个性签名",
+  vision_inbound: "入站识图",
+  vision_sticker: "表情包打标",
+  embedding_memory: "记忆向量",
+  embedding_sticker: "表情包向量",
+  jev_gate: "Jev 群聊门控",
+  jev_continuity: "Jev 话题连续性",
+  jev_rerank: "Jev 记忆重排",
+  jev_sticker: "Jev 表情包选图",
+  jev_diary: "Jev 日记筛选",
+};
+
+const USAGE_KIND_META = {
+  llm: { label: "LLM", cls: "usage-kind-badge is-llm" },
+  vision: { label: "Vision", cls: "usage-kind-badge is-vision" },
+  embedding: { label: "Embedding", cls: "usage-kind-badge is-embedding" },
+  jev: { label: "Jev", cls: "usage-kind-badge is-jev" },
+};
+
+export function formatUsageSceneLabel(scene) {
+  const key = String(scene || "").trim();
+  return USAGE_SCENE_LABELS[key] || key || "未知场景";
+}
+
+export function formatFullNumber(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return "0";
+  return Math.round(n).toLocaleString("en-US");
+}
+
+export function formatCompactNumber(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return "0";
+  const abs = Math.abs(n);
+  const trimZero = (str) => str.replace(/\.0$/, "");
+  if (abs >= 1e9) return `${trimZero((n / 1e9).toFixed(1))}B`;
+  if (abs >= 1e6) return `${trimZero((n / 1e6).toFixed(1))}M`;
+  if (abs >= 1e3) return `${trimZero((n / 1e3).toFixed(1))}K`;
+  return String(Math.round(n));
+}
+
+export function formatCacheHitRate(rate) {
+  if (rate == null || rate === "" || !Number.isFinite(Number(rate))) return "—";
+  return `${(Number(rate) * 100).toFixed(1)}%`;
+}
+
+export function formatLatencyMs(ms) {
+  const n = Number(ms);
+  if (!Number.isFinite(n) || n <= 0) return "—";
+  if (n >= 1000) return `${(n / 1000).toFixed(2)} s`;
+  return `${Math.round(n)} ms`;
+}
+
+export function formatUptimeDuration(uptimeSec) {
+  if (uptimeSec == null || uptimeSec === "" || !Number.isFinite(Number(uptimeSec))) {
+    return "仅配置模式";
+  }
+  const total = Math.max(0, Math.floor(Number(uptimeSec)));
+  const days = Math.floor(total / 86400);
+  const hours = Math.floor((total % 86400) / 3600);
+  const mins = Math.floor((total % 3600) / 60);
+  const secs = total % 60;
+  if (days > 0) return `已运行 ${days} 天 ${hours} 小时 ${mins} 分`;
+  if (hours > 0) return `已运行 ${hours} 小时 ${mins} 分`;
+  if (mins > 0) return `已运行 ${mins} 分 ${secs} 秒`;
+  return `已运行 ${secs} 秒`;
+}
+
+export function formatMuteRemaining(remainingSec) {
+  if (remainingSec == null || remainingSec === "" || !Number.isFinite(Number(remainingSec))) {
+    return "直至解禁";
+  }
+  const total = Math.max(0, Math.floor(Number(remainingSec)));
+  const days = Math.floor(total / 86400);
+  const hours = Math.floor((total % 86400) / 3600);
+  const mins = Math.floor((total % 3600) / 60);
+  const secs = total % 60;
+  if (days > 0) return `剩余 ${days} 天 ${hours} 小时`;
+  if (hours > 0) return `剩余 ${hours} 小时 ${mins} 分`;
+  if (mins > 0) return `剩余 ${mins} 分 ${secs} 秒`;
+  return `剩余 ${secs} 秒`;
+}
+
 function renderOverview() {
   const d = state.overviewData;
   if (!d) return;
@@ -5091,6 +5205,9 @@ function renderOverview() {
     const memories = d.memories || {};
     const traces = d.traces || {};
     const diaries = d.diaries || {};
+    const todayUsage = d.today_usage || {};
+    const uptimeSec = d.uptime_sec ?? d.status?.uptime_sec ?? null;
+    const uptimeText = formatUptimeDuration(uptimeSec);
 
     const ownerTransports = Array.isArray(d.owner_transports)
       ? d.owner_transports
@@ -5104,6 +5221,16 @@ function renderOverview() {
         }`
       : "主人 QQ：未配置（点击设置）";
 
+    const todayTokens = Number(todayUsage.total_tokens || 0);
+    const todayReqs = Number(todayUsage.request_count || 0);
+    const todayErrs = Number(todayUsage.error_count || 0);
+    const todayLocalHits = Number(todayUsage.local_cache_hits || 0);
+    const todayHitRate = formatCacheHitRate(todayUsage.cache_hit_rate);
+    const todayUsageSubParts = [`请求 ${formatFullNumber(todayReqs)} 次`];
+    if (todayErrs > 0) todayUsageSubParts.push(`失败 ${formatFullNumber(todayErrs)}`);
+    if (todayLocalHits > 0) todayUsageSubParts.push(`省调 ${formatFullNumber(todayLocalHits)}`);
+    todayUsageSubParts.push("点击查看多模型用量统计");
+
     const kpis = [
       {
         title: "运行与连接",
@@ -5111,12 +5238,35 @@ function renderOverview() {
         badgeCls: d.bot_running
           ? "persona-badge badge-success"
           : "persona-badge persona-badge-accent",
-        value: d.bot_running ? "随 Bot 运行" : "独立配置台",
-        sub: `${bot.napcat_ws || "ws://127.0.0.1:8080/onebot/v11/ws"} · ${formatEnumLabel(
-          bot.access_mode || "blacklist"
-        )} · ${ownerStatusText}`,
+        value: d.bot_running ? uptimeText : "仅配置模式",
+        sub: `${d.bot_running ? "随 Bot 运行" : "独立配置台"} · ${
+          bot.napcat_ws || "ws://127.0.0.1:8080/onebot/v11/ws"
+        } · ${formatEnumLabel(bot.access_mode || "blacklist")} · ${ownerStatusText}`,
         jumpSettings: "access",
         focusField: "access.owner_qq",
+      },
+      {
+        title: "今日模型用量",
+        badge:
+          todayUsage.cache_hit_rate != null
+            ? `缓存命中 ${todayHitRate}`
+            : "今日统计",
+        badgeCls:
+          todayErrs > 0
+            ? "persona-badge persona-badge-warning"
+            : "persona-badge persona-badge-accent",
+        value:
+          todayTokens > 0
+            ? `${formatCompactNumber(todayTokens)} Tokens`
+            : `${formatFullNumber(todayReqs)} 次请求`,
+        valueTitle:
+          todayTokens > 0
+            ? `今日总计 ${formatFullNumber(todayTokens)} Tokens（输入 ${formatFullNumber(
+                todayUsage.input_tokens || 0
+              )} / 输出 ${formatFullNumber(todayUsage.output_tokens || 0)}）`
+            : "",
+        sub: todayUsageSubParts.join(" · "),
+        navPage: "usage",
       },
       {
         title: "人格预设",
@@ -5190,6 +5340,7 @@ function renderOverview() {
       const valEl = document.createElement("div");
       valEl.className = "kpi-value";
       valEl.textContent = item.value;
+      if (item.valueTitle) valEl.title = item.valueTitle;
 
       const subEl = document.createElement("div");
       subEl.className = "kpi-sub";
@@ -5199,6 +5350,85 @@ function renderOverview() {
       frag.appendChild(btn);
     }
     els.overviewKpiGrid.appendChild(frag);
+  }
+
+  if (els.overviewMutedGroups) {
+    els.overviewMutedGroups.textContent = "";
+    const mutedGroups = Array.isArray(d.muted_groups)
+      ? d.muted_groups
+      : Array.isArray(d.status?.muted_groups)
+        ? d.status.muted_groups
+        : [];
+    const head = document.createElement("div");
+    head.className = "overview-muted-head";
+    const titleWrap = document.createElement("div");
+    titleWrap.className = "overview-muted-title-wrap";
+    const titleEl = document.createElement("span");
+    titleEl.className = "overview-panel-title";
+    titleEl.textContent = "各群禁言状态";
+    const statusBadge = makeDiaryBadge(
+      mutedGroups.length === 0
+        ? "群禁言：正常（无禁言群）"
+        : `禁言中 ${mutedGroups.length} 个群`,
+      mutedGroups.length === 0
+        ? "persona-badge badge-success"
+        : "persona-badge persona-badge-warning"
+    );
+    titleWrap.append(titleEl, statusBadge);
+    head.appendChild(titleWrap);
+
+    const uptimeSec = d.uptime_sec ?? d.status?.uptime_sec ?? null;
+    const uptimePill = makeDiaryBadge(
+      `运行时长：${formatUptimeDuration(uptimeSec)}`,
+      "pill mono"
+    );
+    head.appendChild(uptimePill);
+    els.overviewMutedGroups.appendChild(head);
+
+    if (mutedGroups.length > 0) {
+      const list = document.createElement("div");
+      list.className = "overview-muted-list";
+      for (const g of mutedGroups) {
+        if (!g || typeof g !== "object") continue;
+        const isWhole = String(g.kind || "").toLowerCase() === "whole";
+        const item = document.createElement("div");
+        item.className = `muted-group-item${isWhole ? " is-whole" : ""}`;
+
+        const info = document.createElement("div");
+        info.className = "muted-group-info";
+        const gName = String(g.group_name || "").trim();
+        const gid = String(g.group_id || "").trim();
+        const nameEl = document.createElement("span");
+        nameEl.className = "muted-group-name";
+        nameEl.textContent = gName || (gid ? `群 ${gid}` : "未知群聊");
+        info.appendChild(nameEl);
+        if (gName && gid) {
+          const idEl = document.createElement("span");
+          idEl.className = "muted-group-id mono";
+          idEl.textContent = `群号 ${gid}`;
+          info.appendChild(idEl);
+        }
+
+        const right = document.createElement("div");
+        right.className = "muted-group-right";
+        right.appendChild(
+          makeDiaryBadge(
+            isWhole ? "全员禁言" : "被单人禁言",
+            isWhole
+              ? "persona-badge persona-badge-danger"
+              : "persona-badge persona-badge-warning"
+          )
+        );
+        const remainEl = document.createElement("span");
+        remainEl.className = "muted-group-remain mono";
+        remainEl.textContent = formatMuteRemaining(g.remaining_sec);
+        right.appendChild(remainEl);
+
+        item.append(info, right);
+        list.appendChild(item);
+      }
+      els.overviewMutedGroups.appendChild(list);
+    }
   }
 
   if (els.overviewLatestDiary) {
@@ -5812,6 +6042,480 @@ async function loadOverview() {
       `加载系统概览失败：${err instanceof Error ? err.message : String(err)}`,
       "danger"
     );
+  }
+}
+
+/* ---------- Multi-Model Usage Analytics ---------- */
+
+function syncUsageFilterTabsDom() {
+  if (els.usageWindowTabs) {
+    for (const btn of els.usageWindowTabs.querySelectorAll("[data-usage-window]")) {
+      const active = btn.getAttribute("data-usage-window") === state.usageWindow;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-selected", String(active));
+    }
+  }
+  if (els.usageKindTabs) {
+    for (const btn of els.usageKindTabs.querySelectorAll("[data-usage-kind]")) {
+      const active = btn.getAttribute("data-usage-kind") === state.usageKind;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-selected", String(active));
+    }
+  }
+}
+
+function makeUsageKindBadge(kind) {
+  const key = String(kind || "").toLowerCase();
+  const meta = USAGE_KIND_META[key] || {
+    label: key ? key.toUpperCase() : "UNKNOWN",
+    cls: "usage-kind-badge",
+  };
+  const span = document.createElement("span");
+  span.className = meta.cls;
+  span.textContent = meta.label;
+  return span;
+}
+
+function buildUsageShareCell(numerator, denominator) {
+  const td = document.createElement("td");
+  td.className = "usage-share-cell";
+  const ratio = denominator > 0 ? Math.min(1, Math.max(0, numerator / denominator)) : 0;
+  const pct = (ratio * 100).toFixed(1);
+
+  const wrap = document.createElement("div");
+  wrap.className = "usage-share-wrap";
+  const track = document.createElement("div");
+  track.className = "usage-share-track";
+  const fill = document.createElement("div");
+  fill.className = "usage-share-fill";
+  fill.style.width = `${pct}%`;
+  track.appendChild(fill);
+
+  const pctEl = document.createElement("span");
+  pctEl.className = "usage-share-pct mono";
+  pctEl.textContent = `${pct}%`;
+  wrap.append(track, pctEl);
+  td.appendChild(wrap);
+  return td;
+}
+
+function renderUsage() {
+  syncUsageFilterTabsDom();
+  const data = state.usageData;
+  if (!data) return;
+
+  if (els.usageTimezonePill) {
+    els.usageTimezonePill.textContent = `时区：${data.timezone || "Asia/Shanghai"}`;
+  }
+
+  const totals = data.totals || {};
+  const reqCount = Number(totals.request_count || 0);
+  const successCount = Number(totals.success_count ?? Math.max(0, reqCount - Number(totals.error_count || 0)));
+  const errCount = Number(totals.error_count || 0);
+  const localHits = Number(totals.local_cache_hits || 0);
+  const inputTokens = Number(totals.input_tokens || 0);
+  const cachedTokens = Number(totals.cached_tokens || 0);
+  const outputTokens = Number(totals.output_tokens || 0);
+  const reasoningTokens = Number(totals.reasoning_tokens || 0);
+  const totalTokens = Number(totals.total_tokens || 0);
+  const avgLatency = Number(totals.avg_latency_ms || 0);
+
+  if (els.usageKpiGrid) {
+    els.usageKpiGrid.textContent = "";
+    const successRateText =
+      reqCount > 0 ? `成功率 ${((successCount / reqCount) * 100).toFixed(1)}%` : "暂无请求";
+    const reqSubParts = [
+      successRateText,
+      errCount > 0 ? `失败 ${formatFullNumber(errCount)}` : "失败 0",
+    ];
+    if (localHits > 0) {
+      reqSubParts.push(`本地缓存省调 ${formatFullNumber(localHits)} 次`);
+    }
+
+    const outSubParts = [];
+    if (reasoningTokens > 0) {
+      outSubParts.push(`思考 Token ${formatCompactNumber(reasoningTokens)}`);
+    }
+    outSubParts.push(`平均耗时 ${formatLatencyMs(avgLatency)}`);
+
+    const cards = [
+      {
+        title: "总请求数",
+        badge: errCount > 0 ? `失败 ${formatCompactNumber(errCount)}` : "正常",
+        badgeCls:
+          errCount > 0
+            ? "persona-badge persona-badge-warning"
+            : "persona-badge badge-success",
+        value: formatCompactNumber(reqCount),
+        valueTitle: `${formatFullNumber(reqCount)} 次请求`,
+        sub: reqSubParts.join(" · "),
+      },
+      {
+        title: "总输入 Token",
+        badge: `总计 ${formatCompactNumber(totalTokens)}`,
+        badgeCls: "persona-badge persona-badge-accent",
+        value: formatCompactNumber(inputTokens),
+        valueTitle: `${formatFullNumber(inputTokens)} Input Tokens`,
+        sub: `完整计数 ${formatFullNumber(inputTokens)} · 占总 Token ${
+          totalTokens > 0 ? `${((inputTokens / totalTokens) * 100).toFixed(1)}%` : "—"
+        }`,
+      },
+      {
+        title: "Prompt 缓存命中率",
+        badge: "Cache Hit",
+        badgeCls: "persona-badge badge-success",
+        value: formatCacheHitRate(totals.cache_hit_rate),
+        valueTitle: `已命中缓存 ${formatFullNumber(cachedTokens)} / 输入 ${formatFullNumber(inputTokens)} Tokens`,
+        sub: `命中缓存 ${formatCompactNumber(cachedTokens)} Tokens（${formatFullNumber(cachedTokens)}）`,
+      },
+      {
+        title: "总输出 Token",
+        badge: formatLatencyMs(avgLatency),
+        badgeCls: "persona-badge",
+        value: formatCompactNumber(outputTokens),
+        valueTitle: `${formatFullNumber(outputTokens)} Output Tokens${
+          reasoningTokens > 0 ? `（含思考 ${formatFullNumber(reasoningTokens)}）` : ""
+        }`,
+        sub: outSubParts.join(" · "),
+      },
+    ];
+
+    const frag = document.createDocumentFragment();
+    for (const c of cards) {
+      const card = document.createElement("div");
+      card.className = "usage-kpi-card";
+      const head = document.createElement("div");
+      head.className = "kpi-card-head";
+      const titleEl = document.createElement("span");
+      titleEl.className = "kpi-title";
+      titleEl.textContent = c.title;
+      head.append(titleEl, makeDiaryBadge(c.badge, c.badgeCls));
+
+      const valEl = document.createElement("div");
+      valEl.className = "kpi-value mono";
+      valEl.textContent = c.value;
+      if (c.valueTitle) valEl.title = c.valueTitle;
+
+      const subEl = document.createElement("div");
+      subEl.className = "kpi-sub";
+      subEl.textContent = c.sub;
+
+      card.append(head, valEl, subEl);
+      frag.appendChild(card);
+    }
+    els.usageKpiGrid.appendChild(frag);
+  }
+
+  if (els.usageTrendChart) {
+    els.usageTrendChart.textContent = "";
+    const series = Array.isArray(data.series) ? data.series : [];
+    const maxTokens = series.reduce((m, pt) => Math.max(m, Number(pt?.total_tokens || 0)), 0);
+    const maxReqs = series.reduce((m, pt) => Math.max(m, Number(pt?.request_count || 0)), 0);
+    const maxHits = series.reduce((m, pt) => Math.max(m, Number(pt?.local_cache_hits || 0)), 0);
+    const useTokens = maxTokens > 0;
+    const useReqs = !useTokens && maxReqs > 0;
+    const maxVal = useTokens ? maxTokens : useReqs ? maxReqs : maxHits;
+
+    if (els.usageChartMetricPill) {
+      els.usageChartMetricPill.textContent = useTokens
+        ? "按总 Token"
+        : useReqs
+          ? "按请求数"
+          : "按本地缓存省调";
+    }
+
+    if (series.length === 0 || maxVal <= 0) {
+      const empty = document.createElement("div");
+      empty.className = "usage-empty";
+      empty.textContent = "当前时间窗与筛选条件下暂无用量趋势数据。";
+      els.usageTrendChart.appendChild(empty);
+    } else {
+      const barsWrap = document.createElement("div");
+      barsWrap.className = "usage-chart-bars";
+      const step = series.length > 20 ? 3 : series.length > 12 ? 2 : 1;
+
+      for (let i = 0; i < series.length; i += 1) {
+        const pt = series[i] || {};
+        const ptTokens = Number(pt.total_tokens || 0);
+        const ptReqs = Number(pt.request_count || 0);
+        const ptErrs = Number(pt.error_count || 0);
+        const ptHits = Number(pt.local_cache_hits || 0);
+        const ptIn = Number(pt.input_tokens || 0);
+        const ptCached = Number(pt.cached_tokens || 0);
+        const ptOut = Number(pt.output_tokens || 0);
+        const metricVal = useTokens ? ptTokens : useReqs ? ptReqs : ptHits;
+        const pct = maxVal > 0 ? Math.round((metricVal / maxVal) * 100) : 0;
+
+        const col = document.createElement("div");
+        col.className = "usage-bar-col";
+        const tipLines = [
+          `时段：${pt.label || "--"}`,
+          `请求：${formatFullNumber(ptReqs)}（失败 ${formatFullNumber(ptErrs)}${
+            ptHits > 0 ? `，省调 ${formatFullNumber(ptHits)}` : ""
+          }）`,
+          `输入：${formatFullNumber(ptIn)}（缓存命中 ${formatFullNumber(ptCached)}）`,
+          `输出：${formatFullNumber(ptOut)}`,
+          `总计：${formatFullNumber(ptTokens)} Tokens`,
+        ];
+        col.title = tipLines.join("\n");
+
+        const track = document.createElement("div");
+        track.className = "usage-bar-track";
+        const fill = document.createElement("div");
+        fill.className = metricVal > 0 ? "usage-bar-fill" : "usage-bar-fill is-zero";
+        fill.style.height = metricVal > 0 ? `${Math.max(4, pct)}%` : "2px";
+        track.appendChild(fill);
+
+        const lbl = document.createElement("span");
+        lbl.className = "usage-bar-label mono";
+        const showLabel = i === 0 || i === series.length - 1 || i % step === 0;
+        lbl.textContent = showLabel ? String(pt.label || "") : "";
+
+        col.append(track, lbl);
+        barsWrap.appendChild(col);
+      }
+      els.usageTrendChart.appendChild(barsWrap);
+    }
+  }
+
+  const byModel = Array.isArray(data.by_model) ? data.by_model : [];
+  const shareByTokens = totalTokens > 0;
+  const shareDenom = shareByTokens ? totalTokens : reqCount;
+
+  if (els.usageModelCount) {
+    els.usageModelCount.textContent = `${byModel.length} 项`;
+  }
+  if (els.usageModelTable) {
+    els.usageModelTable.textContent = "";
+    if (byModel.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "usage-empty";
+      empty.textContent = "暂无按模型汇总记录。";
+      els.usageModelTable.appendChild(empty);
+    } else {
+      const table = document.createElement("table");
+      table.className = "usage-table";
+      const thead = document.createElement("thead");
+      const headRow = document.createElement("tr");
+      for (const [label, num] of [
+        ["类型", false],
+        ["模型名", false],
+        ["请求 / 失败", true],
+        ["输入 Token", true],
+        ["缓存命中率", true],
+        ["输出 Token", true],
+        ["平均耗时", true],
+        [shareByTokens ? "Token 占比" : "请求占比", false],
+      ]) {
+        const th = document.createElement("th");
+        th.textContent = label;
+        if (num) th.className = "usage-num-col";
+        headRow.appendChild(th);
+      }
+      thead.appendChild(headRow);
+      table.appendChild(thead);
+
+      const tbody = document.createElement("tbody");
+      for (const row of byModel) {
+        const tr = document.createElement("tr");
+
+        const tdKind = document.createElement("td");
+        tdKind.appendChild(makeUsageKindBadge(row.kind));
+
+        const tdModel = document.createElement("td");
+        const modelSpan = document.createElement("span");
+        modelSpan.className = "usage-model-name mono";
+        modelSpan.textContent = String(row.model || "unknown");
+        modelSpan.title = String(row.model || "unknown");
+        tdModel.appendChild(modelSpan);
+
+        const tdReq = document.createElement("td");
+        tdReq.className = "usage-num-col mono";
+        tdReq.textContent = `${formatFullNumber(row.request_count || 0)} / ${formatFullNumber(
+          row.error_count || 0
+        )}`;
+
+        const tdIn = document.createElement("td");
+        tdIn.className = "usage-num-col mono";
+        tdIn.textContent = formatCompactNumber(row.input_tokens || 0);
+        tdIn.title = `${formatFullNumber(row.input_tokens || 0)} Input Tokens`;
+
+        const tdCache = document.createElement("td");
+        tdCache.className = "usage-num-col mono";
+        tdCache.textContent = formatCacheHitRate(row.cache_hit_rate);
+        if (Number(row.cached_tokens || 0) > 0) {
+          tdCache.title = `缓存命中 ${formatFullNumber(row.cached_tokens)} Tokens`;
+        }
+
+        const tdOut = document.createElement("td");
+        tdOut.className = "usage-num-col mono";
+        tdOut.textContent = formatCompactNumber(row.output_tokens || 0);
+        tdOut.title = `${formatFullNumber(row.output_tokens || 0)} Output Tokens`;
+        if (Number(row.reasoning_tokens || 0) > 0) {
+          const note = document.createElement("span");
+          note.className = "usage-sub-note";
+          note.textContent = `思考 ${formatCompactNumber(row.reasoning_tokens)}`;
+          tdOut.appendChild(note);
+        }
+
+        const tdLat = document.createElement("td");
+        tdLat.className = "usage-num-col mono";
+        tdLat.textContent = formatLatencyMs(row.avg_latency_ms);
+
+        const tdShare = buildUsageShareCell(
+          shareByTokens ? Number(row.total_tokens || 0) : Number(row.request_count || 0),
+          shareDenom
+        );
+
+        tr.append(tdKind, tdModel, tdReq, tdIn, tdCache, tdOut, tdLat, tdShare);
+        tbody.appendChild(tr);
+      }
+      table.appendChild(tbody);
+      els.usageModelTable.appendChild(table);
+    }
+  }
+
+  const byScene = Array.isArray(data.by_scene) ? data.by_scene : [];
+  if (els.usageSceneCount) {
+    els.usageSceneCount.textContent = `${byScene.length} 项`;
+  }
+  if (els.usageSceneTable) {
+    els.usageSceneTable.textContent = "";
+    if (byScene.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "usage-empty";
+      empty.textContent = "暂无按场景拆分记录。";
+      els.usageSceneTable.appendChild(empty);
+    } else {
+      const table = document.createElement("table");
+      table.className = "usage-table";
+      const thead = document.createElement("thead");
+      const headRow = document.createElement("tr");
+      for (const [label, num] of [
+        ["场景", false],
+        ["类型", false],
+        ["请求 / 失败 / 省调", true],
+        ["输入 Token", true],
+        ["缓存命中率", true],
+        ["输出 Token", true],
+        ["平均耗时", true],
+        [shareByTokens ? "Token 占比" : "请求占比", false],
+      ]) {
+        const th = document.createElement("th");
+        th.textContent = label;
+        if (num) th.className = "usage-num-col";
+        headRow.appendChild(th);
+      }
+      thead.appendChild(headRow);
+      table.appendChild(thead);
+
+      const tbody = document.createElement("tbody");
+      for (const row of byScene) {
+        const tr = document.createElement("tr");
+
+        const tdScene = document.createElement("td");
+        const rawScene = String(row.scene || "");
+        const sceneLabel = formatUsageSceneLabel(rawScene);
+        const sceneMain = document.createElement("span");
+        sceneMain.textContent = sceneLabel;
+        sceneMain.title = rawScene;
+        tdScene.appendChild(sceneMain);
+        if (sceneLabel !== rawScene && rawScene) {
+          const codeSub = document.createElement("span");
+          codeSub.className = "usage-sub-note mono";
+          codeSub.textContent = rawScene;
+          tdScene.appendChild(codeSub);
+        }
+
+        const tdKind = document.createElement("td");
+        tdKind.appendChild(makeUsageKindBadge(row.kind));
+
+        const tdReq = document.createElement("td");
+        tdReq.className = "usage-num-col mono";
+        tdReq.textContent = `${formatFullNumber(row.request_count || 0)} / ${formatFullNumber(
+          row.error_count || 0
+        )} / ${formatFullNumber(row.local_cache_hits || 0)}`;
+
+        const tdIn = document.createElement("td");
+        tdIn.className = "usage-num-col mono";
+        tdIn.textContent = formatCompactNumber(row.input_tokens || 0);
+        tdIn.title = `${formatFullNumber(row.input_tokens || 0)} Input Tokens`;
+
+        const tdCache = document.createElement("td");
+        tdCache.className = "usage-num-col mono";
+        tdCache.textContent = formatCacheHitRate(row.cache_hit_rate);
+        if (Number(row.cached_tokens || 0) > 0) {
+          tdCache.title = `缓存命中 ${formatFullNumber(row.cached_tokens)} Tokens`;
+        }
+
+        const tdOut = document.createElement("td");
+        tdOut.className = "usage-num-col mono";
+        tdOut.textContent = formatCompactNumber(row.output_tokens || 0);
+        tdOut.title = `${formatFullNumber(row.output_tokens || 0)} Output Tokens`;
+        if (Number(row.reasoning_tokens || 0) > 0) {
+          const note = document.createElement("span");
+          note.className = "usage-sub-note";
+          note.textContent = `思考 ${formatCompactNumber(row.reasoning_tokens)}`;
+          tdOut.appendChild(note);
+        }
+
+        const tdLat = document.createElement("td");
+        tdLat.className = "usage-num-col mono";
+        tdLat.textContent = formatLatencyMs(row.avg_latency_ms);
+
+        const tdShare = buildUsageShareCell(
+          shareByTokens ? Number(row.total_tokens || 0) : Number(row.request_count || 0),
+          shareDenom
+        );
+
+        tr.append(tdScene, tdKind, tdReq, tdIn, tdCache, tdOut, tdLat, tdShare);
+        tbody.appendChild(tr);
+      }
+      table.appendChild(tbody);
+      els.usageSceneTable.appendChild(table);
+    }
+  }
+}
+
+async function loadUsage() {
+  const reqSeq = ++state.usageReqSeq;
+  state.usageLoading = true;
+  syncUsageFilterTabsDom();
+  if (els.btnUsageRefresh) {
+    els.btnUsageRefresh.disabled = true;
+    els.btnUsageRefresh.textContent = "刷新中...";
+  }
+  const params = new URLSearchParams();
+  params.set("window", state.usageWindow || "today");
+  params.set("kind", state.usageKind || "all");
+  try {
+    const res = await apiFetch(`/api/usage?${params.toString()}`);
+    if (reqSeq !== state.usageReqSeq) return;
+    const data = res.data || {};
+    if (res.status === 401) {
+      openAuthModal("请输入访问令牌以查看用量统计。");
+      return;
+    }
+    if (!res.ok) {
+      showToast(data.detail || "加载用量统计失败。", "danger");
+      return;
+    }
+    state.usageData = data;
+    renderUsage();
+  } catch (err) {
+    if (reqSeq !== state.usageReqSeq) return;
+    showToast(
+      `加载用量统计失败：${err instanceof Error ? err.message : String(err)}`,
+      "danger"
+    );
+  } finally {
+    if (reqSeq === state.usageReqSeq) {
+      state.usageLoading = false;
+      if (els.btnUsageRefresh) {
+        els.btnUsageRefresh.disabled = false;
+        els.btnUsageRefresh.textContent = "刷新";
+      }
+    }
   }
 }
 
@@ -6583,6 +7287,98 @@ function makeChatBadge(text, extraCls = "") {
   return span;
 }
 
+const _MEDIA_TAG_TOKEN_RE =
+  /\[(图片|梗图|擦边\/色图|表情包|动画表情)(?:[:：]\s*([^\]]*))?\]/g;
+
+function _normMediaCaption(text) {
+  return String(text || "")
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, " ")
+    .replace(/[。，、.!！?？;；:：\s]+$/g, "");
+}
+
+function _isTagCompatibleWithMedia(tag, item) {
+  const kind = String(item?.kind || "").toLowerCase();
+  const cat = String(item?.category || "").toLowerCase();
+  const hasStickerId = item?.sticker_id != null && item?.sticker_id !== "";
+  const isSticker = kind === "sticker" || cat === "sticker" || hasStickerId;
+  if (tag === "表情包" || tag === "动画表情") return isSticker;
+  if (tag === "擦边/色图") return kind === "nsfw" || cat === "nsfw" || !isSticker;
+  if (tag === "梗图") return kind === "meme" || cat === "meme" || !isSticker;
+  return !isSticker;
+}
+
+export function stripRedundantMediaText(content, media) {
+  const raw = String(content ?? "");
+  if (!Array.isArray(media) || media.length === 0) {
+    return raw;
+  }
+  const pool = media
+    .filter((item) => item && typeof item === "object")
+    .map((item) => ({
+      item,
+      captionNorm: _normMediaCaption(item.caption),
+      used: false,
+    }));
+  if (pool.length === 0) {
+    return raw;
+  }
+
+  let strippedAny = false;
+  const replaced = raw.replace(_MEDIA_TAG_TOKEN_RE, (fullMatch, tag, body) => {
+    const bodyNorm = _normMediaCaption(body);
+    let matchedIdx = -1;
+
+    if (bodyNorm) {
+      // 1. Exact or containment caption match
+      matchedIdx = pool.findIndex(
+        (entry) =>
+          !entry.used &&
+          entry.captionNorm &&
+          (entry.captionNorm === bodyNorm ||
+            bodyNorm.includes(entry.captionNorm) ||
+            entry.captionNorm.includes(bodyNorm))
+      );
+      // 2. Fallback: media card has empty caption but compatible kind
+      if (matchedIdx < 0) {
+        matchedIdx = pool.findIndex(
+          (entry) =>
+            !entry.used &&
+            !entry.captionNorm &&
+            _isTagCompatibleWithMedia(tag, entry.item)
+        );
+      }
+    } else {
+      // Bare tag like [图片] or [表情包]: match compatible unused media item
+      matchedIdx = pool.findIndex(
+        (entry) => !entry.used && _isTagCompatibleWithMedia(tag, entry.item)
+      );
+      if (matchedIdx < 0) {
+        matchedIdx = pool.findIndex((entry) => !entry.used);
+      }
+    }
+
+    if (matchedIdx >= 0) {
+      pool[matchedIdx].used = true;
+      strippedAny = true;
+      return "";
+    }
+    return fullMatch;
+  });
+
+  if (!strippedAny) {
+    return raw;
+  }
+
+  return replaced
+    .replace(/[ \t]+\n/g, "\n")
+    .replace(/\n[ \t]+/g, "\n")
+    .replace(/[ \t]{2,}/g, " ")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
 function renderBubbleContent(bubbleEl, rawText) {
   bubbleEl.textContent = "";
   let rest = String(rawText ?? "");
@@ -7248,7 +8044,18 @@ function renderChatStream() {
     const bubble = document.createElement("div");
     bubble.className = "chat-bubble";
     if (isBot && primaryTrace?.dry_run) bubble.classList.add("is-dryrun");
-    renderBubbleContent(bubble, msg.content);
+    const hasMedia = Array.isArray(msg.media) && msg.media.length > 0;
+    const displayContent = hasMedia
+      ? stripRedundantMediaText(msg.content, msg.media)
+      : msg.content;
+    if (!hasMedia || displayContent) {
+      const textWrap = document.createElement("div");
+      textWrap.className = "chat-bubble-text";
+      renderBubbleContent(textWrap, displayContent);
+      if (textWrap.childNodes.length > 0 || !hasMedia) {
+        bubble.appendChild(textWrap);
+      }
+    }
     renderBubbleMedia(bubble, msg.media);
     if (primaryTrace) {
       bubble.title = "点击查看全链路 Trace 透视";
@@ -7876,6 +8683,9 @@ function bindEvents() {
   if (els.modeLogs) {
     els.modeLogs.addEventListener("click", () => switchPage("logs"));
   }
+  if (els.modeUsage) {
+    els.modeUsage.addEventListener("click", () => switchPage("usage"));
+  }
   if (els.modeSettings) {
     els.modeSettings.addEventListener("click", () => switchPage("settings"));
   }
@@ -7912,6 +8722,33 @@ function bindEvents() {
   if (els.btnOverviewRefresh) {
     els.btnOverviewRefresh.addEventListener("click", () => {
       void loadOverview();
+    });
+  }
+  if (els.btnUsageRefresh) {
+    els.btnUsageRefresh.addEventListener("click", () => {
+      void loadUsage();
+    });
+  }
+  if (els.usageWindowTabs) {
+    els.usageWindowTabs.addEventListener("click", (ev) => {
+      const target = ev.target instanceof Element ? ev.target : null;
+      const btn = target ? target.closest("[data-usage-window]") : null;
+      if (!btn) return;
+      const nextWin = btn.getAttribute("data-usage-window");
+      if (!nextWin || nextWin === state.usageWindow) return;
+      state.usageWindow = nextWin;
+      void loadUsage();
+    });
+  }
+  if (els.usageKindTabs) {
+    els.usageKindTabs.addEventListener("click", (ev) => {
+      const target = ev.target instanceof Element ? ev.target : null;
+      const btn = target ? target.closest("[data-usage-kind]") : null;
+      if (!btn) return;
+      const nextKind = btn.getAttribute("data-usage-kind");
+      if (!nextKind || nextKind === state.usageKind) return;
+      state.usageKind = nextKind;
+      void loadUsage();
     });
   }
   if (els.btnChatsRefresh) {
@@ -8299,6 +9136,8 @@ function bindEvents() {
         await loadMemories();
       } else if (state.activePage === "logs") {
         await refreshActiveLogsView();
+      } else if (state.activePage === "usage") {
+        await loadUsage();
       }
       closeAuthModal();
       showToast("身份验证成功。", "success");
