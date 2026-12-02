@@ -38,6 +38,7 @@ from spectra.db import Database
 from spectra.llm import AgentResult, LLMClient, TokenUsage, ToolSpec
 from spectra.messages import MessageRecord, MessageStore
 from spectra.napcat import InboundMessage, NapCatAdapter
+from spectra.profile_synthesis import ProfileSynthesisManager
 from spectra.vision import MODEL_IMAGE_MAX_BYTES, ImageCaptioner
 
 
@@ -1294,9 +1295,29 @@ async def test_e2e_multi_episode_consolidation_jargon_and_recall_lifecycle(
     def llm_handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content)
         sys_text = body["messages"][0]["content"]
-        if "后台长期记忆整理器" in sys_text:
+        if "每日画像综合整理器" in sys_text:
+            out = {"group_profile": "轻松吐槽、爱聊奶茶咖啡", "user_brief_updates": []}
+            return httpx.Response(
+                200,
+                json=_chat_completion_json(
+                    model="gpt-4o", content=json.dumps(out, ensure_ascii=False)
+                ),
+            )
+        if "已结束的对话片段（上下文 A）" in sys_text:
             consolidation_requests.append(body)
-            if "抹茶拿铁" in body["messages"][1]["content"]:
+            if "画像观察记录员" in body["messages"][1]["content"]:
+                obs = (
+                    {"group_note": "轻松吐槽、爱聊奶茶咖啡", "user_notes": []}
+                    if "抹茶拿铁" in sys_text
+                    else {"group_note": None, "user_notes": []}
+                )
+                return httpx.Response(
+                    200,
+                    json=_chat_completion_json(
+                        model="gpt-4o", content=json.dumps(obs, ensure_ascii=False)
+                    ),
+                )
+            if "抹茶拿铁" in sys_text:
                 return httpx.Response(
                     200,
                     json=_chat_completion_json(
@@ -1490,7 +1511,14 @@ async def test_e2e_multi_episode_consolidation_jargon_and_recall_lifecycle(
 
             # Deterministically wait for Episode 1 background consolidation to complete.
             await bot.consolidator.flush()
-            assert len(consolidation_requests) == 1
+            assert len(consolidation_requests) == 2
+            assert bot.memory_store is not None
+            await ProfileSynthesisManager(
+                config=cfg,
+                message_store=bot.message_store,
+                memory_store=bot.memory_store,
+                llm_client=llm_client,
+            ).run_once(force=True)
             sess_after_ep1 = await bot.session_store.get_or_create("group:80001")
             assert sess_after_ep1.last_extracted_id > 0
 

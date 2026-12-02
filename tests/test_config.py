@@ -643,7 +643,7 @@ def test_model_json_schema_has_webui_metadata() -> None:
     assert defs["MemoryConfig"]["properties"]["prompts"]["x_collapsed"] is True
     for field_name, meta in defs["MemoryPromptsConfig"]["properties"].items():
         assert meta["x_widget"] == "textarea", f"MemoryPromptsConfig.{field_name}"
-        assert meta["x_rows"] == 10, f"MemoryPromptsConfig.{field_name}"
+        assert 5 <= meta["x_rows"] <= 10, f"MemoryPromptsConfig.{field_name}"
 
     assert defs["StickerConfig"]["properties"]["prompts"]["x_collapsed"] is True
     sp = defs["StickerPromptsConfig"]["properties"]

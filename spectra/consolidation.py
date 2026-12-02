@@ -23,19 +23,20 @@ from zoneinfo import ZoneInfo
 
 from spectra.config import (
     DEFAULT_GROUP_CONSOLIDATION_PROMPT,
+    DEFAULT_GROUP_MEMORY_EXTRACT_PROMPT,
+    DEFAULT_GROUP_OBSERVATION_PROMPT,
     DEFAULT_PRIVATE_CONSOLIDATION_PROMPT,
+    DEFAULT_PRIVATE_MEMORY_EXTRACT_PROMPT,
+    DEFAULT_PRIVATE_OBSERVATION_PROMPT,
     AppConfig,
 )
 from spectra.llm import LLMClient
 from spectra.memory import (
-    GroupProfile,
     JargonEntry,
     MemoryItem,
     MemoryKind,
     MemoryStore,
     MemoryVisibility,
-    PublicUserProfile,
-    UserProfile,
 )
 from spectra.messages import MessageRecord, MessageStore
 from spectra.sessions import ClosedEpisode, SessionStore
@@ -48,6 +49,19 @@ _VALID_MEMORY_KINDS: frozenset[str] = frozenset(
 _JSON_FENCE_RE = re.compile(
     r"^\s*```(?:json)?\s*\n?(.*?)\n?\s*```\s*$",
     re.DOTALL | re.IGNORECASE,
+)
+_LEADING_DATE_RE = re.compile(
+    r"^(?:\d{4}[-/年]\d{1,2}[-/月]\d{1,2}日?"
+    r"(?:\s*(?:凌晨|清晨|早上|上午|中午|下午|傍晚|晚上|夜间|半夜))?"
+    r"(?:\s*\d{1,2}:\d{2})?)[，,：:\s]+"
+)
+_LEADING_KIND_TAG_RE = re.compile(
+    r"^[\[\【](?:事实|偏好|事件|约定|fact|preference|event|promise)[\]\】][，,：:\s]*",
+    re.IGNORECASE,
+)
+_LEADING_SCENE_RE = re.compile(
+    r"^(?:在本群中?|在群里|群里|在私聊中?|私聊中|在私聊里)"
+    r"(?:(?:表示|提到|说|称|聊到)[，,：:\s]*)?[，,：:\s]*"
 )
 
 _GROUP_SYSTEM_PROMPT = DEFAULT_GROUP_CONSOLIDATION_PROMPT
@@ -67,6 +81,7 @@ class ConsolidationResult:
     memories_superseded: int
     jargon_upserted: int
     degraded: bool = False
+    observations_added: int = 0
 
 
 def _zero_result(
@@ -84,7 +99,21 @@ def _zero_result(
         memories_superseded=0,
         jargon_upserted=0,
         degraded=degraded,
+        observations_added=0,
     )
+
+
+def _clean_memory_content(text: str) -> str:
+    """Strip leading redundant date, scene, and kind-bracket prefixes."""
+    cleaned = text.strip()
+    while cleaned:
+        updated = _LEADING_DATE_RE.sub("", cleaned).strip()
+        updated = _LEADING_KIND_TAG_RE.sub("", updated).strip()
+        updated = _LEADING_SCENE_RE.sub("", updated).strip()
+        if updated == cleaned:
+            break
+        cleaned = updated
+    return cleaned
 
 
 def _strip_json_fences(raw: str) -> str:
@@ -171,47 +200,6 @@ def _extract_alias_list(raw: Any) -> list[str]:
         if isinstance(item, str) and item.strip():
             aliases.append(item.strip())
     return aliases
-
-
-def _serialize_group_profile(profile: GroupProfile | None) -> dict[str, Any] | None:
-    if profile is None:
-        return None
-    return {
-        "group_id": profile.group_id,
-        "interaction_style": profile.interaction_style,
-        "frequent_topics": profile.frequent_topics,
-        "taboos_and_boundaries": profile.taboos_and_boundaries,
-        "member_notes": profile.member_notes,
-    }
-
-
-def _serialize_public_user_profile(
-    profile: PublicUserProfile,
-) -> dict[str, Any]:
-    return {
-        "user_id": profile.user_id,
-        "aliases": list(profile.aliases),
-        "interaction_style": profile.interaction_style,
-        "topic_preferences": profile.topic_preferences,
-        "relationship": profile.relationship,
-        "recent_focus": profile.recent_focus,
-    }
-
-
-def _serialize_private_user_profile(
-    profile: UserProfile | None,
-) -> dict[str, Any] | None:
-    if profile is None:
-        return None
-    return {
-        "user_id": profile.user_id,
-        "aliases": list(profile.aliases),
-        "interaction_style": profile.interaction_style,
-        "topic_preferences": profile.topic_preferences,
-        "relationship": profile.relationship,
-        "recent_focus": profile.recent_focus,
-        "private_notes": profile.private_notes,
-    }
 
 
 def _serialize_memory_item(item: MemoryItem) -> dict[str, Any]:
@@ -414,75 +402,81 @@ class MemoryConsolidator:
                 lines.append(f"[{ts_str}] User({rec.user_id}): {rec.content}")
         return "\n".join(lines)
 
-    def _build_llm_messages(
+    def _build_shared_prefix(
         self,
         *,
         episode: ClosedEpisode,
         is_group: bool,
         transcript: str,
         human_speaker_ids: list[str],
-        group_profile: GroupProfile | None,
-        public_user_profiles: dict[str, PublicUserProfile],
-        private_user_profile: UserProfile | None,
+    ) -> dict[str, Any]:
+        meta: dict[str, Any] = {
+            "chat_type": "group" if is_group else "private",
+            "session_key": episode.session_key,
+            "episode_id": episode.episode_id,
+            "timezone": self._config.session.timezone,
+            **(
+                {
+                    "group_id": episode.group_id,
+                    "active_human_speaker_ids": human_speaker_ids,
+                }
+                if is_group
+                else {"user_id": episode.user_id}
+            ),
+        }
+        mj = json.dumps(meta, ensure_ascii=False, indent=2)
+        c = (
+            f"以下是已结束的对话片段（上下文 A）：\n## 对话元信息（JSON）\n{mj}"
+            f"\n\n## 已结束对话片段原文\n{transcript}"
+        )
+        return {"role": "system", "content": c}
+
+    def _build_memory_extract_messages(
+        self,
+        *,
+        shared_prefix_msg: dict[str, Any],
+        is_group: bool,
         existing_memories: list[MemoryItem],
         existing_jargon: list[JargonEntry],
     ) -> list[dict[str, Any]]:
+        p = self._config.memory.prompts
+        mems = [_serialize_memory_item(m) for m in existing_memories]
         if is_group:
-            system_prompt = (
-                self._config.memory.prompts.group_consolidation_prompt.strip()
-                or DEFAULT_GROUP_CONSOLIDATION_PROMPT
+            task = (
+                p.group_consolidation_prompt.strip()
+                or DEFAULT_GROUP_MEMORY_EXTRACT_PROMPT
             )
-            context_payload: dict[str, Any] = {
-                "chat_type": "group",
-                "session_key": episode.session_key,
-                "group_id": episode.group_id,
-                "episode_id": episode.episode_id,
-                "timezone": self._config.session.timezone,
-                "active_human_speaker_ids": human_speaker_ids,
-                "existing_group_profile": _serialize_group_profile(group_profile),
-                "existing_public_user_profiles": [
-                    _serialize_public_user_profile(public_user_profiles[uid])
-                    for uid in human_speaker_ids
-                    if uid in public_user_profiles
-                ],
-                "existing_memories": [
-                    _serialize_memory_item(m) for m in existing_memories
-                ],
+            payload: dict[str, Any] = {
+                "existing_memories": mems,
                 "existing_group_jargon": [
                     _serialize_jargon(j) for j in existing_jargon
                 ],
             }
+            hdr = "已有活跃记忆与黑话（JSON）："
         else:
-            system_prompt = (
-                self._config.memory.prompts.private_consolidation_prompt.strip()
-                or DEFAULT_PRIVATE_CONSOLIDATION_PROMPT
+            task = (
+                p.private_consolidation_prompt.strip()
+                or DEFAULT_PRIVATE_MEMORY_EXTRACT_PROMPT
             )
-            context_payload = {
-                "chat_type": "private",
-                "session_key": episode.session_key,
-                "user_id": episode.user_id,
-                "episode_id": episode.episode_id,
-                "timezone": self._config.session.timezone,
-                "existing_user_profile": _serialize_private_user_profile(
-                    private_user_profile
-                ),
-                "existing_memories": [
-                    _serialize_memory_item(m) for m in existing_memories
-                ],
-            }
-
-        context_json = json.dumps(context_payload, ensure_ascii=False, indent=2)
-        user_prompt = (
-            "## 当前作用域已有上下文（JSON）\n"
-            f"{context_json}\n\n"
-            "## 本次已结束对话片段原文\n"
-            f"{transcript}\n\n"
-            "请严格按照系统提示的 JSON Schema 输出增量更新结果（只输出 JSON）。"
-        )
+            payload = {"existing_memories": mems}
+            hdr = "已有活跃记忆（JSON）："
+        body = json.dumps(payload, ensure_ascii=False, indent=2)
         return [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
+            shared_prefix_msg,
+            {"role": "user", "content": f"{task}\n\n{hdr}\n{body}"},
         ]
+
+    def _build_observation_messages(
+        self, *, shared_prefix_msg: dict[str, Any], is_group: bool
+    ) -> list[dict[str, Any]]:
+        p = self._config.memory.prompts
+        obs = (
+            p.group_observation_prompt.strip() or DEFAULT_GROUP_OBSERVATION_PROMPT
+            if is_group
+            else p.private_observation_prompt.strip()
+            or DEFAULT_PRIVATE_OBSERVATION_PROMPT
+        )
+        return [shared_prefix_msg, {"role": "user", "content": obs}]
 
     async def maybe_cleanup_expired_messages(self, *, force: bool = False) -> int:
         """Delete expired messages safely behind the session protection watermark.
@@ -589,22 +583,12 @@ class MemoryConsolidator:
         bounded_records = non_empty_records[-max_msgs:]
         transcript = self._format_transcript(bounded_records, is_group=is_group)
 
-        # 2. Load existing scope-isolated context outside any DB transaction.
-        group_profile: GroupProfile | None = None
-        public_user_profiles: dict[str, PublicUserProfile] = {}
-        private_user_profile: UserProfile | None = None
+        # 2. Load existing scope-isolated memories & jargon outside any DB tx.
         existing_memories: list[MemoryItem] = []
         existing_jargon: list[JargonEntry] = []
-        known_aliases: dict[str, set[str]] = {uid: set() for uid in human_speaker_ids}
 
         if is_group:
             assert episode.group_id is not None
-            group_profile = await self._memory_store.get_group_profile(episode.group_id)
-            for uid in human_speaker_ids:
-                pub = await self._memory_store.get_public_user_profile(uid)
-                if pub is not None:
-                    public_user_profiles[uid] = pub
-                    known_aliases[uid] = {a.casefold() for a in pub.aliases}
             existing_memories = await self._memory_store.list_active_memories(
                 group_id=episode.group_id,
                 active_speaker_ids=human_speaker_ids,
@@ -616,7 +600,6 @@ class MemoryConsolidator:
             )
         else:
             peer_id = human_speaker_ids[0]
-            private_user_profile = await self._memory_store.get_user_profile(peer_id)
             existing_memories = await self._memory_store.list_active_memories(
                 group_id=None,
                 user_id=peer_id,
@@ -625,21 +608,22 @@ class MemoryConsolidator:
 
         visible_existing_ids: set[int] = {item.id for item in existing_memories}
 
-        # 3. Call LLM outside any DB transaction.
-        llm_messages = self._build_llm_messages(
+        # 3. Build shared prefix A once, then run Call 1 (memory/jargon).
+        shared_prefix_msg = self._build_shared_prefix(
             episode=episode,
             is_group=is_group,
             transcript=transcript,
             human_speaker_ids=human_speaker_ids,
-            group_profile=group_profile,
-            public_user_profiles=public_user_profiles,
-            private_user_profile=private_user_profile,
+        )
+        call1_messages = self._build_memory_extract_messages(
+            shared_prefix_msg=shared_prefix_msg,
+            is_group=is_group,
             existing_memories=existing_memories,
             existing_jargon=existing_jargon,
         )
         try:
-            response = await self._llm_client.complete(
-                llm_messages,
+            response1 = await self._llm_client.complete(
+                call1_messages,
                 effort="default",
                 session_key=f"spectra:consolidate:{episode.session_key}",
             )
@@ -647,205 +631,30 @@ class MemoryConsolidator:
             raise
         except Exception as exc:
             logger.warning(
-                "Episode consolidation LLM call failed (session=%s, episode=%d): %s",
+                "Episode memory extraction LLM call failed (session=%s, ep=%d): %s",
                 episode.session_key,
                 episode.episode_id,
                 exc,
             )
             return _zero_result(episode, degraded=True)
 
-        payload = _parse_json_object(response.content)
+        payload = _parse_json_object(response1.content)
         if payload is None:
             logger.warning(
-                "Episode consolidation returned unparseable JSON root "
-                "(session=%s, episode=%d).",
+                "Episode memory extraction returned unparseable JSON root "
+                "(session=%s, ep=%d).",
                 episode.session_key,
                 episode.episode_id,
             )
             return _zero_result(episode, degraded=True)
 
-        # 4. Apply parsed updates with strict provenance & privacy enforcement.
-        group_profile_updated = False
-        updated_user_ids: set[str] = set()
+        # 4. Apply memory_ops & jargon_ops with provenance, cleanliness & confidence.
         memories_added = 0
         memories_reinforced = 0
         memories_superseded = 0
         jargon_upserted = 0
+        min_conf = self._config.memory.min_memory_confidence
 
-        # 4a. Group profile patch (group episodes only).
-        if is_group:
-            assert episode.group_id is not None
-            raw_gp = payload.get("group_profile_patch")
-            if isinstance(raw_gp, Mapping):
-                gp_style = _optional_str(raw_gp, "interaction_style")
-                gp_topics = _optional_str(raw_gp, "frequent_topics")
-                gp_taboos = _optional_str(raw_gp, "taboos_and_boundaries")
-                gp_members = _optional_str(raw_gp, "member_notes")
-                if any(
-                    v is not None for v in (gp_style, gp_topics, gp_taboos, gp_members)
-                ):
-                    try:
-                        await self._memory_store.patch_group_profile(
-                            episode.group_id,
-                            interaction_style=gp_style,
-                            frequent_topics=gp_topics,
-                            taboos_and_boundaries=gp_taboos,
-                            member_notes=gp_members,
-                            now=episode.closed_at,
-                        )
-                        group_profile_updated = True
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception as exc:
-                        logger.warning(
-                            "Failed to apply group_profile_patch (group=%s): %s",
-                            episode.group_id,
-                            exc,
-                        )
-            elif raw_gp is not None:
-                logger.warning(
-                    "Ignoring malformed group_profile_patch (type=%s).",
-                    type(raw_gp).__name__,
-                )
-
-        # 4b. User profile patches + automatic sender_name alias indexing.
-        raw_user_patches = payload.get("user_profile_patches")
-        if raw_user_patches is not None and not isinstance(raw_user_patches, list):
-            logger.warning(
-                "Ignoring malformed user_profile_patches (type=%s).",
-                type(raw_user_patches).__name__,
-            )
-            raw_user_patches = []
-
-        for raw_patch in raw_user_patches or ():
-            if not isinstance(raw_patch, Mapping):
-                logger.warning("Skipping non-object entry in user_profile_patches.")
-                continue
-            raw_uid = raw_patch.get("user_id")
-            if not isinstance(raw_uid, str) or not raw_uid.strip():
-                logger.warning("Skipping user_profile_patch missing valid user_id.")
-                continue
-            uid = raw_uid.strip()
-            if uid not in human_speaker_set:
-                logger.warning(
-                    "Rejected user_profile_patch for non-participant user_id=%r "
-                    "(session=%s).",
-                    uid,
-                    episode.session_key,
-                )
-                continue
-
-            if is_group:
-                llm_aliases = _extract_alias_list(raw_patch.get("add_aliases"))
-                auto_aliases = human_speaker_aliases.get(uid, [])
-                combined_aliases: tuple[str, ...] | list[str] = [
-                    *llm_aliases,
-                    *auto_aliases,
-                ]
-                new_aliases = [
-                    a
-                    for a in combined_aliases
-                    if a.casefold() not in known_aliases[uid]
-                ]
-
-                u_style = _optional_str(raw_patch, "interaction_style")
-                u_topics = _optional_str(raw_patch, "topic_preferences")
-                u_rel = _optional_str(raw_patch, "relationship")
-                u_focus = _optional_str(raw_patch, "recent_focus")
-                if raw_patch.get("private_notes") is not None:
-                    logger.warning(
-                        "Stripped forbidden private_notes from group "
-                        "user_profile_patch (group=%s, user=%s).",
-                        episode.group_id,
-                        uid,
-                    )
-                u_private = None
-            else:
-                stripped_public_fields: list[str] = []
-                raw_add_aliases = raw_patch.get("add_aliases")
-                if raw_add_aliases is not None and raw_add_aliases != []:
-                    stripped_public_fields.append("add_aliases")
-                for pub_field in (
-                    "interaction_style",
-                    "topic_preferences",
-                    "relationship",
-                    "recent_focus",
-                ):
-                    if raw_patch.get(pub_field) is not None:
-                        stripped_public_fields.append(pub_field)
-                if stripped_public_fields:
-                    logger.warning(
-                        "Stripped forbidden public profile field(s) %s from private "
-                        "user_profile_patch (session=%s, user=%s).",
-                        ", ".join(stripped_public_fields),
-                        episode.session_key,
-                        uid,
-                    )
-                combined_aliases = ()
-                new_aliases = []
-                u_style = None
-                u_topics = None
-                u_rel = None
-                u_focus = None
-                u_private = _optional_str(raw_patch, "private_notes")
-
-            has_field_update = any(
-                v is not None for v in (u_style, u_topics, u_rel, u_focus, u_private)
-            )
-            if not has_field_update and not new_aliases:
-                continue
-
-            try:
-                updated_prof = await self._memory_store.patch_user_profile(
-                    uid,
-                    add_aliases=combined_aliases,
-                    interaction_style=u_style,
-                    topic_preferences=u_topics,
-                    relationship=u_rel,
-                    recent_focus=u_focus,
-                    private_notes=u_private,
-                    now=episode.closed_at,
-                )
-                if is_group:
-                    known_aliases[uid] = {a.casefold() for a in updated_prof.aliases}
-                updated_user_ids.add(uid)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                logger.warning(
-                    "Failed to apply user_profile_patch (user=%s): %s",
-                    uid,
-                    exc,
-                )
-
-        # Ensure every group human speaker's observed sender_name alias stays indexed.
-        if is_group:
-            for uid in human_speaker_ids:
-                auto_aliases = human_speaker_aliases.get(uid, [])
-                missing_aliases = [
-                    a for a in auto_aliases if a.casefold() not in known_aliases[uid]
-                ]
-                if not missing_aliases:
-                    continue
-                try:
-                    updated_prof = await self._memory_store.patch_user_profile(
-                        uid,
-                        add_aliases=missing_aliases,
-                        private_notes=None,
-                        now=episode.closed_at,
-                    )
-                    known_aliases[uid] = {a.casefold() for a in updated_prof.aliases}
-                    updated_user_ids.add(uid)
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:
-                    logger.warning(
-                        "Failed to index speaker aliases (user=%s): %s",
-                        uid,
-                        exc,
-                    )
-
-        # 4c. Memory operations with strict target_id & visibility enforcement.
         raw_mem_ops = payload.get("memory_ops")
         if raw_mem_ops is not None and not isinstance(raw_mem_ops, list):
             logger.warning(
@@ -910,12 +719,23 @@ class MemoryConsolidator:
             kind: MemoryKind = raw_kind  # type: ignore[assignment]
 
             raw_content = raw_op.get("content")
-            if not isinstance(raw_content, str) or not raw_content.strip():
-                logger.warning("Skipping memory_op with empty content.")
+            if not isinstance(raw_content, str):
+                logger.warning("Skipping memory_op with non-string content.")
                 continue
-            content = raw_content.strip()
+            content = _clean_memory_content(raw_content)
+            if not content:
+                logger.warning("Skipping memory_op with empty content after cleaning.")
+                continue
 
             confidence = _coerce_confidence(raw_op.get("confidence"), default=0.7)
+            if confidence < min_conf:
+                logger.debug(
+                    "Dropping low-confidence memory_op (conf=%.2f < %.2f, session=%s).",
+                    confidence,
+                    min_conf,
+                    episode.session_key,
+                )
+                continue
             event_time = _coerce_event_time(raw_op.get("event_time"))
 
             if is_group:
@@ -989,7 +809,6 @@ class MemoryConsolidator:
                     exc,
                 )
 
-        # 4d. Group jargon operations (group episodes only; ignored in private chat).
         if is_group:
             assert episode.group_id is not None
             raw_jargon_ops = payload.get("jargon_ops")
@@ -1034,7 +853,17 @@ class MemoryConsolidator:
                         exc,
                     )
 
-        # 5. Advance extracted cursor and run throttled retention cleanup.
+        # 5. Call 2 (Profile Observations) sharing byte-identical messages[0] prefix.
+        observations_added = await self._extract_and_store_observations(
+            episode=episode,
+            is_group=is_group,
+            shared_prefix_msg=shared_prefix_msg,
+            human_speaker_ids=human_speaker_ids,
+            human_speaker_set=human_speaker_set,
+            human_speaker_aliases=human_speaker_aliases,
+        )
+
+        # 6. Advance extracted cursor and run throttled retention cleanup.
         await self._session_store.advance_extracted_cursor(
             episode.session_key,
             episode.end_msg_id,
@@ -1045,11 +874,96 @@ class MemoryConsolidator:
         return ConsolidationResult(
             session_key=episode.session_key,
             episode_id=episode.episode_id,
-            group_profile_updated=group_profile_updated,
-            user_profiles_updated=len(updated_user_ids),
+            group_profile_updated=False,
+            user_profiles_updated=0,
             memories_added=memories_added,
             memories_reinforced=memories_reinforced,
             memories_superseded=memories_superseded,
             jargon_upserted=jargon_upserted,
             degraded=False,
+            observations_added=observations_added,
         )
+
+    async def _extract_and_store_observations(
+        self,
+        *,
+        episode: ClosedEpisode,
+        is_group: bool,
+        shared_prefix_msg: dict[str, Any],
+        human_speaker_ids: list[str],
+        human_speaker_set: set[str],
+        human_speaker_aliases: dict[str, list[str]],
+    ) -> int:
+        """Run Call 2 to record profile observations without creating shell profiles."""
+        msgs = self._build_observation_messages(
+            shared_prefix_msg=shared_prefix_msg, is_group=is_group
+        )
+        try:
+            resp = await self._llm_client.complete(
+                msgs,
+                effort="default",
+                session_key=f"spectra:consolidate:obs:{episode.session_key}",
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning(
+                "Episode observation LLM failed (%s ep=%d): %s",
+                episode.session_key,
+                episode.episode_id,
+                exc,
+            )
+            return 0
+        obs_payload = _parse_json_object(resp.content)
+        if obs_payload is None:
+            return 0
+
+        added = 0
+
+        async def _save(scope: Any, note: str, **kw: Any) -> None:
+            nonlocal added
+            try:
+                await self._memory_store.add_profile_observation(
+                    scope,
+                    note=note,
+                    source_episode_id=episode.episode_id,
+                    now=episode.closed_at,
+                    **kw,
+                )
+                added += 1
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("Failed to store %s observation: %s", scope, exc)
+
+        if is_group:
+            assert episode.group_id is not None
+            g_note = _optional_str(obs_payload, "group_note")
+            if g_note and g_note.strip():
+                await _save("group", g_note.strip(), group_id=episode.group_id)
+            raw_users = obs_payload.get("user_notes")
+            for entry in raw_users if isinstance(raw_users, list) else ():
+                if not isinstance(entry, Mapping):
+                    continue
+                raw_uid = entry.get("user_id")
+                uid = raw_uid.strip() if isinstance(raw_uid, str) else ""
+                u_note = _optional_str(entry, "note")
+                if uid in human_speaker_set and u_note and u_note.strip():
+                    als = [
+                        *_extract_alias_list(entry.get("aliases")),
+                        *human_speaker_aliases.get(uid, []),
+                    ]
+                    await _save(
+                        "user_public",
+                        u_note.strip(),
+                        group_id=episode.group_id,
+                        user_id=uid,
+                        aliases=als,
+                    )
+        else:
+            p_note = _optional_str(obs_payload, "note")
+            if p_note and p_note.strip():
+                await _save(
+                    "user_private", p_note.strip(), user_id=human_speaker_ids[0]
+                )
+        return added

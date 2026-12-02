@@ -141,15 +141,16 @@ async def test_group_episode_consolidation_full_pipeline_and_privacy_guardrails(
 
     def llm_handler(request: httpx.Request) -> httpx.Response:
         llm_requests.append((json.loads(request.content), dict(request.headers)))
+        idx = min(len(llm_requests) - 1, len(llm_output_box) - 1)
         return httpx.Response(
             200,
-            json=_chat_completion_json(content=llm_output_box[0]),
+            json=_chat_completion_json(content=llm_output_box[idx]),
         )
 
     embed_client, embed_http = _make_embedding_client(
         {
             "小明改喝美式咖啡了": [1.0, 0.0, 0.0],
-            "群里约好 2026-05-08 周五晚八点开黑": [0.0, 1.0, 0.0],
+            "约好 2026-05-08 周五晚八点开黑": [0.0, 1.0, 0.0],
             "小红打算下个月学 Rust": [0.0, 0.0, 1.0],
         }
     )
@@ -293,6 +294,17 @@ async def test_group_episode_consolidation_full_pipeline_and_privacy_guardrails(
                 )
                 + "\n```"
             )
+            llm_output_box.append(
+                json.dumps(
+                    {
+                        "group_note": "轻松互怼、技术闲聊",
+                        "user_notes": [
+                            {"user_id": "u1", "aliases": ["明明"], "note": "直爽幽默"}
+                        ],
+                    },
+                    ensure_ascii=False,
+                )
+            )
 
             consolidator = MemoryConsolidator(
                 config=cfg,
@@ -315,44 +327,36 @@ async def test_group_episode_consolidation_full_pipeline_and_privacy_guardrails(
             assert result == ConsolidationResult(
                 session_key="group:g1",
                 episode_id=1,
-                group_profile_updated=True,
-                user_profiles_updated=2,  # u1 patched + u2 auto-aliased ("小红")
+                group_profile_updated=False,
+                user_profiles_updated=0,
                 memories_added=2,
                 memories_reinforced=1,
                 memories_superseded=1,
                 jargon_upserted=1,
                 degraded=False,
+                observations_added=2,
             )
 
-            # Verify LLM prompt format, date anchoring, and zero private leakage.
-            assert len(llm_requests) == 1
-            prompt_text = llm_requests[0][0]["messages"][1]["content"]
+            # Verify 2-call prefix-shared split and zero private leakage.
+            assert len(llm_requests) == 2
+            assert (
+                llm_requests[0][0]["messages"][0] == llm_requests[1][0]["messages"][0]
+            )
+            prompt_text = llm_requests[0][0]["messages"][0]["content"]
+            call1_user = llm_requests[0][0]["messages"][1]["content"]
             assert "[2026-05-04 20:00] 小明卡片(u1):" in prompt_text
             assert "[2026-05-04 20:00] Bot: 美式提神呀！" in prompt_text
             assert "[2026-05-04 20:01] 小红(u2):" in prompt_text
             assert "绝密私聊心事_DO_NOT_LEAK" not in prompt_text
             assert "小明私聊秘密" not in prompt_text
-            assert f'"id": {m_private}' not in prompt_text
+            assert f'"id": {m_private}' not in call1_user
 
-            # Verify group profile updated.
-            gp = await mem_store.get_group_profile("g1")
-            assert gp is not None
-            assert gp.interaction_style == "轻松互怼、技术闲聊"
-            assert gp.frequent_topics == "Python、Rust、开黑"
-            assert gp.member_notes == "小明爱喝咖啡"
-
-            # Verify u1 profile updated, aliases include both LLM + sender_name,
-            # and pre-existing private_notes was NEVER overwritten!
+            # Observations recorded; no shell u2 profile; u1 private_notes intact.
+            obs = await mem_store.list_unconsumed_group_observations("g1")
+            assert len(obs) == 2 and set(obs[1].aliases) == {"明明", "小明卡片"}
             u1_prof = await mem_store.get_user_profile("u1")
-            assert u1_prof is not None
-            assert set(u1_prof.aliases) == {"明明", "小明卡片"}
-            assert u1_prof.interaction_style == "直爽幽默"
-            assert u1_prof.private_notes == "绝密私聊心事_DO_NOT_LEAK"
-
-            # Verify u2 got automatic sender_name alias indexing.
-            u2_prof = await mem_store.get_user_profile("u2")
-            assert u2_prof is not None
-            assert u2_prof.aliases == ("小红",)
+            assert u1_prof and u1_prof.private_notes == "绝密私聊心事_DO_NOT_LEAK"
+            assert await mem_store.get_user_profile("u2") is None
 
             # Verify reinforced, superseded, and added memories + embeddings.
             reinf = await mem_store.get_memory(m_reinforce)
@@ -377,12 +381,10 @@ async def test_group_episode_consolidation_full_pipeline_and_privacy_guardrails(
             )
             by_content = {m.content: m for m in active_g1}
             assert (
-                by_content["群里约好 2026-05-08 周五晚八点开黑"].visibility
-                == "group_only"
+                by_content["约好 2026-05-08 周五晚八点开黑"].visibility == "group_only"
             )
             assert (
-                by_content["群里约好 2026-05-08 周五晚八点开黑"].event_time
-                == "2026-05-08"
+                by_content["约好 2026-05-08 周五晚八点开黑"].event_time == "2026-05-08"
             )
             assert by_content["小红打算下个月学 Rust"].visibility == "group_only"
             assert by_content["小红打算下个月学 Rust"].owner_user_id == "u2"
@@ -411,7 +413,20 @@ async def test_private_episode_consolidation_private_notes_and_no_jargon(
     llm_requests: list[dict[str, Any]] = []
 
     def llm_handler(request: httpx.Request) -> httpx.Response:
-        llm_requests.append(json.loads(request.content))
+        body = json.loads(request.content)
+        llm_requests.append(body)
+        if "画像观察记录员" in body["messages"][1]["content"]:
+            note = (
+                None
+                if '"user_id": "u_dm_new"' in body["messages"][0]["content"]
+                else "最近压力比较大，私聊时多鼓励他"
+            )
+            return httpx.Response(
+                200,
+                json=_chat_completion_json(
+                    content=json.dumps({"note": note}, ensure_ascii=False)
+                ),
+            )
         return httpx.Response(
             200,
             json=_chat_completion_json(
@@ -526,31 +541,26 @@ async def test_private_episode_consolidation_private_notes_and_no_jargon(
                 session_key="private:u_dm",
                 episode_id=1,
                 group_profile_updated=False,
-                user_profiles_updated=1,
+                user_profiles_updated=0,
                 memories_added=1,
                 memories_reinforced=0,
                 memories_superseded=0,
                 jargon_upserted=0,
                 degraded=False,
+                observations_added=1,
             )
 
-            # Verify system prompt explicitly forbids public profile fields in DM.
-            sys_prompt = llm_requests[0]["messages"][0]["content"]
-            assert '"add_aliases": []' in sys_prompt
-            assert '"recent_focus": null' in sys_prompt
-            assert "private_notes" in sys_prompt
-
-            prompt_text = llm_requests[0]["messages"][1]["content"]
+            assert len(llm_requests) == 2
+            assert llm_requests[0]["messages"][0] == llm_requests[1]["messages"][0]
+            prompt_text = llm_requests[0]["messages"][0]["content"]
             assert "[2026-06-08 09:30] User(u_dm): 后天有终面，有点紧张" in prompt_text
-            assert "existing_group_jargon" not in prompt_text
-
-            # Verify warning logged when forbidden public fields were stripped.
-            assert any(
-                "Stripped forbidden public profile field(s)" in rec.message
-                and "add_aliases" in rec.message
-                and "recent_focus" in rec.message
-                for rec in caplog.records
+            assert (
+                "existing_group_jargon" not in llm_requests[0]["messages"][1]["content"]
             )
+
+            priv_obs = await mem_store.list_unconsumed_private_observations("u_dm")
+            assert len(priv_obs) == 1 and priv_obs[0].group_id is None
+            assert priv_obs[0].note == "最近压力比较大，私聊时多鼓励他"
 
             # Verify public profile is completely untouched (no DM alias/focus leak).
             pub = await mem_store.get_public_user_profile("u_dm")
@@ -563,17 +573,6 @@ async def test_private_episode_consolidation_private_notes_and_no_jargon(
             pub_hint = await mem_store.render_public_user_hint("u_dm")
             for leaked in ("阿强", "跳槽强", "大强私聊昵称", "跳槽", "脆弱", "秘密"):
                 assert leaked not in pub_hint
-
-            # Verify full private profile retains inherited public fields + updates
-            # private_notes.
-            prof = await mem_store.get_user_profile("u_dm")
-            assert prof is not None
-            assert prof.aliases == ("老强",)
-            assert prof.recent_focus == "写 Go 服务"
-            assert prof.private_notes == "最近压力比较大，私聊时多鼓励他"
-            dm_rendered = await mem_store.render_private_profile("u_dm")
-            assert "写 Go 服务" in dm_rendered
-            assert "- 私聊备注：最近压力比较大，私聊时多鼓励他" in dm_rendered
             assert await mem_store.get_user_profile("u_other") is None
 
             # Verify brand-new DM-only user with no private_notes produces no public
@@ -753,6 +752,9 @@ async def test_consolidation_anti_tampering_malformed_ops_and_safe_degradation()
                     ),
                 )
             )
+            responses.append(
+                httpx.Response(200, json=_chat_completion_json(content="{}"))
+            )
             res_ok = await consolidator.consolidate_episode(ep)
             assert res_ok.degraded is False
             assert res_ok.user_profiles_updated == 0
@@ -771,7 +773,7 @@ async def test_consolidation_anti_tampering_malformed_ops_and_safe_degradation()
             # Valid op landed with owner_user_id=None and visibility="group_only".
             g1_mems = await mem_store.list_active_memories(group_id="g1")
             assert len(g1_mems) == 1
-            assert g1_mems[0].content == "群里今天讨论了代码重构"
+            assert g1_mems[0].content == "今天讨论了代码重构"
             assert g1_mems[0].owner_user_id is None
             assert g1_mems[0].visibility == "group_only"
             assert (await sess_store.get_or_create("group:g1")).last_extracted_id == id1
@@ -800,13 +802,14 @@ async def test_consolidation_empty_episode_fifo_serialization_cleanup_and_close(
         tools: Any = (),
         session_key: str | None = None,
     ) -> Any:
-        user_content = messages[1]["content"]
-        if "EPISODE_ONE_MARKER" in user_content:
-            execution_order.append(1)
-            ep1_started.set()
-            await ep1_release.wait()
-        elif "EPISODE_TWO_MARKER" in user_content:
-            execution_order.append(2)
+        user_content = messages[0]["content"]
+        if session_key and ":obs:" not in session_key:
+            if "EPISODE_ONE_MARKER" in user_content:
+                execution_order.append(1)
+                ep1_started.set()
+                await ep1_release.wait()
+            elif "EPISODE_TWO_MARKER" in user_content:
+                execution_order.append(2)
 
         class _Resp:
             content = json.dumps(
@@ -1111,8 +1114,10 @@ async def test_consolidation_custom_prompts_fallback_and_privacy_guardrails() ->
 
     def llm_handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content)
-        seen_sys_prompts.append(body["messages"][0]["content"])
-        is_private = '"chat_type": "private"' in body["messages"][1]["content"]
+        u_msg = body["messages"][1]["content"]
+        if "已有活跃记忆" in u_msg:
+            seen_sys_prompts.append(u_msg.split("\n\n已有活跃记忆")[0])
+        is_private = '"chat_type": "private"' in body["messages"][0]["content"]
         # Deliberately emit forbidden cross-scope fields to prove Python guardrails
         # stay enforced even when user customizes consolidation prompts.
         return httpx.Response(
@@ -1226,19 +1231,9 @@ async def test_consolidation_custom_prompts_fallback_and_privacy_guardrails() ->
                 time_fn=lambda: 1700003700.0,
             )
             await custom_consolidator.consolidate_episode(g_ep)
-            # In group mode, private_notes MUST be stripped by Python guardrail!
-            prof_after_grp = await mem_store.get_user_profile("u1")
-            assert prof_after_grp is not None
-            assert prof_after_grp.interaction_style == "群聊允许但私聊禁止"
-            assert prof_after_grp.private_notes == ""
-
+            assert await mem_store.get_user_profile("u1") is None
             await custom_consolidator.consolidate_episode(p_ep)
-            # In private mode, private_notes updates while public fields stay untouched!
-            prof_after_dm = await mem_store.get_user_profile("u2")
-            assert prof_after_dm is not None
-            assert prof_after_dm.private_notes == "群聊禁止但私聊允许"
-            assert prof_after_dm.interaction_style == ""
-            assert "私聊别名不应泄露" not in prof_after_dm.aliases
+            assert await mem_store.get_user_profile("u2") is None
 
             # Whitespace-only prompts fall back to canonical defaults.
             blank_consolidator = MemoryConsolidator(

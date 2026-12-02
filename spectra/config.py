@@ -97,121 +97,60 @@ DEFAULT_JEV_RERANK_FALSE_CRITERIA = (
     "该条记忆说的是其他人、无关话题，或者对当前对话没有实质参考意义。"
 )
 
-DEFAULT_GROUP_CONSOLIDATION_PROMPT = """\
-你是 Spectra-bot 的后台长期记忆整理器（群聊模式）。
-你的任务是阅读一段已结束的群聊对话片段，并结合已有群聊画像、发言人公开画像、现有活跃记忆与现有群黑话，提取值得长期沉淀的增量更新。
+DEFAULT_GROUP_MEMORY_EXTRACT_PROMPT = (
+    "你是 Spectra-bot 的后台长期记忆与群黑话提取器（群聊模式）。\n"
+    "请阅读上下文 A 中已结束的群聊对话片段，对照已有活跃记忆与群黑话，仅提取值得长期沉淀的记忆与黑话（不提取画像）。\n"  # noqa: E501
+    "必须**只输出一个合法 JSON 对象**（无 Markdown 代码块）：\n"
+    '{"memory_ops":[{"action":"add","kind":"fact|preference|event|promise","content":"原子化陈述","owner_user_id":"QQ或null","visibility":"public|group_only","confidence":0.75,"event_time":"YYYY-MM-DD或null"},{"action":"reinforce","target_id":123},{"action":"supersede","target_id":123,"kind":"...","content":"...","owner_user_id":"...","visibility":"public|group_only","confidence":0.85,"event_time":"YYYY-MM-DD或null"}],"jargon_ops":[{"term":"黑话","meaning":"释义","confidence":0.75}]}\n'  # noqa: E501
+    "四类 kind：fact（稳定事实）、preference（稳定喜好/忌口）、event（重要经历/动态）、promise（明确约定）。\n"  # noqa: E501
+    "原子化 content：严禁含日期前缀（2026-04-20）、场景前缀（在群里/在本群）或类型方括号（[偏好]）。错误：`2026-04-20 在群里表示 [偏好] 小明喜欢喝拿铁`；正确：`小明喜欢喝冰美式和拿铁`。\n"  # noqa: E501
+    "严格拒绝写入：寒暄与短应答（早安/嗯/好/666/哈哈/草）、纯表情包、玩笑/反讽/玩梗/RP、未证实传闻、一时念头（好困/想吃煎蛋）、纯转发新闻卡片、一次性灌水刷屏、临时状态泛化为永久性格、以及机器人自己的发言或承诺。\n"  # noqa: E501
+    '约束：owner_user_id 仅限本片段人类发言人；visibility 仅 "public"（跨群且有 owner）或 "group_only"；target_id 来自已有活跃记忆；相对时间换算为 YYYY-MM-DD 写入 event_time。'  # noqa: E501
+)
 
-你必须**只输出一个合法 JSON 对象**，不要输出任何额外说明文字。JSON 结构严格如下：
-{
-  "group_profile_patch": null 或 {
-    "interaction_style": string|null,
-    "frequent_topics": string|null,
-    "taboos_and_boundaries": string|null,
-    "member_notes": string|null
-  },
-  "user_profile_patches": [
-    {
-      "user_id": "实际在本片段发言的人类成员 QQ 号",
-      "add_aliases": ["新观察到的昵称或外号"],
-      "interaction_style": string|null,
-      "topic_preferences": string|null,
-      "relationship": string|null,
-      "recent_focus": string|null,
-      "private_notes": null
-    }
-  ],
-  "memory_ops": [
-    {
-      "action": "add",
-      "kind": "fact|preference|event|promise",
-      "content": "简洁、独立可理解的中文记忆陈述",
-      "owner_user_id": "关联发言人 QQ 号或 null",
-      "visibility": "public|group_only",
-      "confidence": 0.7,
-      "event_time": "YYYY-MM-DD 或 null"
-    },
-    {"action": "reinforce", "target_id": 123},
-    {
-      "action": "supersede",
-      "target_id": 123,
-      "kind": "fact|preference|event|promise",
-      "content": "更新后的完整中文记忆陈述",
-      "owner_user_id": "关联发言人 QQ 号或 null",
-      "visibility": "public|group_only",
-      "confidence": 0.8,
-      "event_time": "YYYY-MM-DD 或 null"
-    }
-  ],
-  "jargon_ops": [
-    {"term": "群黑话或梗词", "meaning": "简明释义", "confidence": 0.75}
-  ]
-}
+DEFAULT_GROUP_CONSOLIDATION_PROMPT = DEFAULT_GROUP_MEMORY_EXTRACT_PROMPT
 
-关键约束：
-1. 所有 profile patch 字段为 null 表示保留原值不变；仅在有明确新增或修正时输出字符串。
-2. 群聊模式下严禁填写 private_notes（必须为 null），且 user_profile_patches 与
-   owner_user_id 只能引用本片段中实际发言的人类用户。
-3. visibility 只能为 "public"（跨群成立的个人公开事实/偏好且有 owner_user_id）
-   或 "group_only"（本群语境下的约定/事件/群内事实）。
-4. reinforce 与 supersede 的 target_id 必须严格来自 existing_memories 中的 id。
-5. 若对话出现“今天/昨天/明天/下周五”等相对时间，必须依据消息前的
-   [YYYY-MM-DD HH:MM] 换算为绝对日期 YYYY-MM-DD 填入 event_time（否则填 null）。
-6. 宁缺毋滥：无长期价值的一次性寒暄不要写入记忆或黑话，各数组可为空列表。"""
+DEFAULT_PRIVATE_MEMORY_EXTRACT_PROMPT = (
+    "你是 Spectra-bot 的后台长期记忆提取器（私聊模式）。\n"
+    "请阅读上下文 A 中已结束的私聊对话片段，对照已有活跃记忆，仅提取值得长期沉淀的私有记忆（不提取画像或黑话）。\n"  # noqa: E501
+    "必须**只输出一个合法 JSON 对象**（无 Markdown 代码块）：\n"
+    '{"memory_ops":[{"action":"add","kind":"fact|preference|event|promise","content":"原子化陈述","owner_user_id":"私聊对象QQ","visibility":"private","confidence":0.75,"event_time":"YYYY-MM-DD或null"},{"action":"reinforce","target_id":123},{"action":"supersede","target_id":123,"kind":"...","content":"...","owner_user_id":"私聊对象QQ","visibility":"private","confidence":0.85,"event_time":"YYYY-MM-DD或null"}]}\n'  # noqa: E501
+    "四类 kind：fact、preference、event、promise。原子化 content 严禁含日期、场景前缀（在私聊中）或类型方括号（[偏好]）。错误：`2026-04-20 在私聊中提到 [事件] 下周去面试`；正确：`下周三要去参加后端开发面试`。\n"  # noqa: E501
+    "严格拒绝写入：寒暄与短应答（嗯/好/哈哈）、纯表情包、玩笑/反讽/RP、未证实传闻、一时念头（好困/想吃煎蛋）、纯转发卡片、临时状态泛化为永久习惯、以及机器人自己的发言或承诺。\n"  # noqa: E501
+    '约束：所有新增/替换记忆均为 visibility="private"；target_id 来自已有活跃记忆；相对时间换算为 YYYY-MM-DD 写入 event_time。'  # noqa: E501
+)
 
-DEFAULT_PRIVATE_CONSOLIDATION_PROMPT = """\
-你是 Spectra-bot 的后台长期记忆整理器（私聊模式）。
-你的任务是阅读一段已结束的一对一私聊对话片段，并结合已有用户画像与现有活跃记忆，提取值得长期沉淀的增量更新。
+DEFAULT_PRIVATE_CONSOLIDATION_PROMPT = DEFAULT_PRIVATE_MEMORY_EXTRACT_PROMPT
 
-你必须**只输出一个合法 JSON 对象**，不要输出任何额外说明文字。JSON 结构严格如下：
-{
-  "group_profile_patch": null,
-  "user_profile_patches": [
-    {
-      "user_id": "当前私聊对象的 QQ 号",
-      "add_aliases": [],
-      "interaction_style": null,
-      "topic_preferences": null,
-      "relationship": null,
-      "recent_focus": null,
-      "private_notes": string|null
-    }
-  ],
-  "memory_ops": [
-    {
-      "action": "add",
-      "kind": "fact|preference|event|promise",
-      "content": "简洁、独立可理解的中文记忆陈述",
-      "owner_user_id": "当前私聊对象的 QQ 号",
-      "visibility": "private",
-      "confidence": 0.75,
-      "event_time": "YYYY-MM-DD 或 null"
-    },
-    {"action": "reinforce", "target_id": 123},
-    {
-      "action": "supersede",
-      "target_id": 123,
-      "kind": "fact|preference|event|promise",
-      "content": "更新后的完整中文记忆陈述",
-      "owner_user_id": "当前私聊对象的 QQ 号",
-      "visibility": "private",
-      "confidence": 0.85,
-      "event_time": "YYYY-MM-DD 或 null"
-    }
-  ],
-  "jargon_ops": []
-}
+DEFAULT_GROUP_OBSERVATION_PROMPT = (
+    "你是 Spectra-bot 的后台画像观察记录员（群聊模式）。\n"
+    "基于上下文 A 的群聊片段，记录群整体观察与有信号的发言人公开观察（路人省略），只输出合法 JSON：\n"  # noqa: E501
+    '{"group_note":"≤60字群氛围/风格/话题风向/边界观察或null","user_notes":[{"user_id":"人类发言人QQ","aliases":["昵称/外号"],"note":"≤40字性格语气/兴趣倾向/互动方式观察"}]}\n'  # noqa: E501
+    "约束：仅记录客观可复用的公开观察，不写临时碎事或私聊推测；user_id 须来自本片段实际发言的人类用户。"  # noqa: E501
+)
 
-关键约束：
-1. 私聊模式下 group_profile_patch 必须为 null，jargon_ops 必须为空列表 []。
-2. 为防止私聊内容泄露到群聊公开画像，私聊模式下 add_aliases 必须为空列表 []，且
-   interaction_style、topic_preferences、relationship、recent_focus 必须为 null；
-   所有在私聊中观察到的昵称/称呼、性格风格、话题偏好、关系变化、近期关注与私密心事，
-   必须统一整理进 private_notes（为 null 表示保留原值不变）。
-3. 所有新增或替换记忆均视为该私聊对象的私有记忆（visibility="private"）。
-4. reinforce 与 supersede 的 target_id 必须严格来自 existing_memories 中的 id。
-5. 若对话出现“今天/昨天/明天/下周五”等相对时间，必须依据消息前的
-   [YYYY-MM-DD HH:MM] 换算为绝对日期 YYYY-MM-DD 填入 event_time（否则填 null）。
-6. 宁缺毋滥：无长期价值的一次性寒暄不要写入记忆。"""
+DEFAULT_PRIVATE_OBSERVATION_PROMPT = (
+    "你是 Spectra-bot 的后台画像观察记录员（私聊模式）。\n"
+    "基于上下文 A 的私聊片段，提炼对该私聊对象的画像观察，只输出合法 JSON：\n"
+    '{"note":"≤80字性格/沟通偏好/情绪基线/关系定位与私聊边界观察或null"}\n'
+    '约束：聚焦长期稳定特征与关系边界；无实质信号时返回 {"note": null}。'
+)
+
+DEFAULT_GROUP_PROFILE_SYNTHESIS_PROMPT = (
+    "你是 Spectra-bot 的每日画像综合整理器（群聊模式）。\n"
+    "结合已有群画像、本群新增观察、近期群记忆与黑话，以及待更新成员的公开观察与最新简版画像，单次调用同时产出纯群聊画像与成员跨群公开简版画像，只输出合法 JSON：\n"  # noqa: E501
+    '{"group_profile":"纯群聊画像（≤ {group_max_chars} 字）","user_brief_updates":[{"user_id":"成员QQ","brief_profile":"跨群公开简版画像（≤ {brief_max_chars} 字）"}]}\n'  # noqa: E501
+    "格式：1. group_profile 严格用 4 节且严禁塞入单个成员画像：【群定位与氛围】...【常聊话题圈层】...【群体互动习惯】...【边界与禁忌】...\n"  # noqa: E501
+    "2. brief_profile 为跨群公开中性描述，严格用 3 槽位：【称呼与性格】...【稳定兴趣】...【互动方式】...\n"  # noqa: E501
+    "3. 仅更新输入中列出的成员，保持精炼去重。"
+)
+
+DEFAULT_PRIVATE_PROFILE_SYNTHESIS_PROMPT = (
+    "你是 Spectra-bot 的每日画像综合整理器（私聊深度画像模式）。\n"
+    "结合已有私聊深度画像、只读参考的公开简版画像、新增私聊观察与用户记忆，输出整合去重后的私聊深度画像，只输出合法 JSON：\n"  # noqa: E501
+    '{"detailed_profile":"私聊深度画像（≤ {detailed_max_chars} 字）"}\n'
+    "格式：严格用 4 节：【称呼与基本底色】...【稳定兴趣与生活重心】...【沟通偏好与雷区】...【关系定位与专属默契】..."  # noqa: E501
+)
 
 DEFAULT_STICKER_USAGE_PROMPT = (
     "【表情包使用指南】\n"
@@ -1461,47 +1400,65 @@ class SessionConfig(BaseModel):
 
 
 class MemoryPromptsConfig(BaseModel):
-    """Customizable system prompts for background episode memory consolidation."""
+    """Customizable prompts for memory extraction, observations, and synthesis."""
 
     model_config = ConfigDict(
         extra="forbid",
-        title="记忆提取提示词配置",
+        title="记忆与画像提示词配置",
         json_schema_extra={
             "description": (
-                "自定义后台整理群聊与私聊已结束对话片段时使用的系统提示词"
+                "自定义后台记忆提取、画像观察记录与每日画像综合整理提示词"
                 "（留空则回退内置默认值，Python 层隐私与归属护栏始终强制生效）。"
             )
         },
     )
 
     group_consolidation_prompt: str = Field(
-        default=DEFAULT_GROUP_CONSOLIDATION_PROMPT,
-        title="群聊记忆提取系统提示词",
-        description=(
-            "后台整理已结束群聊片段时发送给大语言模型的系统提示词"
-            "（留空则回退内置默认值，必须要求输出指定 JSON 结构）。"
-        ),
+        default=DEFAULT_GROUP_MEMORY_EXTRACT_PROMPT,
+        title="群聊记忆与黑话提取提示词",
+        description="提取群聊片段长期记忆与群黑话的提示词（留空回退默认值）。",
         json_schema_extra={"x_widget": "textarea", "x_rows": 10},
     )
     private_consolidation_prompt: str = Field(
-        default=DEFAULT_PRIVATE_CONSOLIDATION_PROMPT,
-        title="私聊记忆提取系统提示词",
-        description=(
-            "后台整理已结束私聊片段时发送给大语言模型的系统提示词"
-            "（留空则回退内置默认值，私聊内容与公开画像隔离由 Python 层强制保障）。"
-        ),
+        default=DEFAULT_PRIVATE_MEMORY_EXTRACT_PROMPT,
+        title="私聊记忆提取提示词",
+        description="提取私聊片段私有记忆的提示词（留空回退默认值）。",
         json_schema_extra={"x_widget": "textarea", "x_rows": 10},
+    )
+    group_observation_prompt: str = Field(
+        default=DEFAULT_GROUP_OBSERVATION_PROMPT,
+        title="群聊画像观察提示词",
+        description="记录群聊氛围与发言人公开观察的提示词（共享上下文前缀）。",
+        json_schema_extra={"x_widget": "textarea", "x_rows": 5},
+    )
+    private_observation_prompt: str = Field(
+        default=DEFAULT_PRIVATE_OBSERVATION_PROMPT,
+        title="私聊画像观察提示词",
+        description="记录私聊对象性格与关系观察的提示词（共享上下文前缀）。",
+        json_schema_extra={"x_widget": "textarea", "x_rows": 5},
+    )
+    group_profile_synthesis_prompt: str = Field(
+        default=DEFAULT_GROUP_PROFILE_SYNTHESIS_PROMPT,
+        title="群聊画像综合整理提示词",
+        description="每日综合群画像与成员公开简版画像的提示词。",
+        json_schema_extra={"x_widget": "textarea", "x_rows": 6},
+    )
+    private_profile_synthesis_prompt: str = Field(
+        default=DEFAULT_PRIVATE_PROFILE_SYNTHESIS_PROMPT,
+        title="私聊深度画像综合整理提示词",
+        description="每日综合私聊深度画像的提示词。",
+        json_schema_extra={"x_widget": "textarea", "x_rows": 6},
     )
 
 
 class MemoryConfig(BaseModel):
-    """Long-term memory store, vector recall, Jev rerank, and jargon settings."""
+    """Long-term memory store, vector recall, Jev rerank, and profile synthesis."""
 
     model_config = ConfigDict(
         extra="forbid",
         title="长期记忆配置",
         json_schema_extra={
-            "description": "长期记忆库开关、向量召回、Jev 精排与群黑话匹配参数配置。"
+            "description": "长期记忆库开关、向量召回、Jev 精排、群黑话与画像综合参数。"
         },
     )
 
@@ -1538,6 +1495,14 @@ class MemoryConfig(BaseModel):
         title="单次召回记忆上限",
         description="单次记忆检索最终返回并注入上下文的最大记忆条数。",
     )
+    min_memory_confidence: float = Field(
+        default=0.60,
+        ge=0.0,
+        le=1.0,
+        allow_inf_nan=False,
+        title="记忆最低置信度",
+        description="写入记忆库最低置信度（0~1）。",
+    )
     jargon_min_confidence: float = Field(
         default=0.60,
         ge=0.0,
@@ -1555,7 +1520,7 @@ class MemoryConfig(BaseModel):
     consolidation_enabled: bool = Field(
         default=True,
         title="启用后台记忆整理",
-        description="是否在对话片段结束后于后台异步提取画像、长期记忆与群黑话。",
+        description="是否在对话片段结束后于后台异步提取记忆、群黑话与画像观察。",
     )
     consolidation_max_messages: int = Field(
         default=120,
@@ -1572,10 +1537,63 @@ class MemoryConfig(BaseModel):
         title="过期消息清理间隔（秒）",
         description="后台整理触发过期聊天消息安全清理的最短时间间隔（秒）。",
     )
+    group_profile_max_chars: int = Field(
+        default=800, ge=100, title="群画像字数上限", description="群画像最大字符数。"
+    )
+    user_brief_profile_max_chars: int = Field(
+        default=100, ge=30, title="简版画像字数上限", description="公开简版画像上限。"
+    )
+    user_detailed_profile_max_chars: int = Field(
+        default=800, ge=100, title="深度画像字数上限", description="私聊深度画像上限。"
+    )
+    group_top_active_users: int = Field(
+        default=10, ge=0, title="群活跃成员上限", description="注入简版画像人数上限。"
+    )
+    group_top_users_window_days: int = Field(
+        default=14, ge=1, title="活跃统计窗口天数", description="统计群活跃回溯天数。"
+    )
+    profile_synthesis_enabled: bool = Field(
+        default=True, title="启用画像综合", description="是否定时综合画像观察。"
+    )
+    profile_synthesis_hour: int = Field(
+        default=4,
+        ge=0,
+        le=23,
+        title="画像综合小时",
+        description="每日定时小时（0~23）。",
+    )
+    profile_synthesis_minute: int = Field(
+        default=0,
+        ge=0,
+        le=59,
+        title="画像综合分钟",
+        description="每日定时分钟（0~59）。",
+    )
+    profile_min_message_chars: int = Field(
+        default=5, ge=1, title="有效消息最少字数", description="去标签标点后最少字数。"
+    )
+    min_group_messages_for_profile: int = Field(
+        default=200,
+        ge=1,
+        title="群画像最少消息数",
+        description="触发群综合最少消息数。",
+    )
+    min_group_observations_for_profile: int = Field(
+        default=20, ge=1, title="群画像最少观察数", description="触发群综合最少观察数。"
+    )
+    min_user_observations_for_profile: int = Field(
+        default=2, ge=1, title="成员最少观察数", description="纳入成员简版最少观察数。"
+    )
+    min_private_messages_for_profile: int = Field(
+        default=30, ge=1, title="私聊最少消息数", description="触发私聊综合最少消息数。"
+    )
+    min_private_observations_for_profile: int = Field(
+        default=5, ge=1, title="私聊最少观察数", description="触发私聊综合最少观察数。"
+    )
     prompts: MemoryPromptsConfig = Field(
         default_factory=MemoryPromptsConfig,
-        title="高级记忆提取提示词",
-        description="折叠高级项：自定义群聊与私聊后台记忆整理器的系统提示词。",
+        title="高级记忆与画像提示词",
+        description="折叠高级项：自定义记忆提取、画像观察与每日画像综合提示词。",
         json_schema_extra={"x_collapsed": True},
     )
 

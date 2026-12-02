@@ -53,6 +53,7 @@ from spectra.db import Database
 from spectra.embedding import EmbeddingClient
 from spectra.jev import JevClient
 from spectra.llm import LLMClient
+from spectra.profile_synthesis import ProfileSynthesisManager
 from spectra.vision import MODEL_IMAGE_MAX_BYTES, ImageCaptioner
 from spectra.web_search import WebSearchToolkit
 
@@ -542,14 +543,42 @@ async def test_fullstack_e2e_four_act_lifecycle(tmp_path: Path) -> None:
         sys_prompt = body["messages"][0]["content"]
         user_prompt = body["messages"][1]["content"]
 
-        # Parse the embedded existing context JSON to obtain real memory IDs.
-        json_start = user_prompt.index("{")
-        json_end = user_prompt.index("\n\n## 本次已结束对话片段原文")
-        ctx = json.loads(user_prompt[json_start:json_end])
+        if "画像观察记录员" in user_prompt:
+            if '"chat_type": "private"' in sys_prompt:
+                note = (
+                    "私下透露拿到上海 offer 准备跳槽，需保密"
+                    if "上海新公司 offer" in sys_prompt
+                    else None
+                )
+                return _chat_completion_json(
+                    content=json.dumps({"note": note}, ensure_ascii=False)
+                )
+            if "12月6日" in sys_prompt and "拉满" in sys_prompt:
+                obs = {
+                    "group_note": "轻松熟人闲聊、爱分享旅行和游戏",
+                    "user_notes": [
+                        {
+                            "user_id": str(AZHE_UID),
+                            "aliases": ["哲哥"],
+                            "note": "爱旅行",
+                        },
+                        {
+                            "user_id": str(XIAOXIA_UID),
+                            "aliases": ["夏夏"],
+                            "note": "爱排位",
+                        },
+                    ],
+                }
+                return _chat_completion_json(
+                    content=json.dumps(obs, ensure_ascii=False)
+                )
+            return _chat_completion_json(
+                content=json.dumps({"group_note": None, "user_notes": []})
+            )
 
         # Private consolidation
-        if "私聊模式" in sys_prompt:
-            if "上海新公司 offer" in user_prompt:
+        if '"chat_type": "private"' in sys_prompt:
+            if "上海新公司 offer" in sys_prompt:
                 # Deliberately attempt every possible cross-scope leak!
                 return _chat_completion_json(
                     content=json.dumps(
@@ -604,7 +633,7 @@ async def test_fullstack_e2e_four_act_lifecycle(tmp_path: Path) -> None:
             )
 
         # Group consolidation: Episode 1 (Kyoto + jargon + profiles)
-        if "12月6日" in user_prompt and "拉满" in user_prompt:
+        if "12月6日" in sys_prompt and "拉满" in sys_prompt:
             return _chat_completion_json(
                 content=json.dumps(
                     {
@@ -667,7 +696,8 @@ async def test_fullstack_e2e_four_act_lifecycle(tmp_path: Path) -> None:
             )
 
         # Group consolidation: Episode 3 (Hokkaido supersedes Kyoto + reinforce gaming)
-        if "北海道滑雪" in user_prompt[json_end:]:
+        if "北海道滑雪" in sys_prompt:
+            ctx = json.loads(user_prompt.split("已有活跃记忆与黑话（JSON）：\n", 1)[1])
             existing_mems: list[dict[str, Any]] = ctx.get("existing_memories", [])
             kyoto_id = next(m["id"] for m in existing_mems if "京都" in m["content"])
             gaming_id = next(
@@ -715,8 +745,24 @@ async def test_fullstack_e2e_four_act_lifecycle(tmp_path: Path) -> None:
         assert request.url.path == "/v1/chat/completions"
         body = json.loads(request.content)
         sys_prompt = body["messages"][0]["content"]
-        if "后台长期记忆整理器" in sys_prompt:
+        if "已结束的对话片段（上下文 A）" in sys_prompt:
             return httpx.Response(200, json=_handle_consolidation_llm(body))
+        if "每日画像综合整理器" in sys_prompt:
+            out = (
+                {"detailed_profile": "私下透露拿到上海 offer 准备跳槽，需保密"}
+                if "私聊深度画像模式" in sys_prompt
+                else {
+                    "group_profile": "【群定位与氛围】轻松熟人闲聊、爱分享旅行和游戏",
+                    "user_brief_updates": [
+                        {"user_id": str(AZHE_UID), "brief_profile": "哲哥，爱旅行"},
+                        {"user_id": str(XIAOXIA_UID), "brief_profile": "夏夏，爱排位"},
+                    ],
+                }
+            )
+            return httpx.Response(
+                200,
+                json=_chat_completion_json(content=json.dumps(out, ensure_ascii=False)),
+            )
 
         llm_chat_requests.append(body)
         messages = body["messages"]
@@ -1172,6 +1218,14 @@ async def test_fullstack_e2e_four_act_lifecycle(tmp_path: Path) -> None:
                 )
             )
             await bot.consolidator.flush()
+            synthesizer = ProfileSynthesisManager(
+                config=cfg,
+                message_store=bot.message_store,
+                memory_store=bot.memory_store,
+                llm_client=llm_client,
+                time_fn=lambda: float(wall_clock[0]),
+            )
+            await synthesizer.run_once(force=True)
 
             # Verify strict one-way privacy wall: zero DM leak into PublicUserProfile,
             # private memory forced visibility='private' & source_group_id=None,
@@ -1190,7 +1244,9 @@ async def test_fullstack_e2e_four_act_lifecycle(tmp_path: Path) -> None:
 
             full_azhe = await bot.memory_store.get_user_profile(str(AZHE_UID))
             assert full_azhe is not None
-            assert full_azhe.private_notes == "私下透露拿到上海 offer 准备跳槽，需保密"
+            assert (
+                full_azhe.detailed_profile == "私下透露拿到上海 offer 准备跳槽，需保密"
+            )
 
             dm_mems = await bot.memory_store.list_active_memories(
                 group_id=None,
@@ -1219,9 +1275,7 @@ async def test_fullstack_e2e_four_act_lifecycle(tmp_path: Path) -> None:
             )
             dm3_sys_prompt = llm_chat_requests[-1]["messages"][0]["content"]
             assert "## 当前私聊对象画像" in dm3_sys_prompt
-            assert (
-                "- 私聊备注：私下透露拿到上海 offer 准备跳槽，需保密" in dm3_sys_prompt
-            )
+            assert "私下透露拿到上海 offer 准备跳槽，需保密" in dm3_sys_prompt
             await bot.consolidator.flush()
 
             # ==============================================================
@@ -1332,11 +1386,12 @@ async def test_fullstack_e2e_four_act_lifecycle(tmp_path: Path) -> None:
 
             sess_g_ep2 = await bot.session_store.get_or_create(f"group:{GROUP_ID}")
             assert sess_g_ep2.episode_id == 2
-            assert len(llm_consolidation_requests) == consolidation_count_before_g1 + 1
+            assert len(llm_consolidation_requests) == consolidation_count_before_g1 + 2
 
             # Inspect Group Episode 1 consolidation prompt: MUST include pre-rollover
             # messages AND zero DM secrets!
-            g1_cons_prompt = llm_consolidation_requests[-1]["messages"][1]["content"]
+            g1_cons_prompt = llm_consolidation_requests[-2]["messages"][0]["content"]
+            g1_call1_user = llm_consolidation_requests[-2]["messages"][1]["content"]
             assert "下周五去京都看红叶机票订好啦" in g1_cons_prompt
             assert "拉满" in g1_cons_prompt
             assert "像素猫举着双爪欢呼冲分" in g1_cons_prompt
@@ -1344,26 +1399,27 @@ async def test_fullstack_e2e_four_act_lifecycle(tmp_path: Path) -> None:
             assert "上海" not in g1_cons_prompt
             assert "沪漂阿哲" not in g1_cons_prompt
             assert "私下透露" not in g1_cons_prompt
-            assert f'"id": {private_shanghai_mem.id}' not in g1_cons_prompt
+            assert f'"id": {private_shanghai_mem.id}' not in g1_call1_user
 
+            await synthesizer.run_once(force=True)
             # Verify GroupProfile, PublicUserProfiles, Kyoto memory, and group_jargon.
             gp = await bot.memory_store.get_group_profile(str(GROUP_ID))
             assert gp is not None
-            assert "轻松熟人闲聊" in gp.interaction_style
+            assert "轻松熟人闲聊" in gp.summary
 
             pub_azhe_after_g1 = await bot.memory_store.get_public_user_profile(
                 str(AZHE_UID)
             )
             assert pub_azhe_after_g1 is not None
             assert {"阿哲", "哲哥"}.issubset(set(pub_azhe_after_g1.aliases))
-            assert "上海" not in pub_azhe_after_g1.recent_focus
+            assert "上海" not in pub_azhe_after_g1.brief_profile
             assert "沪漂阿哲" not in pub_azhe_after_g1.aliases
 
-            # Group consolidation must NEVER overwrite existing private_notes!
+            # Group synthesis must NEVER overwrite existing detailed_profile!
             full_azhe_after_g1 = await bot.memory_store.get_user_profile(str(AZHE_UID))
             assert full_azhe_after_g1 is not None
             assert (
-                full_azhe_after_g1.private_notes
+                full_azhe_after_g1.detailed_profile
                 == "私下透露拿到上海 offer 准备跳槽，需保密"
             )
 
