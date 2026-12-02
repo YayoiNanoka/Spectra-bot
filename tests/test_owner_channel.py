@@ -45,14 +45,10 @@ class _FakeTransport:
         *,
         available: bool = True,
         supports_inbound: bool = False,
-        fail_with: Exception | None = None,
         return_ok: bool = True,
     ) -> None:
-        self.name = name
-        self.supports_inbound = supports_inbound
-        self.available = available
-        self.fail_with = fail_with
-        self.return_ok = return_ok
+        self.name, self.supports_inbound = name, supports_inbound
+        self.available, self.return_ok = available, return_ok
         self.sent: list[OwnerOutboundMessage] = []
 
     def is_available(self) -> bool:
@@ -60,14 +56,8 @@ class _FakeTransport:
 
     async def send(self, msg: OwnerOutboundMessage) -> OwnerDeliveryResult:
         self.sent.append(msg)
-        if self.fail_with is not None:
-            raise self.fail_with
         if not self.return_ok:
-            return OwnerDeliveryResult(
-                ok=False,
-                transport=self.name,
-                error="delivery rejected",
-            )
+            return OwnerDeliveryResult(ok=False, transport=self.name, error="rejected")
         return OwnerDeliveryResult(
             ok=True,
             transport=self.name,
@@ -76,33 +66,18 @@ class _FakeTransport:
 
 
 class _FakeLLM:
-    def __init__(
-        self,
-        reply: str = "早安主人，昨天聊得很开心！",
-        fail: bool = False,
-    ) -> None:
+    def __init__(self, reply: str = "早安主人，昨天聊得很开心！") -> None:
         self.reply = reply
-        self.fail = fail
         self.calls: list[list[dict[str, Any]]] = []
 
-    async def complete(
-        self,
-        messages: list[dict[str, Any]],
-        **kwargs: Any,
-    ) -> LLMResponse:
+    async def complete(self, messages: list[dict[str, Any]], **kw: Any) -> LLMResponse:
         self.calls.append(list(messages))
-        if self.fail:
-            raise RuntimeError("llm unavailable")
         return LLMResponse(content=self.reply, usage=TokenUsage(10, 0, 12))
 
     async def run_tool_loop(
-        self,
-        messages: list[dict[str, Any]],
-        **kwargs: Any,
+        self, messages: list[dict[str, Any]], **kw: Any
     ) -> AgentResult:
         self.calls.append(list(messages))
-        if self.fail:
-            raise RuntimeError("llm unavailable")
         return AgentResult(
             content=self.reply,
             messages=[*messages, {"role": "assistant", "content": self.reply}],
@@ -119,18 +94,12 @@ def _read_trace_lines(path: str | Path) -> list[str]:
 
 
 def _base_config(
-    tmp_path: Path,
-    *,
-    owner_qq: str = "10001",
-    dry_run: bool = False,
+    tmp_path: Path, *, owner_qq: str = "10001", dry_run: bool = False
 ) -> AppConfig:
     return AppConfig(
         db={"path": str(tmp_path / "spectra.db")},
         access=AccessConfig(owner_qq=owner_qq),
-        napcat=NapCatConfig(
-            dry_run=dry_run,
-            segmented_reply={"enable": False},
-        ),
+        napcat=NapCatConfig(dry_run=dry_run, segmented_reply={"enable": False}),
         trace=TraceConfig(enabled=True, path=str(tmp_path / "trace.jsonl")),
     )
 
@@ -313,6 +282,31 @@ async def test_owner_channel_notify_agent_and_fallback_and_inbound() -> None:
     )
     assert r_degraded.ok is True and r_degraded.used_fallback is True
     assert t_qq.sent[-1].text == "告警兜底文本"
+
+    # 3b. Transport failure after agent send must NOT re-send fallback_text
+    channel.set_agent_turn_handler(_good_handler)
+    t_qq.return_ok = False
+    sent_before_fail = len(t_qq.sent)
+    r_tx_fail = await channel.notify("alert", "disk", kind="alert", fallback_text="x")
+    assert (
+        not r_tx_fail.ok and r_tx_fail.transport == "qq" and not r_tx_fail.used_fallback
+    )
+    assert len(t_qq.sent) == sent_before_fail + 1
+    t_qq.return_ok = True
+
+    # 3c. No available transport short-circuits before calling agent_turn_handler
+    called = False
+
+    async def _never_called(*_a: Any) -> OwnerDeliveryResult:
+        nonlocal called
+        called = True
+        return OwnerDeliveryResult(ok=True, transport="qq")
+
+    channel.set_agent_turn_handler(_never_called)
+    t_qq.available = False
+    r_skip = await channel.notify("report", "x", kind="report", fallback_text="fb")
+    assert not r_skip.ok and r_skip.skipped is True and not called
+    t_qq.available = True
 
     # 4. dispatch_inbound forwarding
     received: list[OwnerInboundEvent] = []
@@ -553,6 +547,13 @@ async def test_spectra_bot_owner_reply_and_notify_turn(tmp_path: Path) -> None:
         )
         assert isinstance(dispatched, InboundMessage)
         assert dispatched.content == "早安"
+
+    # Externally injected OwnerChannel preserves its primary transport across start()
+    injected = OwnerChannel(config=cfg)
+    custom_t = _FakeTransport("telegram", available=True)
+    injected.register_transport(custom_t, primary=True)
+    async with SpectraBot(cfg, llm_client=llm, owner_channel=injected) as bot2:  # type: ignore[arg-type]
+        assert bot2.owner_channel.get_primary_transport() is custom_t
 
 
 async def test_webui_overview_owner_transports_and_default_access_section(

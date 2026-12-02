@@ -272,6 +272,7 @@ class SpectraBot:
         self._trace_payload_store: TracePayloadStore | None = None
         self._gate: EntryGate | None = None
         self._owner_turn_lock = asyncio.Lock()
+        self._owns_owner_channel = owner_channel is None
         self._owner_channel: OwnerChannel = (
             owner_channel
             if owner_channel is not None
@@ -285,7 +286,10 @@ class SpectraBot:
         ):
             self._owner_channel.register_transport(
                 QQOwnerTransport(adapter=self._adapter, config=self._config),
-                primary=True,
+                primary=(
+                    self._owns_owner_channel
+                    or self._owner_channel.get_primary_transport() is None
+                ),
             )
         self._owner_channel.set_agent_turn_handler(self._run_owner_notify_turn)
         self._owner_channel.set_inbound_dispatcher(self._dispatch_owner_inbound)
@@ -580,10 +584,15 @@ class SpectraBot:
                 trace_logger=self._trace_logger,
                 trace_payload_store=self._trace_payload_store,
             )
-            self._owner_channel.register_transport(
-                QQOwnerTransport(adapter=self._adapter, config=self._config),
-                primary=True,
-            )
+            has_qq = any(t.name == "qq" for t in self._owner_channel.list_transports())
+            if self._owns_owner_channel or not has_qq:
+                self._owner_channel.register_transport(
+                    QQOwnerTransport(adapter=self._adapter, config=self._config),
+                    primary=(
+                        self._owns_owner_channel
+                        or self._owner_channel.get_primary_transport() is None
+                    ),
+                )
             self._owner_channel.set_agent_turn_handler(self._run_owner_notify_turn)
             self._owner_channel.set_inbound_dispatcher(self._dispatch_owner_inbound)
 

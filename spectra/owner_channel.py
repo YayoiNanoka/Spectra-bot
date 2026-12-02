@@ -607,6 +607,14 @@ class OwnerChannel:
         metadata: dict[str, Any] | None = None,
     ) -> OwnerDeliveryResult:
         """Notify the owner via the mounted agent handler, falling back on error."""
+        if self._select_transport(channel_hint) is None:
+            return OwnerDeliveryResult(
+                ok=False,
+                transport="",
+                error="no available owner transport",
+                skipped=True,
+            )
+
         merged_meta: dict[str, Any] = dict(metadata or {})
         merged_meta.setdefault("event_type", event_type)
         merged_meta.setdefault("priority", priority)
@@ -621,7 +629,7 @@ class OwnerChannel:
                     kind,
                     merged_meta,
                 )
-                if isinstance(res, OwnerDeliveryResult) and res.ok:
+                if isinstance(res, OwnerDeliveryResult) and (res.ok or res.transport):
                     return res
                 logger.warning(
                     "Owner agent_turn_handler returned non-ok for %s (%s); "
