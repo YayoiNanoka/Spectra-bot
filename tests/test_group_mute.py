@@ -840,3 +840,182 @@ async def test_dry_run_bypasses_group_mute_short_circuit(tmp_path: Path) -> None
 
     await llm_client.close()
     await openai_client.close()
+
+
+async def test_overlapping_whole_ban_and_self_ban_independent(
+    store: MessageStore,
+) -> None:
+    adapter, _recorder, clock = _make_adapter(
+        store,
+        action_responses={"get_group_member_info": {"card": "群主大大"}},
+    )
+
+    # Case A: whole_ban active -> 60s self-ban expires -> STILL muted by whole_ban
+    await adapter.handle_group_ban_event(
+        {
+            "sub_type": "whole_ban",
+            "self_id": 99999,
+            "group_id": 10001,
+            "user_id": 0,
+            "operator_id": 11111,
+        }
+    )
+    await adapter.handle_group_ban_event(
+        {
+            "sub_type": "ban",
+            "self_id": 99999,
+            "group_id": 10001,
+            "user_id": 99999,
+            "operator_id": 11111,
+            "duration": 60,
+        }
+    )
+    clock.advance(61.0)
+    assert adapter.is_group_muted("10001") is True
+    assert adapter.get_muted_groups()["10001"].kind == "whole"
+    # Anchor must NOT be consumed while whole_ban is still active
+    assert adapter.consume_unmute_anchor("10001") is None
+
+    await adapter.handle_group_ban_event(
+        {
+            "sub_type": "whole_lift_ban",
+            "self_id": 99999,
+            "group_id": 10001,
+            "user_id": 0,
+            "operator_id": 11111,
+        }
+    )
+    assert adapter.is_group_muted("10001") is False
+
+    # Case B: 1h self-ban active -> whole_ban on/off -> self-ban & metadata intact
+    await adapter.handle_group_ban_event(
+        {
+            "sub_type": "ban",
+            "self_id": 99999,
+            "group_id": 10002,
+            "user_id": 99999,
+            "operator_id": 11111,
+            "duration": 3600,
+        }
+    )
+    await adapter.handle_group_ban_event(
+        {
+            "sub_type": "whole_ban",
+            "self_id": 99999,
+            "group_id": 10002,
+            "user_id": 0,
+            "operator_id": 11111,
+        }
+    )
+    await adapter.handle_group_ban_event(
+        {
+            "sub_type": "whole_lift_ban",
+            "self_id": 99999,
+            "group_id": 10002,
+            "user_id": 0,
+            "operator_id": 11111,
+        }
+    )
+    assert adapter.is_group_muted("10002") is True
+    active = adapter.get_muted_groups()["10002"]
+    assert active.kind == "self"
+    assert active.operator_name == "群主大大"
+    assert active.duration_sec == 3600
+
+    await adapter.handle_group_ban_event(
+        {
+            "sub_type": "lift_ban",
+            "self_id": 99999,
+            "group_id": 10002,
+            "user_id": 99999,
+            "operator_id": 11111,
+        }
+    )
+    assert adapter.is_group_muted("10002") is False
+    anchor = adapter.consume_unmute_anchor("10002")
+    assert anchor is not None
+    assert anchor.operator_name == "群主大大"
+    assert anchor.duration_sec == 3600
+
+
+async def test_pre_send_mute_guard_preserves_metadata_and_blocks_poke(
+    store: MessageStore,
+) -> None:
+    clock = _FakeClock(1_700_000_000.0)
+    cfg = AppConfig(
+        napcat=NapCatConfig(segmented_reply=SegmentedReplyConfig(enable=True))
+    )
+    adapter, recorder, _ = _make_adapter(
+        store,
+        config=cfg,
+        wall_clock=clock,
+        action_responses={
+            "get_group_member_info": {"card": "严厉群主"},
+            "send_group_msg": {"message_id": 888},
+            "send_poke": {},
+        },
+    )
+
+    # 1. Group already muted via group_ban before send_reply & send_poke
+    await adapter.handle_group_ban_event(
+        {
+            "sub_type": "ban",
+            "self_id": 99999,
+            "group_id": 10001,
+            "user_id": 99999,
+            "operator_id": 11111,
+            "duration": 600,
+        }
+    )
+    calls_before = len(recorder.calls)
+    with pytest.raises(GroupMutedError) as exc_info:
+        await adapter.send_reply(
+            "第一句。第二句！",
+            group_id="10001",
+            user_id="20002",
+            self_id="99999",
+        )
+    assert exc_info.value.muted_until == pytest.approx(clock.now + 600)
+    assert len(recorder.calls) == calls_before
+    # Existing operator_name & duration_sec preserved (not clobbered by API sync)
+    state = adapter.get_muted_groups()["10001"]
+    assert state.operator_name == "严厉群主"
+    assert state.duration_sec == 600
+
+    # send_poke returns False without calling OneBot
+    assert (
+        await adapter.send_poke(user_id="20002", group_id="10001", self_id="99999")
+        is False
+    )
+    assert len(recorder.calls) == calls_before
+
+    # 2. Group muted mid-segmented-reply (between piece 1 and piece 2)
+    async def mute_during_sleep(_sec: float) -> None:
+        await adapter.handle_group_ban_event(
+            {
+                "sub_type": "ban",
+                "self_id": 99999,
+                "group_id": 10002,
+                "user_id": 99999,
+                "operator_id": 11111,
+                "duration": 180,
+            }
+        )
+
+    adapter._sleep = mute_during_sleep
+    with pytest.raises(GroupMutedError):
+        await adapter.send_reply(
+            "第一句。第二句！",
+            group_id="10002",
+            user_id="20002",
+            self_id="99999",
+            stickers=[OutboundSticker(file_uri="file:///tmp/b.png", description="x")],
+        )
+    # Only piece 1 was sent; piece 2 and sticker were aborted before OneBot call
+    g2_sends = [
+        c
+        for c in recorder.calls
+        if c[0] == "send_group_msg" and str(c[1].get("group_id")) == "10002"
+    ]
+    assert len(g2_sends) == 1
+    assert adapter.get_muted_groups()["10002"].operator_name == "严厉群主"

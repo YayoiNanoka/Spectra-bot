@@ -473,7 +473,8 @@ class NapCatAdapter:
             api_timeout_sec=60,
         )
         self._member_cache: OrderedDict[tuple[str, str], str] = OrderedDict()
-        self._muted_groups: dict[str, GroupMuteState] = {}
+        self._self_muted_groups: dict[str, GroupMuteState] = {}
+        self._whole_muted_groups: dict[str, GroupMuteState] = {}
         self._unmute_anchors: dict[str, UnmuteAnchor] = {}
         self._shutdown_event = asyncio.Event()
         self._last_self_id: str | None = None
@@ -1038,7 +1039,7 @@ class NapCatAdapter:
                     duration_sec=0,
                     muted_at=now,
                 )
-                self._muted_groups[group_id] = state
+                self._whole_muted_groups[group_id] = state
                 logger.info(
                     "Recorded whole-group mute (group=%s, operator=%s)",
                     group_id,
@@ -1067,7 +1068,7 @@ class NapCatAdapter:
                     duration_sec=duration,
                     muted_at=now,
                 )
-                self._muted_groups[group_id] = state
+                self._self_muted_groups[group_id] = state
                 logger.info(
                     "Recorded bot self-mute (group=%s, operator=%s, duration=%ds)",
                     group_id,
@@ -1080,27 +1081,18 @@ class NapCatAdapter:
 
         if sub_type in {"lift_ban", "whole_lift_ban"}:
             if user_id == "0" or sub_type == "whole_lift_ban":
-                existing = self._muted_groups.get(group_id)
-                if existing is not None and existing.kind == "whole":
-                    self._muted_groups.pop(group_id, None)
+                self._whole_muted_groups.pop(group_id, None)
                 logger.info("Cleared whole-group mute (group=%s)", group_id)
                 return None
 
             if self_id and user_id == self_id:
-                existing = self._muted_groups.get(group_id)
-                if existing is not None and existing.kind == "self":
-                    self._muted_groups.pop(group_id, None)
+                existing = self._self_muted_groups.pop(group_id, None)
                 ttl = self._config.napcat.unmute_anchor_ttl_sec
                 if ttl > 0:
-                    prev_self = (
-                        existing
-                        if existing is not None and existing.kind == "self"
-                        else None
-                    )
                     self._unmute_anchors[group_id] = UnmuteAnchor(
                         group_id=group_id,
-                        operator_name=prev_self.operator_name if prev_self else "",
-                        duration_sec=prev_self.duration_sec if prev_self else 0,
+                        operator_name=existing.operator_name if existing else "",
+                        duration_sec=existing.duration_sec if existing else 0,
                         unmuted_at=now,
                         expires_at=now + ttl,
                     )
@@ -1111,21 +1103,15 @@ class NapCatAdapter:
 
         return None
 
-    def is_group_muted(self, group_id: str | None) -> bool:
-        """Return whether ``group_id`` is currently muted (auto-expiring stale bans)."""
-        if group_id is None:
-            return False
-        gid = str(group_id).strip()
-        if not gid:
-            return False
-        state = self._muted_groups.get(gid)
+    def _expire_self_mute(self, gid: str) -> GroupMuteState | None:
+        state = self._self_muted_groups.get(gid)
         if state is None:
-            return False
+            return None
         now = self._wall_clock()
         if state.muted_until is not None and now >= state.muted_until:
-            self._muted_groups.pop(gid, None)
+            self._self_muted_groups.pop(gid, None)
             ttl = self._config.napcat.unmute_anchor_ttl_sec
-            if state.kind == "self" and ttl > 0:
+            if ttl > 0:
                 self._unmute_anchors[gid] = UnmuteAnchor(
                     group_id=gid,
                     operator_name=state.operator_name,
@@ -1133,8 +1119,32 @@ class NapCatAdapter:
                     unmuted_at=now,
                     expires_at=now + ttl,
                 )
+            return None
+        return state
+
+    def _active_mute_state(self, gid: str) -> GroupMuteState | None:
+        self_state = self._expire_self_mute(gid)
+        whole_state = self._whole_muted_groups.get(gid)
+        return self_state if self_state is not None else whole_state
+
+    def _ensure_group_not_muted(self, group_id: str | None) -> None:
+        if group_id is None:
+            return
+        gid = str(group_id).strip()
+        if not gid:
+            return
+        active = self._active_mute_state(gid)
+        if active is not None:
+            raise GroupMutedError(gid, active.muted_until)
+
+    def is_group_muted(self, group_id: str | None) -> bool:
+        """Return whether ``group_id`` is currently muted (auto-expiring stale bans)."""
+        if group_id is None:
             return False
-        return True
+        gid = str(group_id).strip()
+        if not gid:
+            return False
+        return self._active_mute_state(gid) is not None
 
     def consume_unmute_anchor(self, group_id: str | None) -> UnmuteAnchor | None:
         """Pop and return an unexpired one-shot self-unmute anchor for ``group_id``."""
@@ -1154,9 +1164,9 @@ class NapCatAdapter:
 
     def get_muted_groups(self) -> dict[str, GroupMuteState]:
         """Return a snapshot of all currently active (non-expired) muted groups."""
-        for gid in list(self._muted_groups.keys()):
-            self.is_group_muted(gid)
-        return dict(self._muted_groups)
+        for gid in list(self._self_muted_groups.keys()):
+            self._expire_self_mute(gid)
+        return {**self._whole_muted_groups, **self._self_muted_groups}
 
     async def _sync_group_mute_from_api(
         self,
@@ -1204,7 +1214,7 @@ class NapCatAdapter:
                         muted_at=now,
                     )
                     self._unmute_anchors.pop(gid, None)
-                    self._muted_groups[gid] = state
+                    self._self_muted_groups[gid] = state
                     return state
 
         try:
@@ -1240,7 +1250,7 @@ class NapCatAdapter:
                     muted_at=now,
                 )
                 self._unmute_anchors.pop(gid, None)
-                self._muted_groups[gid] = state
+                self._whole_muted_groups[gid] = state
                 return state
 
         cooldown = self._config.napcat.mute_fallback_cooldown_sec
@@ -1252,7 +1262,7 @@ class NapCatAdapter:
             muted_at=now,
         )
         self._unmute_anchors.pop(gid, None)
-        self._muted_groups[gid] = state
+        self._self_muted_groups[gid] = state
         return state
 
     def _build_routing(self, self_id: str | None) -> tuple[str | None, dict[str, Any]]:
@@ -1298,6 +1308,7 @@ class NapCatAdapter:
                 summary,
             )
             return None
+        self._ensure_group_not_muted(group_id)
         _, routing = self._build_routing(self_id)
         return await self._send_segments(
             group_id=group_id,
@@ -1321,6 +1332,13 @@ class NapCatAdapter:
                 user_id,
             )
             return True
+        if group_id is not None and self.is_group_muted(group_id):
+            logger.debug(
+                "Suppressed send_poke in muted group (group=%s, user=%s)",
+                group_id,
+                user_id,
+            )
+            return False
         _, routing = self._build_routing(self_id)
         params: dict[str, Any] = {"user_id": _maybe_int(user_id), **routing}
         if group_id is not None:
@@ -1539,6 +1557,7 @@ class NapCatAdapter:
                 preview,
             )
         else:
+            self._ensure_group_not_muted(group_id)
             seg_cfg = napcat_cfg.segmented_reply
             use_segmented = seg_cfg.enable if segmented is None else segmented
             sent_any = False
@@ -1616,6 +1635,7 @@ class NapCatAdapter:
                         if idx > 0:
                             delay = _calc_segment_interval(piece, seg_cfg)
                             await self._sleep(delay)
+                            self._ensure_group_not_muted(group_id)
                         sent_id = await self._send_segments(
                             group_id=group_id,
                             user_id=user_id,
@@ -1648,6 +1668,7 @@ class NapCatAdapter:
                         seg_cfg,
                     )
                     await self._sleep(delay)
+                self._ensure_group_not_muted(group_id)
                 sent_id = await self._send_segments(
                     group_id=group_id,
                     user_id=user_id,
