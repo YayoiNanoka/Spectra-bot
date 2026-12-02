@@ -607,6 +607,36 @@ pre,
 .napcat-checkbox-label {
   display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--text-muted); cursor: pointer;
 }
+.napcat-unreachable-row { align-items: flex-start; gap: 12px; }
+.napcat-unreachable-row .napcat-account-meta { flex: 1 1 320px; gap: 6px; }
+
+.dry-run-toggle {
+  display: inline-flex; align-items: center; gap: 7px; border-radius: 999px;
+  border: 1px solid var(--border); background: var(--bg-input); color: var(--text-muted);
+  font-weight: 600; transition: border-color 0.16s ease, background 0.16s ease, color 0.16s ease;
+}
+.dry-run-toggle:hover:not(:disabled) {
+  border-color: var(--accent); color: var(--text);
+}
+.dry-run-toggle .dry-run-dot {
+  width: 8px; height: 8px; border-radius: 50%; background: var(--text-subtle); flex-shrink: 0;
+}
+.dry-run-toggle.dry-run-group-only {
+  border-color: rgba(245, 158, 11, 0.45); color: var(--warning);
+}
+.dry-run-toggle.dry-run-group-only .dry-run-dot { background: var(--warning); }
+.dry-run-toggle.dry-run-active {
+  border-color: #f59e0b; background: rgba(245, 158, 11, 0.16); color: #d97706;
+  box-shadow: 0 0 0 1px rgba(245, 158, 11, 0.18);
+}
+[data-theme="dark"] .dry-run-toggle.dry-run-active { color: #fbbf24; }
+.dry-run-toggle.dry-run-active .dry-run-dot {
+  background: #f59e0b; animation: dryRunPulse 1.6s ease-in-out infinite;
+}
+@keyframes dryRunPulse {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(245, 158, 11, 0.65); }
+  60% { box-shadow: 0 0 0 6px rgba(245, 158, 11, 0); }
+}
 
 .overview-panel {
   padding: 18px;

@@ -12,7 +12,11 @@ from datetime import datetime
 from typing import Any, Self
 from zoneinfo import ZoneInfo
 
-from spectra.config import DEFAULT_STICKER_USAGE_PROMPT, AppConfig
+from spectra.config import (
+    DEFAULT_STICKER_USAGE_PROMPT,
+    HOT_RELOAD_NAPCAT_FIELDS,
+    AppConfig,
+)
 from spectra.consolidation import MemoryConsolidator
 from spectra.db import Database
 from spectra.diary import (
@@ -437,6 +441,53 @@ class SpectraBot:
     def tools(self) -> tuple[ToolSpec, ...]:
         """Return the deduplicated tuple of tools registered for the LLM loop."""
         return self._tools
+
+    async def apply_hot_config(self, new_config: AppConfig) -> None:
+        """Hot-apply safe runtime configuration fields in place without restart.
+
+        Subsystems (adapter, gate, owner channel, scheduler, diary) share
+        references to ``self._config``, so in-place mutation propagates across
+        the entire pipeline immediately.
+        """
+        old_webui_url = self._config.napcat.webui_url.strip().rstrip("/")
+        old_webui_token = self._config.napcat.webui_token
+        old_webui_timeout = float(self._config.napcat.webui_timeout_sec)
+
+        for field_name in HOT_RELOAD_NAPCAT_FIELDS:
+            val = getattr(new_config.napcat, field_name)
+            if isinstance(val, list):
+                val = list(val)
+            setattr(self._config.napcat, field_name, val)
+        self._config.access.owner_qq = new_config.access.owner_qq
+
+        new_webui_url = self._config.napcat.webui_url.strip().rstrip("/")
+        new_webui_token = self._config.napcat.webui_token
+        new_webui_timeout = float(self._config.napcat.webui_timeout_sec)
+        auth_changed = (
+            new_webui_url != old_webui_url or new_webui_token != old_webui_token
+        )
+        client_changed = auth_changed or new_webui_timeout != old_webui_timeout
+
+        if self._napcat_webui is not None and (
+            client_changed
+            or self._napcat_webui.config_signature
+            != (new_webui_url, new_webui_token, new_webui_timeout)
+        ):
+            await self._napcat_webui.update_config(self._config.napcat)
+        if auth_changed and self._adapter is not None:
+            reset_fn = getattr(self._adapter, "reset_outage_reconnect_flag", None)
+            if callable(reset_fn):
+                reset_fn()
+            elif hasattr(self._adapter, "_quick_login_attempted_in_outage"):
+                self._adapter._quick_login_attempted_in_outage = False
+        logger.info(
+            "Hot-reloaded runtime config (dry_run=%s, dry_run_groups=%d, "
+            "owner_qq=%s, napcat_webui_changed=%s)",
+            self._config.napcat.dry_run,
+            len(self._config.napcat.dry_run_groups),
+            bool(self._config.access.owner_qq.strip()),
+            client_changed,
+        )
 
     async def __aenter__(self) -> Self:
         await self.start()

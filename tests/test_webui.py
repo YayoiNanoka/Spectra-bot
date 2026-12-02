@@ -624,6 +624,9 @@ async def test_run_bot_starts_and_closes_webui_when_enabled(
             self.napcat_webui = sentinel_napcat_webui
             self.owner_channel = sentinel_owner_channel
 
+        async def apply_hot_config(self, new_config: AppConfig) -> None:
+            self.config = new_config
+
         def request_shutdown(self) -> None:
             events.append("bot_shutdown")
             self._stop.set()
@@ -654,6 +657,7 @@ async def test_run_bot_starts_and_closes_webui_when_enabled(
             napcat_webui: Any = None,
             owner_channel: Any = None,
             log_buffer: Any = None,
+            on_config_saved: Any = None,
         ) -> None:
             assert bot_running is True
             assert config_path == cfg_path
@@ -668,6 +672,7 @@ async def test_run_bot_starts_and_closes_webui_when_enabled(
             assert adapter is sentinel_adapter
             assert napcat_webui is sentinel_napcat_webui
             assert owner_channel is sentinel_owner_channel
+            assert callable(on_config_saved)
             self._stop = asyncio.Event()
 
         async def start(self) -> None:

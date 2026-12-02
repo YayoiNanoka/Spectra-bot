@@ -52,6 +52,7 @@ class NapCatWebUIClient:
         client: httpx.AsyncClient | None = None,
         clock_fn: Callable[[], float] = time.monotonic,
     ) -> None:
+        self._config = config
         self._base_url = config.webui_url.strip().rstrip("/")
         self._token = config.webui_token
         self._timeout_sec = float(config.webui_timeout_sec)
@@ -61,10 +62,53 @@ class NapCatWebUIClient:
         self._credential = ""
         self._credential_obtained_at = 0.0
         self._auth_lock = asyncio.Lock()
+        self._config_lock = asyncio.Lock()
+
+    @property
+    def config_signature(self) -> tuple[str, str, float]:
+        """Return ``(normalized_url, token, timeout_sec)`` for hot-reload checks."""
+        return (self._base_url, self._token, self._timeout_sec)
 
     def is_configured(self) -> bool:
         """Return ``True`` when a non-empty NapCat WebUI URL is configured."""
         return bool(self._base_url)
+
+    async def update_config(self, config: NapCatConfig) -> bool:
+        """Hot-update URL, token, and timeout in place under lock.
+
+        Clears cached credentials when URL or token changes and safely closes
+        an owned HTTP client when URL or timeout changes so the next request
+        rebuilds it with the updated settings.
+
+        Returns:
+            ``True`` if any effective field changed, ``False`` otherwise.
+        """
+        new_url = config.webui_url.strip().rstrip("/")
+        new_token = config.webui_token
+        new_timeout = float(config.webui_timeout_sec)
+        old_client: httpx.AsyncClient | None = None
+        async with self._config_lock, self._auth_lock:
+            self._config = config
+            url_changed = new_url != self._base_url
+            token_changed = new_token != self._token
+            timeout_changed = new_timeout != self._timeout_sec
+            if not (url_changed or token_changed or timeout_changed):
+                return False
+            self._base_url = new_url
+            self._token = new_token
+            self._timeout_sec = new_timeout
+            if url_changed or token_changed:
+                self._credential = ""
+                self._credential_obtained_at = 0.0
+            if (
+                (url_changed or timeout_changed)
+                and self._owns_client
+                and self._client is not None
+            ):
+                old_client, self._client = self._client, None
+        if old_client is not None:
+            await old_client.aclose()
+        return True
 
     def _get_client(self) -> httpx.AsyncClient:
         if self._client is None:
