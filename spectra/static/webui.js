@@ -854,6 +854,7 @@ const state = {
   tracesStats: null,
   tracesEnabled: true,
   avatarCache: new Map(),
+  avatarInflight: new Map(),
   chatTypeFilter: "all", // "all" | "group" | "private"
   chatSessionQuery: "",
   chatSessionSearchTimer: null,
@@ -1122,10 +1123,15 @@ function getAuthToken() {
 }
 
 function setAuthToken(token) {
-  if (token) {
-    sessionStorage.setItem(TOKEN_STORAGE_KEY, token);
+  const next = token || "";
+  const prev = getAuthToken();
+  if (next) {
+    sessionStorage.setItem(TOKEN_STORAGE_KEY, next);
   } else {
     sessionStorage.removeItem(TOKEN_STORAGE_KEY);
+  }
+  if (next !== prev) {
+    clearAvatarCache();
   }
 }
 
@@ -5690,29 +5696,69 @@ async function loadMemories() {
 
 /* ---------- QQ Chatroom Replay & 4-Stage Trace Inspector ---------- */
 
+const AVATAR_CACHE_MAX_SIZE = 256;
+
+function clearAvatarCache() {
+  for (const objUrl of state.avatarCache.values()) {
+    URL.revokeObjectURL(objUrl);
+  }
+  state.avatarCache.clear();
+  state.avatarInflight.clear();
+}
+
 function bindAvatarImgSrc(imgEl, kind, targetId) {
   const cid = String(targetId || "").trim() || "unknown";
+  const cacheKey = `${kind}:${cid}`;
+  imgEl.dataset.avatarKey = cacheKey;
   const url = `/api/avatar/${encodeURIComponent(kind)}/${encodeURIComponent(cid)}`;
   const token = getAuthToken();
   if (!token) {
     imgEl.src = url;
     return;
   }
-  const cacheKey = `${kind}:${cid}`;
   const cached = state.avatarCache.get(cacheKey);
   if (cached) {
+    state.avatarCache.delete(cacheKey);
+    state.avatarCache.set(cacheKey, cached);
     imgEl.src = cached;
     return;
   }
-  fetch(url, { headers: { Authorization: `Bearer ${token}` } })
-    .then((resp) => (resp.ok ? resp.blob() : null))
-    .then((blob) => {
-      if (!blob) return;
-      const objUrl = URL.createObjectURL(blob);
-      state.avatarCache.set(cacheKey, objUrl);
+  let inflight = state.avatarInflight.get(cacheKey);
+  if (!inflight) {
+    const authSnapshot = token;
+    inflight = fetch(url, { headers: { Authorization: `Bearer ${authSnapshot}` } })
+      .then((resp) => (resp.ok ? resp.blob() : null))
+      .then((blob) => {
+        if (!blob || getAuthToken() !== authSnapshot) return null;
+        const existing = state.avatarCache.get(cacheKey);
+        if (existing) {
+          state.avatarCache.delete(cacheKey);
+          state.avatarCache.set(cacheKey, existing);
+          return existing;
+        }
+        const objUrl = URL.createObjectURL(blob);
+        state.avatarCache.set(cacheKey, objUrl);
+        while (state.avatarCache.size > AVATAR_CACHE_MAX_SIZE) {
+          const oldestKey = state.avatarCache.keys().next().value;
+          const oldestUrl = state.avatarCache.get(oldestKey);
+          state.avatarCache.delete(oldestKey);
+          if (oldestUrl) URL.revokeObjectURL(oldestUrl);
+        }
+        return objUrl;
+      })
+      .catch(() => null)
+      .finally(() => {
+        if (state.avatarInflight.get(cacheKey) === inflight) {
+          state.avatarInflight.delete(cacheKey);
+        }
+      });
+    state.avatarInflight.set(cacheKey, inflight);
+  }
+  inflight.then((objUrl) => {
+    if (objUrl && imgEl.dataset.avatarKey === cacheKey) {
       imgEl.src = objUrl;
-    })
-    .catch(() => {});
+    }
+  });
 }
 
 async function copyTextToClipboard(text, label = "内容") {
@@ -6519,6 +6565,21 @@ function renderChatTraceDrawer(summary, payloadRecord, loading = false) {
         const epId = ctx.episode_id ?? sum.episode_id;
         const newEp = ctx.new_episode ?? sum.new_episode;
         const contProb = ctx.continuity_probability ?? sum.continuity_probability;
+        const newcomers = Array.isArray(ctx.newcomer_profiles_injected)
+          ? ctx.newcomer_profiles_injected
+          : [];
+        const newcomerSummary = newcomers.length
+          ? `${newcomers.length} 人（${newcomers
+              .map((it) =>
+                typeof it === "string"
+                  ? it
+                  : String(it?.label || it?.user_id || "未知")
+              )
+              .join("、")}）`
+          : ctx.newcomer_profiles_injected != null &&
+              !Array.isArray(ctx.newcomer_profiles_injected)
+            ? String(ctx.newcomer_profiles_injected)
+            : "无";
         body.appendChild(
           createTraceKvGrid([
             ["persona_id", ctx.persona_id ?? sum.persona_id],
@@ -6529,14 +6590,29 @@ function renderChatTraceDrawer(summary, payloadRecord, loading = false) {
               "continuity_probability",
               typeof contProb === "number" ? contProb.toFixed(4) : "—",
             ],
-            [
-              "newcomer_profiles_injected",
-              Array.isArray(ctx.newcomer_profiles_injected)
-                ? ctx.newcomer_profiles_injected.join(", ") || "无"
-                : ctx.newcomer_profiles_injected ?? "—",
-            ],
+            ["newcomer_profiles_injected", newcomerSummary],
           ])
         );
+
+        if (newcomers.length > 0) {
+          const sub = document.createElement("div");
+          sub.className = "trace-sub-label";
+          sub.textContent = `动态注入新发言者画像（${newcomers.length}）`;
+          const chips = document.createElement("div");
+          chips.className = "trace-chip-list";
+          for (const it of newcomers) {
+            const c = document.createElement("span");
+            c.className = "trace-chip";
+            if (typeof it === "string") {
+              c.textContent = it;
+            } else {
+              const name = String(it?.label || it?.user_id || "未知");
+              c.textContent = it?.brief ? `${name}：${it.brief}` : name;
+            }
+            chips.appendChild(c);
+          }
+          body.append(sub, chips);
+        }
 
         if (Array.isArray(ctx.matched_jargon) && ctx.matched_jargon.length > 0) {
           const sub = document.createElement("div");
@@ -7200,7 +7276,16 @@ function bindEvents() {
       if (state.activePage === "overview") {
         await loadOverview();
       } else if (state.activePage === "chats") {
-        await loadChatSessions();
+        const hadActiveSession = Boolean(state.chatActiveSessionKey);
+        const prevSelectedTrace = state.chatSelectedTraceId;
+        state.chatTracePayloadCache.clear();
+        await loadChatSessions({ keepSelection: true });
+        if (hadActiveSession && state.chatActiveSessionKey) {
+          await loadChatMessages({ reset: true });
+          if (prevSelectedTrace && state.chatTracesById.has(prevSelectedTrace)) {
+            void selectChatTrace(prevSelectedTrace);
+          }
+        }
       } else if (state.activePage === "personas") {
         await loadPersonas();
       } else if (state.activePage === "stickers") {
