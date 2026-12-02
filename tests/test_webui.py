@@ -592,6 +592,7 @@ async def test_run_bot_starts_and_closes_webui_when_enabled(
     sentinel_session_store = object()
     sentinel_trace_payload_store = object()
     sentinel_adapter = object()
+    sentinel_napcat_webui = object()
     sentinel_owner_channel = object()
 
     class FakeBot:
@@ -607,6 +608,7 @@ async def test_run_bot_starts_and_closes_webui_when_enabled(
             self.session_store: Any = None
             self.trace_payload_store: Any = None
             self.adapter: Any = None
+            self.napcat_webui: Any = None
 
         async def start(self) -> None:
             events.append("bot_start")
@@ -619,6 +621,7 @@ async def test_run_bot_starts_and_closes_webui_when_enabled(
             self.session_store = sentinel_session_store
             self.trace_payload_store = sentinel_trace_payload_store
             self.adapter = sentinel_adapter
+            self.napcat_webui = sentinel_napcat_webui
             self.owner_channel = sentinel_owner_channel
 
         def request_shutdown(self) -> None:
@@ -648,6 +651,7 @@ async def test_run_bot_starts_and_closes_webui_when_enabled(
             session_store: Any = None,
             trace_payload_store: Any = None,
             adapter: Any = None,
+            napcat_webui: Any = None,
             owner_channel: Any = None,
             log_buffer: Any = None,
         ) -> None:
@@ -662,6 +666,7 @@ async def test_run_bot_starts_and_closes_webui_when_enabled(
             assert session_store is sentinel_session_store
             assert trace_payload_store is sentinel_trace_payload_store
             assert adapter is sentinel_adapter
+            assert napcat_webui is sentinel_napcat_webui
             assert owner_channel is sentinel_owner_channel
             self._stop = asyncio.Event()
 

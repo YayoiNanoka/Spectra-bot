@@ -539,6 +539,61 @@ class NapCatConfig(BaseModel):
             "有效期（秒，0 表示关闭解禁提示）。"
         ),
     )
+    heartbeat_timeout_sec: float = Field(
+        default=90.0,
+        ge=15.0,
+        allow_inf_nan=False,
+        title="心跳超时阈值（秒）",
+        description=(
+            "反向 WebSocket 超过该秒数未收到 NapCat 心跳事件时视为超时并触发探活"
+            "（至少 15 秒）。"
+        ),
+    )
+    health_check_interval_sec: float = Field(
+        default=30.0,
+        ge=5.0,
+        allow_inf_nan=False,
+        title="连接巡检间隔（秒）",
+        description="后台心跳与连接状态看门狗的轮询间隔（至少 5 秒）。",
+    )
+    auto_reconnect: bool = Field(
+        default=True,
+        title="启用自动重连",
+        description=(
+            "开启后在 WS 假死时自动断开旧连接促使重连，"
+            "并在掉线时尝试一次 NapCat 快速重登；"
+            "若因登录态失效无法自动恢复则停止重试。"
+        ),
+    )
+    webui_url: str = Field(
+        default="",
+        title="NapCat WebUI 管理地址",
+        description=(
+            "可选的 NapCat WebUI HTTP 地址（例如 http://127.0.0.1:6099）；"
+            "留空则禁用 NapCat 账号/扫码登录管理接入。"
+        ),
+    )
+    webui_token: str = Field(
+        default="",
+        title="NapCat WebUI 登录令牌",
+        description="用于登录 NapCat WebUI 后端接口的 Token。",
+        json_schema_extra={"x_secret": True},
+    )
+    webui_timeout_sec: float = Field(
+        default=10.0,
+        gt=0.0,
+        allow_inf_nan=False,
+        title="NapCat WebUI 请求超时（秒）",
+        description="调用 NapCat WebUI HTTP 管理接口的单次请求超时时间（秒）。",
+    )
+    auto_quick_login_account: str = Field(
+        default="",
+        title="掉线自动快速登录 QQ 号",
+        description=(
+            "可选；离线自动重连时优先尝试快速登录的 QQ 号，"
+            "留空则自动读取 NapCat 自动登录配置或上次在线账号。"
+        ),
+    )
 
     def is_dry_run(self, group_id: str | None = None) -> bool:
         """Return whether outbound QQ actions are suppressed for ``group_id``."""

@@ -42,12 +42,14 @@ from spectra.embedding import EmbeddingClient
 from spectra.log_system import RingBufferLogHandler, read_log_file_tail
 from spectra.memory import MemoryStore
 from spectra.messages import MessageStore
+from spectra.napcat_webui import NapCatWebUIClient, NapCatWebUIError
 from spectra.personas import (
     SYSTEM_DEFAULT_PERSONA_ID,
     PersonaExistsError,
     PersonaNotFoundError,
     PersonaStore,
 )
+from spectra.qrcode_gen import render_qr_png
 from spectra.sessions import SessionStore
 from spectra.stickers import StickerRecord, StickerStore
 from spectra.trace import TracePayloadStore, read_recent_traces
@@ -597,6 +599,7 @@ def create_webui_app(
     session_store: SessionStore | None = None,
     trace_payload_store: TracePayloadStore | None = None,
     adapter: NapCatAdapter | None = None,
+    napcat_webui: NapCatWebUIClient | None = None,
     owner_channel: OwnerChannel | None = None,
     log_buffer: RingBufferLogHandler | None = None,
     media_cache_dir: Path | None = None,
@@ -634,6 +637,8 @@ def create_webui_app(
     owned_session_store: SessionStore | None = None
     owned_trace_payload_store: TracePayloadStore | None = None
     owned_avatar_client: httpx.AsyncClient | None = None
+    owned_napcat_webui: NapCatWebUIClient | None = None
+    owned_napcat_webui_sig: tuple[str, str, float] | None = None
     avatar_cache: OrderedDict[tuple[str, str], tuple[bytes, str]] = OrderedDict()
     import_task: asyncio.Task[None] | None = None
     import_job: dict[str, Any] = {
@@ -851,11 +856,59 @@ def create_webui_app(
             )
         return owned_avatar_client
 
+    async def _get_napcat_webui_client(
+        cfg: AppConfig | None = None,
+    ) -> NapCatWebUIClient:
+        nonlocal owned_napcat_webui, owned_napcat_webui_sig
+        if napcat_webui is not None:
+            return napcat_webui
+        resolved_cfg = (
+            cfg
+            if cfg is not None
+            else await asyncio.to_thread(
+                _load_standalone_app_config,
+                resolved_config_path,
+            )
+        )
+        sig = (
+            resolved_cfg.napcat.webui_url.strip(),
+            resolved_cfg.napcat.webui_token,
+            float(resolved_cfg.napcat.webui_timeout_sec),
+        )
+        old_client: NapCatWebUIClient | None = None
+        async with store_lock:
+            if owned_napcat_webui is not None and owned_napcat_webui_sig == sig:
+                return owned_napcat_webui
+            old_client = owned_napcat_webui
+            owned_napcat_webui = NapCatWebUIClient(resolved_cfg.napcat)
+            owned_napcat_webui_sig = sig
+            current = owned_napcat_webui
+        if old_client is not None:
+            await old_client.close()
+        return current
+
+    def _get_adapter_connection_status(cfg: AppConfig) -> dict[str, Any]:
+        if adapter is not None:
+            return adapter.get_connection_status()
+        return {
+            "ws_connected": False,
+            "qq_online": None,
+            "self_id": None,
+            "last_heartbeat_at": None,
+            "heartbeat_age_sec": None,
+            "last_lifecycle_event": "",
+            "reconnect_attempts": 0,
+            "last_reconnect_at": None,
+            "last_error": "",
+            "auto_reconnect_enabled": bool(cfg.napcat.auto_reconnect),
+        }
+
     async def _close_owned_resources() -> None:
         nonlocal owned_db, owned_persona_store, owned_captioner
         nonlocal owned_embedding_client, owned_sticker_store, owned_diary_store
         nonlocal owned_memory_store, owned_message_store, owned_session_store
         nonlocal owned_trace_payload_store, owned_avatar_client, import_task
+        nonlocal owned_napcat_webui, owned_napcat_webui_sig
         task = import_task
         import_task = None
         if task is not None and not task.done():
@@ -865,10 +918,13 @@ def create_webui_app(
             captioner = owned_captioner
             embedding_client = owned_embedding_client
             avatar_client = owned_avatar_client
+            nc_webui = owned_napcat_webui
             db = owned_db
             owned_captioner = None
             owned_embedding_client = None
             owned_avatar_client = None
+            owned_napcat_webui = None
+            owned_napcat_webui_sig = None
             owned_sticker_store = None
             owned_diary_store = None
             owned_memory_store = None
@@ -878,6 +934,8 @@ def create_webui_app(
             owned_persona_store = None
             owned_db = None
             avatar_cache.clear()
+        if nc_webui is not None:
+            await nc_webui.close()
         if avatar_client is not None:
             await avatar_client.aclose()
         if captioner is not None:
@@ -2063,6 +2121,7 @@ def create_webui_app(
                     "version": version,
                     "config_path": str(resolved_config_path),
                     "owner_transports": owner_transports,
+                    "napcat_connection": _get_adapter_connection_status(cfg),
                     "bot": {
                         "name": cfg.napcat.bot_name.strip() or "Spectra",
                         "napcat_ws": f"ws://{cfg.napcat.host}:{cfg.napcat.port}",
@@ -2424,6 +2483,227 @@ def create_webui_app(
             headers={"Cache-Control": "public, max-age=300"},
         )
 
+    def _napcat_unconfigured() -> tuple[Response, int]:
+        return (
+            jsonify(
+                {
+                    "error": "Not Configured",
+                    "detail": "请先在系统设置中配置 NapCat WebUI 管理地址。",
+                }
+            ),
+            400,
+        )
+
+    @app.get("/api/napcat/status")
+    async def _get_napcat_status() -> Response | tuple[Response, int]:
+        denied = _check_auth()
+        if denied is not None:
+            return denied
+        cfg = await asyncio.to_thread(_load_standalone_app_config, resolved_config_path)
+        client = await _get_napcat_webui_client(cfg)
+        configured = client.is_configured()
+        result: dict[str, Any] = {
+            "connection": _get_adapter_connection_status(cfg),
+            "webui_configured": configured,
+            "webui_reachable": False,
+            "webui_error": "",
+            "login_status": None,
+            "login_info": None,
+            "quick_login_list": [],
+            "auto_login_qq": "",
+        }
+        if not configured:
+            return jsonify(result), 200
+        try:
+            login_status = await client.check_login_status()
+        except (NapCatWebUIError, Exception) as exc:
+            result["webui_error"] = str(exc)
+            return jsonify(result), 200
+
+        result["webui_reachable"] = True
+        result["login_status"] = login_status
+        if login_status.get("isLogin") and not login_status.get("isOffline"):
+            try:
+                result["login_info"] = await client.get_login_info()
+            except Exception:
+                result["login_info"] = None
+        for key, fn in (
+            ("quick_login_list", client.get_quick_login_list),
+            ("auto_login_qq", client.get_auto_login_qq),
+        ):
+            try:
+                result[key] = await fn()
+            except Exception:
+                pass
+        return jsonify(result), 200
+
+    @app.post("/api/napcat/qrcode/refresh")
+    async def _refresh_napcat_qrcode() -> Response | tuple[Response, int]:
+        for guard in (_check_same_origin(), _check_auth()):
+            if guard is not None:
+                return guard
+        client = await _get_napcat_webui_client()
+        if not client.is_configured():
+            return _napcat_unconfigured()
+        try:
+            res = await client.refresh_qrcode()
+        except NapCatWebUIError as exc:
+            return jsonify({"error": "NapCat Error", "detail": str(exc)}), 502
+        qr = str(res.get("qrcodeurl") or "")
+        return (
+            jsonify(
+                {
+                    "qrcodeurl": qr,
+                    "restarting": bool(res.get("restarting", False)),
+                    "has_qr": bool(qr),
+                }
+            ),
+            200,
+        )
+
+    @app.get("/api/napcat/qrcode/image")
+    async def _get_napcat_qrcode_image() -> Response | tuple[Response, int]:
+        denied = _check_auth()
+        if denied is not None:
+            return denied
+        client = await _get_napcat_webui_client()
+        if not client.is_configured():
+            return _napcat_unconfigured()
+        try:
+            status = await client.check_login_status()
+        except NapCatWebUIError as exc:
+            return jsonify({"error": "NapCat Error", "detail": str(exc)}), 502
+        qr_url = str(status.get("qrcodeurl") or "").strip()
+        if not qr_url:
+            try:
+                qr_url = (await client.get_qrcode()).strip()
+            except NapCatWebUIError:
+                qr_url = ""
+        if not qr_url:
+            return (
+                jsonify(
+                    {
+                        "error": "No QR Code",
+                        "detail": "当前暂无可用登录二维码，请先刷新二维码。",
+                    }
+                ),
+                404,
+            )
+        try:
+            png_bytes = await asyncio.to_thread(render_qr_png, qr_url)
+        except ValueError as exc:
+            return jsonify({"error": "QR Encode Error", "detail": str(exc)}), 500
+        return Response(
+            png_bytes,
+            status=200,
+            mimetype="image/png",
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.post("/api/napcat/quick-login")
+    async def _napcat_quick_login() -> Response | tuple[Response, int]:
+        for guard in (_check_same_origin(), _check_auth()):
+            if guard is not None:
+                return guard
+        payload, err_resp, err_status = await _parse_json_object()
+        if err_resp is not None or payload is None:
+            assert err_resp is not None
+            return err_resp, err_status
+        uin = str(payload.get("uin") or "").strip()
+        if not uin or not uin.isdigit():
+            return jsonify(
+                {"error": "Invalid UIN", "detail": "QQ 号必须为纯数字。"}
+            ), 422
+        client = await _get_napcat_webui_client()
+        if not client.is_configured():
+            return _napcat_unconfigured()
+        try:
+            await client.set_quick_login(uin)
+        except NapCatWebUIError as exc:
+            return jsonify({"error": "NapCat Error", "detail": str(exc)}), 502
+        return jsonify({"ok": True, "uin": uin}), 200
+
+    @app.post("/api/napcat/reconnect")
+    async def _napcat_reconnect() -> Response | tuple[Response, int]:
+        for guard in (_check_same_origin(), _check_auth()):
+            if guard is not None:
+                return guard
+        reset_quick_login = True
+        if request.is_json:
+            payload, err_resp, err_status = await _parse_json_object()
+            if err_resp is not None or payload is None:
+                assert err_resp is not None
+                return err_resp, err_status
+            if "reset_quick_login" in payload:
+                reset_quick_login = bool(payload.get("reset_quick_login"))
+        cfg = await asyncio.to_thread(_load_standalone_app_config, resolved_config_path)
+        if adapter is None:
+            return (
+                jsonify(
+                    {
+                        "ok": False,
+                        "detail": "当前为独立 WebUI 模式，无运行中的 NapCat 适配器。",
+                        "kicked": 0,
+                        "health_result": "no_adapter",
+                        "connection": _get_adapter_connection_status(cfg),
+                    }
+                ),
+                200,
+            )
+        kicked = await adapter.kick_stale_connections()
+        if reset_quick_login:
+            adapter.reset_outage_reconnect_flag()
+        client = await _get_napcat_webui_client(cfg)
+        health_result = await adapter.run_health_check_once(client)
+        return (
+            jsonify(
+                {
+                    "ok": True,
+                    "kicked": kicked,
+                    "health_result": health_result,
+                    "connection": adapter.get_connection_status(),
+                }
+            ),
+            200,
+        )
+
+    @app.post("/api/napcat/restart")
+    async def _napcat_restart() -> Response | tuple[Response, int]:
+        for guard in (_check_same_origin(), _check_auth()):
+            if guard is not None:
+                return guard
+        payload: dict[str, Any] = {}
+        if request.is_json:
+            parsed, err_resp, err_status = await _parse_json_object()
+            if err_resp is not None or parsed is None:
+                assert err_resp is not None
+                return err_resp, err_status
+            payload = parsed
+        client = await _get_napcat_webui_client()
+        if not client.is_configured():
+            return _napcat_unconfigured()
+        if "auto_login_uin" in payload:
+            auto_uin = str(payload.get("auto_login_uin") or "").strip()
+            if auto_uin and not auto_uin.isdigit():
+                return (
+                    jsonify(
+                        {
+                            "error": "Invalid UIN",
+                            "detail": "自动登录 QQ 号必须为纯数字或留空。",
+                        }
+                    ),
+                    422,
+                )
+            try:
+                await client.set_auto_login_qq(auto_uin)
+            except NapCatWebUIError as exc:
+                return jsonify({"error": "NapCat Error", "detail": str(exc)}), 502
+        try:
+            result = await client.restart_napcat()
+        except NapCatWebUIError as exc:
+            return jsonify({"error": "NapCat Error", "detail": str(exc)}), 502
+        return jsonify({"ok": True, "result": result}), 200
+
     return app
 
 
@@ -2459,6 +2739,7 @@ class WebUIServer:
         session_store: SessionStore | None = None,
         trace_payload_store: TracePayloadStore | None = None,
         adapter: NapCatAdapter | None = None,
+        napcat_webui: NapCatWebUIClient | None = None,
         owner_channel: OwnerChannel | None = None,
         log_buffer: RingBufferLogHandler | None = None,
         media_cache_dir: Path | None = None,
@@ -2486,6 +2767,7 @@ class WebUIServer:
             session_store=session_store,
             trace_payload_store=trace_payload_store,
             adapter=adapter,
+            napcat_webui=napcat_webui,
             owner_channel=owner_channel,
             log_buffer=log_buffer,
             media_cache_dir=media_cache_dir,
