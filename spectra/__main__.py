@@ -246,6 +246,7 @@ async def _run_bot(
                 diary_manager=bot.diary_manager,
                 memory_store=bot.memory_store,
                 message_store=bot.message_store,
+                session_store=bot.session_store,
                 trace_payload_store=bot.trace_payload_store,
                 adapter=bot.adapter,
                 log_buffer=log_buffer,

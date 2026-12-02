@@ -10,6 +10,7 @@ block-rollover cursor advancement, and strict alternating ``user`` /
 from __future__ import annotations
 
 import json
+import sqlite3
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
@@ -42,6 +43,21 @@ _MIGRATIONS: tuple[str, ...] = (
     """
     ALTER TABLE sessions
         ADD COLUMN injected_speaker_ids_json TEXT NOT NULL DEFAULT '[]';
+    """,
+    """
+    CREATE TABLE episodes (
+        episode_id INTEGER NOT NULL,
+        session_key TEXT NOT NULL,
+        start_msg_id INTEGER NOT NULL,
+        end_msg_id INTEGER NOT NULL,
+        started_at REAL NOT NULL,
+        ended_at REAL NOT NULL,
+        open_reason TEXT NOT NULL DEFAULT '',
+        continuity_probability REAL,
+        PRIMARY KEY (session_key, episode_id)
+    );
+    CREATE INDEX idx_episodes_session_range
+        ON episodes (session_key, start_msg_id, end_msg_id);
     """,
 )
 
@@ -208,6 +224,211 @@ class SessionStore:
     async def init(self) -> None:
         """Apply schema migrations for the ``sessions`` module."""
         await self._db.migrate("sessions", _MIGRATIONS)
+        await self._backfill_active_episodes()
+
+    async def _backfill_active_episodes(self) -> None:
+        """Backfill active session rows into ``episodes`` via ``INSERT OR IGNORE``."""
+        rows = await self._db.fetchall(
+            """
+            SELECT session_key, episode_id, episode_start_id,
+                   last_message_at, updated_at
+            FROM sessions
+            WHERE episode_start_id > 0
+            """
+        )
+        if not rows:
+            return
+        for row in rows:
+            sk = str(row["session_key"])
+            ep_id = int(row["episode_id"])
+            start_id = int(row["episode_start_id"])
+            fallback_ts = float(
+                int(row["last_message_at"])
+                if int(row["last_message_at"]) > 0
+                else int(row["updated_at"])
+            )
+            end_id = start_id
+            started_at = fallback_ts
+            ended_at = fallback_ts
+            try:
+                if sk.startswith("group:"):
+                    m_row = await self._db.fetchone(
+                        """
+                        SELECT MAX(id) AS max_id,
+                               MIN(created_at) AS min_ts,
+                               MAX(created_at) AS max_ts
+                        FROM messages
+                        WHERE group_id = ? AND id >= ?
+                        """,
+                        (sk[6:], start_id),
+                    )
+                elif sk.startswith("private:"):
+                    m_row = await self._db.fetchone(
+                        """
+                        SELECT MAX(id) AS max_id,
+                               MIN(created_at) AS min_ts,
+                               MAX(created_at) AS max_ts
+                        FROM messages
+                        WHERE group_id IS NULL AND user_id = ? AND id >= ?
+                        """,
+                        (sk[8:], start_id),
+                    )
+                else:
+                    m_row = None
+            except sqlite3.OperationalError:
+                m_row = None
+            if m_row is not None and m_row["max_id"] is not None:
+                end_id = max(start_id, int(m_row["max_id"]))
+                if m_row["min_ts"] is not None:
+                    started_at = float(m_row["min_ts"])
+                if m_row["max_ts"] is not None:
+                    ended_at = float(m_row["max_ts"])
+            await self._db.execute(
+                """
+                INSERT OR IGNORE INTO episodes (
+                    episode_id, session_key, start_msg_id, end_msg_id,
+                    started_at, ended_at, open_reason, continuity_probability
+                )
+                VALUES (?, ?, ?, ?, ?, ?, 'migrated', NULL)
+                """,
+                (ep_id, sk, start_id, end_id, started_at, ended_at),
+            )
+
+    async def _upsert_episode(
+        self,
+        *,
+        session_key: str,
+        episode_id: int,
+        start_msg_id: int,
+        end_msg_id: int,
+        started_at: float,
+        ended_at: float,
+        open_reason: str = "",
+        continuity_probability: float | None = None,
+    ) -> None:
+        s_id = int(start_msg_id)
+        e_id = max(s_id, int(end_msg_id))
+        await self._db.execute(
+            """
+            INSERT INTO episodes (
+                episode_id, session_key, start_msg_id, end_msg_id,
+                started_at, ended_at, open_reason, continuity_probability
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(session_key, episode_id) DO UPDATE SET
+                start_msg_id = MIN(start_msg_id, excluded.start_msg_id),
+                end_msg_id = MAX(end_msg_id, excluded.end_msg_id),
+                ended_at = MAX(ended_at, excluded.ended_at),
+                open_reason = CASE
+                    WHEN open_reason = '' THEN excluded.open_reason
+                    ELSE open_reason
+                END,
+                continuity_probability = COALESCE(
+                    continuity_probability, excluded.continuity_probability
+                )
+            """,
+            (
+                int(episode_id),
+                session_key,
+                s_id,
+                e_id,
+                float(started_at),
+                float(ended_at),
+                open_reason,
+                continuity_probability,
+            ),
+        )
+
+    async def _extend_episode(
+        self,
+        *,
+        session_key: str,
+        episode_id: int,
+        end_msg_id: int | None,
+        ended_at: float,
+        fallback_start_msg_id: int = 0,
+    ) -> None:
+        if end_msg_id is not None and int(end_msg_id) > 0:
+            res = await self._db.execute(
+                """
+                UPDATE episodes
+                SET end_msg_id = MAX(end_msg_id, ?),
+                    ended_at = MAX(ended_at, ?)
+                WHERE session_key = ? AND episode_id = ?
+                """,
+                (int(end_msg_id), float(ended_at), session_key, int(episode_id)),
+            )
+            if res.rowcount == 0 and fallback_start_msg_id > 0:
+                start_id = min(int(fallback_start_msg_id), int(end_msg_id))
+                await self._upsert_episode(
+                    session_key=session_key,
+                    episode_id=episode_id,
+                    start_msg_id=start_id,
+                    end_msg_id=max(start_id, int(end_msg_id)),
+                    started_at=float(ended_at),
+                    ended_at=float(ended_at),
+                )
+        else:
+            await self._db.execute(
+                """
+                UPDATE episodes
+                SET ended_at = MAX(ended_at, ?)
+                WHERE session_key = ? AND episode_id = ?
+                """,
+                (float(ended_at), session_key, int(episode_id)),
+            )
+
+    async def list_episodes_for_range(
+        self,
+        session_key: str,
+        min_msg_id: int,
+        max_msg_id: int,
+    ) -> list[dict[str, Any]]:
+        """List episode intervals overlapping ``[min_msg_id, max_msg_id]``."""
+        lo = int(min_msg_id)
+        hi = int(max_msg_id)
+        if hi < lo:
+            return []
+        active_row = await self._db.fetchone(
+            "SELECT episode_id FROM sessions WHERE session_key = ?",
+            (session_key,),
+        )
+        active_ep_id = (
+            int(active_row["episode_id"])
+            if active_row is not None and active_row["episode_id"] is not None
+            else None
+        )
+        rows = await self._db.fetchall(
+            """
+            SELECT episode_id, session_key, start_msg_id, end_msg_id,
+                   started_at, ended_at, open_reason, continuity_probability
+            FROM episodes
+            WHERE session_key = ?
+              AND end_msg_id >= ?
+              AND start_msg_id <= ?
+            ORDER BY start_msg_id ASC, episode_id ASC
+            """,
+            (session_key, lo, hi),
+        )
+        return [
+            {
+                "episode_id": int(r["episode_id"]),
+                "session_key": str(r["session_key"]),
+                "start_msg_id": int(r["start_msg_id"]),
+                "end_msg_id": int(r["end_msg_id"]),
+                "started_at": float(r["started_at"]),
+                "ended_at": float(r["ended_at"]),
+                "open_reason": str(r["open_reason"]),
+                "continuity_probability": (
+                    float(r["continuity_probability"])
+                    if r["continuity_probability"] is not None
+                    else None
+                ),
+                "is_active": active_ep_id is not None
+                and int(r["episode_id"]) == active_ep_id,
+            }
+            for r in rows
+        ]
 
     async def get_or_create(
         self,
@@ -276,6 +497,7 @@ class SessionStore:
         session_key: str,
         *,
         message_at: int,
+        message_id: int | None = None,
         now: int | None = None,
     ) -> None:
         """Monotonically advance ``last_message_at`` and refresh ``updated_at``.
@@ -283,6 +505,7 @@ class SessionStore:
         Args:
             session_key: Canonical session identifier.
             message_at: Message timestamp in seconds.
+            message_id: Optional latest persisted ``messages.id`` for the turn.
             now: Optional Unix timestamp in seconds for ``updated_at``. When
                 omitted, stays in the message timestamp domain using
                 ``MAX(updated_at, message_at)``.
@@ -316,6 +539,18 @@ class SessionStore:
                     updated_at = excluded.updated_at
                 """,
                 (session_key, msg_ts, ts),
+            )
+        ep_row = await self._db.fetchone(
+            "SELECT episode_id, episode_start_id FROM sessions WHERE session_key = ?",
+            (session_key,),
+        )
+        if ep_row is not None:
+            await self._extend_episode(
+                session_key=session_key,
+                episode_id=int(ep_row["episode_id"]),
+                end_msg_id=message_id,
+                ended_at=float(msg_ts),
+                fallback_start_msg_id=int(ep_row["episode_start_id"]),
             )
 
     async def update_window(
@@ -710,6 +945,7 @@ class SessionStore:
         batch_ts = max(int(m.timestamp) for m in batch_messages)
         batch_first_ts = min(int(m.timestamp) for m in batch_messages)
         batch_min_id = min(int(m.db_id) for m in batch_messages)
+        batch_max_id = max(int(m.db_id) for m in batch_messages)
 
         session = await self.get_or_create(session_key, now=batch_ts)
 
@@ -768,6 +1004,16 @@ class SessionStore:
                     session_key,
                 ),
             )
+            await self._upsert_episode(
+                session_key=session_key,
+                episode_id=updated.episode_id,
+                start_msg_id=cluster_start_id,
+                end_msg_id=max(cluster_start_id, batch_max_id),
+                started_at=float(batch_first_ts),
+                ended_at=float(batch_ts),
+                open_reason="initial",
+                continuity_probability=None,
+            )
             return EpisodeResolution(
                 session=updated,
                 new_episode=False,
@@ -811,6 +1057,13 @@ class SessionStore:
                 profile_snapshot=session.profile_snapshot,
                 updated_at=next_updated,
                 injected_speaker_ids=session.injected_speaker_ids,
+            )
+            await self._extend_episode(
+                session_key=session_key,
+                episode_id=updated.episode_id,
+                end_msg_id=batch_max_id,
+                ended_at=float(batch_ts),
+                fallback_start_msg_id=updated.episode_start_id,
             )
             return EpisodeResolution(
                 session=updated,
@@ -933,6 +1186,13 @@ class SessionStore:
                 updated_at=next_updated,
                 injected_speaker_ids=session.injected_speaker_ids,
             )
+            await self._extend_episode(
+                session_key=session_key,
+                episode_id=updated.episode_id,
+                end_msg_id=batch_max_id,
+                ended_at=float(batch_ts),
+                fallback_start_msg_id=updated.episode_start_id,
+            )
             return EpisodeResolution(
                 session=updated,
                 new_episode=False,
@@ -1009,6 +1269,24 @@ class SessionStore:
                 updated.updated_at,
                 session_key,
             ),
+        )
+        if closed_episode is not None:
+            await self._extend_episode(
+                session_key=session_key,
+                episode_id=closed_episode.episode_id,
+                end_msg_id=closed_episode.end_msg_id,
+                ended_at=float(session.last_message_at or batch_ts),
+                fallback_start_msg_id=closed_episode.start_msg_id,
+            )
+        await self._upsert_episode(
+            session_key=session_key,
+            episode_id=updated.episode_id,
+            start_msg_id=cluster_start_id,
+            end_msg_id=max(cluster_start_id, batch_max_id),
+            started_at=float(batch_first_ts),
+            ended_at=float(batch_ts),
+            open_reason=reason,
+            continuity_probability=prob,
         )
         return EpisodeResolution(
             session=updated,

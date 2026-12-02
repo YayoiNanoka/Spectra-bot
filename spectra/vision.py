@@ -74,6 +74,178 @@ MODEL_IMAGE_MAX_BYTES = 512 * 1024
 ANIMATED_MONTAGE_GRID = 4
 ANIMATED_MONTAGE_FRAME_COUNT = ANIMATED_MONTAGE_GRID * ANIMATED_MONTAGE_GRID
 
+MEDIA_CACHE_MAX_EDGE = 640
+MEDIA_CACHE_ANIM_PASSTHROUGH_BYTES = 1024 * 1024
+MEDIA_CACHE_MAX_FILES = 500
+MEDIA_CACHE_RETENTION_DAYS = 30
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+_MEDIA_EXT_TO_MIME: dict[str, str] = {
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+}
+
+
+def resolve_media_cache_dir(db_path: Path | str | None) -> Path | None:
+    """Derive ``<db_dir>/media_cache`` from a SQLite database path."""
+    if db_path is None:
+        return None
+    raw = str(db_path).strip()
+    if not raw or raw == ":memory:":
+        return None
+    return Path(raw).parent / "media_cache"
+
+
+def find_cached_media_file(
+    cache_dir: Path | None,
+    sha256: str,
+) -> tuple[Path, str] | None:
+    """Locate a cached media thumbnail by validated 64-char lowercase SHA-256."""
+    if cache_dir is None or not isinstance(sha256, str):
+        return None
+    if not _SHA256_HEX_RE.fullmatch(sha256):
+        return None
+    if not cache_dir.is_dir():
+        return None
+    root = cache_dir.resolve()
+    for ext, mime in _MEDIA_EXT_TO_MIME.items():
+        candidate = (cache_dir / f"{sha256}{ext}").resolve()
+        if candidate.parent != root:
+            continue
+        if candidate.is_file():
+            return candidate, mime
+    return None
+
+
+def prune_media_cache_sync(
+    cache_dir: Path,
+    *,
+    max_files: int = MEDIA_CACHE_MAX_FILES,
+    retention_days: int = MEDIA_CACHE_RETENTION_DAYS,
+) -> int:
+    """Prune expired or excess files from ``cache_dir`` (oldest mtime first)."""
+    if not cache_dir.is_dir():
+        return 0
+    now = time.time()
+    cutoff = now - max(0, int(retention_days)) * 86400 if retention_days > 0 else 0.0
+    entries: list[tuple[float, Path]] = []
+    removed = 0
+    for child in cache_dir.iterdir():
+        if not child.is_file() or child.suffix.lower() not in _MEDIA_EXT_TO_MIME:
+            continue
+        try:
+            mtime = child.stat().st_mtime
+        except OSError:
+            continue
+        if cutoff > 0 and mtime < cutoff:
+            try:
+                child.unlink()
+                removed += 1
+            except OSError:
+                pass
+            continue
+        entries.append((mtime, child))
+    cap = max(1, int(max_files))
+    if len(entries) > cap:
+        entries.sort(key=lambda item: item[0])
+        for _, path in entries[: len(entries) - cap]:
+            try:
+                path.unlink()
+                removed += 1
+            except OSError:
+                pass
+    return removed
+
+
+def save_media_cache_sync(
+    cache_dir: Path,
+    raw_bytes: bytes,
+    *,
+    sha256: str | None = None,
+    max_edge: int = MEDIA_CACHE_MAX_EDGE,
+    max_anim_bytes: int = MEDIA_CACHE_ANIM_PASSTHROUGH_BYTES,
+    max_files: int = MEDIA_CACHE_MAX_FILES,
+    retention_days: int = MEDIA_CACHE_RETENTION_DAYS,
+) -> tuple[str, str]:
+    """Persist a lightweight thumbnail (or <=1MB animated GIF/WebP) to ``cache_dir``."""
+    digest = (sha256 or hashlib.sha256(raw_bytes).hexdigest()).lower()
+    if not _SHA256_HEX_RE.fullmatch(digest):
+        raise ValueError(f"Invalid SHA-256 digest: {digest!r}")
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    existing = find_cached_media_file(cache_dir, digest)
+    if existing is not None:
+        existing_path, existing_mime = existing
+        try:
+            os.utime(existing_path, None)
+        except OSError:
+            pass
+        return digest, existing_mime
+
+    out_bytes: bytes
+    ext: str
+    mime_type: str
+    with Image.open(io.BytesIO(raw_bytes)) as img:
+        n_frames = int(getattr(img, "n_frames", 1))
+        fmt = (img.format or "").upper()
+        if n_frames > 1 and fmt in {"GIF", "WEBP"} and len(raw_bytes) <= max_anim_bytes:
+            out_bytes = raw_bytes
+            ext = ".gif" if fmt == "GIF" else ".webp"
+            mime_type = "image/gif" if fmt == "GIF" else "image/webp"
+        else:
+            img.seek(0)
+            oriented = ImageOps.exif_transpose(img)
+            try:
+                has_alpha = (
+                    "A" in oriented.getbands() or "transparency" in oriented.info
+                )
+                prepared = (
+                    oriented.convert("RGBA") if has_alpha else oriented.convert("RGB")
+                )
+                try:
+                    prepared.thumbnail(
+                        (max(1, int(max_edge)), max(1, int(max_edge))),
+                        Image.Resampling.LANCZOS,
+                    )
+                    prepared.info.clear()
+                    with io.BytesIO() as buf:
+                        if has_alpha:
+                            prepared.save(buf, "PNG", optimize=True)
+                            ext = ".png"
+                            mime_type = "image/png"
+                        else:
+                            prepared.save(buf, "JPEG", quality=82, optimize=True)
+                            ext = ".jpg"
+                            mime_type = "image/jpeg"
+                        out_bytes = buf.getvalue()
+                finally:
+                    if prepared is not oriented:
+                        prepared.close()
+            finally:
+                if oriented is not img:
+                    oriented.close()
+
+    target = cache_dir / f"{digest}{ext}"
+    tmp_path = cache_dir / f".{digest}.{os.getpid()}.{time.time_ns()}.tmp"
+    try:
+        tmp_path.write_bytes(out_bytes)
+        os.replace(tmp_path, target)
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+    prune_media_cache_sync(
+        cache_dir,
+        max_files=max_files,
+        retention_days=retention_days,
+    )
+    return digest, mime_type
+
+
 _MONTAGE_PROMPT_NOTE = DEFAULT_MONTAGE_PROMPT_NOTE
 _TRANSIENT_OPENAI_ERRORS = (
     openai.RateLimitError,
@@ -533,9 +705,15 @@ class ImageCaptioner:
         openai_client: AsyncOpenAI | None = None,
         *,
         retry_wait: wait_base | None = None,
+        media_cache_dir: Path | None = None,
     ) -> None:
         self._db = db
         self._config = config
+        self._media_cache_dir: Path | None = (
+            media_cache_dir
+            if media_cache_dir is not None
+            else resolve_media_cache_dir(db.db_path)
+        )
         self._compat: OpenAICompatProfile = resolve_openai_compat(
             base_url=config.base_url,
             model=config.model,
@@ -969,34 +1147,33 @@ class ImageCaptioner:
             logger.warning("Unexpected error analyzing image: %s", exc)
             return None
 
-    async def caption(self, source: str) -> str | None:
-        """Caption an image from a URL, data URI, ``base64://``, or ``file://`` URI.
-
-        Returns cached captions from SQLite on SHA-256 hits and deduplicates
-        concurrent in-flight requests for identical image hashes.
-
-        Args:
-            source: Image reference string.
-
-        Returns:
-            Normalized caption text, or ``None`` if vision is disabled,
-            unconfigured, or captioning fails.
-        """
-        if not self._config.enabled or not self._config.api_key.strip():
+    async def cache_media_bytes(
+        self,
+        raw_bytes: bytes,
+        *,
+        sha256: str | None = None,
+    ) -> tuple[str, str] | None:
+        """Best-effort persist a local thumbnail into ``media_cache``."""
+        if not raw_bytes or self._media_cache_dir is None:
             return None
-
         try:
-            raw_bytes = await self._load_source_bytes(source)
+            return await asyncio.to_thread(
+                save_media_cache_sync,
+                self._media_cache_dir,
+                raw_bytes,
+                sha256=sha256,
+            )
         except Exception as exc:
             logger.warning(
-                "Failed to load image source (%s): %s", type(exc).__name__, exc
+                "Failed to persist media thumbnail cache (%s): %s",
+                type(exc).__name__,
+                exc,
             )
             return None
 
-        if not raw_bytes:
+    async def _caption_loaded_bytes(self, digest: str, raw_bytes: bytes) -> str | None:
+        if not self._config.enabled or not self._config.api_key.strip():
             return None
-
-        digest = hashlib.sha256(raw_bytes).hexdigest()
         prompt_hash = self._legacy_prompt_hash()
         cached = await self._get_cached_caption(digest, prompt_hash)
         if cached is not None:
@@ -1021,33 +1198,19 @@ class ImageCaptioner:
 
         return await task
 
-    async def analyze_inbound_image(self, source: str) -> ImageCaptionResult | None:
-        """Analyze an inbound non-sticker image into ``meme`` / ``nsfw`` / ``other``.
-
-        When ``enable_typed_classification`` is disabled, delegates to
-        :meth:`caption` and wraps the result as ``category="other"``.
-        """
+    async def _analyze_loaded_bytes(
+        self,
+        digest: str,
+        raw_bytes: bytes,
+    ) -> ImageCaptionResult | None:
         if not self._config.enabled or not self._config.api_key.strip():
             return None
-
         if not self._config.enable_typed_classification:
-            cap = await self.caption(source)
+            cap = await self._caption_loaded_bytes(digest, raw_bytes)
             if not cap:
                 return None
             return ImageCaptionResult(category="other", summary=cap)
 
-        try:
-            raw_bytes = await self._load_source_bytes(source)
-        except Exception as exc:
-            logger.warning(
-                "Failed to load image source (%s): %s", type(exc).__name__, exc
-            )
-            return None
-
-        if not raw_bytes:
-            return None
-
-        digest = hashlib.sha256(raw_bytes).hexdigest()
         prompt_hash = self._typed_prompt_hash()
         cached = await self._get_cached_typed_result(digest, prompt_hash)
         if cached is not None:
@@ -1071,3 +1234,75 @@ class ImageCaptioner:
             task.add_done_callback(_cleanup)
 
         return await task
+
+    async def caption_with_media(self, source: str) -> tuple[str | None, str, str]:
+        """Download once, persist local media cache, and caption if enabled."""
+        try:
+            raw_bytes = await self._load_source_bytes(source)
+        except Exception as exc:
+            logger.warning(
+                "Failed to load image source (%s): %s", type(exc).__name__, exc
+            )
+            return None, "", ""
+        if not raw_bytes:
+            return None, "", ""
+
+        digest = hashlib.sha256(raw_bytes).hexdigest()
+        cached_media = await self.cache_media_bytes(raw_bytes, sha256=digest)
+        media_sha = cached_media[0] if cached_media is not None else ""
+        media_mime = cached_media[1] if cached_media is not None else ""
+        cap = await self._caption_loaded_bytes(digest, raw_bytes)
+        return cap, media_sha, media_mime
+
+    async def analyze_inbound_image_with_media(
+        self,
+        source: str,
+    ) -> tuple[ImageCaptionResult | None, str, str]:
+        """Download once, persist local media cache, and run typed analysis."""
+        try:
+            raw_bytes = await self._load_source_bytes(source)
+        except Exception as exc:
+            logger.warning(
+                "Failed to load image source (%s): %s", type(exc).__name__, exc
+            )
+            return None, "", ""
+        if not raw_bytes:
+            return None, "", ""
+
+        digest = hashlib.sha256(raw_bytes).hexdigest()
+        cached_media = await self.cache_media_bytes(raw_bytes, sha256=digest)
+        media_sha = cached_media[0] if cached_media is not None else ""
+        media_mime = cached_media[1] if cached_media is not None else ""
+        res = await self._analyze_loaded_bytes(digest, raw_bytes)
+        return res, media_sha, media_mime
+
+    async def caption(self, source: str) -> str | None:
+        """Caption an image from a URL, data URI, ``base64://``, or ``file://`` URI.
+
+        Returns cached captions from SQLite on SHA-256 hits and deduplicates
+        concurrent in-flight requests for identical image hashes.
+
+        Args:
+            source: Image reference string.
+
+        Returns:
+            Normalized caption text, or ``None`` if vision is disabled,
+            unconfigured, or captioning fails.
+        """
+        if not self._config.enabled or not self._config.api_key.strip():
+            return None
+
+        cap, _, _ = await self.caption_with_media(source)
+        return cap
+
+    async def analyze_inbound_image(self, source: str) -> ImageCaptionResult | None:
+        """Analyze an inbound non-sticker image into ``meme`` / ``nsfw`` / ``other``.
+
+        When ``enable_typed_classification`` is disabled, delegates to
+        :meth:`caption` and wraps the result as ``category="other"``.
+        """
+        if not self._config.enabled or not self._config.api_key.strip():
+            return None
+
+        res, _, _ = await self.analyze_inbound_image_with_media(source)
+        return res

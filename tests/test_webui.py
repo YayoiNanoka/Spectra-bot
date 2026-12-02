@@ -589,6 +589,7 @@ async def test_run_bot_starts_and_closes_webui_when_enabled(
     sentinel_diary_manager = object()
     sentinel_memory_store = object()
     sentinel_message_store = object()
+    sentinel_session_store = object()
     sentinel_trace_payload_store = object()
     sentinel_adapter = object()
 
@@ -602,6 +603,7 @@ async def test_run_bot_starts_and_closes_webui_when_enabled(
             self.diary_manager: Any = None
             self.memory_store: Any = None
             self.message_store: Any = None
+            self.session_store: Any = None
             self.trace_payload_store: Any = None
             self.adapter: Any = None
 
@@ -613,6 +615,7 @@ async def test_run_bot_starts_and_closes_webui_when_enabled(
             self.diary_manager = sentinel_diary_manager
             self.memory_store = sentinel_memory_store
             self.message_store = sentinel_message_store
+            self.session_store = sentinel_session_store
             self.trace_payload_store = sentinel_trace_payload_store
             self.adapter = sentinel_adapter
 
@@ -640,6 +643,7 @@ async def test_run_bot_starts_and_closes_webui_when_enabled(
             diary_manager: Any = None,
             memory_store: Any = None,
             message_store: Any = None,
+            session_store: Any = None,
             trace_payload_store: Any = None,
             adapter: Any = None,
             log_buffer: Any = None,
@@ -652,6 +656,7 @@ async def test_run_bot_starts_and_closes_webui_when_enabled(
             assert diary_manager is sentinel_diary_manager
             assert memory_store is sentinel_memory_store
             assert message_store is sentinel_message_store
+            assert session_store is sentinel_session_store
             assert trace_payload_store is sentinel_trace_payload_store
             assert adapter is sentinel_adapter
             self._stop = asyncio.Event()
@@ -2488,6 +2493,9 @@ async def test_webui_chats_trace_inspector_static_shell(tmp_path: Path) -> None:
         'id="chat-trace-drawer"',
         'id="btn-chat-copy-llm-msgs"',
         'id="chat-mobile-session-select"',
+        'id="chat-resizer-left"',
+        'id="chat-resizer-right"',
+        'id="chat-media-lightbox"',
     ):
         assert elem_id in html_text
 
@@ -2496,6 +2504,12 @@ async def test_webui_chats_trace_inspector_static_shell(tmp_path: Path) -> None:
     assert "/api/chats" in js_text
     assert "/api/traces/" in js_text
     assert "/api/avatar/" in js_text
+    assert "/api/media/" in js_text
+    assert "innerHTML" not in js_text
+    assert "res.json()" not in js_text
+    assert "② 上下文装配（Context Assembly）" in js_text
     assert "历史精简遥测：未采集完整载荷" in js_text
     assert ".chat-trace-drawer" in css_text
-    assert ".chat-episode-divider" in css_text
+    assert ".chat-episode-band" in css_text
+    assert ".chat-resizer" in css_text
+    assert ".chat-media-list" in css_text

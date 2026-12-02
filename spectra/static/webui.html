@@ -140,6 +140,16 @@
             </div>
           </aside>
 
+          <div
+            id="chat-resizer-left"
+            class="chat-resizer chat-resizer-left"
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="调整会话列表宽度"
+            tabindex="0"
+            title="拖拽调整宽度，双击恢复默认"
+          ></div>
+
           <div class="chat-stream-pane">
             <div class="chat-stream-topbar">
               <div class="chat-active-session">
@@ -190,6 +200,16 @@
               </div>
             </div>
           </div>
+
+          <div
+            id="chat-resizer-right"
+            class="chat-resizer chat-resizer-right hidden"
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="调整 Trace 面板宽度"
+            tabindex="0"
+            title="拖拽调整宽度，双击恢复默认"
+          ></div>
 
           <aside id="chat-trace-drawer" class="chat-trace-drawer collapsed" aria-label="全链路 Trace 透视">
             <div class="chat-drawer-header">
@@ -748,6 +768,15 @@
           <button id="sticker-modal-save" class="btn btn-primary" type="submit">保存并重算向量</button>
         </div>
       </form>
+    </div>
+  </div>
+
+  <div id="chat-media-lightbox" class="chat-lightbox hidden" role="dialog" aria-modal="true" aria-label="图片预览">
+    <div id="chat-lightbox-backdrop" class="chat-lightbox-backdrop"></div>
+    <div class="chat-lightbox-card">
+      <button id="chat-lightbox-close" class="icon-btn chat-lightbox-close" type="button" title="关闭预览 (Esc)" aria-label="关闭预览">&times;</button>
+      <img id="chat-lightbox-img" class="chat-lightbox-img" alt="" />
+      <div id="chat-lightbox-meta" class="chat-lightbox-meta"></div>
     </div>
   </div>
 

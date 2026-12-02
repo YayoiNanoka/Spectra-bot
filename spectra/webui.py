@@ -48,9 +48,14 @@ from spectra.personas import (
     PersonaNotFoundError,
     PersonaStore,
 )
+from spectra.sessions import SessionStore
 from spectra.stickers import StickerRecord, StickerStore
 from spectra.trace import TracePayloadStore, read_recent_traces
-from spectra.vision import ImageCaptioner
+from spectra.vision import (
+    ImageCaptioner,
+    find_cached_media_file,
+    resolve_media_cache_dir,
+)
 
 if TYPE_CHECKING:
     from spectra.napcat import NapCatAdapter
@@ -588,9 +593,11 @@ def create_webui_app(
     diary_manager: DiaryManager | None = None,
     memory_store: MemoryStore | None = None,
     message_store: MessageStore | None = None,
+    session_store: SessionStore | None = None,
     trace_payload_store: TracePayloadStore | None = None,
     adapter: NapCatAdapter | None = None,
     log_buffer: RingBufferLogHandler | None = None,
+    media_cache_dir: Path | None = None,
 ) -> Quart:
     """Build the Quart ASGI application for the Spectra-bot Config WebUI.
 
@@ -622,6 +629,7 @@ def create_webui_app(
     owned_diary_store: DiaryStore | None = None
     owned_memory_store: MemoryStore | None = None
     owned_message_store: MessageStore | None = None
+    owned_session_store: SessionStore | None = None
     owned_trace_payload_store: TracePayloadStore | None = None
     owned_avatar_client: httpx.AsyncClient | None = None
     avatar_cache: OrderedDict[tuple[str, str], tuple[bytes, str]] = OrderedDict()
@@ -771,6 +779,47 @@ def create_webui_app(
             owned_message_store = store
             return store
 
+    async def _get_session_store() -> SessionStore:
+        nonlocal owned_session_store
+        if session_store is not None:
+            return session_store
+        if owned_session_store is not None:
+            return owned_session_store
+        msg_store = await _get_message_store()
+        async with store_lock:
+            if owned_session_store is not None:
+                return owned_session_store
+            cfg = await asyncio.to_thread(
+                _load_standalone_app_config,
+                resolved_config_path,
+            )
+            db_path = _resolve_relative_path(cfg.db.path, resolved_config_path.parent)
+            db = getattr(msg_store, "_db", None) or await _ensure_owned_db(db_path)
+            store = SessionStore(db, msg_store, cfg.session)
+            await store.init()
+            owned_session_store = store
+            return store
+
+    async def _resolve_media_cache_dir() -> Path | None:
+        if media_cache_dir is not None:
+            return media_cache_dir
+        for st in (message_store, session_store, owned_message_store):
+            st_db = getattr(st, "_db", None)
+            st_path = getattr(st_db, "db_path", None)
+            resolved = resolve_media_cache_dir(st_path)
+            if resolved is not None:
+                return resolved
+        if owned_db is not None:
+            resolved = resolve_media_cache_dir(owned_db.db_path)
+            if resolved is not None:
+                return resolved
+        cfg = await asyncio.to_thread(
+            _load_standalone_app_config,
+            resolved_config_path,
+        )
+        db_path = _resolve_relative_path(cfg.db.path, resolved_config_path.parent)
+        return resolve_media_cache_dir(db_path)
+
     async def _get_trace_payload_store() -> TracePayloadStore:
         nonlocal owned_trace_payload_store
         if trace_payload_store is not None:
@@ -803,8 +852,8 @@ def create_webui_app(
     async def _close_owned_resources() -> None:
         nonlocal owned_db, owned_persona_store, owned_captioner
         nonlocal owned_embedding_client, owned_sticker_store, owned_diary_store
-        nonlocal owned_memory_store, owned_message_store, owned_trace_payload_store
-        nonlocal owned_avatar_client, import_task
+        nonlocal owned_memory_store, owned_message_store, owned_session_store
+        nonlocal owned_trace_payload_store, owned_avatar_client, import_task
         task = import_task
         import_task = None
         if task is not None and not task.done():
@@ -822,6 +871,7 @@ def create_webui_app(
             owned_diary_store = None
             owned_memory_store = None
             owned_message_store = None
+            owned_session_store = None
             owned_trace_payload_store = None
             owned_persona_store = None
             owned_db = None
@@ -2240,6 +2290,14 @@ def create_webui_app(
                 if tid not in bucket:
                     bucket.append(tid)
 
+        episodes: list[dict[str, Any]] = []
+        if msg_ids:
+            episodes = await (await _get_session_store()).list_episodes_for_range(
+                sk,
+                min(msg_ids),
+                max(msg_ids),
+            )
+
         return (
             jsonify(
                 {
@@ -2251,9 +2309,39 @@ def create_webui_app(
                     else None,
                     "traces": traces,
                     "traces_by_msg_id": traces_by_msg_id,
+                    "episodes": episodes,
                 }
             ),
             200,
+        )
+
+    @app.get("/api/media/<sha256>")
+    async def _get_cached_media(sha256: str) -> Response | tuple[Response, int]:
+        if (denied := _check_auth()) is not None:
+            return denied
+        if not re.fullmatch(r"[0-9a-f]{64}", sha256):
+            return _json_err(
+                400,
+                "Bad Request",
+                "无效的媒体哈希，必须为 64 位小写十六进制 SHA-256。",
+            )
+        cache_dir = await _resolve_media_cache_dir()
+        found = await asyncio.to_thread(find_cached_media_file, cache_dir, sha256)
+        if found is None:
+            return _json_err(404, "Not Found", "未找到对应的缓存媒体文件。")
+        file_path, mime_type = found
+        try:
+            raw_bytes = await asyncio.to_thread(file_path.read_bytes)
+        except OSError:
+            return _json_err(404, "Not Found", "缓存媒体文件无法读取。")
+        return Response(
+            raw_bytes,
+            status=200,
+            content_type=mime_type,
+            headers={
+                "Cache-Control": "private, max-age=86400",
+                "X-Content-Type-Options": "nosniff",
+            },
         )
 
     @app.get("/api/traces/<trace_id>/payload")
@@ -2351,9 +2439,11 @@ class WebUIServer:
         diary_manager: DiaryManager | None = None,
         memory_store: MemoryStore | None = None,
         message_store: MessageStore | None = None,
+        session_store: SessionStore | None = None,
         trace_payload_store: TracePayloadStore | None = None,
         adapter: NapCatAdapter | None = None,
         log_buffer: RingBufferLogHandler | None = None,
+        media_cache_dir: Path | None = None,
     ) -> None:
         self._config = config
         self._config_path = Path(config_path)
@@ -2375,9 +2465,11 @@ class WebUIServer:
             diary_manager=diary_manager,
             memory_store=memory_store,
             message_store=message_store,
+            session_store=session_store,
             trace_payload_store=trace_payload_store,
             adapter=adapter,
             log_buffer=log_buffer,
+            media_cache_dir=media_cache_dir,
         )
         self._shutdown_event = asyncio.Event()
         self._ready_event = asyncio.Event()
