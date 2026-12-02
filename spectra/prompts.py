@@ -129,6 +129,8 @@ class PromptLoader:
                 logger.warning("Ignoring unsafe group_id for prompt lookup: %r", gid)
         else:
             uid = str(user_id)
+            if not uid:
+                return None
             if _is_safe_id(uid):
                 override = self._read_prompt_file(f"private_{uid}.md")
                 if override is not None:

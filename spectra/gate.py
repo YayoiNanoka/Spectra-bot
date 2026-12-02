@@ -471,6 +471,69 @@ class EntryGate:
             state["reply_density"] = reply_density
         return state
 
+    def _is_locked_owner(
+        self,
+        user_id: str,
+        affinity: AffinitySnapshot | None,
+    ) -> bool:
+        owner_qq = self._config.access.owner_qq.strip()
+        return bool(
+            affinity is not None
+            and affinity.locked
+            and owner_qq
+            and str(user_id).strip() == owner_qq
+        )
+
+    def _is_estranged(
+        self,
+        user_id: str,
+        affinity: AffinitySnapshot | None,
+    ) -> bool:
+        return bool(
+            affinity is not None
+            and affinity.tier == "estranged"
+            and not self._is_locked_owner(user_id, affinity)
+        )
+
+    def _group_is_muted(self, group_id: str | None) -> bool:
+        return bool(
+            group_id is not None
+            and self._is_group_muted is not None
+            and self._is_group_muted(group_id)
+        )
+
+    async def _select_target_and_affinity(
+        self,
+        group_id: str | None,
+        batch: tuple[InboundMessage, ...],
+        batch_mentioned: bool,
+    ) -> tuple[InboundMessage, AffinitySnapshot | None]:
+        if group_id is None:
+            target = batch[-1]
+            return target, await self._resolve_affinity(target.user_id)
+        candidates = (
+            [m for m in reversed(batch) if m.is_mentioned_bot]
+            if batch_mentioned
+            else list(reversed(batch))
+        )
+        if len(candidates) == 1:
+            target = candidates[0]
+            return target, await self._resolve_affinity(target.user_id)
+        aff_cache: dict[str, AffinitySnapshot | None] = {}
+        for msg in candidates:
+            if msg.user_id not in aff_cache:
+                aff_cache[msg.user_id] = await self._resolve_affinity(msg.user_id)
+        for msg in candidates:
+            aff = aff_cache[msg.user_id]
+            if not self._is_estranged(msg.user_id, aff) and not msg.is_pure_sticker:
+                return msg, aff
+        for msg in candidates:
+            aff = aff_cache[msg.user_id]
+            if not self._is_estranged(msg.user_id, aff):
+                return msg, aff
+        target = candidates[0]
+        return target, aff_cache[target.user_id]
+
     async def _evaluate_and_dispatch(
         self,
         session_key: str,
@@ -480,10 +543,9 @@ class EntryGate:
         started = self._clock()
         group_id = batch[0].group_id
         batch_mentioned = any(m.is_mentioned_bot for m in batch)
-        if group_id is not None and batch_mentioned:
-            target = next(m for m in reversed(batch) if m.is_mentioned_bot)
-        else:
-            target = batch[-1]
+        target, affinity = await self._select_target_and_affinity(
+            group_id, batch, batch_mentioned
+        )
 
         def make_decision(
             *,
@@ -513,11 +575,7 @@ class EntryGate:
             )
 
         # 0. Muted group short-circuit (covers groups muted during debounce).
-        if (
-            group_id is not None
-            and self._is_group_muted is not None
-            and self._is_group_muted(group_id)
-        ):
+        if self._group_is_muted(group_id):
             await self._emit_decision(
                 make_decision(
                     should_reply=False,
@@ -530,9 +588,18 @@ class EntryGate:
 
         # 1. Direct wake: private chat or group batch containing @Bot / reply-to-bot.
         gate_cfg = self._config.gate
-        affinity = await self._resolve_affinity(target.user_id)
         if group_id is None or batch_mentioned:
-            if affinity is not None and affinity.tier == "estranged":
+            has_refusal = bool(
+                group_id is not None
+                and batch_mentioned
+                and _contains_refusal_keyword(batch, gate_cfg.refusal_keywords)
+            )
+            if has_refusal and group_id is not None:
+                if gate_cfg.refusal_cooldown_sec > 0.0:
+                    self._refusal_until[group_id] = (
+                        self._clock() + gate_cfg.refusal_cooldown_sec
+                    )
+            if self._is_estranged(target.user_id, affinity):
                 avoid_prob = self._config.affinity.estranged_avoid_direct_prob
                 if avoid_prob > 0.0 and self._rand() < avoid_prob:
                     await self._emit_decision(
@@ -544,15 +611,8 @@ class EntryGate:
                         )
                     )
                     return
-            if group_id is not None and batch_mentioned:
-                now_direct = self._clock()
-                if _contains_refusal_keyword(batch, gate_cfg.refusal_keywords):
-                    if gate_cfg.refusal_cooldown_sec > 0.0:
-                        self._refusal_until[group_id] = (
-                            now_direct + gate_cfg.refusal_cooldown_sec
-                        )
-                else:
-                    self._refusal_until.pop(group_id, None)
+            if group_id is not None and batch_mentioned and not has_refusal:
+                self._refusal_until.pop(group_id, None)
             jev_res: JevDecision | None = None
             effort: EffortLevel = "default"
             if self._config.jev.is_configured:
@@ -573,6 +633,17 @@ class EntryGate:
                 wait_event = state.state_changed
                 await wait_event.wait()
             if self._closed:
+                return
+            if self._group_is_muted(group_id):
+                await self._emit_decision(
+                    make_decision(
+                        should_reply=False,
+                        shadow=False,
+                        effort="default",
+                        reason="filtered_group_muted",
+                        jev=jev_res,
+                    )
+                )
                 return
 
             reason = "private" if group_id is None else "mentioned"
@@ -610,7 +681,41 @@ class EntryGate:
             )
             return
 
-        if affinity is not None and affinity.tier == "estranged":
+        now = self._clock()
+        last_bot = self._last_bot_reply_at.get(group_id)
+        in_hot_window = (
+            gate_cfg.hot_window_sec > 0.0
+            and last_bot is not None
+            and (now - last_bot) <= gate_cfg.hot_window_sec
+        )
+
+        if in_hot_window and _contains_refusal_keyword(
+            batch, gate_cfg.refusal_keywords
+        ):
+            if gate_cfg.refusal_cooldown_sec > 0.0:
+                self._refusal_until[group_id] = now + gate_cfg.refusal_cooldown_sec
+            await self._emit_decision(
+                make_decision(
+                    should_reply=False,
+                    shadow=False,
+                    effort="default",
+                    reason="filtered_refusal_cooldown",
+                )
+            )
+            return
+
+        if now < self._refusal_until.get(group_id, 0.0):
+            await self._emit_decision(
+                make_decision(
+                    should_reply=False,
+                    shadow=False,
+                    effort="default",
+                    reason="filtered_refusal_cooldown",
+                )
+            )
+            return
+
+        if self._is_estranged(target.user_id, affinity):
             await self._emit_decision(
                 make_decision(
                     should_reply=False,
@@ -642,40 +747,6 @@ class EntryGate:
                     shadow=False,
                     effort="default",
                     reason="filtered_at_other",
-                )
-            )
-            return
-
-        now = self._clock()
-        last_bot = self._last_bot_reply_at.get(group_id)
-        in_hot_window = (
-            gate_cfg.hot_window_sec > 0.0
-            and last_bot is not None
-            and (now - last_bot) <= gate_cfg.hot_window_sec
-        )
-
-        if in_hot_window and _contains_refusal_keyword(
-            batch, gate_cfg.refusal_keywords
-        ):
-            if gate_cfg.refusal_cooldown_sec > 0.0:
-                self._refusal_until[group_id] = now + gate_cfg.refusal_cooldown_sec
-            await self._emit_decision(
-                make_decision(
-                    should_reply=False,
-                    shadow=False,
-                    effort="default",
-                    reason="filtered_refusal_cooldown",
-                )
-            )
-            return
-
-        if now < self._refusal_until.get(group_id, 0.0):
-            await self._emit_decision(
-                make_decision(
-                    should_reply=False,
-                    shadow=False,
-                    effort="default",
-                    reason="filtered_refusal_cooldown",
                 )
             )
             return
@@ -819,6 +890,18 @@ class EntryGate:
                         shadow=False,
                         effort=jev_res.effort,
                         reason="filtered_busy",
+                        jev=jev_res,
+                        effective_threshold=effective_threshold,
+                    )
+                )
+                return
+            if self._group_is_muted(group_id):
+                await self._emit_decision(
+                    make_decision(
+                        should_reply=False,
+                        shadow=False,
+                        effort="default",
+                        reason="filtered_group_muted",
                         jev=jev_res,
                         effective_threshold=effective_threshold,
                     )

@@ -18,10 +18,16 @@ from spectra.config import DEFAULT_PRIVATE_PROFILE_SYNTHESIS_PROMPT as _DEF_PRIV
 from spectra.config import AppConfig
 from spectra.consolidation import _parse_json_object
 from spectra.llm import LLMClient
-from spectra.memory import MemoryStore, ProfileObservation
+from spectra.memory import (
+    MemoryStore,
+    ProfileObservation,
+    _extract_public_brief_text,
+)
 from spectra.messages import MessageStore
 
 logger = logging.getLogger(__name__)
+
+_ORPHAN_USER_OBS_TTL_SECONDS = 14 * 86400
 
 
 @dataclass(slots=True, frozen=True)
@@ -132,14 +138,26 @@ class ProfileSynthesisManager:
         return _parse_json_object(resp.content)
 
     async def _apply_affinity_delta(
-        self, uid: str, raw_delta: Any, now_ts: int
+        self,
+        uid: str,
+        raw_delta: Any,
+        now_ts: int,
+        *,
+        daily_applied: dict[str, int] | None = None,
     ) -> None:
         aff = self._cfg.affinity
         if not aff.enabled:
             return
-        delta = parse_affinity_delta(raw_delta, max_delta=aff.max_daily_delta)
+        max_daily = aff.max_daily_delta
+        delta = parse_affinity_delta(raw_delta, max_delta=max_daily)
         if delta == 0:
             return
+        if daily_applied is not None:
+            used = daily_applied.get(uid, 0)
+            target_total = max(-max_daily, min(max_daily, used + delta))
+            delta = target_total - used
+            if delta == 0:
+                return
         is_owner = self._cfg.access.is_owner(uid)
         base_default = aff.owner_default_score if is_owner else aff.default_score
         if is_owner and aff.owner_auto_lock:
@@ -154,9 +172,11 @@ class ProfileSynthesisManager:
             default_score=base_default,
             min_score=aff.min_score,
             max_score=aff.max_score,
-            max_delta=aff.max_daily_delta,
+            max_delta=max_daily,
             now=float(now_ts),
         )
+        if daily_applied is not None:
+            daily_applied[uid] = daily_applied.get(uid, 0) + delta
 
     async def run_once(self, *, force: bool = False) -> ProfileSynthesisReport:
         """Run one full sequential pass over groups, then private DM users."""
@@ -165,46 +185,70 @@ class ProfileSynthesisManager:
             if not force and (not m.enabled or not m.profile_synthesis_enabled):
                 return ProfileSynthesisReport()
             now_ts = int(self._time_fn())
+            daily_applied: dict[str, int] = {}
             ge = gu = gs = bu = pe = pu = ps = oc = 0
             for gid in await self._mem.list_groups_with_unconsumed_observations():
                 ge += 1
-                ok, nb, no = await self._synth_group(gid, force, now_ts)
-                gu, bu, oc, gs = (
-                    (gu + 1, bu + nb, oc + no, gs) if ok else (gu, bu, oc, gs + 1)
-                )  # noqa: E501
+                ok, nb, no = await self._synth_group(
+                    gid, force, now_ts, daily_applied=daily_applied
+                )
+                oc += no
+                if ok:
+                    gu += 1
+                    bu += nb
+                else:
+                    gs += 1
             for (
                 uid
             ) in await self._mem.list_private_users_with_unconsumed_observations():  # noqa: E501
                 pe += 1
-                ok, no = await self._synth_private(uid, force, now_ts)
-                pu, oc, ps = (pu + 1, oc + no, ps) if ok else (pu, oc, ps + 1)
+                ok, no = await self._synth_private(
+                    uid, force, now_ts, daily_applied=daily_applied
+                )
+                oc += no
+                if ok:
+                    pu += 1
+                else:
+                    ps += 1
             return ProfileSynthesisReport(ge, gu, gs, bu, pe, pu, ps, oc)
 
     async def _synth_group(
-        self, gid: str, force: bool, now_ts: int
+        self,
+        gid: str,
+        force: bool,
+        now_ts: int,
+        *,
+        daily_applied: dict[str, int] | None = None,
     ) -> tuple[bool, int, int]:
         m, cur = self._cfg.memory, await self._mem.get_group_profile(gid)
         last_id = cur.last_source_msg_id if cur else 0
         eff, max_id = await self._msg.count_effective_group_messages_after(
             gid, last_id, min_chars=m.profile_min_message_chars
         )
-        obs = await self._mem.list_unconsumed_group_observations(gid)
+        expired_orphans = await self._mem.expire_stale_orphan_user_public_observations(
+            gid,
+            older_than_ts=now_ts - _ORPHAN_USER_OBS_TTL_SECONDS,
+            min_count=m.min_user_observations_for_profile,
+        )
+        g_obs = await self._mem.list_unconsumed_group_scope_observations(gid)
+        u_obs = await self._mem.list_unconsumed_group_user_observations(gid)
+        total_obs = len(g_obs) + len(u_obs)
         low = (
             eff < m.min_group_messages_for_profile
-            or len(obs) < m.min_group_observations_for_profile
+            or total_obs < m.min_group_observations_for_profile
         )
-        if not obs or (not force and low):
-            return False, 0, 0
-        g_obs = [o for o in obs if o.scope == "group"]
+        if total_obs == 0 or (not force and low):
+            return False, 0, expired_orphans
         u_map: dict[str, list[ProfileObservation]] = {}
-        for o in obs:
-            if o.scope == "user_public" and o.user_id:
+        for o in u_obs:
+            if o.user_id:
                 u_map.setdefault(o.user_id, []).append(o)
         sel_users, sel_uids, obs_als, done_ids = [], set(), {}, [o.id for o in g_obs]
         for uid, uo in u_map.items():
             pub = await self._mem.get_public_user_profile(uid)
+            existing_brief = _extract_public_brief_text(pub) if pub else ""
             min_uo = m.min_user_observations_for_profile
-            if not force and not (pub and pub.brief_profile) and len(uo) < min_uo:
+            if not force and not existing_brief and len(uo) < min_uo:
                 continue
             sel_uids.add(uid)
             obs_als[uid] = [a for o in uo for a in o.aliases]
@@ -213,12 +257,12 @@ class ProfileSynthesisManager:
                     "user_id": uid,
                     "aliases": list(pub.aliases) if pub else [],
                     "observed_aliases": obs_als[uid],
-                    "existing_brief_profile": pub.brief_profile if pub else "",
+                    "existing_brief_profile": existing_brief,
                     "observations": [o.note for o in uo],
                 }
             )
         if not g_obs and not sel_users:
-            return False, 0, 0
+            return False, 0, expired_orphans
         mems = await self._mem.list_active_memories(
             group_id=gid, active_speaker_ids=list(sel_uids), limit=30
         )
@@ -245,14 +289,21 @@ class ProfileSynthesisManager:
             "{brief_max_chars}", str(bl)
         )
         parsed = await self._call_json(sys_p, payload, f"spectra:profile_synth:g:{gid}")
-        raw_gp = parsed.get("group_profile") if parsed else None
-        if not isinstance(raw_gp, str) or not raw_gp.strip():
-            return False, 0, 0
-        await self._mem.upsert_group_profile_summary(
-            gid, _trunc(raw_gp, gl), last_source_msg_id=max(last_id, max_id), now=now_ts
-        )
+        if parsed is None:
+            return False, 0, expired_orphans
+        raw_gp = parsed.get("group_profile")
+        has_gp = isinstance(raw_gp, str) and bool(raw_gp.strip())
+        if has_gp:
+            await self._mem.upsert_group_profile_summary(
+                gid,
+                _trunc(raw_gp, gl),
+                last_source_msg_id=max(last_id, max_id),
+                now=now_ts,
+            )
+        elif g_obs or cur is not None:
+            return False, 0, expired_orphans
         bu = 0
-        for item in parsed.get("user_brief_updates") or () if parsed else ():
+        for item in parsed.get("user_brief_updates") or ():
             if not isinstance(item, Mapping):
                 continue
             uid, brief = item.get("user_id"), item.get("brief_profile")
@@ -264,14 +315,25 @@ class ProfileSynthesisManager:
                         nuid, bt, add_aliases=als, last_msg_id=max_id, now=now_ts
                     )
                     await self._apply_affinity_delta(
-                        nuid, item.get("affinity_delta"), now_ts
+                        nuid,
+                        item.get("affinity_delta"),
+                        now_ts,
+                        daily_applied=daily_applied,
                     )
                     done_ids.extend(o.id for o in u_map[nuid])
                     bu += 1
-        return True, bu, await self._mem.mark_observations_consumed(done_ids)
+        if not has_gp and bu == 0:
+            return False, 0, expired_orphans
+        consumed = await self._mem.mark_observations_consumed(done_ids)
+        return True, bu, consumed + expired_orphans
 
     async def _synth_private(
-        self, uid: str, force: bool, now_ts: int
+        self,
+        uid: str,
+        force: bool,
+        now_ts: int,
+        *,
+        daily_applied: dict[str, int] | None = None,
     ) -> tuple[bool, int]:
         m, cur = self._cfg.memory, await self._mem.get_user_profile(uid)
         last_id = cur.detailed_last_msg_id if cur else 0
@@ -314,5 +376,10 @@ class ProfileSynthesisManager:
             uid, _trunc(raw_det, dl), last_msg_id=max(last_id, max_id), now=now_ts
         )
         if parsed is not None:
-            await self._apply_affinity_delta(uid, parsed.get("affinity_delta"), now_ts)
+            await self._apply_affinity_delta(
+                uid,
+                parsed.get("affinity_delta"),
+                now_ts,
+                daily_applied=daily_applied,
+            )
         return True, await self._mem.mark_observations_consumed([o.id for o in p_obs])

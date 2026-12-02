@@ -213,13 +213,25 @@ def build_hourly_digest(
     )
 
 
-def _parse_json_object(raw: str) -> dict[str, Any] | None:
+_SUBAGENT_JSON_KEYS = (
+    "mood",
+    "summary",
+    "highlights",
+    "unspoken_thought",
+    "owner_watch_item",
+)
+
+
+def _strip_json_fence(raw: str) -> str:
     text = raw.strip()
+    m = _JSON_FENCE_RE.match(text)
+    return m.group(1).strip() if m is not None else text
+
+
+def _parse_json_object(raw: str) -> dict[str, Any] | None:
+    text = _strip_json_fence(raw)
     if not text:
         return None
-    m = _JSON_FENCE_RE.match(text)
-    if m is not None:
-        text = m.group(1).strip()
     for chunk in (text, text[text.find("{") : text.rfind("}") + 1]):
         if not chunk.startswith("{"):
             continue
@@ -230,6 +242,50 @@ def _parse_json_object(raw: str) -> dict[str, Any] | None:
         except json.JSONDecodeError:
             continue
     return None
+
+
+def _extract_loose_subagent_json(raw: str) -> dict[str, Any] | None:
+    """Best-effort extraction when unescaped quotes break strict ``json.loads``."""
+    text = _strip_json_fence(raw)
+    start, end = text.find("{"), text.rfind("}")
+    if start < 0 or end <= start:
+        return None
+    body = text[start : end + 1]
+    key_alt = "|".join(_SUBAGENT_JSON_KEYS)
+    result: dict[str, Any] = {}
+    for key in ("mood", "summary", "unspoken_thought", "owner_watch_item"):
+        pat = re.compile(
+            rf'"{key}"\s*:\s*"(.*?)"\s*(?=,\s*"(?:{key_alt})"\s*:|\s*\}})',
+            re.DOTALL,
+        )
+        m = pat.search(body)
+        if m is not None:
+            result[key] = m.group(1).replace('\\"', '"').replace("\\n", "\n").strip()
+    hl_pat = re.compile(
+        rf'"highlights"\s*:\s*\[(.*?)\]\s*(?=,\s*"(?:{key_alt})"\s*:|\s*\}})',
+        re.DOTALL,
+    )
+    hl_m = hl_pat.search(body)
+    if hl_m is not None:
+        raw_arr = hl_m.group(1).strip()
+        if raw_arr:
+            try:
+                parsed_arr = json.loads(f"[{raw_arr}]")
+                if isinstance(parsed_arr, list):
+                    result["highlights"] = parsed_arr
+            except json.JSONDecodeError:
+                parts = re.split(r'"\s*,\s*"', raw_arr.strip().strip('"'))
+                result["highlights"] = [
+                    p.replace('\\"', '"').strip() for p in parts if p.strip()
+                ]
+    return result if result.get("summary") else None
+
+
+def _looks_like_broken_json(raw: str) -> bool:
+    text = _strip_json_fence(raw)
+    if "{" not in text:
+        return False
+    return text.startswith("{") or any(f'"{k}"' in text for k in _SUBAGENT_JSON_KEYS)
 
 
 def _clean_str(value: Any, default: str = "") -> str:
@@ -512,15 +568,23 @@ class DiaryStore:
             days_ago = (today - date.fromisoformat(rec.diary_date)).days
             if days_ago < 0 or days_ago > recall_days:
                 continue
+            pub_text = rec.public_diary.strip()
+            priv_text = rec.private_diary.strip() if allow_private else ""
+            if not pub_text and not priv_text:
+                continue
             hdr = f"{rec.diary_date}（心情：{rec.mood}）《{rec.title}》"
             if days_ago <= 2:
-                entry = f"- {hdr}：{rec.public_diary.strip()[:120]}"
-                if allow_private and rec.private_diary.strip():
-                    entry += f"｜私密心事：{rec.private_diary.strip()[:100]}"
+                if pub_text:
+                    entry = f"- {hdr}：{pub_text[:120]}"
+                    if priv_text:
+                        entry += f"｜私密心事：{priv_text[:100]}"
+                else:
+                    entry = f"- {hdr}｜私密心事：{priv_text[:100]}"
                 lines.append(entry)
             elif days_ago <= 7:
                 if rec.tier in ("important", "heart"):
-                    lines.append(f"- {hdr}：{rec.public_diary.strip()[:70]}")
+                    entry = f"- {hdr}：{pub_text[:70]}" if pub_text else f"- {hdr}"
+                    lines.append(entry)
                 else:
                     lines.append(f"- {hdr}")
             elif rec.tier in ("important", "heart"):
@@ -653,7 +717,7 @@ class DiaryManager:
         worth_score: float,
         weight: float,
         sem: asyncio.Semaphore,
-    ) -> SessionDiaryRecord:
+    ) -> SessionDiaryRecord | None:
         async with sem:
             gid, uid, skey = cand["group_id"], cand["user_id"], cand["session_key"]
             persona = await self._persona_store.resolve_effective_persona(
@@ -688,7 +752,17 @@ class DiaryManager:
                 session_key=f"diary-sub:{diary_date}:{skey}",
                 scene="diary_session",
             )
-            parsed = _parse_json_object(resp.content) or {}
+            parsed = _parse_json_object(resp.content)
+            if parsed is None:
+                parsed = _extract_loose_subagent_json(resp.content)
+            if parsed is None and _looks_like_broken_json(resp.content):
+                logger.warning(
+                    "Diary subagent returned unparseable JSON for %s (%s); dropping.",
+                    diary_date,
+                    skey,
+                )
+                return None
+            parsed = parsed or {}
             fallback_sum = resp.content.strip()[:260] or "今天在这个会话里聊了一会儿。"
             return await self._store.upsert_session_diary(
                 diary_date=diary_date,
@@ -761,19 +835,37 @@ class DiaryManager:
             session_key=f"diary-sup:{diary_date}",
             scene="diary_summary",
         )
-        parsed = _parse_json_object(resp.content) or {}
-        fallback = resp.content.strip()[:500] or session_notes[0].summary
-        raw_tier = _clean_str(parsed.get("tier"), "normal").lower()
+        parsed = _parse_json_object(resp.content)
+        public_notes = [
+            n for n in session_notes if n.group_id is not None and n.summary.strip()
+        ]
+        public_fallback = public_notes[0].summary.strip() if public_notes else ""
+        if parsed is None:
+            logger.warning(
+                "Diary supervisor returned unparseable JSON for %s; "
+                "forcing empty public_diary.",
+                diary_date,
+            )
+            pub = ""
+            priv = session_notes[0].summary.strip()
+            parsed_map: dict[str, Any] = {}
+        else:
+            parsed_map = parsed
+            if "public_diary" in parsed_map and parsed_map["public_diary"] is not None:
+                pub = str(parsed_map["public_diary"]).strip()
+            else:
+                pub = public_fallback
+            priv = _clean_str(parsed_map.get("private_diary"), pub)
+        raw_tier = _clean_str(parsed_map.get("tier"), "normal").lower()
         tier: DiaryTier = raw_tier if raw_tier in _VALID_TIERS else "normal"  # type: ignore[assignment]
-        pub = _clean_str(parsed.get("public_diary"), fallback)
         return await self._store.upsert_daily_diary(
             diary_date=diary_date,
-            title=_clean_str(parsed.get("title"), f"{diary_date} 日记"),
-            mood=_clean_str(parsed.get("mood"), session_notes[0].mood or "平静"),
+            title=_clean_str(parsed_map.get("title"), f"{diary_date} 日记"),
+            mood=_clean_str(parsed_map.get("mood"), session_notes[0].mood or "平静"),
             tier=tier,
             public_diary=pub,
-            private_diary=_clean_str(parsed.get("private_diary"), pub),
-            owner_brief=_clean_str(parsed.get("owner_brief")),
+            private_diary=priv,
+            owner_brief=_clean_str(parsed_map.get("owner_brief")),
             session_count=len(session_notes),
         )
 
@@ -781,11 +873,18 @@ class DiaryManager:
         self, diary_date: str, *, force: bool = False
     ) -> DailyDiaryRecord | None:
         """Generate (or fetch) the daily diary for ``diary_date`` under a lock."""
+        rec, _ = await self._generate_for_date_with_status(diary_date, force=force)
+        return rec
+
+    async def _generate_for_date_with_status(
+        self, diary_date: str, *, force: bool = False
+    ) -> tuple[DailyDiaryRecord | None, bool]:
+        """Return ``(daily_diary, is_truly_empty)`` under ``self._lock``."""
         async with self._lock:
             if not force:
                 existing = await self._store.get_daily_diary(diary_date)
                 if existing is not None:
-                    return existing
+                    return existing, False
 
             cfg = self._config.diary
             tz = self._tz()
@@ -797,7 +896,7 @@ class DiaryManager:
             )
             messages = await self._fetch_window_messages(start_ts, end_ts)
             if not messages:
-                return None
+                return None, True
 
             grouped: dict[str, list[MessageRecord]] = defaultdict(list)
             for rec in messages:
@@ -846,7 +945,7 @@ class DiaryManager:
                         }
                     )
             if not candidates:
-                return None
+                return None, True
 
             worth_scores: dict[int, float] | None = None
             if self._jev_client is not None:
@@ -889,7 +988,7 @@ class DiaryManager:
                 )
                 weighted.append((w, score, c))
             if not weighted:
-                return None
+                return None, True
 
             weighted.sort(
                 key=lambda it: (it[0], it[1], it[2]["user_msgs"]), reverse=True
@@ -908,10 +1007,14 @@ class DiaryManager:
                     raise item
                 if isinstance(item, BaseException):
                     logger.warning("Diary subagent failed for %s: %s", diary_date, item)
-                else:
+                elif item is not None:
                     notes.append(item)
             if not notes:
-                return None
+                logger.warning(
+                    "All diary subagents failed for %s; skipping empty-date mark.",
+                    diary_date,
+                )
+                return None, False
 
             notes.sort(key=lambda n: n.weight, reverse=True)
             daily = await self._run_supervisor(diary_date, notes)
@@ -924,7 +1027,7 @@ class DiaryManager:
                     logger.exception(
                         "Unhandled error in on_daily_diary_created (%s).", diary_date
                     )
-            return daily
+            return daily, False
 
     async def run_once(self, *, now_ts: int | None = None) -> list[DailyDiaryRecord]:
         """Run one settle + catch-up + owner-brief tick."""
@@ -949,10 +1052,11 @@ class DiaryManager:
                 continue
             if await self._store.get_daily_diary(target) is not None:
                 continue
-            rec = await self.generate_for_date(target)
+            rec, is_empty = await self._generate_for_date_with_status(target)
             if rec is None:
-                self._empty_dates_cache.add(target)
-                await self._store.mark_empty_date(target)
+                if is_empty:
+                    self._empty_dates_cache.add(target)
+                    await self._store.mark_empty_date(target)
             else:
                 generated.append(rec)
 

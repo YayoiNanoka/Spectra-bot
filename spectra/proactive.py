@@ -159,6 +159,8 @@ class ProactiveChatScheduler:
         affinity_resolver: (
             Callable[[str], Awaitable[AffinitySnapshot] | AffinitySnapshot] | None
         ) = None,
+        session_lock_getter: Callable[[str], asyncio.Lock] | None = None,
+        consolidator_enqueue: Callable[[Any], Any] | None = None,
         tools: Sequence[ToolSpec] = (),
         sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
         wall_clock_fn: Callable[[], float] = time.time,
@@ -180,6 +182,8 @@ class ProactiveChatScheduler:
         self._trace_logger = trace_logger
         self._trace_payload_store = trace_payload_store
         self._affinity_resolver = affinity_resolver
+        self._session_lock_getter = session_lock_getter
+        self._consolidator_enqueue = consolidator_enqueue
         self._tools: tuple[ToolSpec, ...] = _merge_tools(tools, ())
         self._sleep_fn = sleep_fn
         self._wall_clock_fn = wall_clock_fn
@@ -248,7 +252,9 @@ class ProactiveChatScheduler:
         min_score = tier_min_score(aff_cfg.proactive_auto_include_min_tier)
         if min_score is None:
             return targets
-        candidates = await self._memory_store.list_user_ids_by_min_affinity(min_score)
+        candidates = await self._memory_store.list_user_ids_by_min_affinity(
+            min_score, default_score=aff_cfg.default_score
+        )
         for raw_uid in candidates:
             uid = str(raw_uid).strip()
             if not uid or uid in seen:
@@ -465,37 +471,65 @@ class ProactiveChatScheduler:
                 if ts < state.next_trigger_at:
                     continue
 
+                session_key = f"private:{uid}"
+                session_lock = (
+                    self._session_lock_getter(session_key)
+                    if self._session_lock_getter is not None
+                    else None
+                )
+                if session_lock is not None:
+                    await session_lock.acquire()
                 try:
-                    sent = await self._trigger_for_user(
-                        uid,
-                        state=state,
-                        now_ts=ts,
-                        local_dt=local_dt,
-                    )
-                except asyncio.CancelledError:
-                    raise
-                except Exception:
-                    logger.exception(
-                        "Proactive private check-in failed for user %s.",
-                        uid,
-                    )
-                    await self._reschedule(
-                        uid, now_ts=ts, interval_multiplier=interval_mult
-                    )
-                    continue
+                    fresh = await self.get_state(uid)
+                    if (
+                        fresh is None
+                        or fresh.last_user_msg_at > state.last_user_msg_at
+                        or fresh.unanswered_count >= max_unanswered
+                        or (
+                            fresh.last_user_msg_at > 0
+                            and (ts - fresh.last_user_msg_at) < min_idle_sec
+                        )
+                    ):
+                        continue
+                    try:
+                        sent = await self._trigger_for_user(
+                            uid,
+                            state=fresh,
+                            now_ts=ts,
+                            local_dt=local_dt,
+                        )
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        logger.exception(
+                            "Proactive private check-in failed for user %s.",
+                            uid,
+                        )
+                        await self._reschedule(
+                            uid, now_ts=ts, interval_multiplier=interval_mult
+                        )
+                        continue
 
-                if sent:
-                    await self._record_proactive_sent(
-                        uid,
-                        next_unanswered=state.unanswered_count + 1,
-                        now_ts=ts,
-                        interval_multiplier=interval_mult,
-                    )
-                    triggered_users.append(uid)
-                else:
-                    await self._reschedule(
-                        uid, now_ts=ts, interval_multiplier=interval_mult
-                    )
+                    if sent:
+                        await self._record_proactive_sent(
+                            uid,
+                            next_unanswered=fresh.unanswered_count + 1,
+                            now_ts=ts,
+                            interval_multiplier=interval_mult,
+                        )
+                        triggered_users.append(uid)
+                    else:
+                        post_state = await self.get_state(uid)
+                        if (
+                            post_state is None
+                            or post_state.last_user_msg_at <= fresh.last_user_msg_at
+                        ):
+                            await self._reschedule(
+                                uid, now_ts=ts, interval_multiplier=interval_mult
+                            )
+                finally:
+                    if session_lock is not None:
+                        session_lock.release()
 
         return triggered_users
 
@@ -619,6 +653,7 @@ class ProactiveChatScheduler:
             self._config.poke.enabled
             and self._config.poke.enable_send_poke_tool
             and self._poke_manager is not None
+            and self._adapter is not None
         ):
             poke_tool = build_send_poke_tool(
                 self._poke_manager,
@@ -727,6 +762,15 @@ class ProactiveChatScheduler:
                             )
                         )
 
+        pre_send = await self.get_state(uid)
+        if pre_send is not None and pre_send.last_user_msg_at > state.last_user_msg_at:
+            logger.info(
+                "Aborting proactive send for %s: "
+                "user activity advanced during generation.",
+                uid,
+            )
+            return False
+
         reply_db_id: int | None = None
         reply_sent = False
         if not reply_text and not outbound_stickers:
@@ -739,10 +783,11 @@ class ProactiveChatScheduler:
                     content=POKE_OUTBOUND_ACTION_TEXT,
                     created_at=now_ts,
                 )
-                await self._session_store.record_turn(
+                await self._session_store.record_proactive_turn(
                     session_key,
-                    message_at=now_ts,
                     message_id=reply_db_id,
+                    now=now_ts,
+                    consolidator_enqueue=self._consolidator_enqueue,
                 )
                 reply_sent = True
         else:
@@ -777,10 +822,11 @@ class ProactiveChatScheduler:
                     reply_db_id = sent_res
             if resolved_stickers and self._sticker_store is not None:
                 await self._sticker_store.record_used([r.id for r in resolved_stickers])
-            await self._session_store.record_turn(
+            await self._session_store.record_proactive_turn(
                 session_key,
-                message_at=now_ts,
                 message_id=reply_db_id,
+                now=now_ts,
+                consolidator_enqueue=self._consolidator_enqueue,
             )
             reply_sent = True
 

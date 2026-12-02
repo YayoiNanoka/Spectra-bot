@@ -61,6 +61,7 @@ class NapCatWebUIClient:
         self._clock = clock_fn
         self._credential = ""
         self._credential_obtained_at = 0.0
+        self._credential_sig: tuple[str, str] = ("", "")
         self._auth_lock = asyncio.Lock()
         self._config_lock = asyncio.Lock()
 
@@ -73,12 +74,21 @@ class NapCatWebUIClient:
         """Return ``True`` when a non-empty NapCat WebUI URL is configured."""
         return bool(self._base_url)
 
+    async def _snapshot_config(self) -> tuple[str, str, float]:
+        async with self._config_lock:
+            return self._base_url, self._token, self._timeout_sec
+
+    async def _ensure_client(self, timeout_sec: float) -> httpx.AsyncClient:
+        async with self._config_lock:
+            if self._client is None:
+                self._client = httpx.AsyncClient(timeout=timeout_sec)
+            return self._client
+
     async def update_config(self, config: NapCatConfig) -> bool:
         """Hot-update URL, token, and timeout in place under lock.
 
-        Clears cached credentials when URL or token changes and safely closes
-        an owned HTTP client when URL or timeout changes so the next request
-        rebuilds it with the updated settings.
+        Clears cached credentials when URL or token changes without closing
+        the shared ``httpx.AsyncClient`` so in-flight requests complete cleanly.
 
         Returns:
             ``True`` if any effective field changed, ``False`` otherwise.
@@ -86,8 +96,7 @@ class NapCatWebUIClient:
         new_url = config.webui_url.strip().rstrip("/")
         new_token = config.webui_token
         new_timeout = float(config.webui_timeout_sec)
-        old_client: httpx.AsyncClient | None = None
-        async with self._config_lock, self._auth_lock:
+        async with self._config_lock:
             self._config = config
             url_changed = new_url != self._base_url
             token_changed = new_token != self._token
@@ -97,23 +106,12 @@ class NapCatWebUIClient:
             self._base_url = new_url
             self._token = new_token
             self._timeout_sec = new_timeout
-            if url_changed or token_changed:
+        if url_changed or token_changed:
+            async with self._auth_lock:
                 self._credential = ""
                 self._credential_obtained_at = 0.0
-            if (
-                (url_changed or timeout_changed)
-                and self._owns_client
-                and self._client is not None
-            ):
-                old_client, self._client = self._client, None
-        if old_client is not None:
-            await old_client.aclose()
+                self._credential_sig = ("", "")
         return True
-
-    def _get_client(self) -> httpx.AsyncClient:
-        if self._client is None:
-            self._client = httpx.AsyncClient(timeout=self._timeout_sec)
-        return self._client
 
     async def __aenter__(self) -> Self:
         return self
@@ -123,28 +121,39 @@ class NapCatWebUIClient:
 
     async def close(self) -> None:
         """Close the owned underlying ``httpx.AsyncClient`` if created."""
-        if self._owns_client and self._client is not None:
+        async with self._config_lock:
+            if not self._owns_client or self._client is None:
+                return
             client, self._client = self._client, None
-            await client.aclose()
+        await client.aclose()
 
-    def _require_configured(self) -> None:
-        if not self._base_url:
-            raise NapCatWebUIError("NapCat WebUI 管理地址未配置。")
-
-    async def _login(self, *, force: bool = False) -> str:
-        self._require_configured()
+    async def _login(
+        self,
+        *,
+        force: bool = False,
+        stale_credential: str | None = None,
+    ) -> tuple[str, str, float]:
         async with self._auth_lock:
-            if (
-                not force
-                and self._credential
+            base_url, token, timeout_sec = await self._snapshot_config()
+            if not base_url:
+                raise NapCatWebUIError("NapCat WebUI 管理地址未配置。")
+            sig = (base_url, token)
+            fresh = (
+                bool(self._credential)
+                and self._credential_sig == sig
                 and (self._clock() - self._credential_obtained_at) < _CREDENTIAL_TTL_SEC
-            ):
-                return self._credential
+            )
+            if stale_credential is not None:
+                if fresh and self._credential != stale_credential:
+                    return self._credential, base_url, timeout_sec
+            elif not force and fresh:
+                return self._credential, base_url, timeout_sec
             try:
-                resp = await self._get_client().post(
-                    f"{self._base_url}/api/auth/login",
-                    json={"hash": compute_napcat_auth_hash(self._token)},
-                    timeout=self._timeout_sec,
+                client = await self._ensure_client(timeout_sec)
+                resp = await client.post(
+                    f"{base_url}/api/auth/login",
+                    json={"hash": compute_napcat_auth_hash(token)},
+                    timeout=timeout_sec,
                 )
                 body = resp.json()
             except httpx.HTTPError as exc:
@@ -174,9 +183,12 @@ class NapCatWebUIClient:
             ).strip()
             if not cred:
                 raise NapCatWebUIError("NapCat WebUI 登录成功但未返回 Credential。")
-            self._credential = cred
-            self._credential_obtained_at = self._clock()
-            return cred
+            latest_url, latest_token, _ = await self._snapshot_config()
+            if (latest_url, latest_token) == sig:
+                self._credential = cred
+                self._credential_obtained_at = self._clock()
+                self._credential_sig = sig
+            return cred, base_url, timeout_sec
 
     async def _post_api(
         self,
@@ -184,15 +196,18 @@ class NapCatWebUIClient:
         payload: dict[str, Any] | None = None,
         *,
         _retry_auth: bool = True,
+        _stale_credential: str | None = None,
     ) -> Any:
-        self._require_configured()
-        cred = await self._login(force=False)
+        cred, base_url, timeout_sec = await self._login(
+            stale_credential=_stale_credential
+        )
         try:
-            resp = await self._get_client().post(
-                f"{self._base_url}{path}",
+            client = await self._ensure_client(timeout_sec)
+            resp = await client.post(
+                f"{base_url}{path}",
                 json=payload if payload is not None else {},
                 headers={"Authorization": f"Bearer {cred}"},
-                timeout=self._timeout_sec,
+                timeout=timeout_sec,
             )
         except httpx.HTTPError as exc:
             raise NapCatWebUIError(f"请求 NapCat WebUI {path} 失败：{exc}") from exc
@@ -201,9 +216,9 @@ class NapCatWebUIClient:
             body = resp.json()
         except ValueError as exc:
             if resp.status_code == 401 and _retry_auth:
-                self._credential = ""
-                await self._login(force=True)
-                return await self._post_api(path, payload, _retry_auth=False)
+                return await self._post_api(
+                    path, payload, _retry_auth=False, _stale_credential=cred
+                )
             raise NapCatWebUIError(
                 f"NapCat WebUI {path} 响应不是有效 JSON (HTTP {resp.status_code})",
                 status_code=resp.status_code,
@@ -214,9 +229,9 @@ class NapCatWebUIClient:
         code, msg = body.get("code"), str(body.get("message") or "")
         if _is_unauthorized(resp.status_code, code, msg):
             if _retry_auth:
-                self._credential = ""
-                await self._login(force=True)
-                return await self._post_api(path, payload, _retry_auth=False)
+                return await self._post_api(
+                    path, payload, _retry_auth=False, _stale_credential=cred
+                )
             raise NapCatWebUIError(
                 f"NapCat WebUI 鉴权失败：{msg or 'Unauthorized'}",
                 code=code if isinstance(code, int) else None,

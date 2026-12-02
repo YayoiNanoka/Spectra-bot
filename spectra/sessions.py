@@ -9,6 +9,7 @@ block-rollover cursor advancement, and strict alternating ``user`` /
 
 from __future__ import annotations
 
+import inspect
 import json
 import sqlite3
 import time
@@ -552,6 +553,153 @@ class SessionStore:
                 ended_at=float(msg_ts),
                 fallback_start_msg_id=int(ep_row["episode_start_id"]),
             )
+
+    async def record_proactive_turn(
+        self,
+        session_key: str,
+        *,
+        message_id: int | None,
+        now: int | None = None,
+        consolidator_enqueue: Callable[[ClosedEpisode], Any] | None = None,
+    ) -> ClosedEpisode | None:
+        """Record an outbound proactive/owner-channel turn with episode hygiene.
+
+        - Cold sessions (missing row or ``episode_start_id == 0``) initialize
+          ``episode_start_id = window_start_id = message_id`` and insert an
+          ``episodes`` row so ``min_protected_message_id()`` never stalls at 0.
+        - Existing sessions past ``idle_timeout`` or ``hard_timeout`` close the
+          previous episode (optionally enqueueing it for consolidation) and
+          open a fresh episode anchored at ``message_id``.
+        """
+        ts = int(time.time()) if now is None else int(now)
+        msg_id = (
+            int(message_id)
+            if isinstance(message_id, int)
+            and not isinstance(message_id, bool)
+            and message_id > 0
+            else 0
+        )
+        if session_key.startswith("group:"):
+            is_group, group_id, user_id = True, session_key[6:], ""
+        elif session_key.startswith("private:"):
+            is_group, group_id, user_id = False, None, session_key[8:]
+        else:
+            is_group, group_id, user_id = False, None, session_key
+
+        row = await self._db.fetchone(
+            f"SELECT {_SESSION_COLUMNS} FROM sessions WHERE session_key = ?",
+            (session_key,),
+        )
+        session = _row_to_session(row) if row is not None else None
+
+        # Case 1: Cold session (no row or uninitialized episode_start_id == 0).
+        if session is None or session.episode_start_id <= 0:
+            if msg_id <= 0:
+                return None
+            ep_id = max(1, session.episode_id) if session is not None else 1
+            next_ext = max(
+                session.last_extracted_id if session is not None else 0,
+                max(0, msg_id - 1),
+            )
+            last_at = max(session.last_message_at if session is not None else 0, ts)
+            upd_at = max(session.updated_at if session is not None else 0, ts)
+            await self._db.execute(
+                "INSERT INTO sessions ("
+                "session_key, episode_id, episode_start_id, window_start_id, "
+                "last_message_at, last_extracted_id, profile_snapshot, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, '', ?) "
+                "ON CONFLICT(session_key) DO UPDATE SET "
+                "episode_id = excluded.episode_id, "
+                "episode_start_id = excluded.episode_start_id, "
+                "window_start_id = excluded.window_start_id, "
+                "last_message_at = MAX(last_message_at, excluded.last_message_at), "
+                "last_extracted_id = "
+                "MAX(last_extracted_id, excluded.last_extracted_id), "
+                "updated_at = MAX(updated_at, excluded.updated_at)",
+                (session_key, ep_id, msg_id, msg_id, last_at, next_ext, upd_at),
+            )
+            await self._upsert_episode(
+                session_key=session_key,
+                episode_id=ep_id,
+                start_msg_id=msg_id,
+                end_msg_id=msg_id,
+                started_at=float(ts),
+                ended_at=float(ts),
+                open_reason="proactive",
+                continuity_probability=None,
+            )
+            return None
+
+        # Case 2: Existing active session — check idle/hard timeout boundary.
+        cfg = self._config
+        idle_sec = (
+            cfg.group_idle_timeout_minutes
+            if is_group
+            else cfg.private_idle_timeout_minutes
+        ) * 60
+        hard_sec = (
+            cfg.group_hard_timeout_hours if is_group else cfg.private_hard_timeout_hours
+        ) * 3600
+        gap = max(0, ts - session.last_message_at)
+        timed_out = session.last_message_at > 0 and (gap >= idle_sec or gap >= hard_sec)
+        if timed_out and msg_id > 0:
+            bounds = await self._fetch_episode_bounds(
+                group_id=group_id,
+                user_id=user_id,
+                start_id=session.episode_start_id,
+                end_id=max(session.episode_start_id, msg_id - 1),
+            )
+            closed_ep = (
+                ClosedEpisode(
+                    session_key,
+                    group_id,
+                    user_id,
+                    session.episode_id,
+                    bounds[0],
+                    bounds[1],
+                    ts,
+                )
+                if bounds is not None
+                else None
+            )
+            next_ep = session.episode_id + 1
+            next_ext = (
+                session.last_extracted_id
+                if consolidator_enqueue is not None and closed_ep is not None
+                else max(session.last_extracted_id, max(0, msg_id - 1))
+            )
+            await self._db.execute(
+                "UPDATE sessions SET episode_id = ?, episode_start_id = ?, "
+                "window_start_id = ?, last_message_at = MAX(last_message_at, ?), "
+                "last_extracted_id = ?, profile_snapshot = '', "
+                "injected_speaker_ids_json = '[]', updated_at = MAX(updated_at, ?) "
+                "WHERE session_key = ?",
+                (next_ep, msg_id, msg_id, ts, next_ext, ts, session_key),
+            )
+            await self._upsert_episode(
+                session_key=session_key,
+                episode_id=next_ep,
+                start_msg_id=msg_id,
+                end_msg_id=msg_id,
+                started_at=float(ts),
+                ended_at=float(ts),
+                open_reason="proactive_timeout",
+                continuity_probability=None,
+            )
+            if closed_ep is not None and consolidator_enqueue is not None:
+                res = consolidator_enqueue(closed_ep)
+                if inspect.isawaitable(res):
+                    await res
+            return closed_ep
+
+        # Case 3: Active episode within timeout -> extend normally.
+        await self.record_turn(
+            session_key,
+            message_at=ts,
+            message_id=message_id,
+            now=ts,
+        )
+        return None
 
     async def update_window(
         self,

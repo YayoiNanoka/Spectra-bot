@@ -363,11 +363,14 @@ def _validate_optional_int(value: int | None, field_name: str) -> int | None:
     return value
 
 
+_BIDI_CONTROL_RE = re.compile(r"[\u200e\u200f\u202a-\u202e\u2066-\u2069]+")
+
+
 def _dedupe_aliases(raw_aliases: Sequence[str]) -> list[str]:
     seen: set[str] = set()
     result: list[str] = []
     for entry in raw_aliases:
-        cleaned = str(entry).strip()
+        cleaned = _BIDI_CONTROL_RE.sub("", str(entry)).strip()
         if not cleaned:
             continue
         key = cleaned.casefold()
@@ -631,7 +634,15 @@ def _lexical_match_score(query: str, content: str) -> float:
     return ratio
 
 
+_SINGLE_CJK_RE = re.compile(r"^[\u4e00-\u9fff\u3400-\u4dbf]$")
+
+
 def _compile_jargon_pattern(term: str) -> re.Pattern[str]:
+    if len(term) == 1 and _SINGLE_CJK_RE.match(term):
+        return re.compile(
+            rf"(?<![\u4e00-\u9fff\u3400-\u4dbfA-Za-z0-9_]){re.escape(term)}"
+            rf"(?![\u4e00-\u9fff\u3400-\u4dbfA-Za-z0-9_+#])"
+        )
     prefix = r"(?<![A-Za-z0-9_])" if _ASCII_WORD_CHAR_RE.match(term[0]) else ""
     suffix = r"(?![A-Za-z0-9_+#])" if _ASCII_WORD_CHAR_RE.match(term[-1]) else ""
     return re.compile(f"{prefix}{re.escape(term)}{suffix}", re.IGNORECASE | re.ASCII)
@@ -1241,16 +1252,25 @@ class MemoryStore:
         assert updated is not None
         return _row_to_user_profile(updated)
 
-    async def list_user_ids_by_min_affinity(self, min_score: int) -> list[str]:
-        """Return user IDs whose stored ``affinity_score`` is ``>= min_score``."""
+    async def list_user_ids_by_min_affinity(
+        self, min_score: int, *, default_score: int = 20
+    ) -> list[str]:
+        """Return user IDs whose effective ``affinity_score`` is ``>= min_score``."""
+        d_score = int(default_score)
         rows = await self._db.fetchall(
             """
             SELECT user_id
             FROM user_profiles
-            WHERE affinity_score >= ?
-            ORDER BY affinity_score DESC, user_id ASC
+            WHERE (
+                CASE WHEN affinity_updated_at IS NULL THEN ? ELSE affinity_score END
+            ) >= ?
+            ORDER BY
+                (
+                    CASE WHEN affinity_updated_at IS NULL THEN ? ELSE affinity_score END
+                ) DESC,
+                user_id ASC
             """,
-            (int(min_score),),
+            (d_score, int(min_score), d_score),
         )
         return [str(r["user_id"]) for r in rows]
 
@@ -1413,6 +1433,57 @@ class MemoryStore:
             return []
         w = "scope IN ('group','user_public') AND group_id=?"
         return await self._fetch_obs(w, (gid,), limit)
+
+    async def list_unconsumed_group_scope_observations(
+        self, group_id: str, *, limit: int = 200
+    ) -> list[ProfileObservation]:
+        gid = _normalize_optional_id(group_id)
+        if not gid:
+            return []
+        return await self._fetch_obs("scope='group' AND group_id=?", (gid,), limit)
+
+    async def list_unconsumed_group_user_observations(
+        self, group_id: str, *, limit: int = 200
+    ) -> list[ProfileObservation]:
+        gid = _normalize_optional_id(group_id)
+        if not gid:
+            return []
+        return await self._fetch_obs(
+            "scope='user_public' AND group_id=?", (gid,), limit
+        )
+
+    async def expire_stale_orphan_user_public_observations(
+        self,
+        group_id: str,
+        *,
+        older_than_ts: int,
+        min_count: int = 2,
+    ) -> int:
+        """Mark stale orphan ``user_public`` observations (< ``min_count``) consumed."""
+        gid = _normalize_optional_id(group_id)
+        if not gid or min_count <= 1:
+            return 0
+        res = await self._db.execute(
+            """
+            UPDATE profile_observations
+            SET consumed = 1
+            WHERE scope = 'user_public'
+              AND group_id = ?
+              AND consumed = 0
+              AND user_id IN (
+                  SELECT user_id
+                  FROM profile_observations
+                  WHERE scope = 'user_public'
+                    AND group_id = ?
+                    AND consumed = 0
+                    AND user_id IS NOT NULL
+                  GROUP BY user_id
+                  HAVING COUNT(*) < ? AND MAX(created_at) < ?
+              )
+            """,
+            (gid, gid, int(min_count), int(older_than_ts)),
+        )
+        return res.rowcount
 
     async def list_unconsumed_private_observations(
         self, user_id: str, *, limit: int = 200
@@ -1598,7 +1669,7 @@ class MemoryStore:
             """
             UPDATE memory_items
             SET evidence_count = evidence_count + 1,
-                confidence = MIN(1.0, confidence + ?),
+                confidence = ROUND(MIN(1.0, confidence + ?), 4),
                 source_msg_end_id = COALESCE(?, source_msg_end_id),
                 updated_at = ?
             WHERE id = ? AND status = 'active'

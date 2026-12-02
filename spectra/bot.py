@@ -285,6 +285,7 @@ class SpectraBot:
         self._gate: EntryGate | None = None
         self._started_at: float | None = None
         self._owner_turn_lock = asyncio.Lock()
+        self._session_locks: dict[str, asyncio.Lock] = {}
         self._owns_owner_channel = owner_channel is None
         self._owner_channel: OwnerChannel = (
             owner_channel
@@ -708,14 +709,25 @@ class SpectraBot:
                 if self._adapter._on_self_connected is None:
                     self._adapter._on_self_connected = self._handle_self_connected
             if isinstance(self._adapter, NapCatAdapter):
+                await self._adapter.init_mute_store()
                 self._adapter.start_watchdog(self._napcat_webui)
 
+            episode_enqueue = (
+                self._on_episode_closed
+                if self._on_episode_closed is not None
+                else (
+                    self._consolidator.enqueue
+                    if self._consolidator is not None
+                    else None
+                )
+            )
             self._owner_channel.configure(
                 config=self._config,
                 message_store=self._message_store,
                 session_store=self._session_store,
                 trace_logger=self._trace_logger,
                 trace_payload_store=self._trace_payload_store,
+                consolidator_enqueue=episode_enqueue,
             )
             has_qq = any(t.name == "qq" for t in self._owner_channel.list_transports())
             if self._owns_owner_channel or not has_qq:
@@ -755,6 +767,8 @@ class SpectraBot:
                     trace_logger=self._trace_logger,
                     trace_payload_store=self._trace_payload_store,
                     affinity_resolver=self._resolve_user_affinity,
+                    session_lock_getter=self.get_session_lock,
+                    consolidator_enqueue=episode_enqueue,
                     tools=self._tools,
                     sleep_fn=self._sleep_fn,
                     wall_clock_fn=self._wall_clock_fn,
@@ -867,6 +881,14 @@ class SpectraBot:
         await self._handle_inbound_message(inbound)
         return inbound
 
+    def get_session_lock(self, session_key: str) -> asyncio.Lock:
+        """Return the shared per-session ``asyncio.Lock`` for ``session_key``."""
+        lock = self._session_locks.get(session_key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._session_locks[session_key] = lock
+        return lock
+
     async def _run_owner_notify_turn(
         self,
         event_type: str,
@@ -875,8 +897,13 @@ class SpectraBot:
         metadata: dict[str, Any],
     ) -> OwnerDeliveryResult:
         """Compose and deliver an agent-mediated owner notification in private chat."""
-        async with self._owner_turn_lock:
-            owner_qq = self._config.access.owner_qq.strip()
+        owner_qq = self._config.access.owner_qq.strip()
+        turn_lock = (
+            self.get_session_lock(f"private:{owner_qq}")
+            if owner_qq
+            else self._owner_turn_lock
+        )
+        async with turn_lock:
             if (
                 not owner_qq
                 or self._session_store is None
@@ -1131,7 +1158,15 @@ class SpectraBot:
                 )
             )
             if delivery.ok and resolved_stickers and self._sticker_store is not None:
-                await self._sticker_store.record_used([r.id for r in resolved_stickers])
+                try:
+                    await self._sticker_store.record_used(
+                        [r.id for r in resolved_stickers]
+                    )
+                except Exception:
+                    logger.warning(
+                        "Failed to record sticker usage after owner_notify delivery.",
+                        exc_info=True,
+                    )
 
             if self._trace_logger is not None or self._trace_payload_store is not None:
                 capture = bool(
@@ -1174,7 +1209,13 @@ class SpectraBot:
                     source="owner_channel",
                 )
                 if self._trace_logger is not None:
-                    await self._trace_logger.write(entry)
+                    try:
+                        await self._trace_logger.write(entry)
+                    except Exception:
+                        logger.warning(
+                            "Failed to write trace entry after owner_notify delivery.",
+                            exc_info=True,
+                        )
                 if capture and self._trace_payload_store is not None:
                     payload = {
                         "gate": {
@@ -1443,6 +1484,11 @@ class SpectraBot:
                 logger.warning("Failed to save filtered trace payload.", exc_info=True)
 
     async def _handle_trigger(self, decision: GateDecision) -> bool:
+        """Serialize triggered turns per session key."""
+        async with self.get_session_lock(decision.session_key):
+            return await self._handle_trigger_locked(decision)
+
+    async def _handle_trigger_locked(self, decision: GateDecision) -> bool:
         """Execute context building, LLM tool loop, outbound send, and tracing."""
         assert self._persona_store is not None
         assert self._session_store is not None
@@ -1948,8 +1994,10 @@ class SpectraBot:
                 decision.reason,
             )
             error = str(exc) or type(exc).__name__
+            partial_sent = bool(getattr(exc, "partial_sent", False))
             if (
                 not reply_sent
+                and not partial_sent
                 and persona is not None
                 and persona.custom_error_message.strip()
             ):
