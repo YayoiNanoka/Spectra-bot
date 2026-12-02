@@ -908,6 +908,10 @@ class NapCatAdapter:
             },
         }
 
+    def is_dry_run(self, group_id: str | None = None) -> bool:
+        """Return whether outbound QQ actions are suppressed for ``group_id``."""
+        return self._config.napcat.is_dry_run(group_id)
+
     async def send_sticker(
         self,
         file_uri: str,
@@ -918,6 +922,14 @@ class NapCatAdapter:
         self_id: str | None = None,
     ) -> str | None:
         """Send a single sticker segment and return its platform message ID."""
+        if self.is_dry_run(group_id):
+            logger.info(
+                "[DRY-RUN] Suppressed send_sticker (group=%s, user=%s, summary=%s)",
+                group_id,
+                user_id,
+                summary,
+            )
+            return None
         _, routing = self._build_routing(self_id)
         return await self._send_segments(
             group_id=group_id,
@@ -934,6 +946,13 @@ class NapCatAdapter:
         self_id: str | None = None,
     ) -> bool:
         """Send a OneBot v11 poke (group or friend)."""
+        if self.is_dry_run(group_id):
+            logger.info(
+                "[DRY-RUN] Suppressed send_poke (group=%s, user=%s)",
+                group_id,
+                user_id,
+            )
+            return True
         _, routing = self._build_routing(self_id)
         params: dict[str, Any] = {"user_id": _maybe_int(user_id), **routing}
         if group_id is not None:
@@ -952,11 +971,19 @@ class NapCatAdapter:
         self_id: str | None = None,
     ) -> bool:
         """Update the bot account's QQ signature via ``set_self_longnick``."""
+        cleaned_sig = signature.strip()
+        if self._config.napcat.dry_run:
+            logger.info(
+                "[DRY-RUN] Suppressed set_self_longnick (chars=%d): %s",
+                len(cleaned_sig),
+                cleaned_sig[:80],
+            )
+            return True
         _, routing = self._build_routing(self_id)
         try:
             await self._call_action(
                 "set_self_longnick",
-                longNick=signature.strip(),
+                longNick=cleaned_sig,
                 **routing,
             )
             return True
@@ -1113,53 +1140,103 @@ class NapCatAdapter:
 
         resolved_self_id, routing = self._build_routing(self_id)
         napcat_cfg = self._config.napcat
-        seg_cfg = napcat_cfg.segmented_reply
-        use_segmented = seg_cfg.enable if segmented is None else segmented
-
         collected_ids: list[str] = []
-        sent_any = False
 
-        if cleaned:
-            if len(cleaned) > napcat_cfg.forward_threshold:
-                uin = (
-                    resolved_self_id
-                    if resolved_self_id and resolved_self_id.isdigit()
-                    else "10000"
-                )
-                nodes = [
-                    {
-                        "type": "node",
-                        "data": {
-                            "name": napcat_cfg.bot_name,
-                            "uin": uin,
-                            "content": [{"type": "text", "data": {"text": cleaned}}],
-                        },
-                    }
-                ]
-                try:
-                    if group_id is not None:
-                        resp = await self._call_action(
-                            "send_group_forward_msg",
-                            group_id=_maybe_int(group_id),
-                            messages=nodes,
-                            **routing,
-                        )
-                    else:
-                        resp = await self._call_action(
-                            "send_private_forward_msg",
-                            user_id=_maybe_int(user_id),
-                            messages=nodes,
-                            **routing,
-                        )
-                    sent_id = _extract_platform_message_id(resp)
-                    if sent_id is not None:
-                        collected_ids.append(sent_id)
-                except Exception as exc:
-                    logger.warning(
-                        "Forward message failed (%s); falling back to single message.",
-                        exc,
+        if self.is_dry_run(group_id):
+            preview = cleaned.replace("\n", "\\n")
+            if len(preview) > 80:
+                preview = f"{preview[:80]}..."
+            logger.info(
+                "[DRY-RUN] Suppressed send_reply "
+                "(group=%s, user=%s, chars=%d, stickers=%d): %s",
+                group_id,
+                user_id,
+                len(cleaned),
+                len(sticker_list),
+                preview,
+            )
+        else:
+            seg_cfg = napcat_cfg.segmented_reply
+            use_segmented = seg_cfg.enable if segmented is None else segmented
+            sent_any = False
+
+            if cleaned:
+                if len(cleaned) > napcat_cfg.forward_threshold:
+                    uin = (
+                        resolved_self_id
+                        if resolved_self_id and resolved_self_id.isdigit()
+                        else "10000"
                     )
-                    fallback_id = await self._send_segments(
+                    nodes = [
+                        {
+                            "type": "node",
+                            "data": {
+                                "name": napcat_cfg.bot_name,
+                                "uin": uin,
+                                "content": [
+                                    {"type": "text", "data": {"text": cleaned}}
+                                ],
+                            },
+                        }
+                    ]
+                    try:
+                        if group_id is not None:
+                            resp = await self._call_action(
+                                "send_group_forward_msg",
+                                group_id=_maybe_int(group_id),
+                                messages=nodes,
+                                **routing,
+                            )
+                        else:
+                            resp = await self._call_action(
+                                "send_private_forward_msg",
+                                user_id=_maybe_int(user_id),
+                                messages=nodes,
+                                **routing,
+                            )
+                        sent_id = _extract_platform_message_id(resp)
+                        if sent_id is not None:
+                            collected_ids.append(sent_id)
+                    except Exception as exc:
+                        logger.warning(
+                            "Forward message failed (%s); "
+                            "falling back to single message.",
+                            exc,
+                        )
+                        fallback_id = await self._send_segments(
+                            group_id=group_id,
+                            user_id=user_id,
+                            segments=self._build_text_segments(
+                                cleaned,
+                                reply_to_msg_id=reply_to_msg_id,
+                            ),
+                            routing=routing,
+                        )
+                        if fallback_id is not None:
+                            collected_ids.append(fallback_id)
+                elif (
+                    use_segmented
+                    and len(cleaned) <= seg_cfg.words_count_threshold
+                    and "```" not in cleaned
+                ):
+                    pieces = self._split_reply_text(cleaned)
+                    for idx, piece in enumerate(pieces):
+                        if idx > 0:
+                            delay = _calc_segment_interval(piece, seg_cfg)
+                            await self._sleep(delay)
+                        sent_id = await self._send_segments(
+                            group_id=group_id,
+                            user_id=user_id,
+                            segments=self._build_text_segments(
+                                piece,
+                                reply_to_msg_id=reply_to_msg_id if idx == 0 else None,
+                            ),
+                            routing=routing,
+                        )
+                        if sent_id is not None:
+                            collected_ids.append(sent_id)
+                else:
+                    sent_id = await self._send_segments(
                         group_id=group_id,
                         user_id=user_id,
                         segments=self._build_text_segments(
@@ -1168,64 +1245,31 @@ class NapCatAdapter:
                         ),
                         routing=routing,
                     )
-                    if fallback_id is not None:
-                        collected_ids.append(fallback_id)
-            elif (
-                use_segmented
-                and len(cleaned) <= seg_cfg.words_count_threshold
-                and "```" not in cleaned
-            ):
-                pieces = self._split_reply_text(cleaned)
-                for idx, piece in enumerate(pieces):
-                    if idx > 0:
-                        delay = _calc_segment_interval(piece, seg_cfg)
-                        await self._sleep(delay)
-                    sent_id = await self._send_segments(
-                        group_id=group_id,
-                        user_id=user_id,
-                        segments=self._build_text_segments(
-                            piece,
-                            reply_to_msg_id=reply_to_msg_id if idx == 0 else None,
-                        ),
-                        routing=routing,
-                    )
                     if sent_id is not None:
                         collected_ids.append(sent_id)
-            else:
+                sent_any = True
+
+            for sticker in sticker_list:
+                if use_segmented and sent_any:
+                    delay = _calc_segment_interval(
+                        sticker.description or sticker.summary,
+                        seg_cfg,
+                    )
+                    await self._sleep(delay)
                 sent_id = await self._send_segments(
                     group_id=group_id,
                     user_id=user_id,
-                    segments=self._build_text_segments(
-                        cleaned,
-                        reply_to_msg_id=reply_to_msg_id,
-                    ),
+                    segments=[
+                        self.build_sticker_segment(
+                            sticker.file_uri,
+                            summary=sticker.summary,
+                        )
+                    ],
                     routing=routing,
                 )
                 if sent_id is not None:
                     collected_ids.append(sent_id)
-            sent_any = True
-
-        for sticker in sticker_list:
-            if use_segmented and sent_any:
-                delay = _calc_segment_interval(
-                    sticker.description or sticker.summary,
-                    seg_cfg,
-                )
-                await self._sleep(delay)
-            sent_id = await self._send_segments(
-                group_id=group_id,
-                user_id=user_id,
-                segments=[
-                    self.build_sticker_segment(
-                        sticker.file_uri,
-                        summary=sticker.summary,
-                    )
-                ],
-                routing=routing,
-            )
-            if sent_id is not None:
-                collected_ids.append(sent_id)
-            sent_any = True
+                sent_any = True
 
         persisted_content = (
             cleaned

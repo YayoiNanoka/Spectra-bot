@@ -539,6 +539,34 @@ class NapCatConfig(BaseModel):
         title="合并转发字数阈值",
         description="回复字符数超过该阈值时，自动转为 QQ 合并转发消息发送。",
     )
+    dry_run: bool = Field(
+        default=False,
+        title="静默测试模式（Dry-Run）",
+        description=(
+            "开启后拦截全部向 QQ 发送的文字、表情包、拍一拍与签名同步动作，"
+            "但照常执行门控、模型生成、回复落库、会话推进、记忆沉淀与日记流程，"
+            "用于无干扰端到端测试。"
+        ),
+    )
+    dry_run_groups: list[str] = Field(
+        default_factory=list,
+        title="按群开启静默测试列表",
+        description=(
+            "当全局静默测试关闭时，仅对列表中的群号开启静默测试模式"
+            "（不向对应 QQ 群实际发消息，其余流程照常）。"
+        ),
+    )
+
+    def is_dry_run(self, group_id: str | None = None) -> bool:
+        """Return whether outbound QQ actions are suppressed for ``group_id``."""
+        if self.dry_run:
+            return True
+        if group_id is None:
+            return False
+        gid = str(group_id).strip()
+        if not gid:
+            return False
+        return any(str(item).strip() == gid for item in self.dry_run_groups)
 
 
 class VisionConfig(BaseModel):

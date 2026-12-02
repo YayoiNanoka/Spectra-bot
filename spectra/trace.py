@@ -62,6 +62,7 @@ class TraceEntry:
     new_episode: bool | None = None
     continuity_reason: str | None = None
     continuity_probability: float | None = None
+    dry_run: bool = False
 
     @classmethod
     def from_decision(
@@ -84,6 +85,7 @@ class TraceEntry:
         new_episode: bool | None = None,
         continuity_reason: str | None = None,
         continuity_probability: float | None = None,
+        dry_run: bool = False,
     ) -> TraceEntry:
         """Build a :class:`TraceEntry` from a :class:`GateDecision` and LLM stats."""
         jev = decision.jev
@@ -129,6 +131,7 @@ class TraceEntry:
             new_episode=new_episode,
             continuity_reason=continuity_reason,
             continuity_probability=continuity_probability,
+            dry_run=dry_run,
         )
 
     def to_dict(self) -> dict[str, Any]:

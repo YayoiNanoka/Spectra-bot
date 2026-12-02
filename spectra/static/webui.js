@@ -4840,6 +4840,11 @@ function renderTraces() {
           : "persona-badge"
       )
     );
+    if (item.dry_run) {
+      left.appendChild(
+        makeDiaryBadge("DRY-RUN", "persona-badge persona-badge-warning")
+      );
+    }
     const right = document.createElement("div");
     right.className = "diary-meta-row";
     if (item.jev_reply_probability != null) {
