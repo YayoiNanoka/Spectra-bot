@@ -22,8 +22,13 @@ from spectra.memory import (
     format_jargon_reminder,
 )
 from spectra.messages import MessageStore
-from spectra.napcat import NapCatAdapter, OutboundSticker
+from spectra.napcat import InboundPokeEvent, NapCatAdapter, OutboundSticker
 from spectra.personas import EffectivePersona, PersonaStore
+from spectra.poke import (
+    POKE_OUTBOUND_ACTION_TEXT,
+    PokeManager,
+    build_send_poke_tool,
+)
 from spectra.prompts import PromptLoader
 from spectra.sessions import ClosedEpisode, SessionStore
 from spectra.stickers import (
@@ -132,6 +137,7 @@ class SpectraBot:
         memory_store: MemoryStore | None = None,
         persona_store: PersonaStore | None = None,
         sticker_store: StickerStore | None = None,
+        poke_manager: PokeManager | None = None,
         consolidator: MemoryConsolidator | None = None,
         on_episode_closed: Callable[[ClosedEpisode], Awaitable[None]] | None = None,
         tools: Sequence[ToolSpec] = (),
@@ -156,6 +162,7 @@ class SpectraBot:
         self._memory_store = memory_store
         self._persona_store = persona_store
         self._sticker_store = sticker_store
+        self._poke_manager = poke_manager
         self._consolidator = consolidator
         self._owns_consolidator = consolidator is None
         self._on_episode_closed = on_episode_closed
@@ -256,6 +263,11 @@ class SpectraBot:
     def sticker_store(self) -> StickerStore | None:
         """Return the active :class:`StickerStore`, if initialized."""
         return self._sticker_store
+
+    @property
+    def poke_manager(self) -> PokeManager | None:
+        """Return the active :class:`PokeManager`, if initialized."""
+        return self._poke_manager
 
     @property
     def consolidator(self) -> MemoryConsolidator | None:
@@ -368,18 +380,29 @@ class SpectraBot:
                 rand_fn=self._rand_fn,
             )
 
+            if self._poke_manager is None:
+                self._poke_manager = PokeManager(
+                    self._config.poke,
+                    bot_name=self._config.napcat.bot_name,
+                    clock_fn=self._clock_fn,
+                    rand_fn=self._rand_fn,
+                )
+
             if self._adapter is None:
                 self._adapter = NapCatAdapter(
                     self._config,
                     self._message_store,
                     captioner=self._captioner,
                     on_message=self._gate.submit,
+                    on_poke=self._handle_poke,
                     on_self_connected=self._handle_self_connected,
                     sleep_fn=self._sleep_fn,
                 )
             elif isinstance(self._adapter, NapCatAdapter):
                 if self._adapter._on_message is None:
                     self._adapter._on_message = self._gate.submit
+                if self._adapter._on_poke is None:
+                    self._adapter._on_poke = self._handle_poke
                 if self._adapter._on_self_connected is None:
                     self._adapter._on_self_connected = self._handle_self_connected
 
@@ -387,6 +410,21 @@ class SpectraBot:
         except BaseException:
             await self.close()
             raise
+
+    async def _handle_poke(self, event: InboundPokeEvent) -> None:
+        """Route inbound poke events through :class:`PokeManager`."""
+        if (
+            self._poke_manager is None
+            or self._adapter is None
+            or self._message_store is None
+        ):
+            return
+        await self._poke_manager.handle_inbound_poke(
+            event,
+            adapter=self._adapter,
+            message_store=self._message_store,
+            gate=self._gate,
+        )
 
     def _handle_self_connected(self, self_id: str) -> None:
         """Optionally trigger background QQ favorite sticker sync on connect."""
@@ -547,6 +585,21 @@ class SpectraBot:
                     )
 
             turn_tools = self._tools
+            poke_sent_targets: list[str] = []
+            if (
+                self._config.poke.enabled
+                and self._config.poke.enable_send_poke_tool
+                and self._poke_manager is not None
+            ):
+                poke_tool = build_send_poke_tool(
+                    self._poke_manager,
+                    adapter=self._adapter,
+                    group_id=decision.group_id,
+                    user_id=decision.user_id,
+                    self_id=decision.self_id,
+                    on_sent=poke_sent_targets.append,
+                )
+                turn_tools = _merge_tools(turn_tools, (poke_tool,))
             if (
                 self._config.stickers.enabled
                 and self._config.stickers.allow_collect_tool
@@ -657,6 +710,26 @@ class SpectraBot:
 
             reply_chars = len(reply_text)
             if not reply_text and not outbound_stickers:
+                if poke_sent_targets:
+                    assistant_uid = (
+                        decision.self_id
+                        if decision.group_id is not None
+                        else decision.user_id
+                    )
+                    await self._message_store.append_message(
+                        group_id=decision.group_id,
+                        user_id=assistant_uid,
+                        sender_name=self._config.napcat.bot_name,
+                        role="assistant",
+                        content=POKE_OUTBOUND_ACTION_TEXT,
+                        created_at=batch_ts,
+                    )
+                    await self._session_store.record_turn(
+                        decision.session_key,
+                        message_at=batch_ts,
+                    )
+                    reply_sent = True
+                    return True
                 return False
 
             reply_to = (

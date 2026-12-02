@@ -566,6 +566,7 @@ def test_model_json_schema_has_webui_metadata() -> None:
         "web_search",
         "webui",
         "stickers",
+        "poke",
     ):
         assert section in schema["properties"]
         sec_meta = schema["properties"][section]
@@ -597,6 +598,7 @@ def test_model_json_schema_has_webui_metadata() -> None:
         "WebUIConfig",
         "StickerConfig",
         "StickerPromptsConfig",
+        "PokeConfig",
     ):
         model_def = defs[model_name]
         assert cjk_re.search(model_def.get("title", "")), (

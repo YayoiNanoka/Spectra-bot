@@ -12,6 +12,7 @@ from spectra.config import (
     LLMConfig,
     MemoryConfig,
     NapCatConfig,
+    PokeConfig,
     SegmentedReplyConfig,
     SessionConfig,
     StickerConfig,
@@ -84,6 +85,7 @@ from spectra.personas import (
     PersonaRecord,
     PersonaStore,
 )
+from spectra.poke import PokeManager, build_send_poke_tool
 from spectra.prompts import PromptLoader
 from spectra.providers import (
     DEFAULT_USER_AGENT,
@@ -183,6 +185,8 @@ __all__ = [
     "PersonaNotFoundError",
     "PersonaRecord",
     "PersonaStore",
+    "PokeConfig",
+    "PokeManager",
     "PromptLoader",
     "PublicUserProfile",
     "SYSTEM_DEFAULT_PERSONA_ID",
@@ -214,6 +218,7 @@ __all__ = [
     "build_decision_payload",
     "build_provider_headers",
     "build_recall_memory_tool",
+    "build_send_poke_tool",
     "clean_assistant_text",
     "cosine_similarity",
     "extract_sticker_queries",

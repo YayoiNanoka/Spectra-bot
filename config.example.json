@@ -111,6 +111,22 @@
     "proactive_cooldown_sec": 60.0,
     "proactive_max_per_hour": 15,
     "hot_window_sec": 30.0,
+    "hot_window_prob_boost": 0.8,
+    "hot_window_jev_relax": 0.1,
+    "density_limit_enabled": true,
+    "density_window_sec": 300.0,
+    "density_max_replies": 6,
+    "density_soft_ratio": 0.6,
+    "pure_sticker_pass_prob": 0.0,
+    "refusal_cooldown_sec": 600.0,
+    "refusal_keywords": [
+      "闭嘴",
+      "别吵",
+      "别烦我",
+      "安静点",
+      "先别说话",
+      "少插嘴"
+    ],
     "state_message_limit": 10,
     "active_reply": {
       "method": "possibility_reply",
@@ -195,5 +211,14 @@
       "jev_select_instructions": "结合对话上下文 recent_messages、机器人回复 reply_text 与配图意图 query，从候选表情 candidates 中选出最贴切的一张；若均不贴切或配图多余则选择 none。",
       "jev_none_criteria": "所有候选表情的画面、配字或对象关系均与当前回复不贴切，或者本轮纯文字回复已经足够自然、无需配图。"
     }
+  },
+  "poke": {
+    "enabled": true,
+    "reverse_poke_probability": 0.25,
+    "llm_reply_on_poke": true,
+    "inbound_cooldown_sec": 15.0,
+    "trace_ttl_sec": 30.0,
+    "max_mutual_pokes": 2,
+    "enable_send_poke_tool": true
   }
 }

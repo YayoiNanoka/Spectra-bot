@@ -486,6 +486,7 @@ class JevClient:
         state: Mapping[str, Any],
         *,
         include_should_reply: bool,
+        reply_threshold_override: float | None = None,
     ) -> JevDecision:
         """Evaluate chat context via Jev with single-shot timeout and safe fallback.
 
@@ -495,6 +496,8 @@ class JevClient:
             include_should_reply: When ``True``, asks both ``should_reply``
                 (``noul``) and ``effort`` (``choice``). When ``False``, asks
                 only ``effort`` and returns ``should_reply=True``.
+            reply_threshold_override: Optional override for
+                ``config.reply_threshold`` used when evaluating ``should_reply``.
 
         Returns:
             Normalized :class:`JevDecision`. Never raises on network, timeout,
@@ -514,6 +517,7 @@ class JevClient:
         return self._parse_evaluate_answers(
             normalized,
             include_should_reply=include_should_reply,
+            reply_threshold_override=reply_threshold_override,
         )
 
     async def rerank_memories(
@@ -765,6 +769,7 @@ class JevClient:
         normalized: _NormalizedDecisionResponse,
         *,
         include_should_reply: bool,
+        reply_threshold_override: float | None = None,
     ) -> JevDecision:
         answers = normalized.answers
         reply_probability: float | None = None
@@ -783,7 +788,12 @@ class JevClient:
                     raw_sr,
                 )
                 return _degraded_decision(include_should_reply=True)
-            should_reply = reply_probability >= self._config.reply_threshold
+            threshold = (
+                self._config.reply_threshold
+                if reply_threshold_override is None
+                else reply_threshold_override
+            )
+            should_reply = reply_probability >= threshold
         else:
             should_reply = True
 

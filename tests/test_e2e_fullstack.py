@@ -327,6 +327,7 @@ async def test_fullstack_e2e_four_act_lifecycle(tmp_path: Path) -> None:
             max_batch_wait_sec=0.0,
             proactive_cooldown_sec=0.0,
             hot_window_sec=30.0,
+            density_limit_enabled=False,
         ),
         session=SessionConfig(
             prompts_dir=prompts_dir,

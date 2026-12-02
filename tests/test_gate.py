@@ -1657,3 +1657,363 @@ async def test_evaluating_task_ownership_not_cleared_by_previous_trigger_finally
         release_busy_decision.set()
         await asyncio.wait_for(third_triggered.wait(), timeout=2.0)
         assert [t.reply_to_msg_id for t in triggers] == ["m1", "m3"]
+
+
+async def test_hot_window_jev_relax_and_astrbot_prob_boost(
+    message_store: MessageStore,
+) -> None:
+    clock = FakeClock(start=2000.0)
+    captured_states: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        captured_states.append(body["state"])
+        return httpx.Response(
+            200,
+            json={
+                "answers": {
+                    # 0.58 < 0.65 default threshold, but >= 0.55 relaxed.
+                    "should_reply": {"noul": 0.58},
+                    "effort": {"probabilities": {"default": 0.9, "high": 0.1}},
+                }
+            },
+        )
+
+    cfg_jev = AppConfig(
+        jev={"api_key": "sk-jev", "reply_threshold": 0.65},
+        gate={
+            "group_debounce_sec": 0.0,
+            "proactive_cooldown_sec": 0.0,
+            "hot_window_sec": 120.0,
+            "hot_window_jev_relax": 0.10,
+            "density_limit_enabled": True,
+            "density_max_replies": 6,
+            "density_soft_ratio": 0.6,
+        },
+    )
+    decisions = DecisionRecorder()
+    http, jev_client = _make_jev_client(cfg_jev, handler)
+    async with (
+        http,
+        EntryGate(
+            cfg_jev,
+            message_store,
+            jev_client=jev_client,
+            on_decision=decisions,
+            clock_fn=clock,
+            sleep_fn=clock.sleep,
+        ) as gate,
+    ):
+        # Cold chat: 0.58 < 0.65 -> rejected.
+        m1 = await _persist_inbound(
+            message_store,
+            group_id="g_hot",
+            user_id="u1",
+            sender_name="A",
+            content="聊点啥",
+            message_id="h1",
+        )
+        await gate.submit(m1)
+        d1 = await decisions.wait_count(1)
+        assert d1.reason == "filtered_jev_rejected"
+        assert captured_states[-1]["in_hot_window"] is False
+        assert captured_states[-1]["reply_density"]["recent_replies"] == 0
+
+        # @Bot opens 120s hot window.
+        m_at = await _persist_inbound(
+            message_store,
+            group_id="g_hot",
+            user_id="u1",
+            sender_name="A",
+            content="@Bot 在吗",
+            message_id="h2",
+            is_mentioned_bot=True,
+        )
+        await gate.submit(m_at)
+        d2 = await decisions.wait_count(2)
+        await clock.settle()
+        assert d2.reason == "mentioned"
+
+        # 60s later (inside 120s hot window): 0.58 >= 0.55 -> accepted!
+        await clock.advance(60.0)
+        m3 = await _persist_inbound(
+            message_store,
+            group_id="g_hot",
+            user_id="u1",
+            sender_name="A",
+            content="那继续说",
+            message_id="h3",
+        )
+        await gate.submit(m3)
+        d3 = await decisions.wait_count(3)
+        await clock.settle()
+        assert d3.reason == "proactive_jev"
+        assert captured_states[-1]["in_hot_window"] is True
+        assert captured_states[-1]["reply_density"]["recent_replies"] == 1
+
+    # AstrBot fallback prob boost inside hot window.
+    cfg_prob = AppConfig(
+        gate={
+            "group_debounce_sec": 0.0,
+            "proactive_cooldown_sec": 0.0,
+            "hot_window_sec": 120.0,
+            "hot_window_prob_boost": 0.80,
+            "active_reply": {"possibility_reply": 0.10},
+        }
+    )
+    prob_decisions = DecisionRecorder()
+    async with EntryGate(
+        cfg_prob,
+        message_store,
+        on_decision=prob_decisions,
+        clock_fn=clock,
+        sleep_fn=clock.sleep,
+        rand_fn=lambda: 0.50,
+    ) as gate:
+        # Cold: 0.50 >= 0.10 -> rejected.
+        c1 = await _persist_inbound(
+            message_store,
+            group_id="g_prob",
+            user_id="u1",
+            sender_name="A",
+            content="冷场",
+            message_id="p1",
+        )
+        await gate.submit(c1)
+        assert (await prob_decisions.wait_count(1)).reason == "filtered_prob_rejected"
+
+        # Mention opens hot window; follow-up gets boosted to 0.80 -> passes!
+        c2 = await _persist_inbound(
+            message_store,
+            group_id="g_prob",
+            user_id="u1",
+            sender_name="A",
+            content="@Bot hi",
+            message_id="p2",
+            is_mentioned_bot=True,
+        )
+        await gate.submit(c2)
+        await prob_decisions.wait_count(2)
+        await clock.settle()
+        await clock.advance(30.0)
+        c3 = await _persist_inbound(
+            message_store,
+            group_id="g_prob",
+            user_id="u1",
+            sender_name="A",
+            content="热聊中",
+            message_id="p3",
+        )
+        await gate.submit(c3)
+        assert (await prob_decisions.wait_count(3)).reason == "proactive_astrbot_prob"
+
+
+async def test_density_fatigue_soft_decay_and_hard_cap(
+    message_store: MessageStore,
+) -> None:
+    clock = FakeClock(start=3000.0)
+    cfg = AppConfig(
+        gate={
+            "group_debounce_sec": 0.0,
+            "proactive_cooldown_sec": 0.0,
+            "hot_window_sec": 0.0,
+            "density_limit_enabled": True,
+            "density_window_sec": 300.0,
+            "density_max_replies": 4,
+            "density_soft_ratio": 0.5,  # soft_limit = 2
+            "active_reply": {"possibility_reply": 1.0},
+        }
+    )
+    decisions = DecisionRecorder()
+    roll = 0.0
+    async with EntryGate(
+        cfg,
+        message_store,
+        on_decision=decisions,
+        clock_fn=clock,
+        sleep_fn=clock.sleep,
+        rand_fn=lambda: roll,
+    ) as gate:
+        for i in range(3):
+            msg = await _persist_inbound(
+                message_store,
+                group_id="g_den",
+                user_id="u1",
+                sender_name="A",
+                content=f"msg-{i}",
+                message_id=f"d{i}",
+            )
+            await gate.submit(msg)
+            assert (
+                await decisions.wait_count(i + 1)
+            ).reason == "proactive_astrbot_prob"
+            await clock.settle()
+
+        # 3 replies out of max 4 (soft_limit=2): factor = 1.0 - (1/2)*0.9 = 0.55
+        factor, count = gate.density_factor("g_den", clock())
+        assert count == 3
+        assert factor == pytest.approx(0.55)
+
+        # Roll 0.60 >= 0.55 -> rejected by soft decay!
+        roll = 0.60
+        m_soft = await _persist_inbound(
+            message_store,
+            group_id="g_den",
+            user_id="u1",
+            sender_name="A",
+            content="soft-reject",
+            message_id="d_soft",
+        )
+        await gate.submit(m_soft)
+        assert (await decisions.wait_count(4)).reason == "filtered_prob_rejected"
+
+        # Roll 0.10 < 0.55 -> 4th reply succeeds, reaching hard cap.
+        roll = 0.10
+        m4 = await _persist_inbound(
+            message_store,
+            group_id="g_den",
+            user_id="u1",
+            sender_name="A",
+            content="fourth",
+            message_id="d4",
+        )
+        await gate.submit(m4)
+        assert (await decisions.wait_count(5)).reason == "proactive_astrbot_prob"
+        await clock.settle()
+
+        # 5th unmentioned chatter hits hard cap -> filtered_density_cap!
+        m5 = await _persist_inbound(
+            message_store,
+            group_id="g_den",
+            user_id="u1",
+            sender_name="A",
+            content="fifth",
+            message_id="d5",
+        )
+        await gate.submit(m5)
+        assert (await decisions.wait_count(6)).reason == "filtered_density_cap"
+
+        # After density_window_sec expires, replies resume.
+        await clock.advance(301.0)
+        m6 = await _persist_inbound(
+            message_store,
+            group_id="g_den",
+            user_id="u1",
+            sender_name="A",
+            content="fresh",
+            message_id="d6",
+        )
+        await gate.submit(m6)
+        assert (await decisions.wait_count(7)).reason == "proactive_astrbot_prob"
+
+
+async def test_pure_sticker_spam_filter_and_refusal_cooldown_with_negation(
+    message_store: MessageStore,
+) -> None:
+    clock = FakeClock(start=4000.0)
+    cfg = AppConfig(
+        gate={
+            "group_debounce_sec": 0.0,
+            "proactive_cooldown_sec": 0.0,
+            "hot_window_sec": 60.0,
+            "pure_sticker_pass_prob": 0.0,
+            "refusal_cooldown_sec": 600.0,
+            "active_reply": {"possibility_reply": 1.0},
+        }
+    )
+    decisions = DecisionRecorder()
+    async with EntryGate(
+        cfg,
+        message_store,
+        on_decision=decisions,
+        clock_fn=clock,
+        sleep_fn=clock.sleep,
+        rand_fn=lambda: 0.0,
+    ) as gate:
+        # Pure sticker/image chatter outside hot window -> filtered_sticker_spam.
+        s1 = await _persist_inbound(
+            message_store,
+            group_id="g_rf",
+            user_id="u1",
+            sender_name="A",
+            content="[表情包: 滑稽] [图片: 截图] [表情]",
+            message_id="s1",
+        )
+        await gate.submit(s1)
+        assert (await decisions.wait_count(1)).reason == "filtered_sticker_spam"
+
+        # @Bot with negated refusal ("别闭嘴" / "不用安静点") must NOT trigger cooldown.
+        neg = await _persist_inbound(
+            message_store,
+            group_id="g_rf",
+            user_id="u1",
+            sender_name="A",
+            content="@Bot 你别闭嘴，不用安静点，继续聊",
+            message_id="s2",
+            is_mentioned_bot=True,
+        )
+        await gate.submit(neg)
+        assert (await decisions.wait_count(2)).reason == "mentioned"
+        await clock.settle()
+
+        follow = await _persist_inbound(
+            message_store,
+            group_id="g_rf",
+            user_id="u1",
+            sender_name="A",
+            content="对吧哈哈",
+            message_id="s3",
+        )
+        await gate.submit(follow)
+        assert (await decisions.wait_count(3)).reason == "proactive_astrbot_prob"
+        await clock.settle()
+
+        # Hot-window refusal keyword ("闭嘴") triggers 600s refusal cooldown.
+        refuse = await _persist_inbound(
+            message_store,
+            group_id="g_rf",
+            user_id="u1",
+            sender_name="A",
+            content="行了闭嘴吧",
+            message_id="s4",
+        )
+        await gate.submit(refuse)
+        assert (await decisions.wait_count(4)).reason == "filtered_refusal_cooldown"
+
+        # Subsequent unmentioned chatter stays muted during refusal cooldown.
+        await clock.advance(100.0)
+        muted = await _persist_inbound(
+            message_store,
+            group_id="g_rf",
+            user_id="u2",
+            sender_name="B",
+            content="大家晚上吃啥",
+            message_id="s5",
+        )
+        await gate.submit(muted)
+        assert (await decisions.wait_count(5)).reason == "filtered_refusal_cooldown"
+
+        # Explicit @Bot without refusal clears refusal cooldown immediately.
+        reopen = await _persist_inbound(
+            message_store,
+            group_id="g_rf",
+            user_id="u2",
+            sender_name="B",
+            content="@Bot 回来吧",
+            message_id="s6",
+            is_mentioned_bot=True,
+        )
+        await gate.submit(reopen)
+        assert (await decisions.wait_count(6)).reason == "mentioned"
+        await clock.settle()
+
+        resumed = await _persist_inbound(
+            message_store,
+            group_id="g_rf",
+            user_id="u2",
+            sender_name="B",
+            content="继续聊天",
+            message_id="s7",
+        )
+        await gate.submit(resumed)
+        assert (await decisions.wait_count(7)).reason == "proactive_astrbot_prob"
