@@ -2648,7 +2648,33 @@ assert.equal(
   "[回复 小明: 哈哈]"
 );
 
-// 3. Legacy message without media -> untouched
+// 3. Nested brackets [ERROR], slashes/parens, and multi-image messages
+assert.equal(
+  stripRedundantMediaText(
+    "[图片: 终端报错 [ERROR] 连接失败]",
+    [{{ kind: "image", sha256: "e1", caption: "终端报错 [ERROR] 连接失败" }}]
+  ),
+  ""
+);
+assert.equal(
+  stripRedundantMediaText(
+    "[图片: 终端截图（图中文字：[ERROR] timeout）]",
+    [{{ kind: "image", sha256: "e2", caption: "终端截图" }}]
+  ),
+  ""
+);
+assert.equal(
+  stripRedundantMediaText(
+    "看这两张 [图片: 日志 (a/b) [WARN]]\\n还有 [梗图: 柴犬 [系统提示] 表情]",
+    [
+      {{ kind: "image", sha256: "m1", caption: "日志 (a/b) [WARN]" }},
+      {{ kind: "meme", sha256: "m2", caption: "柴犬 [系统提示] 表情" }},
+    ]
+  ),
+  "看这两张\\n还有"
+);
+
+// 4. Legacy message without media -> untouched
 assert.equal(
   stripRedundantMediaText("[图片: 历史老消息描述]", []),
   "[图片: 历史老消息描述]"

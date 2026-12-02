@@ -7287,8 +7287,8 @@ function makeChatBadge(text, extraCls = "") {
   return span;
 }
 
-const _MEDIA_TAG_TOKEN_RE =
-  /\[(图片|梗图|擦边\/色图|表情包|动画表情)(?:[:：]\s*([^\]]*))?\]/g;
+const _MEDIA_TAG_START_RE =
+  /\[(图片|梗图|擦边\/色图|表情包|动画表情)(?:[:：]|\])/g;
 
 function _normMediaCaption(text) {
   return String(text || "")
@@ -7326,7 +7326,53 @@ export function stripRedundantMediaText(content, media) {
   }
 
   let strippedAny = false;
-  const replaced = raw.replace(_MEDIA_TAG_TOKEN_RE, (fullMatch, tag, body) => {
+  let out = "";
+  let cursor = 0;
+
+  while (cursor < raw.length) {
+    _MEDIA_TAG_START_RE.lastIndex = cursor;
+    const match = _MEDIA_TAG_START_RE.exec(raw);
+    if (!match) {
+      out += raw.slice(cursor);
+      break;
+    }
+
+    const startIdx = match.index;
+    const tag = match[1];
+    out += raw.slice(cursor, startIdx);
+
+    let endIdx = -1;
+    let body = "";
+    if (match[0].endsWith("]")) {
+      endIdx = startIdx + match[0].length;
+    } else {
+      let depth = 1;
+      let firstCloseIdx = -1;
+      const bodyStart = startIdx + match[0].length;
+      for (let i = bodyStart; i < raw.length && raw[i] !== "\n"; i += 1) {
+        const ch = raw[i];
+        if (ch === "[") {
+          depth += 1;
+        } else if (ch === "]") {
+          if (firstCloseIdx < 0) firstCloseIdx = i;
+          depth -= 1;
+          if (depth === 0) {
+            endIdx = i + 1;
+            break;
+          }
+        }
+      }
+      if (endIdx < 0 && firstCloseIdx >= 0) {
+        endIdx = firstCloseIdx + 1;
+      }
+      if (endIdx < 0) {
+        out += raw[startIdx];
+        cursor = startIdx + 1;
+        continue;
+      }
+      body = raw.slice(bodyStart, endIdx - 1);
+    }
+
     const bodyNorm = _normMediaCaption(body);
     let matchedIdx = -1;
 
@@ -7362,16 +7408,17 @@ export function stripRedundantMediaText(content, media) {
     if (matchedIdx >= 0) {
       pool[matchedIdx].used = true;
       strippedAny = true;
-      return "";
+    } else {
+      out += raw.slice(startIdx, endIdx);
     }
-    return fullMatch;
-  });
+    cursor = endIdx;
+  }
 
   if (!strippedAny) {
     return raw;
   }
 
-  return replaced
+  return out
     .replace(/[ \t]+\n/g, "\n")
     .replace(/\n[ \t]+/g, "\n")
     .replace(/[ \t]{2,}/g, " ")
