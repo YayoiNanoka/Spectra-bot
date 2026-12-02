@@ -566,11 +566,11 @@ class NapCatConfig(BaseModel):
         ),
     )
     webui_url: str = Field(
-        default="",
+        default="http://127.0.0.1:6099",
         title="NapCat WebUI 管理地址",
         description=(
-            "可选的 NapCat WebUI HTTP 地址（例如 http://127.0.0.1:6099）；"
-            "留空则禁用 NapCat 账号/扫码登录管理接入。"
+            "NapCat WebUI HTTP 地址（默认 http://127.0.0.1:6099）；"
+            "显式留空则禁用 NapCat 账号/扫码登录管理接入。"
         ),
     )
     webui_token: str = Field(
@@ -2661,6 +2661,52 @@ class AppConfig(BaseModel):
         title="个性签名",
         description="日记联动自动更新 QQ 个性签名与 Agent 主动修改签名的每日限额配置。",
     )
+
+
+HOT_RELOAD_NAPCAT_FIELDS: frozenset[str] = frozenset(
+    {
+        "webui_url",
+        "webui_token",
+        "webui_timeout_sec",
+        "auto_quick_login_account",
+        "auto_reconnect",
+        "heartbeat_timeout_sec",
+        "health_check_interval_sec",
+        "dry_run",
+        "dry_run_groups",
+    }
+)
+HOT_RELOAD_ACCESS_FIELDS: frozenset[str] = frozenset({"owner_qq"})
+HOT_RELOAD_FIELDS_BY_SECTION: dict[str, frozenset[str]] = {
+    "napcat": HOT_RELOAD_NAPCAT_FIELDS,
+    "access": HOT_RELOAD_ACCESS_FIELDS,
+}
+
+
+def config_change_requires_restart(before: AppConfig, after: AppConfig) -> bool:
+    """Return ``True`` if any non-hot-reloadable field differs between configs."""
+    before_dump = before.model_dump(mode="json")
+    after_dump = after.model_dump(mode="json")
+    all_sections = set(before_dump.keys()) | set(after_dump.keys())
+    for section in all_sections:
+        old_val = before_dump.get(section)
+        new_val = after_dump.get(section)
+        if old_val == new_val:
+            continue
+        hot_fields = HOT_RELOAD_FIELDS_BY_SECTION.get(section)
+        if (
+            not hot_fields
+            or not isinstance(old_val, dict)
+            or not isinstance(new_val, dict)
+        ):
+            return True
+        all_keys = set(old_val.keys()) | set(new_val.keys())
+        for key in all_keys:
+            if key in hot_fields:
+                continue
+            if old_val.get(key) != new_val.get(key):
+                return True
+    return False
 
 
 def load_config(path: Path | str = Path("config.json")) -> AppConfig:

@@ -11,7 +11,14 @@ import httpx
 import pytest
 from PIL import Image
 
-from spectra.config import AppConfig, NapCatConfig, WebUIConfig, save_config
+from spectra.bot import SpectraBot
+from spectra.config import (
+    AppConfig,
+    NapCatConfig,
+    WebUIConfig,
+    load_config,
+    save_config,
+)
 from spectra.db import Database
 from spectra.messages import MessageStore
 from spectra.napcat import NapCatAdapter
@@ -312,10 +319,285 @@ async def test_webui_napcat_routes_auth_qr_and_degradation(tmp_path: Path) -> No
         )
 
 
+def test_napcat_webui_url_default_and_explicit_disable() -> None:
+    default_cfg = NapCatConfig()
+    assert default_cfg.webui_url == "http://127.0.0.1:6099"
+    assert NapCatWebUIClient(default_cfg).is_configured() is True
+
+    disabled_cfg = NapCatConfig(webui_url="")
+    assert disabled_cfg.webui_url == ""
+    assert NapCatWebUIClient(disabled_cfg).is_configured() is False
+
+
+@pytest.mark.asyncio
+async def test_napcat_webui_client_update_config_hot_reloads_and_invalidates_cred() -> (
+    None
+):
+    seen_calls: list[tuple[str, str, str]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body = req.read().decode("utf-8", errors="ignore")
+        seen_calls.append((str(req.url), req.headers.get("Authorization", ""), body))
+        if req.url.path == "/api/auth/login":
+            if hashlib.sha256(b"tok-1.napcat").hexdigest() in body:
+                return httpx.Response(
+                    200, json={"code": 0, "data": {"Credential": "cred-1"}}
+                )
+            if hashlib.sha256(b"tok-2.napcat").hexdigest() in body:
+                return httpx.Response(
+                    200, json={"code": 0, "data": {"Credential": "cred-2"}}
+                )
+            return httpx.Response(401, json={"code": -1, "message": "bad token"})
+        if req.url.path == "/api/QQLogin/CheckLoginStatus":
+            return httpx.Response(
+                200,
+                json={
+                    "code": 0,
+                    "data": {
+                        "isLogin": True,
+                        "isOffline": False,
+                        "loginPhase": "ready",
+                    },
+                },
+            )
+        return httpx.Response(404, json={"code": -1, "message": "not found"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as hc:
+        nc = NapCatWebUIClient(
+            NapCatConfig(webui_url="http://127.0.0.1:6099", webui_token="tok-1"),
+            client=hc,
+        )
+        assert nc.config_signature == ("http://127.0.0.1:6099", "tok-1", 10.0)
+        assert (await nc.check_login_status())["isLogin"] is True
+        assert nc._credential == "cred-1"
+
+        # No-op update returns False and keeps credential
+        assert (
+            await nc.update_config(
+                NapCatConfig(webui_url="http://127.0.0.1:6099/", webui_token="tok-1")
+            )
+            is False
+        )
+        assert nc._credential == "cred-1"
+
+        # Changing URL + token invalidates credential and switches target immediately
+        changed = await nc.update_config(
+            NapCatConfig(
+                webui_url="http://127.0.0.1:7099",
+                webui_token="tok-2",
+                webui_timeout_sec=15.0,
+            )
+        )
+        assert changed is True
+        assert nc._credential == ""
+        assert nc.config_signature == ("http://127.0.0.1:7099", "tok-2", 15.0)
+        assert (await nc.check_login_status())["isLogin"] is True
+        assert seen_calls[-2][0] == "http://127.0.0.1:7099/api/auth/login"
+        assert seen_calls[-1][0] == "http://127.0.0.1:7099/api/QQLogin/CheckLoginStatus"
+        assert seen_calls[-1][1] == "Bearer cred-2"
+
+        # Clearing URL disables client
+        assert await nc.update_config(NapCatConfig(webui_url="")) is True
+        assert nc.is_configured() is False
+
+
+@pytest.mark.asyncio
+async def test_hot_reload_put_config_and_bot_apply_hot_config(tmp_path: Path) -> None:
+    cfg_path = tmp_path / "config.json"
+    initial_cfg = AppConfig(
+        db={"path": tmp_path / "bot.db"},
+        webui=WebUIConfig(auth_token="tok-39"),
+        napcat=NapCatConfig(webui_url="", webui_token=""),
+    )
+    save_config(initial_cfg, cfg_path)
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/api/auth/login":
+            return httpx.Response(
+                200, json={"code": 0, "data": {"Credential": "cred-live"}}
+            )
+        if req.url.path == "/api/QQLogin/CheckLoginStatus":
+            return httpx.Response(
+                200,
+                json={
+                    "code": 0,
+                    "data": {
+                        "isLogin": True,
+                        "isOffline": False,
+                        "loginPhase": "ready",
+                    },
+                },
+            )
+        if req.url.path == "/api/QQLogin/GetQQLoginInfo":
+            return httpx.Response(
+                200, json={"code": 0, "data": {"uin": "10001", "nick": "Spectra"}}
+            )
+        return httpx.Response(200, json={"code": 0, "data": []})
+
+    class _DummyAdapter:
+        def __init__(self) -> None:
+            self._quick_login_attempted_in_outage = True
+
+        def reset_outage_reconnect_flag(self) -> None:
+            self._quick_login_attempted_in_outage = False
+
+        def get_connection_status(self) -> dict[str, Any]:
+            return {
+                "ws_connected": True,
+                "qq_online": True,
+                "self_id": "10001",
+                "last_heartbeat_at": None,
+                "heartbeat_age_sec": 1.0,
+                "last_lifecycle_event": "connect",
+                "reconnect_attempts": 0,
+                "last_reconnect_at": None,
+                "last_error": "",
+                "auto_reconnect_enabled": True,
+            }
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as hc:
+        nc_client = NapCatWebUIClient(initial_cfg.napcat, client=hc)
+        dummy_adapter = _DummyAdapter()
+        bot = SpectraBot(
+            initial_cfg,
+            adapter=dummy_adapter,  # type: ignore[arg-type]
+            napcat_webui=nc_client,
+        )
+        app = create_webui_app(
+            initial_cfg.webui,
+            config_path=cfg_path,
+            bot_running=True,
+            adapter=dummy_adapter,  # type: ignore[arg-type]
+            napcat_webui=nc_client,
+            on_config_saved=bot.apply_hot_config,
+        )
+        hdrs = {"Authorization": "Bearer tok-39"}
+
+        async with app.test_app():
+            c = app.test_client()
+            st0 = await (await c.get("/api/napcat/status", headers=hdrs)).get_json()
+            assert st0["webui_configured"] is False
+
+            # Hot-only update: webui_url + webui_token + dry_run + owner_qq
+            payload = initial_cfg.model_dump(mode="json")
+            payload["napcat"]["webui_url"] = "http://127.0.0.1:6099"
+            payload["napcat"]["webui_token"] = "live-tok"
+            payload["napcat"]["dry_run"] = True
+            payload["napcat"]["dry_run_groups"] = ["12345"]
+            payload["access"]["owner_qq"] = "999999"
+
+            put_res = await c.put("/api/config", headers=hdrs, json=payload)
+            assert put_res.status_code == 200
+            put_body = await put_res.get_json()
+            assert put_body["saved"] is True
+            assert put_body["restart_required"] is False
+            assert put_body["hot_reloaded"] is True
+
+            # Bot in-memory config, adapter outage flag, and NapCat client all updated
+            assert bot.config.napcat.dry_run is True
+            assert bot.config.napcat.dry_run_groups == ["12345"]
+            assert bot.config.access.owner_qq == "999999"
+            assert dummy_adapter._quick_login_attempted_in_outage is False
+
+            # Immediately querying /api/napcat/status uses the new config
+            st1 = await (await c.get("/api/napcat/status", headers=hdrs)).get_json()
+            assert st1["webui_configured"] is True
+            assert st1["webui_reachable"] is True
+            assert st1["dry_run"] is True
+            assert st1["dry_run_groups"] == ["12345"]
+
+            # Non-hot field change still reports restart_required=True
+            payload["llm"]["model"] = "gpt-5-mini"
+            put_res2 = await c.put("/api/config", headers=hdrs, json=payload)
+            assert put_res2.status_code == 200
+            put_body2 = await put_res2.get_json()
+            assert put_body2["restart_required"] is True
+            assert put_body2["hot_reloaded"] is False
+
+
+@pytest.mark.asyncio
+async def test_napcat_dry_run_quick_toggle_endpoint(tmp_path: Path) -> None:
+    cfg_path = tmp_path / "config.json"
+    cfg = AppConfig(
+        db={"path": tmp_path / "bot.db"},
+        webui=WebUIConfig(auth_token="tok-dry"),
+        napcat=NapCatConfig(webui_url="", dry_run=False, dry_run_groups=[]),
+    )
+    save_config(cfg, cfg_path)
+    applied: list[tuple[bool, list[str]]] = []
+
+    async def _on_saved(new_cfg: AppConfig) -> None:
+        applied.append((new_cfg.napcat.dry_run, list(new_cfg.napcat.dry_run_groups)))
+
+    app = create_webui_app(
+        cfg.webui,
+        config_path=cfg_path,
+        bot_running=True,
+        on_config_saved=_on_saved,
+    )
+    hdrs = {"Authorization": "Bearer tok-dry"}
+
+    async with app.test_app():
+        c = app.test_client()
+        # Auth protection
+        unauth = await c.post("/api/napcat/dry-run", json={"dry_run": True})
+        assert unauth.status_code == 401
+
+        # Strict bool validation -> 400
+        for bad_body in (
+            {},
+            {"dry_run": "true"},
+            {"dry_run": 1},
+            {"dry_run": None},
+            {"dry_run": True, "dry_run_groups": "12345"},
+            {"dry_run": True, "dry_run_groups": [12345]},
+        ):
+            bad = await c.post("/api/napcat/dry-run", headers=hdrs, json=bad_body)
+            assert bad.status_code == 400
+
+        # Valid toggle ON with dry_run_groups
+        res_on = await c.post(
+            "/api/napcat/dry-run",
+            headers=hdrs,
+            json={"dry_run": True, "dry_run_groups": [" 10001 ", ""]},
+        )
+        assert res_on.status_code == 200
+        body_on = await res_on.get_json()
+        assert body_on == {
+            "ok": True,
+            "dry_run": True,
+            "dry_run_groups": ["10001"],
+            "hot_reloaded": True,
+        }
+        assert load_config(cfg_path).napcat.dry_run is True
+        assert load_config(cfg_path).napcat.dry_run_groups == ["10001"]
+        assert applied == [(True, ["10001"])]
+
+        # Overview and napcat/status both expose dry_run state
+        ov = await (await c.get("/api/overview", headers=hdrs)).get_json()
+        assert ov["dry_run"] is True and ov["dry_run_groups"] == ["10001"]
+        st = await (await c.get("/api/napcat/status", headers=hdrs)).get_json()
+        assert st["dry_run"] is True and st["dry_run_groups"] == ["10001"]
+
+        # Toggle OFF preserves dry_run_groups when omitted
+        res_off = await c.post(
+            "/api/napcat/dry-run", headers=hdrs, json={"dry_run": False}
+        )
+        assert res_off.status_code == 200
+        body_off = await res_off.get_json()
+        assert body_off["dry_run"] is False
+        assert body_off["dry_run_groups"] == ["10001"]
+        assert applied[-1] == (False, ["10001"])
+
+
 def test_webui_frontend_static_hygiene() -> None:
     root = Path(__file__).resolve().parent.parent / "spectra" / "static"
     js_text = (root / "webui.js").read_text(encoding="utf-8")
     html_text = (root / "webui.html").read_text(encoding="utf-8")
     assert "innerHTML" not in js_text and "res.json()" not in js_text
     assert 'id="overview-napcat-card"' in html_text
+    assert 'id="overview-dry-run-toggle"' in html_text
+    assert 'id="chat-dry-run-toggle"' in html_text
     assert "/api/napcat/status" in js_text and "/api/napcat/qrcode/image" in js_text
+    assert "/api/napcat/dry-run" in js_text
+    assert "去配置 NapCat 地址/Token" in js_text

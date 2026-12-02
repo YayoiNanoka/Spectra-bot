@@ -252,6 +252,7 @@ async def _run_bot(
                 napcat_webui=bot.napcat_webui,
                 owner_channel=bot.owner_channel,
                 log_buffer=log_buffer,
+                on_config_saved=bot.apply_hot_config,
             )
             await webui.start()
         if webui is None:

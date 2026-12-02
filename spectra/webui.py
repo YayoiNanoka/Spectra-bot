@@ -13,7 +13,7 @@ import logging
 import re
 import socket
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import date, datetime
 from html import escape as html_escape
 from pathlib import Path
@@ -29,7 +29,13 @@ from hypercorn.logging import Logger as HypercornLogger
 from pydantic import ValidationError
 from quart import Quart, Response, jsonify, request
 
-from spectra.config import AppConfig, WebUIConfig, load_config, save_config
+from spectra.config import (
+    AppConfig,
+    WebUIConfig,
+    config_change_requires_restart,
+    load_config,
+    save_config,
+)
 from spectra.db import Database
 from spectra.diary import (
     DailyDiaryRecord,
@@ -603,6 +609,7 @@ def create_webui_app(
     owner_channel: OwnerChannel | None = None,
     log_buffer: RingBufferLogHandler | None = None,
     media_cache_dir: Path | None = None,
+    on_config_saved: Callable[[AppConfig], Awaitable[None]] | None = None,
 ) -> Quart:
     """Build the Quart ASGI application for the Spectra-bot Config WebUI.
 
@@ -860,8 +867,6 @@ def create_webui_app(
         cfg: AppConfig | None = None,
     ) -> NapCatWebUIClient:
         nonlocal owned_napcat_webui, owned_napcat_webui_sig
-        if napcat_webui is not None:
-            return napcat_webui
         resolved_cfg = (
             cfg
             if cfg is not None
@@ -871,10 +876,16 @@ def create_webui_app(
             )
         )
         sig = (
-            resolved_cfg.napcat.webui_url.strip(),
+            resolved_cfg.napcat.webui_url.strip().rstrip("/"),
             resolved_cfg.napcat.webui_token,
             float(resolved_cfg.napcat.webui_timeout_sec),
         )
+        if napcat_webui is not None:
+            current_sig = getattr(napcat_webui, "config_signature", None)
+            update_fn = getattr(napcat_webui, "update_config", None)
+            if callable(update_fn) and current_sig != sig:
+                await update_fn(resolved_cfg.napcat)
+            return napcat_webui
         old_client: NapCatWebUIClient | None = None
         async with store_lock:
             if owned_napcat_webui is not None and owned_napcat_webui_sig == sig:
@@ -1220,28 +1231,60 @@ def create_webui_app(
                 422,
             )
 
-        try:
-            async with write_lock:
+        before_cfg: AppConfig | None = None
+        async with write_lock:
+            try:
+                try:
+                    before_cfg = await asyncio.to_thread(
+                        load_config, resolved_config_path
+                    )
+                except (
+                    ValidationError,
+                    UnicodeDecodeError,
+                    json.JSONDecodeError,
+                    OSError,
+                ):
+                    before_cfg = None
                 await asyncio.to_thread(save_config, cfg, resolved_config_path)
-        except OSError as exc:
-            logger.warning("Failed to save configuration file: %s", exc)
-            return (
-                jsonify(
-                    {
-                        "saved": False,
-                        "error": "Write Error",
-                        "detail": f"无法保存配置文件：{exc}",
-                    }
-                ),
-                500,
-            )
+            except OSError as exc:
+                logger.warning("Failed to save configuration file: %s", exc)
+                return (
+                    jsonify(
+                        {
+                            "saved": False,
+                            "error": "Write Error",
+                            "detail": f"无法保存配置文件：{exc}",
+                        }
+                    ),
+                    500,
+                )
 
-        logger.info("Saved updated configuration to %s", resolved_config_path)
+            if on_config_saved is not None:
+                await on_config_saved(cfg)
+            elif napcat_webui is not None:
+                update_fn = getattr(napcat_webui, "update_config", None)
+                if callable(update_fn):
+                    await update_fn(cfg.napcat)
+
+        restart_required = (
+            True
+            if before_cfg is None
+            else config_change_requires_restart(before_cfg, cfg)
+        )
+        hot_reloaded = not restart_required
+
+        logger.info(
+            "Saved updated configuration to %s (restart_required=%s, hot_reloaded=%s)",
+            resolved_config_path,
+            restart_required,
+            hot_reloaded,
+        )
         return (
             jsonify(
                 {
                     "saved": True,
-                    "restart_required": True,
+                    "restart_required": restart_required,
+                    "hot_reloaded": hot_reloaded,
                     "config": cfg.model_dump(mode="json"),
                 }
             ),
@@ -2122,6 +2165,8 @@ def create_webui_app(
                     "config_path": str(resolved_config_path),
                     "owner_transports": owner_transports,
                     "napcat_connection": _get_adapter_connection_status(cfg),
+                    "dry_run": bool(cfg.napcat.dry_run),
+                    "dry_run_groups": list(cfg.napcat.dry_run_groups),
                     "bot": {
                         "name": cfg.napcat.bot_name.strip() or "Spectra",
                         "napcat_ws": f"ws://{cfg.napcat.host}:{cfg.napcat.port}",
@@ -2504,6 +2549,8 @@ def create_webui_app(
         configured = client.is_configured()
         result: dict[str, Any] = {
             "connection": _get_adapter_connection_status(cfg),
+            "dry_run": bool(cfg.napcat.dry_run),
+            "dry_run_groups": list(cfg.napcat.dry_run_groups),
             "webui_configured": configured,
             "webui_reachable": False,
             "webui_error": "",
@@ -2704,6 +2751,89 @@ def create_webui_app(
             return jsonify({"error": "NapCat Error", "detail": str(exc)}), 502
         return jsonify({"ok": True, "result": result}), 200
 
+    @app.post("/api/napcat/dry-run")
+    async def _napcat_dry_run() -> Response | tuple[Response, int]:
+        for guard in (_check_same_origin(), _check_auth()):
+            if guard is not None:
+                return guard
+        payload, err_resp, err_status = await _parse_json_object()
+        if err_resp is not None or payload is None:
+            assert err_resp is not None
+            return err_resp, err_status
+
+        raw_dry_run = payload.get("dry_run")
+        if "dry_run" not in payload or not isinstance(raw_dry_run, bool):
+            return (
+                jsonify(
+                    {
+                        "error": "Invalid Request",
+                        "detail": "dry_run 必须为布尔值（true 或 false）。",
+                    }
+                ),
+                400,
+            )
+
+        has_groups = "dry_run_groups" in payload
+        normalized_groups: list[str] | None = None
+        if has_groups:
+            raw_groups = payload.get("dry_run_groups")
+            if not isinstance(raw_groups, list) or not all(
+                isinstance(item, str) for item in raw_groups
+            ):
+                return (
+                    jsonify(
+                        {
+                            "error": "Invalid Request",
+                            "detail": "dry_run_groups 必须为字符串数组。",
+                        }
+                    ),
+                    400,
+                )
+            normalized_groups = [item.strip() for item in raw_groups if item.strip()]
+
+        async with write_lock:
+            try:
+                cfg = await asyncio.to_thread(load_config, resolved_config_path)
+                cfg.napcat.dry_run = raw_dry_run
+                if normalized_groups is not None:
+                    cfg.napcat.dry_run_groups = normalized_groups
+                await asyncio.to_thread(save_config, cfg, resolved_config_path)
+            except (ValidationError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                return (
+                    jsonify(
+                        {
+                            "error": "Config Invalid",
+                            "detail": f"当前配置文件无效，无法切换静默测试：{exc}",
+                        }
+                    ),
+                    422,
+                )
+            except OSError as exc:
+                return (
+                    jsonify(
+                        {
+                            "error": "Write Error",
+                            "detail": f"无法保存配置文件：{exc}",
+                        }
+                    ),
+                    500,
+                )
+
+            if on_config_saved is not None:
+                await on_config_saved(cfg)
+
+        return (
+            jsonify(
+                {
+                    "ok": True,
+                    "dry_run": bool(cfg.napcat.dry_run),
+                    "dry_run_groups": list(cfg.napcat.dry_run_groups),
+                    "hot_reloaded": True,
+                }
+            ),
+            200,
+        )
+
     return app
 
 
@@ -2743,6 +2873,7 @@ class WebUIServer:
         owner_channel: OwnerChannel | None = None,
         log_buffer: RingBufferLogHandler | None = None,
         media_cache_dir: Path | None = None,
+        on_config_saved: Callable[[AppConfig], Awaitable[None]] | None = None,
     ) -> None:
         self._config = config
         self._config_path = Path(config_path)
@@ -2771,6 +2902,7 @@ class WebUIServer:
             owner_channel=owner_channel,
             log_buffer=log_buffer,
             media_cache_dir=media_cache_dir,
+            on_config_saved=on_config_saved,
         )
         self._shutdown_event = asyncio.Event()
         self._ready_event = asyncio.Event()

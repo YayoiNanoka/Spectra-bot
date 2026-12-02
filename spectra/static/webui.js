@@ -856,6 +856,9 @@ const state = {
   napcatQrBlobUrl: null,
   napcatQrUrlKey: "",
   napcatClearAutoLoginOnRestart: false,
+  dryRun: false,
+  dryRunGroups: [],
+  dryRunPending: false,
   memoriesSubTab: "items", // "items" | "groups" | "jargon" | "users"
   memoriesData: null,
   memoriesFilterTimer: null,
@@ -950,6 +953,8 @@ function initElements() {
     settingsView: document.getElementById("settings-view"),
     visualView: document.getElementById("visual-view"),
     rawView: document.getElementById("raw-view"),
+    overviewDryRunToggle: document.getElementById("overview-dry-run-toggle"),
+    chatDryRunToggle: document.getElementById("chat-dry-run-toggle"),
     btnOverviewRefresh: document.getElementById("btn-overview-refresh"),
     overviewKpiGrid: document.getElementById("overview-kpi-grid"),
     overviewNapcatCard: document.getElementById("overview-napcat-card"),
@@ -4267,6 +4272,12 @@ async function loadSchemaAndConfig() {
     state.configExists = Boolean(configRes.data.exists);
     state.savedConfig = deepClone(configRes.data.config);
     state.draftConfig = deepClone(configRes.data.config);
+    syncDryRunState(
+      Boolean(state.savedConfig?.napcat?.dry_run),
+      Array.isArray(state.savedConfig?.napcat?.dry_run_groups)
+        ? state.savedConfig.napcat.dry_run_groups
+        : []
+    );
     setValidationErrors([]);
     els.rawEditor.value = JSON.stringify(state.draftConfig, null, 2);
     setRawError("");
@@ -4381,12 +4392,22 @@ async function handleSave() {
     }
 
     if (res.ok && res.data?.saved) {
+      const prevNapcatJson = JSON.stringify(state.savedConfig?.napcat || null);
       clearLocalWidgetState();
       state.corruptedRecovery = null;
       state.configExists = true;
       state.savedConfig = deepClone(res.data.config);
       state.draftConfig = deepClone(res.data.config);
-      state.restartRequired = Boolean(res.data.restart_required);
+      const saveRequiresRestart = Boolean(res.data.restart_required);
+      state.restartRequired = Boolean(
+        state.restartRequired || saveRequiresRestart
+      );
+      syncDryRunState(
+        Boolean(state.savedConfig?.napcat?.dry_run),
+        Array.isArray(state.savedConfig?.napcat?.dry_run_groups)
+          ? state.savedConfig.napcat.dry_run_groups
+          : []
+      );
       setValidationErrors([]);
       setRawError("");
       els.rawEditor.value = JSON.stringify(state.draftConfig, null, 2);
@@ -4394,11 +4415,17 @@ async function handleSave() {
       renderBanners();
       renderSidebar();
       renderForm();
+      const cfgPathLabel = state.meta?.config_path || "config.json";
       showToast(
-        `配置已保存到 ${state.meta?.config_path || "config.json"}，重启 Spectra-bot 后生效。`,
+        saveRequiresRestart
+          ? `配置已保存到 ${cfgPathLabel}，部分变更需重启 Spectra-bot 生效。`
+          : `配置已保存到 ${cfgPathLabel} 并立即生效（无需重启）。`,
         "success",
         5500
       );
+      if (JSON.stringify(state.savedConfig?.napcat || null) !== prevNapcatJson) {
+        void loadOverview();
+      }
       return;
     }
 
@@ -5453,7 +5480,25 @@ function renderNapcatCard() {
     return;
   }
   if (!status.webui_reachable) {
-    container.appendChild(mkNcEl("div", "napcat-alert napcat-alert-danger", `无法连接 NapCat WebUI：${status.webui_error || "请求失败"}`));
+    const errText = status.webui_error || "连接失败或 Token 鉴权失败";
+    const isAuthErr = /鉴权|token|unauthorized|401/i.test(errText);
+    const guide = mkNcEl("div", "napcat-account-row napcat-unreachable-row");
+    const textWrap = mkNcEl("div", "napcat-account-meta");
+    textWrap.append(
+      mkNcEl("div", "napcat-alert napcat-alert-danger", `无法连接 NapCat WebUI：${errText}`),
+      mkNcEl(
+        "div",
+        "napcat-account-sub",
+        isAuthErr
+          ? "NapCat WebUI 登录令牌鉴权未通过；请前往「系统设置 → NapCat 适配」填写正确的 WebUI Token（保存后立即生效，无需重启）。"
+          : "默认会尝试连接 http://127.0.0.1:6099；若 NapCat 未启动、端口不同或需要 Token 鉴权，请前往「系统设置 → NapCat 适配」修改（保存后立即生效，无需重启）。"
+      )
+    );
+    const cfgBtn = mkNcBtn("去配置 NapCat 地址/Token", "btn btn-primary btn-sm", false, null);
+    cfgBtn.setAttribute("data-jump-settings", "napcat");
+    cfgBtn.setAttribute("data-focus-field", isAuthErr ? "napcat.webui_token" : "napcat.webui_url");
+    guide.append(textWrap, cfgBtn);
+    container.appendChild(guide);
     return;
   }
 
@@ -5551,6 +5596,12 @@ async function loadNapcatStatus(options = {}) {
       revokeNapcatQrBlob();
     }
     state.napcatStatus = data;
+    if (typeof data.dry_run === "boolean") {
+      syncDryRunState(
+        data.dry_run,
+        Array.isArray(data.dry_run_groups) ? data.dry_run_groups : state.dryRunGroups
+      );
+    }
     renderNapcatCard();
     syncNapcatPolling();
   } catch (err) {
@@ -5641,6 +5692,100 @@ async function handleNapcatRestart() {
   });
 }
 
+function renderDryRunToggles() {
+  const active = Boolean(state.dryRun);
+  const groupCount = Array.isArray(state.dryRunGroups) ? state.dryRunGroups.length : 0;
+  const labelText = active
+    ? "静默测试中（Dry-Run · 仅记录不发 QQ）"
+    : groupCount > 0
+      ? `静默测试（Dry-Run）：关闭（按群静默 ${groupCount} 个）`
+      : "静默测试（Dry-Run）：关闭";
+  for (const btn of [els.overviewDryRunToggle, els.chatDryRunToggle]) {
+    if (!btn) continue;
+    btn.classList.toggle("dry-run-active", active);
+    btn.classList.toggle("dry-run-group-only", !active && groupCount > 0);
+    btn.setAttribute("aria-pressed", active ? "true" : "false");
+    btn.disabled = Boolean(state.dryRunPending);
+    const lbl = btn.querySelector(".dry-run-label");
+    if (lbl) lbl.textContent = labelText;
+  }
+}
+
+function syncDryRunState(dryRun, dryRunGroups) {
+  state.dryRun = Boolean(dryRun);
+  if (Array.isArray(dryRunGroups)) {
+    state.dryRunGroups = dryRunGroups.map((x) => String(x).trim()).filter(Boolean);
+  }
+  renderDryRunToggles();
+}
+
+function syncConfigDryRun(dryRun, dryRunGroups) {
+  for (const cfg of [state.savedConfig, state.draftConfig]) {
+    if (cfg && typeof cfg === "object") {
+      if (!cfg.napcat || typeof cfg.napcat !== "object") cfg.napcat = {};
+      cfg.napcat.dry_run = Boolean(dryRun);
+      if (Array.isArray(dryRunGroups)) {
+        cfg.napcat.dry_run_groups = [...dryRunGroups];
+      }
+    }
+  }
+  if (els.rawEditor && state.draftConfig && !state.dirty) {
+    els.rawEditor.value = JSON.stringify(state.draftConfig, null, 2);
+  }
+  if (
+    state.activePage === "settings" &&
+    state.settingsSubMode === "visual" &&
+    state.activeSection === "napcat"
+  ) {
+    renderForm();
+  }
+}
+
+async function handleToggleDryRun() {
+  if (state.dryRunPending) return;
+  const prevDryRun = Boolean(state.dryRun);
+  const nextDryRun = !prevDryRun;
+  state.dryRunPending = true;
+  renderDryRunToggles();
+  try {
+    const res = await apiFetch("/api/napcat/dry-run", {
+      method: "POST",
+      body: JSON.stringify({ dry_run: nextDryRun }),
+    });
+    if (res.status === 401) {
+      openAuthModal("访问令牌无效，请重新输入。");
+      syncDryRunState(prevDryRun, state.dryRunGroups);
+      return;
+    }
+    if (!res.ok || !res.data?.ok) {
+      syncDryRunState(prevDryRun, state.dryRunGroups);
+      showToast(res.data?.detail || "切换静默测试模式失败。", "danger");
+      return;
+    }
+    const confirmed = Boolean(res.data.dry_run);
+    const groups = Array.isArray(res.data.dry_run_groups)
+      ? res.data.dry_run_groups
+      : state.dryRunGroups;
+    syncDryRunState(confirmed, groups);
+    syncConfigDryRun(confirmed, state.dryRunGroups);
+    showToast(
+      confirmed
+        ? "已开启静默测试（Dry-Run）：已拦截全部 QQ 发消息并立即生效。"
+        : "已关闭静默测试（Dry-Run）：已恢复正常 QQ 发消息并立即生效。",
+      confirmed ? "warning" : "success"
+    );
+  } catch (err) {
+    syncDryRunState(prevDryRun, state.dryRunGroups);
+    showToast(
+      `切换静默测试模式失败：${err instanceof Error ? err.message : String(err)}`,
+      "danger"
+    );
+  } finally {
+    state.dryRunPending = false;
+    renderDryRunToggles();
+  }
+}
+
 async function loadOverview() {
   try {
     const res = await apiFetch("/api/overview");
@@ -5654,6 +5799,12 @@ async function loadOverview() {
       return;
     }
     state.overviewData = data;
+    if (typeof data.dry_run === "boolean") {
+      syncDryRunState(
+        data.dry_run,
+        Array.isArray(data.dry_run_groups) ? data.dry_run_groups : state.dryRunGroups
+      );
+    }
     renderOverview();
     void loadNapcatStatus();
   } catch (err) {
@@ -7751,6 +7902,13 @@ function bindEvents() {
     });
   }
 
+  for (const btn of [els.overviewDryRunToggle, els.chatDryRunToggle]) {
+    if (btn) {
+      btn.addEventListener("click", () => {
+        void handleToggleDryRun();
+      });
+    }
+  }
   if (els.btnOverviewRefresh) {
     els.btnOverviewRefresh.addEventListener("click", () => {
       void loadOverview();

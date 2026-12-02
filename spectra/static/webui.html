@@ -93,6 +93,16 @@
             </p>
           </div>
           <div class="persona-header-actions">
+            <button
+              id="overview-dry-run-toggle"
+              type="button"
+              class="btn dry-run-toggle"
+              aria-pressed="false"
+              title="切换全局静默测试模式（开启后拦截全部 QQ 发送，仅记录落库与调试）"
+            >
+              <span class="dry-run-dot" aria-hidden="true"></span>
+              <span class="dry-run-label">静默测试（Dry-Run）：关闭</span>
+            </button>
             <button type="button" class="btn btn-secondary" data-nav-page="chats">聊天室调试</button>
             <button id="btn-overview-refresh" type="button" class="btn btn-secondary">刷新概览</button>
             <button type="button" class="btn btn-primary" data-nav-page="settings">打开系统设置</button>
@@ -170,6 +180,16 @@
                 </div>
               </div>
               <div class="chat-stream-actions">
+                <button
+                  id="chat-dry-run-toggle"
+                  type="button"
+                  class="btn btn-sm dry-run-toggle"
+                  aria-pressed="false"
+                  title="切换全局静默测试模式（开启后拦截全部 QQ 发送，仅记录落库与调试）"
+                >
+                  <span class="dry-run-dot" aria-hidden="true"></span>
+                  <span class="dry-run-label">静默测试（Dry-Run）：关闭</span>
+                </button>
                 <button type="button" class="btn btn-secondary btn-sm" data-jump-settings="trace">策略设置</button>
                 <button id="btn-chat-msgs-refresh" class="btn btn-secondary btn-sm" type="button">刷新对话</button>
               </div>
