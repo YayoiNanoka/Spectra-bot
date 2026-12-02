@@ -83,6 +83,7 @@ from spectra.trace import (
     extract_tool_steps,
     new_trace_id,
 )
+from spectra.usage import UsageStore
 from spectra.vision import ImageCaptioner
 from spectra.web_search import WebSearchToolkit
 
@@ -275,10 +276,12 @@ class SpectraBot:
 
         self._message_store: MessageStore | None = None
         self._session_store: SessionStore | None = None
+        self._usage_store: UsageStore | None = None
         self._prompt_loader: PromptLoader | None = None
         self._trace_logger: TraceLogger | None = None
         self._trace_payload_store: TracePayloadStore | None = None
         self._gate: EntryGate | None = None
+        self._started_at: float | None = None
         self._owner_turn_lock = asyncio.Lock()
         self._owns_owner_channel = owner_channel is None
         self._owner_channel: OwnerChannel = (
@@ -326,6 +329,22 @@ class SpectraBot:
     def session_store(self) -> SessionStore | None:
         """Return the active :class:`SessionStore`, if initialized."""
         return self._session_store
+
+    @property
+    def usage_store(self) -> UsageStore | None:
+        """Return the active :class:`UsageStore`, if initialized."""
+        return self._usage_store
+
+    @property
+    def started_at(self) -> float | None:
+        """Return the wall-clock timestamp when the bot finished starting."""
+        return self._started_at
+
+    def get_uptime_seconds(self) -> float | None:
+        """Return elapsed seconds since :meth:`start` completed, or ``None``."""
+        if self._started_at is None:
+            return None
+        return max(0.0, float(self._wall_clock_fn()) - self._started_at)
 
     @property
     def prompt_loader(self) -> PromptLoader | None:
@@ -512,6 +531,10 @@ class SpectraBot:
                 self._db = Database(self._config.db.path)
             await self._db.connect()
 
+            self._usage_store = UsageStore(self._db)
+            await self._usage_store.init()
+            usage_cb = self._usage_store.record_safe
+
             self._message_store = MessageStore(self._db)
             await self._message_store.init()
 
@@ -523,8 +546,17 @@ class SpectraBot:
             await self._session_store.init()
 
             if self._captioner is None and self._config.vision.enabled:
-                self._captioner = ImageCaptioner(self._db, self._config.vision)
+                self._captioner = ImageCaptioner(
+                    self._db,
+                    self._config.vision,
+                    usage_callback=usage_cb,
+                )
             if self._captioner is not None:
+                if (
+                    hasattr(self._captioner, "set_usage_callback")
+                    and getattr(self._captioner, "_usage_callback", None) is None
+                ):
+                    self._captioner.set_usage_callback(usage_cb)
                 await self._captioner.init()
 
             self._prompt_loader = PromptLoader(self._config.session.prompts_dir)
@@ -540,11 +572,35 @@ class SpectraBot:
             await self._trace_payload_store.init()
 
             if self._jev_client is None:
-                self._jev_client = JevClient(self._config.jev)
+                self._jev_client = JevClient(
+                    self._config.jev,
+                    usage_callback=usage_cb,
+                )
+            elif (
+                hasattr(self._jev_client, "set_usage_callback")
+                and getattr(self._jev_client, "_usage_callback", None) is None
+            ):
+                self._jev_client.set_usage_callback(usage_cb)
             if self._llm_client is None:
-                self._llm_client = LLMClient(self._config.llm)
+                self._llm_client = LLMClient(
+                    self._config.llm,
+                    usage_callback=usage_cb,
+                )
+            elif (
+                hasattr(self._llm_client, "set_usage_callback")
+                and getattr(self._llm_client, "_usage_callback", None) is None
+            ):
+                self._llm_client.set_usage_callback(usage_cb)
             if self._embedding_client is None:
-                self._embedding_client = EmbeddingClient(self._config.embedding)
+                self._embedding_client = EmbeddingClient(
+                    self._config.embedding,
+                    usage_callback=usage_cb,
+                )
+            elif (
+                hasattr(self._embedding_client, "set_usage_callback")
+                and getattr(self._embedding_client, "_usage_callback", None) is None
+            ):
+                self._embedding_client.set_usage_callback(usage_cb)
             if self._memory_store is None:
                 self._memory_store = MemoryStore(
                     self._db,
@@ -727,6 +783,7 @@ class SpectraBot:
                 self._diary_manager.start()
 
             self._started = True
+            self._started_at = float(self._wall_clock_fn())
         except BaseException:
             await self.close()
             raise
@@ -964,6 +1021,7 @@ class SpectraBot:
                 tools=turn_tools,
                 effort="default",
                 session_key=session_key,
+                scene="owner_notify",
             )
             llm_latency_ms = max(0.0, (self._clock_fn() - llm_started) * 1000.0)
             tool_calls = _extract_tool_call_names(
@@ -1687,6 +1745,7 @@ class SpectraBot:
                     tools=turn_tools,
                     effort=decision.effort,
                     session_key=decision.session_key,
+                    scene="chat_reply",
                 )
             finally:
                 llm_latency_ms = max(0.0, (self._clock_fn() - llm_started) * 1000.0)
@@ -2071,6 +2130,7 @@ class SpectraBot:
             return
         self._closed = True
         self._started = False
+        self._started_at = None
         self._shutdown_requested = True
         self._shutdown_event.set()
 

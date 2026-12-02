@@ -686,6 +686,7 @@ class DiaryManager:
                 ],
                 effort="default",
                 session_key=f"diary-sub:{diary_date}:{skey}",
+                scene="diary_session",
             )
             parsed = _parse_json_object(resp.content) or {}
             fallback_sum = resp.content.strip()[:260] or "今天在这个会话里聊了一会儿。"
@@ -758,6 +759,7 @@ class DiaryManager:
             ],
             effort="default",
             session_key=f"diary-sup:{diary_date}",
+            scene="diary_summary",
         )
         parsed = _parse_json_object(resp.content) or {}
         fallback = resp.content.strip()[:500] or session_notes[0].summary

@@ -1333,6 +1333,44 @@ class NapCatAdapter:
             self._expire_self_mute(gid)
         return {**self._whole_muted_groups, **self._self_muted_groups}
 
+    def get_muted_groups_summary(
+        self,
+        now: float | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return read-only JSON-serializable summary of active muted groups."""
+        ts = float(now) if now is not None else float(self._wall_clock())
+        muted = self.get_muted_groups()
+        summary: list[dict[str, Any]] = []
+        for gid in sorted(muted):
+            state = muted[gid]
+            if (
+                state.kind == "self"
+                and state.muted_until is not None
+                and ts >= state.muted_until
+            ):
+                whole = self._whole_muted_groups.get(gid)
+                if whole is None:
+                    continue
+                state = whole
+            if state.kind == "self" and state.muted_until is not None:
+                remaining_sec: int | None = max(0, int(state.muted_until - ts))
+            else:
+                remaining_sec = None
+            summary.append(
+                {
+                    "group_id": state.group_id,
+                    "group_name": self._group_name_cache.get(gid, ""),
+                    "kind": state.kind,
+                    "remaining_sec": remaining_sec,
+                    "duration_sec": state.duration_sec,
+                    "muted_at": state.muted_at,
+                    "muted_until": state.muted_until,
+                    "operator_id": state.operator_id,
+                    "operator_name": state.operator_name,
+                }
+            )
+        return summary
+
     async def _sync_group_mute_from_api(
         self,
         group_id: str,

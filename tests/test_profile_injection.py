@@ -69,6 +69,7 @@ class _CapturingLLM:
         tools: Any = (),
         effort: str = "default",
         session_key: str = "",
+        scene: str = "",
     ) -> AgentResult:
         snapshot = [dict(m) for m in messages]
         self.captured_contexts.append(snapshot)

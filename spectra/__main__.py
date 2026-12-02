@@ -248,6 +248,12 @@ async def _run_bot(
                 message_store=bot.message_store,
                 session_store=bot.session_store,
                 trace_payload_store=bot.trace_payload_store,
+                usage_store=getattr(bot, "usage_store", None),
+                uptime_provider=(
+                    (lambda: (bot.started_at, bot.get_uptime_seconds()))
+                    if hasattr(bot, "get_uptime_seconds")
+                    else None
+                ),
                 adapter=bot.adapter,
                 napcat_webui=bot.napcat_webui,
                 owner_channel=bot.owner_channel,

@@ -1318,7 +1318,10 @@ class MemoryStore:
 
         resolved_embedding = embedding
         if resolved_embedding is None and self._embedding_client is not None:
-            resolved_embedding = await self._embedding_client.embed_one(norm_content)
+            resolved_embedding = await self._embedding_client.embed_one(
+                norm_content,
+                scene="embedding_memory",
+            )
 
         emb_blob = resolved_embedding.blob if resolved_embedding is not None else None
         emb_model = (
@@ -1487,7 +1490,10 @@ class MemoryStore:
 
         resolved_embedding = embedding
         if resolved_embedding is None and self._embedding_client is not None:
-            resolved_embedding = await self._embedding_client.embed_one(norm_content)
+            resolved_embedding = await self._embedding_client.embed_one(
+                norm_content,
+                scene="embedding_memory",
+            )
 
         emb_blob = resolved_embedding.blob if resolved_embedding is not None else None
         emb_model = (
@@ -1628,7 +1634,10 @@ class MemoryStore:
         # Stage 1: Vector similarity + lexical fallback (outside any DB tx).
         q_emb: EmbeddingResult | None = None
         if self._embedding_client is not None:
-            q_emb = await self._embedding_client.embed_one(cleaned_query)
+            q_emb = await self._embedding_client.embed_one(
+                cleaned_query,
+                scene="embedding_memory",
+            )
 
         stage1: list[_Stage1Candidate] = []
         if q_emb is not None:

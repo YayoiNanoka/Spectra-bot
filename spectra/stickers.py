@@ -527,7 +527,7 @@ class StickerStore:
     async def _embed(self, text: str) -> tuple[bytes | None, str]:
         if self._embedding_client is None or not text.strip():
             return None, ""
-        res = await self._embedding_client.embed_one(text)
+        res = await self._embedding_client.embed_one(text, scene="embedding_sticker")
         return (res.blob, res.model_tag) if res is not None else (None, "")
 
     async def add_sticker_bytes(
@@ -881,7 +881,10 @@ class StickerStore:
                 by_sha[rec.sha256] = rec
 
         q_emb = (
-            await self._embedding_client.embed_one(cleaned)
+            await self._embedding_client.embed_one(
+                cleaned,
+                scene="embedding_sticker",
+            )
             if self._embedding_client is not None
             else None
         )
