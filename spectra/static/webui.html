@@ -85,45 +85,26 @@
           <div>
             <h2 class="section-heading">Spectra-bot 控制台概览</h2>
             <p class="section-desc">
-              一站式管理机器人人格设定、表情包图库、每日日记、长期记忆、运行日志与系统配置。
+              实时掌握机器人运行状态、人格预设、表情包图库、长期记忆、决策遥测与日记联动概况。
             </p>
           </div>
           <div class="persona-header-actions">
+            <button id="btn-overview-refresh" type="button" class="btn btn-secondary">刷新概览</button>
             <button type="button" class="btn btn-primary" data-nav-page="settings">打开系统设置</button>
           </div>
         </div>
 
-        <div class="overview-grid">
-          <button type="button" class="overview-card" data-nav-page="personas">
-            <span class="overview-card-icon" aria-hidden="true">&#10022;</span>
-            <span class="overview-card-title">人格预设</span>
-            <span class="overview-card-desc">管理角色系统提示词、示范对话与群聊/私聊专属人格绑定。</span>
-          </button>
-          <button type="button" class="overview-card" data-nav-page="stickers">
-            <span class="overview-card-icon" aria-hidden="true">&#9786;</span>
-            <span class="overview-card-title">表情包</span>
-            <span class="overview-card-desc">导入与维护表情包图库、情绪标签及语义向量召回。</span>
-          </button>
-          <button type="button" class="overview-card" data-nav-page="diaries">
-            <span class="overview-card-icon" aria-hidden="true">&#9998;</span>
-            <span class="overview-card-title">日记</span>
-            <span class="overview-card-desc">浏览每日公开日记、私密心事、主人早报与分身手记明细。</span>
-          </button>
-          <button type="button" class="overview-card" data-nav-page="memories">
-            <span class="overview-card-icon" aria-hidden="true">&#9673;</span>
-            <span class="overview-card-title">记忆库</span>
-            <span class="overview-card-desc">查看与管理机器人沉淀的长期记忆、人物关系与群聊画像。</span>
-          </button>
-          <button type="button" class="overview-card" data-nav-page="logs">
-            <span class="overview-card-icon" aria-hidden="true">&#9776;</span>
-            <span class="overview-card-title">日志与遥测</span>
-            <span class="overview-card-desc">实时排查运行日志与门控 / LLM 决策遥测（Trace）。</span>
-          </button>
-          <button type="button" class="overview-card" data-nav-page="settings">
-            <span class="overview-card-icon" aria-hidden="true">&#9881;</span>
-            <span class="overview-card-title">系统设置</span>
-            <span class="overview-card-desc">按五大分类可视化调整 config.json 参数，支持原始 JSON 编辑与校验。</span>
-          </button>
+        <div id="overview-kpi-grid" class="overview-kpi-grid">
+          <div class="loading-state">正在加载系统概览数据...</div>
+        </div>
+
+        <div class="overview-detail-grid">
+          <article id="overview-latest-diary" class="overview-panel">
+            <div class="loading-state">正在加载最新日记速览...</div>
+          </article>
+          <article id="overview-features" class="overview-panel">
+            <div class="loading-state">正在加载模型与模块状态...</div>
+          </article>
         </div>
       </section>
 
@@ -267,23 +248,60 @@
         <section id="memories-view" class="editor-view hidden">
           <div class="persona-header">
             <div>
-              <h2 class="section-heading">长期记忆与群画像</h2>
+              <div class="sticker-title-row">
+                <h2 class="section-heading">长期记忆与群画像</h2>
+                <span id="memory-count-badge" class="persona-badge persona-badge-accent">活跃记忆 0 条</span>
+              </div>
               <p class="section-desc">
-                浏览、检索与维护机器人积累的长期记忆条目、用户偏好与群聊关系画像。
+                只读浏览与检索机器人沉淀的长期记忆条目、群聊画像、群黑话词典与用户画像。
               </p>
             </div>
             <div class="persona-header-actions">
               <button type="button" class="btn btn-secondary" data-jump-settings="memory">策略设置</button>
+              <button id="btn-memories-refresh" type="button" class="btn btn-secondary">刷新</button>
             </div>
           </div>
 
-          <div class="placeholder-panel">
-            <div class="placeholder-icon" aria-hidden="true">&#9673;</div>
-            <h3 class="placeholder-title">长期记忆浏览与管理即将接入</h3>
-            <p class="placeholder-desc">
-              当前控制台框架已就绪，下一阶段将接入 <code>/api/memories</code> 接口，支持按会话、类型与关键词检索、编辑与清理记忆条目。
-            </p>
-            <button type="button" class="btn btn-secondary" data-jump-settings="memory">前往记忆策略设置</button>
+          <div class="memory-subtabs-row">
+            <div class="view-toggle" role="tablist" aria-label="记忆库子视图">
+              <button id="memories-tab-items" class="toggle-btn active" type="button" role="tab" aria-selected="true" data-mem-tab="items">长期记忆条目</button>
+              <button id="memories-tab-groups" class="toggle-btn" type="button" role="tab" aria-selected="false" data-mem-tab="groups">群聊画像</button>
+              <button id="memories-tab-jargon" class="toggle-btn" type="button" role="tab" aria-selected="false" data-mem-tab="jargon">群黑话词典</button>
+              <button id="memories-tab-users" class="toggle-btn" type="button" role="tab" aria-selected="false" data-mem-tab="users">用户画像</button>
+            </div>
+          </div>
+
+          <div class="logs-toolbar memory-toolbar">
+            <select id="memory-group-filter" class="select-input memory-select" aria-label="按群号筛选">
+              <option value="">全部群聊</option>
+            </select>
+            <select id="memory-user-filter" class="select-input memory-select" aria-label="按用户筛选">
+              <option value="">全部用户</option>
+            </select>
+            <select id="memory-status-filter" class="select-input memory-select" aria-label="按记忆状态筛选">
+              <option value="active">仅活跃</option>
+              <option value="superseded">仅已更替</option>
+              <option value="all">全部状态</option>
+            </select>
+            <select id="memory-kind-filter" class="select-input memory-select" aria-label="按记忆类型筛选">
+              <option value="">全部类型</option>
+              <option value="fact">事实 (fact)</option>
+              <option value="preference">偏好 (preference)</option>
+              <option value="event">事件 (event)</option>
+              <option value="promise">约定 (promise)</option>
+            </select>
+            <input
+              id="memory-query-filter"
+              class="text-input logs-filter-input"
+              type="search"
+              placeholder="按关键词搜索记忆内容、黑话、画像..."
+              autocomplete="off"
+              aria-label="搜索记忆库"
+            />
+          </div>
+
+          <div id="memories-list" class="memories-list">
+            <div class="loading-state">正在加载长期记忆库...</div>
           </div>
         </section>
 

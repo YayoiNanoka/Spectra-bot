@@ -1533,6 +1533,270 @@ class MemoryStore:
                     break
         return matched
 
+    async def get_summary_counts(self) -> dict[str, int]:
+        """Return aggregate row counts across memory tables for the WebUI."""
+        row = await self._db.fetchone(
+            """
+            SELECT
+                (SELECT COUNT(*) FROM memory_items WHERE status = 'active')
+                    AS active_items,
+                (SELECT COUNT(*) FROM memory_items WHERE status = 'superseded')
+                    AS superseded_items,
+                (SELECT COUNT(*) FROM group_profiles) AS groups_count,
+                (SELECT COUNT(*) FROM user_profiles) AS users_count,
+                (SELECT COUNT(*) FROM group_jargon) AS jargon_count
+            """
+        )
+        if row is None:
+            return {
+                "active_items": 0,
+                "superseded_items": 0,
+                "groups_count": 0,
+                "users_count": 0,
+                "jargon_count": 0,
+            }
+        return {
+            "active_items": int(row["active_items"]),
+            "superseded_items": int(row["superseded_items"]),
+            "groups_count": int(row["groups_count"]),
+            "users_count": int(row["users_count"]),
+            "jargon_count": int(row["jargon_count"]),
+        }
+
+    async def query_webui_memories(
+        self,
+        *,
+        status: str = "active",
+        kind: str = "",
+        visibility: str = "",
+        group_id: str = "",
+        user_id: str = "",
+        q: str = "",
+        limit: int = 100,
+    ) -> dict[str, Any]:
+        """Query memory items, profiles, and jargon for the read-only WebUI."""
+        norm_limit = max(1, min(200, int(limit)))
+        norm_status = status.strip().lower()
+        if norm_status not in {"active", "superseded", "all"}:
+            norm_status = "active"
+        norm_kind = kind.strip().lower()
+        norm_vis = visibility.strip().lower()
+        norm_gid = group_id.strip()
+        norm_uid = user_id.strip()
+        norm_q = q.strip().lower()
+        escaped_q = norm_q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        like_pat = f"%{escaped_q}%" if escaped_q else ""
+
+        counts = await self.get_summary_counts()
+
+        gid_rows = await self._db.fetchall(
+            """
+            SELECT DISTINCT gid FROM (
+                SELECT group_id AS gid FROM group_profiles
+                UNION
+                SELECT group_id AS gid FROM group_jargon
+                UNION
+                SELECT source_group_id AS gid FROM memory_items
+                WHERE source_group_id IS NOT NULL AND length(trim(source_group_id)) > 0
+            )
+            WHERE gid IS NOT NULL AND length(trim(gid)) > 0
+            ORDER BY gid ASC
+            """
+        )
+        uid_rows = await self._db.fetchall(
+            """
+            SELECT DISTINCT uid FROM (
+                SELECT user_id AS uid FROM user_profiles
+                UNION
+                SELECT owner_user_id AS uid FROM memory_items
+                WHERE owner_user_id IS NOT NULL AND length(trim(owner_user_id)) > 0
+            )
+            WHERE uid IS NOT NULL AND length(trim(uid)) > 0
+            ORDER BY uid ASC
+            """
+        )
+        group_ids = [str(r["gid"]) for r in gid_rows]
+        user_ids = [str(r["uid"]) for r in uid_rows]
+
+        # 1. memory_items (never serialize raw binary embedding bytes)
+        item_where: list[str] = []
+        item_params: list[Any] = []
+        if norm_status == "all":
+            item_where.append("status IN ('active', 'superseded')")
+        else:
+            item_where.append("status = ?")
+            item_params.append(norm_status)
+        if norm_kind:
+            item_where.append("kind = ?")
+            item_params.append(norm_kind)
+        if norm_vis:
+            item_where.append("visibility = ?")
+            item_params.append(norm_vis)
+        if norm_gid:
+            item_where.append("source_group_id = ?")
+            item_params.append(norm_gid)
+        if norm_uid:
+            item_where.append("owner_user_id = ?")
+            item_params.append(norm_uid)
+        if like_pat:
+            item_where.append(
+                "(LOWER(content) LIKE ? ESCAPE '\\' "
+                "OR LOWER(COALESCE(owner_user_id, '')) LIKE ? ESCAPE '\\' "
+                "OR LOWER(COALESCE(source_group_id, '')) LIKE ? ESCAPE '\\' "
+                "OR LOWER(COALESCE(event_time, '')) LIKE ? ESCAPE '\\')"
+            )
+            item_params.extend([like_pat, like_pat, like_pat, like_pat])
+        item_params.append(norm_limit)
+
+        item_rows = await self._db.fetchall(
+            f"""
+            SELECT id, kind, content, owner_user_id, source_group_id, visibility,
+                   (embedding IS NOT NULL AND length(embedding) > 0) AS has_embedding,
+                   embedding_model, status, superseded_by, confidence,
+                   evidence_count, event_time, created_at, updated_at, last_accessed_at
+            FROM memory_items
+            WHERE {" AND ".join(item_where)}
+            ORDER BY updated_at DESC, id DESC
+            LIMIT ?
+            """,
+            tuple(item_params),
+        )
+        items = [
+            {
+                "id": int(r["id"]),
+                "kind": str(r["kind"]),
+                "content": str(r["content"]),
+                "owner_user_id": r["owner_user_id"],
+                "source_group_id": r["source_group_id"],
+                "visibility": str(r["visibility"]),
+                "has_embedding": bool(r["has_embedding"]),
+                "embedding_model": r["embedding_model"],
+                "status": str(r["status"]),
+                "superseded_by": r["superseded_by"],
+                "confidence": float(r["confidence"]),
+                "evidence_count": int(r["evidence_count"]),
+                "event_time": r["event_time"],
+                "created_at": int(r["created_at"]),
+                "updated_at": int(r["updated_at"]),
+                "last_accessed_at": int(r["last_accessed_at"]),
+            }
+            for r in item_rows
+        ]
+
+        # 2. group_profiles
+        grp_where: list[str] = []
+        grp_params: list[Any] = []
+        if norm_gid:
+            grp_where.append("group_id = ?")
+            grp_params.append(norm_gid)
+        if like_pat:
+            grp_where.append(
+                "(LOWER(group_id) LIKE ? ESCAPE '\\' "
+                "OR LOWER(interaction_style) LIKE ? ESCAPE '\\' "
+                "OR LOWER(frequent_topics) LIKE ? ESCAPE '\\' "
+                "OR LOWER(taboos_and_boundaries) LIKE ? ESCAPE '\\' "
+                "OR LOWER(member_notes) LIKE ? ESCAPE '\\')"
+            )
+            grp_params.extend([like_pat] * 5)
+        grp_sql = f"SELECT {_GROUP_PROFILE_COLUMNS} FROM group_profiles"
+        if grp_where:
+            grp_sql += " WHERE " + " AND ".join(grp_where)
+        grp_sql += " ORDER BY updated_at DESC LIMIT ?"
+        grp_params.append(norm_limit)
+        grp_rows = await self._db.fetchall(grp_sql, tuple(grp_params))
+        groups = [
+            {
+                "group_id": str(r["group_id"]),
+                "interaction_style": str(r["interaction_style"]),
+                "frequent_topics": str(r["frequent_topics"]),
+                "taboos_and_boundaries": str(r["taboos_and_boundaries"]),
+                "member_notes": str(r["member_notes"]),
+                "updated_at": int(r["updated_at"]),
+            }
+            for r in grp_rows
+        ]
+
+        # 3. group_jargon
+        jrg_where: list[str] = []
+        jrg_params: list[Any] = []
+        if norm_gid:
+            jrg_where.append("group_id = ?")
+            jrg_params.append(norm_gid)
+        if like_pat:
+            jrg_where.append(
+                "(LOWER(group_id) LIKE ? ESCAPE '\\' "
+                "OR LOWER(term) LIKE ? ESCAPE '\\' "
+                "OR LOWER(meaning) LIKE ? ESCAPE '\\')"
+            )
+            jrg_params.extend([like_pat] * 3)
+        jrg_sql = f"SELECT {_JARGON_COLUMNS} FROM group_jargon"
+        if jrg_where:
+            jrg_sql += " WHERE " + " AND ".join(jrg_where)
+        jrg_sql += " ORDER BY updated_at DESC, confidence DESC LIMIT ?"
+        jrg_params.append(norm_limit)
+        jrg_rows = await self._db.fetchall(jrg_sql, tuple(jrg_params))
+        jargon = [
+            {
+                "id": int(r["id"]),
+                "group_id": str(r["group_id"]),
+                "term": str(r["term"]),
+                "meaning": str(r["meaning"]),
+                "confidence": float(r["confidence"]),
+                "evidence_count": int(r["evidence_count"]),
+                "updated_at": int(r["updated_at"]),
+            }
+            for r in jrg_rows
+        ]
+
+        # 4. user_profiles
+        usr_where: list[str] = []
+        usr_params: list[Any] = []
+        if norm_uid:
+            usr_where.append("user_id = ?")
+            usr_params.append(norm_uid)
+        if like_pat:
+            usr_where.append(
+                "(LOWER(user_id) LIKE ? ESCAPE '\\' "
+                "OR LOWER(aliases) LIKE ? ESCAPE '\\' "
+                "OR LOWER(interaction_style) LIKE ? ESCAPE '\\' "
+                "OR LOWER(topic_preferences) LIKE ? ESCAPE '\\' "
+                "OR LOWER(relationship) LIKE ? ESCAPE '\\' "
+                "OR LOWER(recent_focus) LIKE ? ESCAPE '\\' "
+                "OR LOWER(private_notes) LIKE ? ESCAPE '\\')"
+            )
+            usr_params.extend([like_pat] * 7)
+        usr_sql = f"SELECT {_USER_PROFILE_COLUMNS} FROM user_profiles"
+        if usr_where:
+            usr_sql += " WHERE " + " AND ".join(usr_where)
+        usr_sql += " ORDER BY updated_at DESC LIMIT ?"
+        usr_params.append(norm_limit)
+        usr_rows = await self._db.fetchall(usr_sql, tuple(usr_params))
+        users = [
+            {
+                "user_id": str(r["user_id"]),
+                "aliases": list(_parse_aliases_json(r["aliases"])),
+                "interaction_style": str(r["interaction_style"]),
+                "topic_preferences": str(r["topic_preferences"]),
+                "relationship": str(r["relationship"]),
+                "recent_focus": str(r["recent_focus"]),
+                "private_notes": str(r["private_notes"]),
+                "updated_at": int(r["updated_at"]),
+            }
+            for r in usr_rows
+        ]
+
+        return {
+            "counts": counts,
+            "filter_options": {
+                "group_ids": group_ids,
+                "user_ids": user_ids,
+            },
+            "items": items,
+            "groups": groups,
+            "jargon": jargon,
+            "users": users,
+        }
+
 
 def format_jargon_reminder(entries: Sequence[JargonEntry]) -> str:
     """Format matched group jargon entries as an ephemeral reminder block."""

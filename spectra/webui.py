@@ -36,6 +36,7 @@ from spectra.diary import (
 )
 from spectra.embedding import EmbeddingClient
 from spectra.log_system import RingBufferLogHandler, read_log_file_tail
+from spectra.memory import MemoryStore
 from spectra.personas import (
     SYSTEM_DEFAULT_PERSONA_ID,
     PersonaExistsError,
@@ -535,6 +536,7 @@ def create_webui_app(
     sticker_store: StickerStore | None = None,
     diary_store: DiaryStore | None = None,
     diary_manager: DiaryManager | None = None,
+    memory_store: MemoryStore | None = None,
     adapter: NapCatAdapter | None = None,
     log_buffer: RingBufferLogHandler | None = None,
 ) -> Quart:
@@ -566,6 +568,7 @@ def create_webui_app(
     owned_embedding_client: EmbeddingClient | None = None
     owned_sticker_store: StickerStore | None = None
     owned_diary_store: DiaryStore | None = None
+    owned_memory_store: MemoryStore | None = None
     import_task: asyncio.Task[None] | None = None
     import_job: dict[str, Any] = {
         "running": False,
@@ -672,10 +675,30 @@ def create_webui_app(
             owned_diary_store = store
             return store
 
+    async def _get_memory_store() -> MemoryStore:
+        nonlocal owned_memory_store
+        if memory_store is not None:
+            return memory_store
+        if owned_memory_store is not None:
+            return owned_memory_store
+        async with store_lock:
+            if owned_memory_store is not None:
+                return owned_memory_store
+            cfg = await asyncio.to_thread(
+                _load_standalone_app_config,
+                resolved_config_path,
+            )
+            db_path = _resolve_relative_path(cfg.db.path, resolved_config_path.parent)
+            db = await _ensure_owned_db(db_path)
+            store = MemoryStore(db, cfg.memory)
+            await store.init()
+            owned_memory_store = store
+            return store
+
     async def _close_owned_resources() -> None:
         nonlocal owned_db, owned_persona_store, owned_captioner
         nonlocal owned_embedding_client, owned_sticker_store, owned_diary_store
-        nonlocal import_task
+        nonlocal owned_memory_store, import_task
         task = import_task
         import_task = None
         if task is not None and not task.done():
@@ -689,6 +712,7 @@ def create_webui_app(
             owned_embedding_client = None
             owned_sticker_store = None
             owned_diary_store = None
+            owned_memory_store = None
             owned_persona_store = None
             owned_db = None
         if captioner is not None:
@@ -1803,6 +1827,139 @@ def create_webui_app(
             200,
         )
 
+    @app.get("/api/overview")
+    async def _get_overview() -> Response | tuple[Response, int]:
+        denied = _check_auth()
+        if denied is not None:
+            return denied
+        cfg = await asyncio.to_thread(
+            _load_standalone_app_config,
+            resolved_config_path,
+        )
+        p_store = await _get_persona_store()
+        s_store = await _get_sticker_store()
+        d_store = await _get_diary_store()
+        mem_store = await _get_memory_store()
+
+        personas = await p_store.list_personas()
+        bindings = await p_store.list_bindings()
+        default_persona_id = await asyncio.to_thread(
+            _read_default_persona_id,
+            resolved_config_path,
+        )
+
+        all_stickers = await s_store.list_stickers(include_disabled=True)
+        total_stickers = len(all_stickers)
+        enabled_stickers = sum(1 for r in all_stickers if r.enabled)
+        categories = {r.category for r in all_stickers if r.category}
+
+        all_diaries = await d_store.list_recent_daily_diaries(limit=1000)
+        latest_diary: dict[str, Any] | None = None
+        if all_diaries:
+            d = all_diaries[0]
+            latest_diary = {
+                "diary_date": d.diary_date,
+                "title": d.title,
+                "mood": d.mood,
+                "tier": d.tier,
+                "signature_text": d.signature_text,
+                "public_diary_excerpt": d.public_diary[:180],
+            }
+
+        memory_counts = await mem_store.get_summary_counts()
+        trace_path = _resolve_relative_path(
+            cfg.trace.path,
+            resolved_config_path.parent,
+        )
+        trace_res = await asyncio.to_thread(
+            read_recent_traces,
+            trace_path,
+            limit=50,
+        )
+
+        return (
+            jsonify(
+                {
+                    "bot_running": bot_running,
+                    "version": version,
+                    "config_path": str(resolved_config_path),
+                    "bot": {
+                        "name": cfg.napcat.bot_name.strip() or "Spectra",
+                        "napcat_ws": f"ws://{cfg.napcat.host}:{cfg.napcat.port}",
+                        "owner_qq": cfg.access.owner_qq or "",
+                        "access_mode": cfg.access.group_mode,
+                    },
+                    "personas": {
+                        "total": len(personas),
+                        "bindings_count": len(bindings),
+                        "default_persona_id": default_persona_id,
+                    },
+                    "stickers": {
+                        "total": total_stickers,
+                        "enabled": enabled_stickers,
+                        "categories": len(categories),
+                    },
+                    "diaries": {
+                        "total": len(all_diaries),
+                        "latest": latest_diary,
+                    },
+                    "memories": memory_counts,
+                    "traces": {
+                        "enabled": cfg.trace.enabled,
+                        **trace_res["stats"],
+                    },
+                    "features": {
+                        "llm_model": cfg.llm.model,
+                        "vision_enabled": cfg.vision.enabled,
+                        "vision_model": cfg.vision.model,
+                        "jev_mode": (
+                            cfg.gate.proactive_mode if cfg.jev.enabled else "off"
+                        ),
+                        "memory_enabled": cfg.memory.enabled,
+                        "stickers_enabled": cfg.stickers.enabled,
+                        "poke_enabled": cfg.poke.enabled,
+                        "proactive_enabled": cfg.proactive.enabled,
+                        "diary_enabled": cfg.diary.enabled,
+                        "signature_enabled": cfg.signature.enabled,
+                        "web_search_enabled": cfg.web_search.enabled,
+                    },
+                }
+            ),
+            200,
+        )
+
+    @app.get("/api/memories")
+    async def _get_memories() -> Response | tuple[Response, int]:
+        denied = _check_auth()
+        if denied is not None:
+            return denied
+        status = request.args.get("status", "active").strip() or "active"
+        kind = request.args.get("kind", "").strip()
+        visibility = request.args.get("visibility", "").strip()
+        group_id = request.args.get("group_id", "").strip()
+        user_id = request.args.get("user_id", "").strip()
+        q = request.args.get("q", "").strip()
+        try:
+            limit = max(1, min(200, int(request.args.get("limit", "100"))))
+        except ValueError:
+            limit = 100
+
+        cfg = await asyncio.to_thread(
+            _load_standalone_app_config,
+            resolved_config_path,
+        )
+        store = await _get_memory_store()
+        result = await store.query_webui_memories(
+            status=status,
+            kind=kind,
+            visibility=visibility,
+            group_id=group_id,
+            user_id=user_id,
+            q=q,
+            limit=limit,
+        )
+        return jsonify({"enabled": cfg.memory.enabled, **result}), 200
+
     return app
 
 
@@ -1833,6 +1990,7 @@ class WebUIServer:
         sticker_store: StickerStore | None = None,
         diary_store: DiaryStore | None = None,
         diary_manager: DiaryManager | None = None,
+        memory_store: MemoryStore | None = None,
         adapter: NapCatAdapter | None = None,
         log_buffer: RingBufferLogHandler | None = None,
     ) -> None:
@@ -1854,6 +2012,7 @@ class WebUIServer:
             sticker_store=sticker_store,
             diary_store=diary_store,
             diary_manager=diary_manager,
+            memory_store=memory_store,
             adapter=adapter,
             log_buffer=log_buffer,
         )
