@@ -361,7 +361,7 @@ async def test_e2e_group_rich_message_gif_vision_cache_llm_tool_loop_segmented_r
             "SELECT module, version FROM _migrations ORDER BY module"
         )
         assert [(str(r["module"]), int(r["version"])) for r in migration_rows] == [
-            ("image_cache", 1),
+            ("image_cache", 2),
             ("messages", 1),
         ]
 
@@ -546,7 +546,7 @@ async def test_e2e_group_rich_message_gif_vision_cache_llm_tool_loop_segmented_r
             p["image_url"]["url"] for p in vision_content if p["type"] == "image_url"
         ]
         assert len(text_parts) == 1
-        assert config.vision.prompt in text_parts[0]
+        assert config.vision.classify_prompt in text_parts[0]
         assert "4×4" in text_parts[0]
         assert len(image_parts) == 1
         assert image_parts[0].startswith("data:image/jpeg;base64,")

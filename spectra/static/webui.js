@@ -48,6 +48,9 @@ const ENUM_LABELS = {
   WARNING: "警告 (WARNING)",
   ERROR: "错误 (ERROR)",
   CRITICAL: "严重 (CRITICAL)",
+  sanitized: "中性脱敏描述 (sanitized)",
+  placeholder: "极简占位标签 (placeholder)",
+  raw: "保留原始描述 (raw)",
 };
 
 /* ---------- Pure Exported Schema & Widget Helpers ---------- */

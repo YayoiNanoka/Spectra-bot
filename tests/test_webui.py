@@ -1064,6 +1064,21 @@ assert.equal(getTextareaRows(visionPromptSchema), 3);
 assert.equal(isTextareaField(montageSchema, "montage_prompt_note", ""), true);
 assert.equal(montageSchema.x_collapsed, true);
 
+for (const [k, expectedRows] of [
+  ["classify_prompt", 5],
+  ["meme_prompt", 4],
+  ["nsfw_prompt", 4],
+  ["other_prompt", 4],
+]) {{
+  const s = unwrapSchema(visionSection.properties[k], rootSchema).schema;
+  assert.equal(isTextareaField(s, k, ""), true);
+  assert.equal(getTextareaRows(s), expectedRows);
+  assert.notEqual(s.x_collapsed, true);
+}}
+assert.equal(formatEnumLabel("sanitized"), "中性脱敏描述 (sanitized)");
+assert.equal(formatEnumLabel("placeholder"), "极简占位标签 (placeholder)");
+assert.equal(formatEnumLabel("raw"), "保留原始描述 (raw)");
+
 const {{ regularEntries, collapsedLeafEntries }} = partitionSectionFields(
   visionSection.properties,
   rootSchema,
@@ -1072,6 +1087,9 @@ assert.deepEqual(
   collapsedLeafEntries.map(([k]) => k),
   ["montage_prompt_note"],
 );
+for (const k of ["classify_prompt", "meme_prompt", "nsfw_prompt", "other_prompt"]) {{
+  assert.equal(regularEntries.some(([entryKey]) => entryKey === k), true);
+}}
 assert.equal(
   regularEntries.some(([k]) => k === "montage_prompt_note"),
   false,

@@ -741,19 +741,32 @@ class NapCatAdapter:
                     or (summary == "[动画表情]")
                 )
                 source = str(data.get("url") or data.get("file") or "").strip()
-                caption: str | None = None
-                if source and self._captioner is not None:
-                    caption = await self._captioner.caption(source)
                 if is_sticker:
+                    caption: str | None = None
+                    if source and self._captioner is not None:
+                        caption = await self._captioner.caption(source)
                     label = caption or _extract_inner_summary(summary)
                     if label:
                         tokens.append((False, f"[表情包: {label}]"))
                     else:
                         tokens.append((False, "[表情包]"))
-                elif caption:
-                    tokens.append((False, f"[图片: {caption}]"))
                 else:
-                    tokens.append((False, "[图片]"))
+                    typed_tag: str | None = None
+                    if source and self._captioner is not None:
+                        analyze_fn = getattr(
+                            self._captioner, "analyze_inbound_image", None
+                        )
+                        if callable(analyze_fn):
+                            typed_res = await analyze_fn(source)
+                            if typed_res is not None:
+                                typed_tag = typed_res.format_tag(
+                                    nsfw_mode=self._config.vision.nsfw_mode
+                                )
+                        else:
+                            caption = await self._captioner.caption(source)
+                            if caption:
+                                typed_tag = f"[图片: {caption}]"
+                    tokens.append((False, typed_tag or "[图片]"))
             elif seg_type == "json":
                 tokens.append((False, _format_json_card(data)))
             elif seg_type == "forward":
