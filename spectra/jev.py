@@ -279,6 +279,8 @@ class _NormalizedDecisionResponse:
     answers: dict[str, Any]
     model: str
     input_tokens: int
+    input_payload: dict[str, Any] | None = None
+    raw_response: dict[str, Any] | None = None
 
 
 @dataclass(slots=True, frozen=True)
@@ -292,6 +294,8 @@ class JevDecision:
     model: str = ""
     input_tokens: int = 0
     degraded: bool = False
+    input_payload: dict[str, Any] | None = None
+    raw_response: dict[str, Any] | None = None
 
 
 @dataclass(slots=True, frozen=True)
@@ -314,6 +318,8 @@ class JevContinuityResult:
     model: str = ""
     input_tokens: int = 0
     degraded: bool = False
+    input_payload: dict[str, Any] | None = None
+    raw_response: dict[str, Any] | None = None
 
 
 @dataclass(slots=True, frozen=True)
@@ -397,6 +403,7 @@ class JevClient:
         state: Mapping[str, Any],
         questions: Mapping[str, Mapping[str, Any]],
         operation: str,
+        debug_out: dict[str, Any] | None = None,
     ) -> _NormalizedDecisionResponse | None:
         if self._closed:
             logger.warning("JevClient.%s called after close(); degrading.", operation)
@@ -417,6 +424,8 @@ class JevClient:
                 state=state,
                 questions=questions,
             )
+            if debug_out is not None:
+                debug_out["input_payload"] = payload
             body_bytes = json.dumps(
                 payload,
                 ensure_ascii=False,
@@ -458,6 +467,10 @@ class JevClient:
             )
             return None
 
+        raw_response = dict(data)
+        if debug_out is not None:
+            debug_out["raw_response"] = raw_response
+
         answers = normalize_decision_answers(data, protocol=self._profile.protocol)
         if answers is None:
             logger.warning(
@@ -487,6 +500,8 @@ class JevClient:
             answers=answers,
             model=model,
             input_tokens=input_tokens,
+            input_payload=payload,
+            raw_response=raw_response,
         )
 
     async def evaluate(
@@ -534,6 +549,7 @@ class JevClient:
         query: str,
         candidates: Sequence[str],
         threshold: float = 0.50,
+        debug_out: dict[str, Any] | None = None,
     ) -> JevRerankResult:
         """Score candidate memories against ``query`` in a single Jev decision call.
 
@@ -579,6 +595,7 @@ class JevClient:
             state=state,
             questions=questions,
             operation="rerank_memories",
+            debug_out=debug_out,
         )
         if normalized is None:
             return _degraded_rerank()
@@ -688,6 +705,8 @@ class JevClient:
             model=normalized.model,
             input_tokens=normalized.input_tokens,
             degraded=False,
+            input_payload=normalized.input_payload,
+            raw_response=normalized.raw_response,
         )
 
     async def select_sticker(
@@ -699,6 +718,7 @@ class JevClient:
         recent_messages: Sequence[str] = (),
         instructions: str | None = None,
         none_criteria: str | None = None,
+        debug_out: dict[str, Any] | None = None,
     ) -> JevStickerSelectResult:
         """Select the best matching sticker candidate or ``none`` via Jev."""
         if not candidates:
@@ -733,6 +753,7 @@ class JevClient:
             state=state,
             questions=questions,
             operation="select_sticker",
+            debug_out=debug_out,
         )
         if normalized is None:
             return _degraded_sticker_select()
@@ -906,6 +927,8 @@ class JevClient:
             model=normalized.model,
             input_tokens=normalized.input_tokens,
             degraded=False,
+            input_payload=normalized.input_payload,
+            raw_response=normalized.raw_response,
         )
 
     def _parse_effort(

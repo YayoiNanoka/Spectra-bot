@@ -209,7 +209,9 @@
     "enabled": true,
     "path": "data/traces.jsonl",
     "max_bytes": 20971520,
-    "backup_count": 5
+    "backup_count": 5,
+    "capture_payloads": true,
+    "payload_max_entries": 2000
   },
   "web_search": {
     "enabled": false,

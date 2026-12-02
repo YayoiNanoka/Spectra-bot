@@ -85,6 +85,7 @@ class GateDecision:
     reason: str
     jev: JevDecision | None = None
     decision_latency_ms: float = 0.0
+    effective_threshold: float | None = None
 
 
 @dataclass
@@ -465,6 +466,7 @@ class EntryGate:
             effort: EffortLevel,
             reason: str,
             jev: JevDecision | None = None,
+            effective_threshold: float | None = None,
         ) -> GateDecision:
             latency_ms = max(0.0, (self._clock() - started) * 1000.0)
             return GateDecision(
@@ -481,6 +483,7 @@ class EntryGate:
                 reason=reason,
                 jev=jev,
                 decision_latency_ms=latency_ms,
+                effective_threshold=effective_threshold,
             )
 
         # 0. Muted group short-circuit (covers groups muted during debounce).
@@ -726,6 +729,7 @@ class EntryGate:
                         effort="default",
                         reason="filtered_jev_degraded",
                         jev=jev_res,
+                        effective_threshold=effective_threshold,
                     )
                 )
                 return
@@ -737,6 +741,7 @@ class EntryGate:
                         effort=jev_res.effort,
                         reason="filtered_jev_rejected",
                         jev=jev_res,
+                        effective_threshold=effective_threshold,
                     )
                 )
                 return
@@ -748,6 +753,7 @@ class EntryGate:
                         effort=jev_res.effort,
                         reason="shadow_jev",
                         jev=jev_res,
+                        effective_threshold=effective_threshold,
                     )
                 )
                 return
@@ -759,6 +765,7 @@ class EntryGate:
                         effort=jev_res.effort,
                         reason="filtered_busy",
                         jev=jev_res,
+                        effective_threshold=effective_threshold,
                     )
                 )
                 return
@@ -768,6 +775,7 @@ class EntryGate:
                 effort=jev_res.effort,
                 reason="proactive_jev",
                 jev=jev_res,
+                effective_threshold=effective_threshold,
             )
             await self._run_trigger_locked(state, decision, is_proactive=True)
             return

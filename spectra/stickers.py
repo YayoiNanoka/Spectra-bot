@@ -932,6 +932,7 @@ class StickerStore:
         recent_messages: Sequence[str] = (),
         max_stickers: int | None = None,
         now: int | None = None,
+        debug_out: list[dict[str, Any]] | None = None,
     ) -> list[StickerRecord]:
         """Resolve extracted ``&&query&&`` intents into stickers via recall + Jev."""
         cap = (
@@ -953,7 +954,12 @@ class StickerStore:
                 if h.record.sha256 not in seen_shas
             ]
             if not hits:
+                if debug_out is not None:
+                    debug_out.append(
+                        {"query": query, "candidates": [], "selected": None}
+                    )
                 continue
+            jev_debug: dict[str, Any] = {}
             if self._config.jev_select_enabled and jev_client is not None:
                 sel = await jev_client.select_sticker(
                     query=query,
@@ -962,6 +968,7 @@ class StickerStore:
                     recent_messages=recent_messages,
                     instructions=self._config.prompts.jev_select_instructions,
                     none_criteria=self._config.prompts.jev_none_criteria,
+                    debug_out=jev_debug if debug_out is not None else None,
                 )
                 rec = (
                     hits[sel.selected_index].record
@@ -969,8 +976,42 @@ class StickerStore:
                     and 0 <= sel.selected_index < len(hits)
                     else None
                 )
+                if debug_out is not None:
+                    debug_out.append(
+                        {
+                            "query": query,
+                            "candidates": [
+                                {
+                                    "id": h.record.id,
+                                    "description": h.record.description,
+                                    "score": round(h.score, 4),
+                                }
+                                for h in hits
+                            ],
+                            "selected_key": sel.selected_key,
+                            "probability": sel.probability,
+                            "selected_id": rec.id if rec is not None else None,
+                            "jev": jev_debug,
+                        }
+                    )
             else:
                 rec = hits[0].record
+                if debug_out is not None:
+                    debug_out.append(
+                        {
+                            "query": query,
+                            "candidates": [
+                                {
+                                    "id": h.record.id,
+                                    "description": h.record.description,
+                                    "score": round(h.score, 4),
+                                }
+                                for h in hits
+                            ],
+                            "selected_id": rec.id,
+                            "jev": None,
+                        }
+                    )
             if rec is not None:
                 seen_shas.add(rec.sha256)
                 chosen.append(rec)
