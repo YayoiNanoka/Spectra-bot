@@ -10,6 +10,9 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
+import uuid
+import zlib
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
@@ -17,9 +20,81 @@ from pathlib import Path
 from typing import Any
 
 from spectra.config import TraceConfig
+from spectra.db import Database
 from spectra.gate import GateDecision
 
 logger = logging.getLogger(__name__)
+
+_TRACE_PAYLOAD_MIGRATIONS: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS trace_payloads (
+        trace_id TEXT PRIMARY KEY,
+        session_key TEXT NOT NULL,
+        reply_db_id INTEGER,
+        batch_db_ids_json TEXT NOT NULL DEFAULT '[]',
+        source TEXT NOT NULL DEFAULT 'gate',
+        reason TEXT NOT NULL DEFAULT '',
+        created_at INTEGER NOT NULL,
+        summary_json TEXT NOT NULL,
+        payload_zlib BLOB NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_trace_payloads_session_created
+        ON trace_payloads (session_key, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_trace_payloads_reply_db_id
+        ON trace_payloads (reply_db_id)
+        WHERE reply_db_id IS NOT NULL;
+    """,
+)
+
+
+def new_trace_id() -> str:
+    """Return a compact 16-hex-character trace identifier."""
+    return uuid.uuid4().hex[:16]
+
+
+def compute_cache_hit_rate(
+    input_other: int | None,
+    input_cached: int | None,
+) -> float | None:
+    """Return cached-input token ratio in ``[0.0, 1.0]`` or ``None``."""
+    if input_other is None and input_cached is None:
+        return None
+    other = max(0, int(input_other or 0))
+    cached = max(0, int(input_cached or 0))
+    total = other + cached
+    return round(cached / total, 4) if total > 0 else 0.0
+
+
+def extract_tool_steps(
+    messages: Sequence[dict[str, Any]],
+    *,
+    start_index: int,
+) -> list[dict[str, Any]]:
+    """Extract assistant tool-call turns and tool responses after ``start_index``."""
+    steps: list[dict[str, Any]] = []
+    for msg in messages[start_index:]:
+        role = msg.get("role")
+        if role == "tool":
+            steps.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": msg.get("tool_call_id"),
+                    "name": msg.get("name"),
+                    "content": msg.get("content"),
+                }
+            )
+        elif role == "assistant" and (
+            msg.get("tool_calls") or msg.get("reasoning_content")
+        ):
+            step: dict[str, Any] = {"role": "assistant"}
+            if msg.get("content") is not None:
+                step["content"] = msg.get("content")
+            if msg.get("reasoning_content"):
+                step["reasoning_content"] = msg.get("reasoning_content")
+            if msg.get("tool_calls"):
+                step["tool_calls"] = msg.get("tool_calls")
+            steps.append(step)
+    return steps
 
 
 def _utc_now_iso() -> str:
@@ -63,6 +138,12 @@ class TraceEntry:
     continuity_reason: str | None = None
     continuity_probability: float | None = None
     dry_run: bool = False
+    trace_id: str = ""
+    reply_db_id: int | None = None
+    reply_to_msg_id: str | None = None
+    persona_id: str | None = None
+    has_payload: bool = False
+    source: str = "gate"
 
     @classmethod
     def from_decision(
@@ -86,6 +167,12 @@ class TraceEntry:
         continuity_reason: str | None = None,
         continuity_probability: float | None = None,
         dry_run: bool = False,
+        trace_id: str | None = None,
+        reply_db_id: int | None = None,
+        reply_to_msg_id: str | None = None,
+        persona_id: str | None = None,
+        has_payload: bool = False,
+        source: str = "gate",
     ) -> TraceEntry:
         """Build a :class:`TraceEntry` from a :class:`GateDecision` and LLM stats."""
         jev = decision.jev
@@ -93,6 +180,12 @@ class TraceEntry:
             decision.decision_latency_ms
             if total_latency_ms is None
             else total_latency_ms
+        )
+        resolved_trace_id = (trace_id or "").strip() or new_trace_id()
+        resolved_reply_to = (
+            (decision.reply_to_msg_id or None)
+            if reply_to_msg_id is None
+            else reply_to_msg_id
         )
         return cls(
             timestamp=timestamp or _utc_now_iso(),
@@ -132,11 +225,21 @@ class TraceEntry:
             continuity_reason=continuity_reason,
             continuity_probability=continuity_probability,
             dry_run=dry_run,
+            trace_id=resolved_trace_id,
+            reply_db_id=reply_db_id,
+            reply_to_msg_id=resolved_reply_to,
+            persona_id=persona_id,
+            has_payload=has_payload,
+            source=source,
         )
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize this trace entry into a JSON-compatible dictionary."""
-        return asdict(self)
+        data = asdict(self)
+        for key in ("trace_id", "reply_db_id", "reply_to_msg_id", "persona_id"):
+            if data[key] in (None, ""):
+                data.pop(key, None)
+        return data
 
 
 def _rotate_trace_files_sync(path: Path, backup_count: int) -> None:
@@ -195,9 +298,12 @@ def read_recent_traces(
     """Read recent trace JSONL records from ``path`` (and ``path.1`` if needed)."""
     raw_lines = _read_tail_lines(path)
     min_desired = max(limit, 200)
-    backup_one = Path(f"{path}.1")
-    if len(raw_lines) < min_desired and backup_one.exists():
-        raw_lines = _read_tail_lines(backup_one) + raw_lines
+    for backup_idx in (1, 2):
+        if len(raw_lines) >= min_desired:
+            break
+        backup = Path(f"{path}.{backup_idx}")
+        if backup.exists():
+            raw_lines = _read_tail_lines(backup) + raw_lines
 
     records: list[dict[str, Any]] = []
     for line in raw_lines:
@@ -311,3 +417,134 @@ class TraceLogger:
                     self._config.path,
                     exc,
                 )
+
+
+class TracePayloadStore:
+    """SQLite store for zlib-compressed full-pipeline debug trace payloads."""
+
+    def __init__(self, db: Database) -> None:
+        self._db = db
+
+    async def init(self) -> None:
+        """Apply schema migrations for the ``trace_payloads`` module."""
+        await self._db.migrate("trace_payloads", _TRACE_PAYLOAD_MIGRATIONS)
+
+    async def save_payload(
+        self,
+        entry: TraceEntry,
+        payload: dict[str, Any],
+        *,
+        max_entries: int = 2000,
+        created_at: int | None = None,
+    ) -> str:
+        """Compress, upsert, and prune full trace payloads in SQLite."""
+        trace_id = (entry.trace_id or "").strip() or new_trace_id()
+        ts = int(time.time()) if created_at is None else int(created_at)
+        summary = {**entry.to_dict(), "trace_id": trace_id, "has_payload": True}
+        summary_json = json.dumps(
+            summary, ensure_ascii=False, separators=(",", ":"), default=str
+        )
+        batch_json = json.dumps(
+            [int(m) for m in entry.batch_db_ids], separators=(",", ":")
+        )
+        compressed = zlib.compress(
+            json.dumps(
+                payload, ensure_ascii=False, separators=(",", ":"), default=str
+            ).encode("utf-8"),
+            level=6,
+        )
+
+        async with self._db.transaction() as tx:
+            await tx.execute(
+                """
+                INSERT INTO trace_payloads (
+                    trace_id, session_key, reply_db_id, batch_db_ids_json,
+                    source, reason, created_at, summary_json, payload_zlib
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(trace_id) DO UPDATE SET
+                    session_key=excluded.session_key, reply_db_id=excluded.reply_db_id,
+                    batch_db_ids_json=excluded.batch_db_ids_json,
+                    source=excluded.source, reason=excluded.reason,
+                    created_at=excluded.created_at, summary_json=excluded.summary_json,
+                    payload_zlib=excluded.payload_zlib
+                """,
+                (
+                    trace_id,
+                    entry.session_key,
+                    entry.reply_db_id,
+                    batch_json,
+                    entry.source,
+                    entry.reason,
+                    ts,
+                    summary_json,
+                    compressed,
+                ),
+            )
+            if int(max_entries) > 0:
+                await tx.execute(
+                    "DELETE FROM trace_payloads WHERE rowid NOT IN ("
+                    "SELECT rowid FROM trace_payloads "
+                    "ORDER BY created_at DESC, rowid DESC LIMIT ?)",
+                    (int(max_entries),),
+                )
+        return trace_id
+
+    async def get_payload(self, trace_id: str) -> dict[str, Any] | None:
+        """Return decompressed ``{"summary": ..., "payload": ...}`` or ``None``."""
+        tid = trace_id.strip()
+        if not tid:
+            return None
+        row = await self._db.fetchone(
+            "SELECT summary_json, payload_zlib FROM trace_payloads WHERE trace_id = ?",
+            (tid,),
+        )
+        if row is None:
+            return None
+        try:
+            summary = json.loads(str(row["summary_json"]))
+            raw_bytes = zlib.decompress(bytes(row["payload_zlib"]))
+            payload = json.loads(raw_bytes.decode("utf-8"))
+        except (ValueError, zlib.error, UnicodeDecodeError) as exc:
+            logger.warning("Failed to decode trace payload %s: %s", tid, exc)
+            return None
+        return {"summary": summary, "payload": payload}
+
+    async def list_summaries_for_session_msgs(
+        self,
+        session_key: str,
+        msg_ids: Sequence[int],
+    ) -> list[dict[str, Any]]:
+        """Return parsed summary dicts matching any ID in ``msg_ids`` for a session."""
+        id_set = {int(mid) for mid in msg_ids}
+        if not id_set or not session_key.strip():
+            return []
+        rows = await self._db.fetchall(
+            """
+            SELECT reply_db_id, batch_db_ids_json, summary_json
+            FROM trace_payloads
+            WHERE session_key = ?
+            ORDER BY created_at ASC, rowid ASC
+            """,
+            (session_key.strip(),),
+        )
+        matched: list[dict[str, Any]] = []
+        for row in rows:
+            hit = row["reply_db_id"] is not None and int(row["reply_db_id"]) in id_set
+            if not hit:
+                try:
+                    batch_ids = json.loads(str(row["batch_db_ids_json"]))
+                except ValueError:
+                    batch_ids = []
+                if isinstance(batch_ids, list) and any(
+                    isinstance(mid, int) and mid in id_set for mid in batch_ids
+                ):
+                    hit = True
+            if not hit:
+                continue
+            try:
+                summary = json.loads(str(row["summary_json"]))
+            except ValueError:
+                continue
+            if isinstance(summary, dict):
+                matched.append(summary)
+        return matched

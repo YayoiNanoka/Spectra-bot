@@ -48,6 +48,14 @@ from spectra.stickers import (
     extract_sticker_queries,
     load_sticker_base64_uri,
 )
+from spectra.trace import (
+    TraceEntry,
+    TraceLogger,
+    TracePayloadStore,
+    compute_cache_hit_rate,
+    extract_tool_steps,
+    new_trace_id,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -138,6 +146,8 @@ class ProactiveChatScheduler:
         jev_client: JevClient | None = None,
         poke_manager: PokeManager | None = None,
         diary_store: DiaryStore | None = None,
+        trace_logger: TraceLogger | None = None,
+        trace_payload_store: TracePayloadStore | None = None,
         tools: Sequence[ToolSpec] = (),
         sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
         wall_clock_fn: Callable[[], float] = time.time,
@@ -155,6 +165,8 @@ class ProactiveChatScheduler:
         self._jev_client = jev_client
         self._poke_manager = poke_manager
         self._diary_store = diary_store
+        self._trace_logger = trace_logger
+        self._trace_payload_store = trace_payload_store
         self._tools: tuple[ToolSpec, ...] = _merge_tools(tools, ())
         self._sleep_fn = sleep_fn
         self._wall_clock_fn = wall_clock_fn
@@ -517,12 +529,29 @@ class ProactiveChatScheduler:
             )
             turn_tools = _merge_tools(turn_tools, (recall_tool,))
 
+        started = time.monotonic()
+        context_snapshot = list(context_messages)
+        llm_started = time.monotonic()
         result = await self._llm_client.run_tool_loop(
             context_messages,
             tools=turn_tools,
             effort="default",
             session_key=session_key,
         )
+        llm_latency_ms = max(0.0, (time.monotonic() - llm_started) * 1000.0)
+        tool_steps = extract_tool_steps(
+            result.messages,
+            start_index=len(context_messages),
+        )
+        tool_names = [
+            str(fn.get("name"))
+            for step in tool_steps
+            if step.get("role") == "assistant"
+            for call in (step.get("tool_calls") or [])
+            if isinstance(call, dict)
+            and isinstance(fn := call.get("function"), dict)
+            and fn.get("name")
+        ]
 
         raw_reply = clean_assistant_text(result.content)
         sticker_queries: list[str] = []
@@ -537,6 +566,7 @@ class ProactiveChatScheduler:
 
         resolved_stickers: list[StickerRecord] = []
         outbound_stickers: list[OutboundSticker] = []
+        sticker_debug: list[dict[str, Any]] = []
         if (
             sticker_queries
             and self._config.stickers.enabled
@@ -558,6 +588,9 @@ class ProactiveChatScheduler:
                         jev_client=self._jev_client,
                         reply_text=reply_text,
                         recent_messages=[r.content for r in recent_rows],
+                        debug_out=sticker_debug
+                        if self._config.trace.capture_payloads
+                        else None,
                     )
                 )
                 for rec in resolved_stickers:
@@ -573,9 +606,11 @@ class ProactiveChatScheduler:
                             )
                         )
 
+        reply_db_id: int | None = None
+        reply_sent = False
         if not reply_text and not outbound_stickers:
             if poke_sent_targets:
-                await self._message_store.append_message(
+                reply_db_id = await self._message_store.append_message(
                     group_id=None,
                     user_id=uid,
                     sender_name=self._config.napcat.bot_name,
@@ -584,20 +619,123 @@ class ProactiveChatScheduler:
                     created_at=now_ts,
                 )
                 await self._session_store.record_turn(session_key, message_at=now_ts)
-                return True
-            return False
+                reply_sent = True
+        else:
+            send_kwargs: dict[str, Any] = {
+                "group_id": None,
+                "user_id": uid,
+            }
+            if outbound_stickers:
+                send_kwargs["stickers"] = outbound_stickers
+            sent_res = await self._adapter.send_reply(reply_text, **send_kwargs)
+            if isinstance(sent_res, int) and not isinstance(sent_res, bool):
+                reply_db_id = sent_res
+            if resolved_stickers and self._sticker_store is not None:
+                await self._sticker_store.record_used([r.id for r in resolved_stickers])
+            await self._session_store.record_turn(session_key, message_at=now_ts)
+            reply_sent = True
 
-        send_kwargs: dict[str, Any] = {
-            "group_id": None,
-            "user_id": uid,
-        }
-        if outbound_stickers:
-            send_kwargs["stickers"] = outbound_stickers
-        await self._adapter.send_reply(reply_text, **send_kwargs)
-        if resolved_stickers and self._sticker_store is not None:
-            await self._sticker_store.record_used([r.id for r in resolved_stickers])
-        await self._session_store.record_turn(session_key, message_at=now_ts)
-        return True
+        if self._trace_logger is not None or self._trace_payload_store is not None:
+            capture = bool(
+                self._config.trace.capture_payloads
+                and self._trace_payload_store is not None
+            )
+            dry_run = bool(
+                getattr(self._adapter, "is_dry_run", lambda _g=None: False)(None)
+                if self._adapter is not None
+                else self._config.napcat.dry_run
+            )
+            entry = TraceEntry(
+                timestamp=datetime.fromtimestamp(now_ts, tz=ZoneInfo("UTC")).isoformat(
+                    timespec="milliseconds"
+                ),
+                session_key=session_key,
+                group_id=None,
+                user_id=uid,
+                batch_size=0,
+                batch_db_ids=[],
+                batch_mentioned=False,
+                should_reply=True,
+                shadow=False,
+                reason="proactive_checkin",
+                effort="default",
+                decision_latency_ms=0.0,
+                llm_model=self._config.llm.model,
+                steps=result.steps,
+                tool_calls=tool_names,
+                input_other_tokens=result.usage.input_other,
+                input_cached_tokens=result.usage.input_cached,
+                output_tokens=result.usage.output,
+                reply_chars=len(reply_text),
+                reply_sent=reply_sent,
+                llm_latency_ms=round(llm_latency_ms, 3),
+                total_latency_ms=round(
+                    max(0.0, (time.monotonic() - started) * 1000.0), 3
+                ),
+                dry_run=dry_run,
+                trace_id=new_trace_id(),
+                reply_db_id=reply_db_id,
+                persona_id=persona.persona_id,
+                has_payload=capture,
+                source="proactive",
+            )
+            if self._trace_logger is not None:
+                await self._trace_logger.write(entry)
+            if capture and self._trace_payload_store is not None:
+                payload = {
+                    "gate": {
+                        "source": "proactive",
+                        "reason": "proactive_checkin",
+                        "unanswered_count": state.unanswered_count,
+                    },
+                    "context": {
+                        "persona_id": persona.persona_id,
+                        "llm_input_messages": context_snapshot,
+                    },
+                    "llm": {
+                        "model": self._config.llm.model,
+                        "effort": "default",
+                        "steps": result.steps,
+                        "llm_latency_ms": round(llm_latency_ms, 3),
+                        "input_other_tokens": result.usage.input_other,
+                        "input_cached_tokens": result.usage.input_cached,
+                        "output_tokens": result.usage.output,
+                        "cache_hit_rate": compute_cache_hit_rate(
+                            result.usage.input_other, result.usage.input_cached
+                        ),
+                        "tool_steps": tool_steps,
+                        "raw_reply": raw_reply,
+                        "reply_text": reply_text,
+                    },
+                    "delivery": {
+                        "dry_run": dry_run,
+                        "reply_db_id": reply_db_id,
+                        "sticker_queries": sticker_queries,
+                        "sticker_debug": sticker_debug,
+                        "stickers_sent": [
+                            {
+                                "id": r.id,
+                                "description": r.description,
+                                "category": r.category,
+                            }
+                            for r in resolved_stickers
+                        ],
+                        "poke_sent_targets": poke_sent_targets,
+                        "error": None,
+                    },
+                }
+                try:
+                    await self._trace_payload_store.save_payload(
+                        entry,
+                        payload,
+                        max_entries=self._config.trace.payload_max_entries,
+                        created_at=now_ts,
+                    )
+                except Exception:
+                    logger.warning(
+                        "Failed to save proactive trace payload.", exc_info=True
+                    )
+        return reply_sent
 
     def start(self) -> None:
         """Start the periodic background scheduling task if not already running."""

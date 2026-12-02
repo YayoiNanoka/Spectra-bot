@@ -10,7 +10,7 @@ import re
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
 
 import aiosqlite
 
@@ -524,6 +524,152 @@ class MessageStore:
         return sorted(counts, key=lambda u: (-counts[u], -last_seen[u], u))[
             : int(limit)
         ]
+
+    async def list_chat_sessions(
+        self,
+        *,
+        chat_type: str = "all",
+        q: str = "",
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        """Aggregate distinct group and private chat sessions by latest message."""
+        cap = max(0, int(limit))
+        if cap == 0:
+            return []
+        ct = chat_type.strip().lower()
+        where_clause = ""
+        if ct == "group":
+            where_clause = "WHERE group_id IS NOT NULL"
+        elif ct == "private":
+            where_clause = "WHERE group_id IS NULL"
+
+        rows = await self._db.fetchall(
+            f"""
+            WITH grouped AS (
+                SELECT
+                    CASE WHEN group_id IS NOT NULL
+                        THEN 'group:' || group_id ELSE 'private:' || user_id
+                    END AS session_key,
+                    CASE WHEN group_id IS NOT NULL
+                        THEN 'group' ELSE 'private' END AS chat_type,
+                    group_id,
+                    CASE WHEN group_id IS NULL THEN user_id END AS peer_user_id,
+                    MAX(id) AS last_message_id, COUNT(*) AS message_count
+                FROM messages {where_clause} GROUP BY session_key
+            )
+            SELECT g.session_key, g.chat_type, g.group_id, g.peer_user_id,
+                   g.last_message_id, g.message_count,
+                   m.sender_name AS last_sender_name, m.content AS last_content,
+                   m.created_at AS last_created_at
+            FROM grouped g JOIN messages m ON m.id = g.last_message_id
+            ORDER BY g.last_message_id DESC
+            """
+        )
+        needle = q.strip().lower()
+        sessions: list[dict[str, Any]] = []
+        for row in rows:
+            item: dict[str, Any] = {
+                "session_key": str(row["session_key"]),
+                "chat_type": str(row["chat_type"]),
+                "group_id": str(row["group_id"])
+                if row["group_id"] is not None
+                else None,
+                "user_id": str(row["peer_user_id"])
+                if row["peer_user_id"] is not None
+                else None,
+                "last_message_id": int(row["last_message_id"]),
+                "last_sender_name": str(row["last_sender_name"]),
+                "last_content": str(row["last_content"]),
+                "last_created_at": int(row["last_created_at"]),
+                "message_count": int(row["message_count"]),
+            }
+            if (
+                needle
+                and needle
+                not in " ".join(
+                    str(item.get(k) or "")
+                    for k in (
+                        "session_key",
+                        "group_id",
+                        "user_id",
+                        "last_sender_name",
+                        "last_content",
+                    )
+                ).lower()
+            ):
+                continue
+            sessions.append(item)
+            if len(sessions) >= cap:
+                break
+        return sessions
+
+    async def get_chat_messages_page(
+        self,
+        *,
+        group_id: str | None,
+        user_id: str | None,
+        before_id: int | None = None,
+        limit: int = 50,
+        q: str = "",
+    ) -> dict[str, Any]:
+        """Return a reverse-paginated page of messages in ascending ``id`` order."""
+        cap = max(1, min(100, int(limit)))
+        clauses: list[str] = []
+        params: list[Any] = []
+        if group_id is not None:
+            clauses.append("group_id = ?")
+            params.append(str(group_id))
+        else:
+            clauses.append("group_id IS NULL AND user_id = ?")
+            params.append(str(user_id or ""))
+        if before_id is not None:
+            clauses.append("id < ?")
+            params.append(int(before_id))
+        needle = q.strip()
+        if needle:
+            escaped = (
+                needle.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            )
+            like = f"%{escaped}%"
+            clauses.append(
+                "(content LIKE ? ESCAPE '\\' OR sender_name LIKE ? ESCAPE '\\')"
+            )
+            params.extend([like, like])
+
+        where_sql = " AND ".join(clauses)
+        rows = await self._db.fetchall(
+            f"""
+            SELECT {_SELECT_COLUMNS}
+            FROM messages
+            WHERE {where_sql}
+            ORDER BY id DESC
+            LIMIT ?
+            """,
+            (*params, cap + 1),
+        )
+        has_more = len(rows) > cap
+        page_rows = rows[:cap]
+        page_rows.reverse()
+        messages = [
+            {
+                "id": int(r["id"]),
+                "group_id": str(r["group_id"]) if r["group_id"] is not None else None,
+                "user_id": str(r["user_id"]),
+                "sender_name": str(r["sender_name"]),
+                "role": str(r["role"]),
+                "content": str(r["content"]),
+                "created_at": int(r["created_at"]),
+                "platform_message_id": r["platform_message_id"],
+                "reply_to_message_id": r["reply_to_message_id"],
+            }
+            for r in page_rows
+        ]
+        return {
+            "messages": messages,
+            "has_more": has_more,
+            "oldest_id": messages[0]["id"] if messages else None,
+            "newest_id": messages[-1]["id"] if messages else None,
+        }
 
     async def cleanup_expired_messages(
         self,

@@ -1702,6 +1702,23 @@ class TraceConfig(BaseModel):
         title="追踪日志备份份数",
         description="追踪日志轮转后保留的历史归档文件数量（1~30）。",
     )
+    capture_payloads: bool = Field(
+        default=True,
+        title="采集完整调试载荷",
+        description=(
+            "开启后将每轮 Jev 原始输入输出、完整 LLM 上下文消息、工具调用明细与"
+            "表情包选图载荷压缩存入 SQLite，供调试聊天室透视查看。"
+        ),
+    )
+    payload_max_entries: int = Field(
+        default=2000,
+        ge=50,
+        title="调试载荷最大保留条数",
+        description=(
+            "trace_payloads 表保留的最新轮次上限，"
+            "超出后自动淘汰最早记录以控制数据库体积。"
+        ),
+    )
 
 
 WebSearchProvider = Literal[

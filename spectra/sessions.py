@@ -126,6 +126,7 @@ class EpisodeResolution:
     reason: str
     continuity_probability: float | None = None
     closed_episode: ClosedEpisode | None = None
+    continuity_debug: dict[str, Any] | None = None
 
 
 def _normalize_injected_speaker_ids(user_ids: Sequence[str]) -> tuple[str, ...]:
@@ -831,6 +832,7 @@ class SessionStore:
         should_continue = False
         reason = ""
         prob: float | None = None
+        continuity_debug: dict[str, Any] | None = None
 
         if gap >= hard_timeout_sec:
             should_continue = False
@@ -888,6 +890,14 @@ class SessionStore:
                         threshold=self._config.continuity_threshold,
                     )
                     prob = cont.probability
+                    continuity_debug = {
+                        "model": cont.model,
+                        "probability": cont.probability,
+                        "should_continue": cont.should_continue,
+                        "degraded": cont.degraded,
+                        "input_payload": cont.input_payload,
+                        "raw_response": cont.raw_response,
+                    }
                     if cont.degraded:
                         should_continue = False
                         reason = "jev_degraded_new_episode"
@@ -929,6 +939,7 @@ class SessionStore:
                 reason=reason,
                 continuity_probability=prob,
                 closed_episode=None,
+                continuity_debug=continuity_debug,
             )
 
         # Start a new episode and close the previous one if non-empty.
@@ -1005,6 +1016,7 @@ class SessionStore:
             reason=reason,
             continuity_probability=prob,
             closed_episode=closed_episode,
+            continuity_debug=continuity_debug,
         )
 
     async def _fetch_active_messages(

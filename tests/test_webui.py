@@ -588,6 +588,8 @@ async def test_run_bot_starts_and_closes_webui_when_enabled(
     sentinel_diary_store = object()
     sentinel_diary_manager = object()
     sentinel_memory_store = object()
+    sentinel_message_store = object()
+    sentinel_trace_payload_store = object()
     sentinel_adapter = object()
 
     class FakeBot:
@@ -599,6 +601,8 @@ async def test_run_bot_starts_and_closes_webui_when_enabled(
             self.diary_store: Any = None
             self.diary_manager: Any = None
             self.memory_store: Any = None
+            self.message_store: Any = None
+            self.trace_payload_store: Any = None
             self.adapter: Any = None
 
         async def start(self) -> None:
@@ -608,6 +612,8 @@ async def test_run_bot_starts_and_closes_webui_when_enabled(
             self.diary_store = sentinel_diary_store
             self.diary_manager = sentinel_diary_manager
             self.memory_store = sentinel_memory_store
+            self.message_store = sentinel_message_store
+            self.trace_payload_store = sentinel_trace_payload_store
             self.adapter = sentinel_adapter
 
         def request_shutdown(self) -> None:
@@ -633,6 +639,8 @@ async def test_run_bot_starts_and_closes_webui_when_enabled(
             diary_store: Any = None,
             diary_manager: Any = None,
             memory_store: Any = None,
+            message_store: Any = None,
+            trace_payload_store: Any = None,
             adapter: Any = None,
             log_buffer: Any = None,
         ) -> None:
@@ -643,6 +651,8 @@ async def test_run_bot_starts_and_closes_webui_when_enabled(
             assert diary_store is sentinel_diary_store
             assert diary_manager is sentinel_diary_manager
             assert memory_store is sentinel_memory_store
+            assert message_store is sentinel_message_store
+            assert trace_payload_store is sentinel_trace_payload_store
             assert adapter is sentinel_adapter
             self._stop = asyncio.Event()
 

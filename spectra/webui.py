@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import hmac
 import importlib.metadata
 import importlib.resources
@@ -11,13 +12,16 @@ import json
 import logging
 import re
 import socket
+from collections import OrderedDict
 from collections.abc import Callable
 from datetime import date, datetime
+from html import escape as html_escape
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Self
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
+import httpx
 from hypercorn.asyncio import serve as hypercorn_serve
 from hypercorn.config import Config as HypercornConfig
 from hypercorn.config import Sockets
@@ -37,6 +41,7 @@ from spectra.diary import (
 from spectra.embedding import EmbeddingClient
 from spectra.log_system import RingBufferLogHandler, read_log_file_tail
 from spectra.memory import MemoryStore
+from spectra.messages import MessageStore
 from spectra.personas import (
     SYSTEM_DEFAULT_PERSONA_ID,
     PersonaExistsError,
@@ -44,7 +49,7 @@ from spectra.personas import (
     PersonaStore,
 )
 from spectra.stickers import StickerRecord, StickerStore
-from spectra.trace import read_recent_traces
+from spectra.trace import TracePayloadStore, read_recent_traces
 from spectra.vision import ImageCaptioner
 
 if TYPE_CHECKING:
@@ -60,6 +65,51 @@ _STATIC_ASSETS: dict[str, tuple[str, str]] = {
     "webui.css": ("webui.css", "text/css; charset=utf-8"),
     "webui.js": ("webui.js", "text/javascript; charset=utf-8"),
 }
+_AVATAR_CACHE_MAX_SIZE = 256
+_AVATAR_PALETTE: tuple[tuple[str, str], ...] = (
+    ("#3B82F6", "#EFF6FF"),
+    ("#10B981", "#ECFDF5"),
+    ("#F59E0B", "#FFFBEB"),
+    ("#EC4899", "#FDF2F8"),
+    ("#8B5CF6", "#F5F3FF"),
+    ("#06B6D4", "#ECFEFF"),
+    ("#EF4444", "#FEF2F2"),
+    ("#6366F1", "#EEF2FF"),
+)
+
+
+def _parse_chat_session_key(
+    session_key: str,
+) -> tuple[str, str | None, str | None] | None:
+    """Validate and split ``group:<id>`` or ``private:<id>``."""
+    raw = session_key.strip()
+    if raw.startswith("group:"):
+        gid = raw[6:].strip()
+        return ("group", gid, None) if gid else None
+    if raw.startswith("private:"):
+        uid = raw[8:].strip()
+        return ("private", None, uid) if uid else None
+    return None
+
+
+def _build_fallback_avatar_svg(kind: str, target_id: str) -> bytes:
+    """Generate a lightweight deterministic SVG initials avatar."""
+    digest = hashlib.sha256(f"{kind}:{target_id}".encode()).digest()
+    bg, fg = _AVATAR_PALETTE[digest[0] % len(_AVATAR_PALETTE)]
+    cleaned = target_id.strip()
+    label = cleaned[-2:] if cleaned.isdigit() else cleaned[:2].upper()
+    if not label:
+        label = "G" if kind == "group" else "U"
+    safe_label = html_escape(label)
+    svg = (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" '
+        'viewBox="0 0 100 100">'
+        f'<rect width="100" height="100" rx="18" fill="{bg}"/>'
+        f'<text x="50" y="57" text-anchor="middle" fill="{fg}" '
+        'font-family="system-ui,-apple-system,sans-serif" font-size="36" '
+        f'font-weight="600">{safe_label}</text></svg>'
+    )
+    return svg.encode("utf-8")
 
 
 def _get_package_version() -> str:
@@ -537,6 +587,8 @@ def create_webui_app(
     diary_store: DiaryStore | None = None,
     diary_manager: DiaryManager | None = None,
     memory_store: MemoryStore | None = None,
+    message_store: MessageStore | None = None,
+    trace_payload_store: TracePayloadStore | None = None,
     adapter: NapCatAdapter | None = None,
     log_buffer: RingBufferLogHandler | None = None,
 ) -> Quart:
@@ -569,6 +621,10 @@ def create_webui_app(
     owned_sticker_store: StickerStore | None = None
     owned_diary_store: DiaryStore | None = None
     owned_memory_store: MemoryStore | None = None
+    owned_message_store: MessageStore | None = None
+    owned_trace_payload_store: TracePayloadStore | None = None
+    owned_avatar_client: httpx.AsyncClient | None = None
+    avatar_cache: OrderedDict[tuple[str, str], tuple[bytes, str]] = OrderedDict()
     import_task: asyncio.Task[None] | None = None
     import_job: dict[str, Any] = {
         "running": False,
@@ -695,10 +751,60 @@ def create_webui_app(
             owned_memory_store = store
             return store
 
+    async def _get_message_store() -> MessageStore:
+        nonlocal owned_message_store
+        if message_store is not None:
+            return message_store
+        if owned_message_store is not None:
+            return owned_message_store
+        async with store_lock:
+            if owned_message_store is not None:
+                return owned_message_store
+            cfg = await asyncio.to_thread(
+                _load_standalone_app_config,
+                resolved_config_path,
+            )
+            db_path = _resolve_relative_path(cfg.db.path, resolved_config_path.parent)
+            db = await _ensure_owned_db(db_path)
+            store = MessageStore(db)
+            await store.init()
+            owned_message_store = store
+            return store
+
+    async def _get_trace_payload_store() -> TracePayloadStore:
+        nonlocal owned_trace_payload_store
+        if trace_payload_store is not None:
+            return trace_payload_store
+        if owned_trace_payload_store is not None:
+            return owned_trace_payload_store
+        async with store_lock:
+            if owned_trace_payload_store is not None:
+                return owned_trace_payload_store
+            cfg = await asyncio.to_thread(
+                _load_standalone_app_config,
+                resolved_config_path,
+            )
+            db_path = _resolve_relative_path(cfg.db.path, resolved_config_path.parent)
+            db = await _ensure_owned_db(db_path)
+            store = TracePayloadStore(db)
+            await store.init()
+            owned_trace_payload_store = store
+            return store
+
+    def _get_avatar_client() -> httpx.AsyncClient:
+        nonlocal owned_avatar_client
+        if owned_avatar_client is None:
+            owned_avatar_client = httpx.AsyncClient(
+                timeout=3.0,
+                follow_redirects=True,
+            )
+        return owned_avatar_client
+
     async def _close_owned_resources() -> None:
         nonlocal owned_db, owned_persona_store, owned_captioner
         nonlocal owned_embedding_client, owned_sticker_store, owned_diary_store
-        nonlocal owned_memory_store, import_task
+        nonlocal owned_memory_store, owned_message_store, owned_trace_payload_store
+        nonlocal owned_avatar_client, import_task
         task = import_task
         import_task = None
         if task is not None and not task.done():
@@ -707,14 +813,21 @@ def create_webui_app(
         async with store_lock:
             captioner = owned_captioner
             embedding_client = owned_embedding_client
+            avatar_client = owned_avatar_client
             db = owned_db
             owned_captioner = None
             owned_embedding_client = None
+            owned_avatar_client = None
             owned_sticker_store = None
             owned_diary_store = None
             owned_memory_store = None
+            owned_message_store = None
+            owned_trace_payload_store = None
             owned_persona_store = None
             owned_db = None
+            avatar_cache.clear()
+        if avatar_client is not None:
+            await avatar_client.aclose()
         if captioner is not None:
             await captioner.close()
         if embedding_client is not None:
@@ -1960,6 +2073,252 @@ def create_webui_app(
         )
         return jsonify({"enabled": cfg.memory.enabled, **result}), 200
 
+    def _json_err(status: int, error: str, detail: str) -> tuple[Response, int]:
+        return jsonify({"error": error, "detail": detail}), status
+
+    @app.get("/api/chats")
+    async def _get_chats() -> Response | tuple[Response, int]:
+        if (denied := _check_auth()) is not None:
+            return denied
+        chat_type = request.args.get("chat_type", "all").strip().lower() or "all"
+        if chat_type not in {"all", "group", "private"}:
+            return _json_err(
+                400, "Bad Request", "chat_type 仅支持 all、group 或 private。"
+            )
+        q = request.args.get("q", "").strip()
+        try:
+            limit = max(1, min(200, int(request.args.get("limit", "100"))))
+        except ValueError:
+            limit = 100
+
+        cfg = await asyncio.to_thread(_load_standalone_app_config, resolved_config_path)
+        raw_sessions = await (await _get_message_store()).list_chat_sessions(
+            chat_type=chat_type, q="", limit=max(limit * 2, 200) if q else limit
+        )
+        bot_name = cfg.napcat.bot_name.strip() or "Spectra"
+
+        async def _resolve_name(sess: dict[str, Any]) -> str:
+            is_grp = sess["chat_type"] == "group"
+            tid = str(sess.get("group_id" if is_grp else "user_id") or "")
+            fn = getattr(
+                adapter, "get_group_name" if is_grp else "get_user_nickname", None
+            )
+            if adapter is not None and tid and callable(fn):
+                try:
+                    name = await asyncio.wait_for(fn(tid), timeout=1.0)
+                    if isinstance(name, str) and name.strip():
+                        return name.strip()
+                except Exception:
+                    pass
+            if is_grp:
+                return f"群 {tid}" if tid else sess["session_key"]
+            last = str(sess.get("last_sender_name") or "").strip()
+            return last if (last and last != bot_name) else (tid or sess["session_key"])
+
+        names = await asyncio.gather(*(_resolve_name(s) for s in raw_sessions))
+        needle, enriched = q.lower(), []
+        mute_fn = (
+            getattr(adapter, "is_group_muted", None) if adapter is not None else None
+        )
+        for sess, display_name in zip(raw_sessions, names, strict=True):
+            gid = sess.get("group_id")
+            item = {
+                **sess,
+                "display_name": display_name,
+                "is_muted": bool(gid and callable(mute_fn) and mute_fn(gid)),
+                "is_dry_run": bool(
+                    cfg.napcat.is_dry_run(gid) if gid else cfg.napcat.dry_run
+                ),
+            }
+            if needle:
+                hay = " ".join(
+                    str(item.get(k) or "")
+                    for k in (
+                        "session_key",
+                        "display_name",
+                        "group_id",
+                        "user_id",
+                        "last_sender_name",
+                        "last_content",
+                    )
+                ).lower()
+                if needle not in hay:
+                    continue
+            enriched.append(item)
+            if len(enriched) >= limit:
+                break
+        return jsonify({"sessions": enriched, "total": len(enriched)}), 200
+
+    @app.get("/api/chats/<session_key>/messages")
+    async def _get_chat_messages(session_key: str) -> Response | tuple[Response, int]:
+        if (denied := _check_auth()) is not None:
+            return denied
+        parsed = _parse_chat_session_key(session_key)
+        if parsed is None:
+            return _json_err(
+                400,
+                "Bad Request",
+                "session_key 格式必须为 group:<id> 或 private:<id>。",
+            )
+        _, gid, uid = parsed
+        before_raw = request.args.get("before_id", "").strip()
+        try:
+            before_id = int(before_raw) if before_raw else None
+        except ValueError:
+            return _json_err(400, "Bad Request", "before_id 必须为整数。")
+        try:
+            limit = max(1, min(100, int(request.args.get("limit", "50"))))
+        except ValueError:
+            limit = 50
+        q = request.args.get("q", "").strip()
+
+        cfg = await asyncio.to_thread(_load_standalone_app_config, resolved_config_path)
+        page = await (await _get_message_store()).get_chat_messages_page(
+            group_id=gid, user_id=uid, before_id=before_id, limit=limit, q=q
+        )
+        msg_ids = [int(m["id"]) for m in page["messages"]]
+        msg_id_set, sk = set(msg_ids), session_key.strip()
+        traces: list[dict[str, Any]] = []
+        seen_tids: set[str] = set()
+        if msg_ids:
+            for summary in await (
+                await _get_trace_payload_store()
+            ).list_summaries_for_session_msgs(sk, msg_ids):
+                tid = str(summary.get("trace_id") or "").strip()
+                if tid and tid not in seen_tids:
+                    seen_tids.add(tid)
+                    traces.append(summary)
+            trace_path = _resolve_relative_path(
+                cfg.trace.path, resolved_config_path.parent
+            )
+            recent = await asyncio.to_thread(
+                read_recent_traces, trace_path, session_key=sk, limit=200
+            )
+            for idx, rec in enumerate(reversed(recent.get("entries") or [])):
+                if rec.get("session_key") != sk:
+                    continue
+                reply_id, batch_ids = (
+                    rec.get("reply_db_id"),
+                    rec.get("batch_db_ids") or [],
+                )
+                if not (
+                    (isinstance(reply_id, int) and reply_id in msg_id_set)
+                    or (
+                        isinstance(batch_ids, list)
+                        and any(
+                            isinstance(m, int) and m in msg_id_set for m in batch_ids
+                        )
+                    )
+                ):
+                    continue
+                tid = (
+                    str(rec.get("trace_id") or "").strip()
+                    or f"legacy:{rec.get('timestamp', '')}:{idx}"
+                )
+                if tid not in seen_tids:
+                    seen_tids.add(tid)
+                    traces.append(
+                        rec
+                        if rec.get("trace_id")
+                        else {**rec, "trace_id": tid, "has_payload": False}
+                    )
+
+        traces_by_msg_id: dict[str, list[str]] = {}
+        for tr in traces:
+            tid = str(tr.get("trace_id") or "").strip()
+            if not tid:
+                continue
+            linked = [
+                mid
+                for mid in (
+                    [tr.get("reply_db_id")] + list(tr.get("batch_db_ids") or [])
+                )
+                if isinstance(mid, int) and mid in msg_id_set
+            ]
+            for mid in dict.fromkeys(linked):
+                bucket = traces_by_msg_id.setdefault(str(mid), [])
+                if tid not in bucket:
+                    bucket.append(tid)
+
+        return (
+            jsonify(
+                {
+                    **page,
+                    "session_key": sk,
+                    "bot_name": cfg.napcat.bot_name.strip() or "Spectra",
+                    "bot_self_id": getattr(adapter, "self_id", None)
+                    if adapter is not None
+                    else None,
+                    "traces": traces,
+                    "traces_by_msg_id": traces_by_msg_id,
+                }
+            ),
+            200,
+        )
+
+    @app.get("/api/traces/<trace_id>/payload")
+    async def _get_trace_payload(trace_id: str) -> Response | tuple[Response, int]:
+        if (denied := _check_auth()) is not None:
+            return denied
+        data = await (await _get_trace_payload_store()).get_payload(trace_id)
+        return (
+            (jsonify(data), 200)
+            if data is not None
+            else _json_err(404, "Not Found", "未找到对应的追踪载荷记录。")
+        )
+
+    @app.get("/api/avatar/<kind>/<target_id>")
+    async def _get_avatar(kind: str, target_id: str) -> Response | tuple[Response, int]:
+        if (denied := _check_auth()) is not None:
+            return denied
+        ck, cid = kind.strip().lower(), target_id.strip()
+        if ck not in {"user", "group"} or not cid:
+            return _json_err(
+                400, "Bad Request", "头像类型仅支持 user 或 group，且目标 ID 不能为空。"
+            )
+        key = (ck, cid)
+        if (cached := avatar_cache.get(key)) is not None:
+            avatar_cache.move_to_end(key)
+            return Response(
+                cached[0],
+                status=200,
+                mimetype=cached[1],
+                headers={"Cache-Control": "public, max-age=3600"},
+            )
+        if cid.isascii() and cid.isdigit() and 5 <= len(cid) <= 15:
+            url = (
+                f"https://q1.qlogo.cn/g?b=qq&nk={cid}&s=100"
+                if ck == "user"
+                else f"https://p.qlogo.cn/gh/{cid}/{cid}/100"
+            )
+            try:
+                resp = await _get_avatar_client().get(url)
+                ct = (
+                    resp.headers.get("content-type", "")
+                    .split(";", 1)[0]
+                    .strip()
+                    .lower()
+                )
+                if resp.status_code == 200 and ct.startswith("image/") and resp.content:
+                    avatar_cache[key] = (resp.content, ct)
+                    avatar_cache.move_to_end(key)
+                    while len(avatar_cache) > _AVATAR_CACHE_MAX_SIZE:
+                        avatar_cache.popitem(last=False)
+                    return Response(
+                        resp.content,
+                        status=200,
+                        mimetype=ct,
+                        headers={"Cache-Control": "public, max-age=3600"},
+                    )
+            except Exception:
+                pass
+        return Response(
+            _build_fallback_avatar_svg(ck, cid),
+            status=200,
+            mimetype="image/svg+xml",
+            headers={"Cache-Control": "public, max-age=300"},
+        )
+
     return app
 
 
@@ -1991,6 +2350,8 @@ class WebUIServer:
         diary_store: DiaryStore | None = None,
         diary_manager: DiaryManager | None = None,
         memory_store: MemoryStore | None = None,
+        message_store: MessageStore | None = None,
+        trace_payload_store: TracePayloadStore | None = None,
         adapter: NapCatAdapter | None = None,
         log_buffer: RingBufferLogHandler | None = None,
     ) -> None:
@@ -2013,6 +2374,8 @@ class WebUIServer:
             diary_store=diary_store,
             diary_manager=diary_manager,
             memory_store=memory_store,
+            message_store=message_store,
+            trace_payload_store=trace_payload_store,
             adapter=adapter,
             log_buffer=log_buffer,
         )

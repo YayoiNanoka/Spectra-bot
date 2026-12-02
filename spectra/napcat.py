@@ -473,6 +473,8 @@ class NapCatAdapter:
             api_timeout_sec=60,
         )
         self._member_cache: OrderedDict[tuple[str, str], str] = OrderedDict()
+        self._group_name_cache: OrderedDict[str, str] = OrderedDict()
+        self._user_name_cache: OrderedDict[str, str] = OrderedDict()
         self._self_muted_groups: dict[str, GroupMuteState] = {}
         self._whole_muted_groups: dict[str, GroupMuteState] = {}
         self._unmute_anchors: dict[str, UnmuteAnchor] = {}
@@ -513,6 +515,71 @@ class NapCatAdapter:
     def bot(self) -> CQHttp:
         """Return the underlying :class:`aiocqhttp.CQHttp` client."""
         return self._bot
+
+    @property
+    def self_id(self) -> str | None:
+        """Return the last observed bot QQ ID, if connected."""
+        return self._last_self_id
+
+    async def get_group_name(self, group_id: str) -> str | None:
+        """Return cached or live QQ group name via ``get_group_info``."""
+        gid = str(group_id).strip()
+        if not gid:
+            return None
+        cached = self._group_name_cache.get(gid)
+        if cached is not None:
+            self._group_name_cache.move_to_end(gid)
+            return cached
+        _, routing = self._build_routing(self._last_self_id)
+        try:
+            info = await self._call_action(
+                "get_group_info",
+                group_id=_maybe_int(gid),
+                no_cache=False,
+                **routing,
+            )
+        except Exception:
+            return None
+        if not isinstance(info, Mapping):
+            return None
+        name = str(info.get("group_name") or "").strip()
+        if not name:
+            return None
+        self._group_name_cache[gid] = name
+        self._group_name_cache.move_to_end(gid)
+        while len(self._group_name_cache) > _MEMBER_CACHE_MAX_SIZE:
+            self._group_name_cache.popitem(last=False)
+        return name
+
+    async def get_user_nickname(self, user_id: str) -> str | None:
+        """Return cached or live QQ nickname via ``get_stranger_info``."""
+        uid = str(user_id).strip()
+        if not uid:
+            return None
+        cached = self._user_name_cache.get(uid)
+        if cached is not None:
+            self._user_name_cache.move_to_end(uid)
+            return cached
+        _, routing = self._build_routing(self._last_self_id)
+        try:
+            info = await self._call_action(
+                "get_stranger_info",
+                user_id=_maybe_int(uid),
+                no_cache=False,
+                **routing,
+            )
+        except Exception:
+            return None
+        if not isinstance(info, Mapping):
+            return None
+        name = str(info.get("remark") or info.get("nickname") or "").strip()
+        if not name:
+            return None
+        self._user_name_cache[uid] = name
+        self._user_name_cache.move_to_end(uid)
+        while len(self._user_name_cache) > _MEMBER_CACHE_MAX_SIZE:
+            self._user_name_cache.popitem(last=False)
+        return name
 
     async def _call_action(self, action: str, **params: Any) -> Any:
         return await self._bot.call_action(action, **params)

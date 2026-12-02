@@ -60,7 +60,14 @@ from spectra.stickers import (
     extract_sticker_queries,
     load_sticker_base64_uri,
 )
-from spectra.trace import TraceEntry, TraceLogger
+from spectra.trace import (
+    TraceEntry,
+    TraceLogger,
+    TracePayloadStore,
+    compute_cache_hit_rate,
+    extract_tool_steps,
+    new_trace_id,
+)
 from spectra.vision import ImageCaptioner
 from spectra.web_search import WebSearchToolkit
 
@@ -251,6 +258,7 @@ class SpectraBot:
         self._session_store: SessionStore | None = None
         self._prompt_loader: PromptLoader | None = None
         self._trace_logger: TraceLogger | None = None
+        self._trace_payload_store: TracePayloadStore | None = None
         self._gate: EntryGate | None = None
 
         self._started = False
@@ -292,6 +300,11 @@ class SpectraBot:
     def trace_logger(self) -> TraceLogger | None:
         """Return the active :class:`TraceLogger`, if initialized."""
         return self._trace_logger
+
+    @property
+    def trace_payload_store(self) -> TracePayloadStore | None:
+        """Return the active :class:`TracePayloadStore`, if initialized."""
+        return self._trace_payload_store
 
     @property
     def captioner(self) -> ImageCaptioner | None:
@@ -425,6 +438,8 @@ class SpectraBot:
                 )
             await self._persona_store.init()
             self._trace_logger = TraceLogger(self._config.trace)
+            self._trace_payload_store = TracePayloadStore(self._db)
+            await self._trace_payload_store.init()
 
             if self._jev_client is None:
                 self._jev_client = JevClient(self._config.jev)
@@ -546,6 +561,8 @@ class SpectraBot:
                     jev_client=self._jev_client,
                     poke_manager=self._poke_manager,
                     diary_store=self._diary_store,
+                    trace_logger=self._trace_logger,
+                    trace_payload_store=self._trace_payload_store,
                     tools=self._tools,
                     sleep_fn=self._sleep_fn,
                     wall_clock_fn=self._wall_clock_fn,
@@ -630,12 +647,86 @@ class SpectraBot:
                 event.user_id,
             )
             return
-        await self._poke_manager.handle_inbound_poke(
+        details: dict[str, Any] = {}
+        outcome = await self._poke_manager.handle_inbound_poke(
             event,
             adapter=self._adapter,
             message_store=self._message_store,
             gate=self._gate,
+            details_out=details,
         )
+        if outcome == "reversed":
+            await self._record_poke_trace(event, details)
+
+    async def _record_poke_trace(
+        self,
+        event: InboundPokeEvent,
+        details: Mapping[str, Any],
+    ) -> None:
+        if self._trace_logger is None and self._trace_payload_store is None:
+            return
+        session_key = (
+            f"group:{event.group_id}"
+            if event.group_id is not None
+            else f"private:{event.user_id}"
+        )
+        inbound_id = details.get("inbound_db_id")
+        reply_db_id = details.get("reply_db_id")
+        batch_ids = [int(inbound_id)] if isinstance(inbound_id, int) else []
+        capture = bool(
+            self._config.trace.capture_payloads
+            and self._trace_payload_store is not None
+        )
+        dry_run = self._is_dry_run(event.group_id)
+        entry = TraceEntry(
+            timestamp=datetime.fromtimestamp(
+                int(event.timestamp), tz=ZoneInfo("UTC")
+            ).isoformat(timespec="milliseconds"),
+            session_key=session_key,
+            group_id=event.group_id,
+            user_id=event.user_id,
+            batch_size=len(batch_ids),
+            batch_db_ids=batch_ids,
+            batch_mentioned=True,
+            should_reply=True,
+            shadow=False,
+            reason="reverse_poke",
+            effort="default",
+            decision_latency_ms=0.0,
+            reply_sent=True,
+            total_latency_ms=0.0,
+            dry_run=dry_run,
+            trace_id=new_trace_id(),
+            reply_db_id=reply_db_id if isinstance(reply_db_id, int) else None,
+            has_payload=capture,
+            source="poke",
+        )
+        if self._trace_logger is not None:
+            await self._trace_logger.write(entry)
+        if capture and self._trace_payload_store is not None:
+            payload = {
+                "gate": {
+                    "batch_db_ids": batch_ids,
+                    "reason": "reverse_poke",
+                    "source": "poke",
+                    "sender_name": details.get("sender_name"),
+                },
+                "delivery": {
+                    "dry_run": dry_run,
+                    "reply_db_id": entry.reply_db_id,
+                    "poke_sent_targets": [event.user_id],
+                    "error": None,
+                },
+            }
+            try:
+                await self._trace_payload_store.save_payload(
+                    entry,
+                    payload,
+                    max_entries=self._config.trace.payload_max_entries,
+                    created_at=int(event.timestamp),
+                )
+            except Exception:
+                logger.warning("Failed to save poke trace payload.", exc_info=True)
 
     def _handle_self_connected(self, self_id: str) -> None:
         """Optionally trigger background QQ favorite sticker sync on connect."""
@@ -682,18 +773,52 @@ class SpectraBot:
             return bool(adapter_fn(group_id))
         return False
 
+    @staticmethod
+    def _build_gate_payload(decision: GateDecision) -> dict[str, Any]:
+        jev = decision.jev
+        return {
+            "batch_db_ids": [m.db_id for m in decision.messages],
+            "reason": decision.reason,
+            "effort": decision.effort,
+            "effective_threshold": decision.effective_threshold,
+            "jev_input": jev.input_payload if jev is not None else None,
+            "jev_raw_response": jev.raw_response if jev is not None else None,
+            "reply_probability": jev.reply_probability if jev is not None else None,
+            "high_effort_probability": (
+                jev.high_effort_probability if jev is not None else None
+            ),
+            "decision_latency_ms": round(decision.decision_latency_ms, 3),
+        }
+
     async def _handle_decision(self, decision: GateDecision) -> None:
         """Record filtered and shadow decisions immediately to the trace log."""
         if decision.should_reply:
             return
-        if self._trace_logger is None:
+        if self._trace_logger is None and self._trace_payload_store is None:
             return
+        capture = bool(
+            self._config.trace.capture_payloads
+            and self._trace_payload_store is not None
+        )
         entry = TraceEntry.from_decision(
             decision,
             total_latency_ms=decision.decision_latency_ms,
             dry_run=self._is_dry_run(decision.group_id),
+            trace_id=new_trace_id(),
+            has_payload=capture,
+            source="gate",
         )
-        await self._trace_logger.write(entry)
+        if self._trace_logger is not None:
+            await self._trace_logger.write(entry)
+        if capture and self._trace_payload_store is not None:
+            try:
+                await self._trace_payload_store.save_payload(
+                    entry,
+                    {"gate": self._build_gate_payload(decision)},
+                    max_entries=self._config.trace.payload_max_entries,
+                )
+            except Exception:
+                logger.warning("Failed to save filtered trace payload.", exc_info=True)
 
     async def _handle_trigger(self, decision: GateDecision) -> bool:
         """Execute context building, LLM tool loop, outbound send, and tracing."""
@@ -719,6 +844,18 @@ class SpectraBot:
         new_episode: bool | None = None
         continuity_reason: str | None = None
         continuity_probability: float | None = None
+        continuity_debug: dict[str, Any] | None = None
+        matched_jargon_list: list[dict[str, str]] = []
+        newcomer_profiles_injected: list[dict[str, str]] = []
+        llm_input_messages: list[dict[str, Any]] = []
+        tool_steps: list[dict[str, Any]] = []
+        raw_reply_text: str | None = None
+        final_reply_text: str | None = None
+        sticker_queries: list[str] = []
+        sticker_debug: list[dict[str, Any]] = []
+        resolved_stickers: list[StickerRecord] = []
+        poke_sent_targets: list[str] = []
+        reply_db_id: int | None = None
         cancelled = False
 
         try:
@@ -768,6 +905,7 @@ class SpectraBot:
             new_episode = resolution.new_episode
             continuity_reason = resolution.reason
             continuity_probability = resolution.continuity_probability
+            continuity_debug = resolution.continuity_debug
 
             if resolution.closed_episode is not None:
                 if self._on_episode_closed is not None:
@@ -862,7 +1000,6 @@ class SpectraBot:
                     )
 
             turn_tools = self._tools
-            poke_sent_targets: list[str] = []
             pending_injected_ids: list[str] = []
             if (
                 self._config.poke.enabled
@@ -930,6 +1067,9 @@ class SpectraBot:
                         decision.group_id,
                         batch_text,
                     )
+                    matched_jargon_list = [
+                        {"term": j.term, "meaning": j.meaning} for j in matched_jargon
+                    ]
                     reminder = format_jargon_reminder(matched_jargon)
                     if reminder:
                         for idx in range(len(context_messages) - 1, prefix_len - 1, -1):
@@ -987,6 +1127,12 @@ class SpectraBot:
                                 break
                         if injected_into_context and newly_injected_ids:
                             pending_injected_ids = newly_injected_ids
+                            newcomer_profiles_injected = [
+                                {"user_id": uid, "label": label, "brief": brief}
+                                for uid, (label, brief) in zip(
+                                    newly_injected_ids, newcomer_entries, strict=False
+                                )
+                            ]
 
             if decision.group_id is not None:
                 consume_fn = getattr(self._adapter, "consume_unmute_anchor", None)
@@ -1003,6 +1149,7 @@ class SpectraBot:
                             break
 
             llm_model = self._config.llm.model
+            llm_input_messages = list(context_messages)
             llm_started = self._clock_fn()
             try:
                 result = await self._llm_client.run_tool_loop(
@@ -1018,12 +1165,16 @@ class SpectraBot:
                 result.messages,
                 start_index=len(context_messages),
             )
+            tool_steps = extract_tool_steps(
+                result.messages,
+                start_index=len(context_messages),
+            )
             input_other_tokens = result.usage.input_other
             input_cached_tokens = result.usage.input_cached
             output_tokens = result.usage.output
 
             raw_reply = clean_assistant_text(result.content)
-            sticker_queries: list[str] = []
+            raw_reply_text = raw_reply
             if self._config.stickers.enabled and raw_reply:
                 reply_text, sticker_queries = extract_sticker_queries(
                     raw_reply,
@@ -1032,8 +1183,8 @@ class SpectraBot:
             else:
                 reply_text = raw_reply
             reply_text = sanitize_outbound_reply_text(reply_text)
+            final_reply_text = reply_text
 
-            resolved_stickers: list[StickerRecord] = []
             outbound_stickers: list[OutboundSticker] = []
             if (
                 sticker_queries
@@ -1052,6 +1203,9 @@ class SpectraBot:
                             jev_client=self._jev_client,
                             reply_text=reply_text,
                             recent_messages=[m.content for m in decision.messages[-4:]],
+                            debug_out=sticker_debug
+                            if self._config.trace.capture_payloads
+                            else None,
                         )
                     )
                     for rec in resolved_stickers:
@@ -1075,7 +1229,7 @@ class SpectraBot:
                         if decision.group_id is not None
                         else decision.user_id
                     )
-                    await self._message_store.append_message(
+                    reply_db_id = await self._message_store.append_message(
                         group_id=decision.group_id,
                         user_id=assistant_uid,
                         sender_name=self._config.napcat.bot_name,
@@ -1108,7 +1262,9 @@ class SpectraBot:
             }
             if outbound_stickers:
                 send_kwargs["stickers"] = outbound_stickers
-            await self._adapter.send_reply(reply_text, **send_kwargs)
+            sent_res = await self._adapter.send_reply(reply_text, **send_kwargs)
+            if isinstance(sent_res, int) and not isinstance(sent_res, bool):
+                reply_db_id = sent_res
             reply_sent = True
             if resolved_stickers and self._sticker_store is not None:
                 await self._sticker_store.record_used([r.id for r in resolved_stickers])
@@ -1153,13 +1309,15 @@ class SpectraBot:
                     decision.reply_to_msg_id if decision.group_id is not None else None
                 )
                 try:
-                    await self._adapter.send_reply(
+                    err_res = await self._adapter.send_reply(
                         persona.custom_error_message.strip(),
                         group_id=decision.group_id,
                         user_id=decision.user_id,
                         reply_to_msg_id=reply_to,
                         self_id=decision.self_id,
                     )
+                    if isinstance(err_res, int) and not isinstance(err_res, bool):
+                        reply_db_id = err_res
                 except Exception:
                     logger.exception(
                         "Failed to send persona custom_error_message "
@@ -1173,6 +1331,11 @@ class SpectraBot:
                 exec_latency_ms = max(
                     0.0,
                     (self._clock_fn() - trigger_started) * 1000.0,
+                )
+                dry_run = self._is_dry_run(decision.group_id)
+                capture = bool(
+                    self._config.trace.capture_payloads
+                    and self._trace_payload_store is not None
                 )
                 entry = TraceEntry.from_decision(
                     decision,
@@ -1191,9 +1354,78 @@ class SpectraBot:
                     new_episode=new_episode,
                     continuity_reason=continuity_reason,
                     continuity_probability=continuity_probability,
-                    dry_run=self._is_dry_run(decision.group_id),
+                    dry_run=dry_run,
+                    trace_id=new_trace_id(),
+                    reply_db_id=reply_db_id,
+                    persona_id=persona.persona_id if persona is not None else None,
+                    has_payload=capture,
+                    source="gate",
                 )
                 await self._trace_logger.write(entry)
+                if capture and self._trace_payload_store is not None:
+                    payload = {
+                        "gate": self._build_gate_payload(decision),
+                        "context": {
+                            "persona_id": (
+                                persona.persona_id if persona is not None else None
+                            ),
+                            "episode_id": episode_id,
+                            "new_episode": new_episode,
+                            "continuity_reason": continuity_reason,
+                            "continuity_probability": continuity_probability,
+                            "continuity_debug": continuity_debug,
+                            "matched_jargon": matched_jargon_list,
+                            "newcomer_profiles_injected": newcomer_profiles_injected,
+                            "llm_input_messages": llm_input_messages,
+                        },
+                        "llm": {
+                            "model": llm_model,
+                            "effort": decision.effort,
+                            "steps": steps,
+                            "llm_latency_ms": (
+                                None
+                                if llm_latency_ms is None
+                                else round(llm_latency_ms, 3)
+                            ),
+                            "input_other_tokens": input_other_tokens,
+                            "input_cached_tokens": input_cached_tokens,
+                            "output_tokens": output_tokens,
+                            "cache_hit_rate": compute_cache_hit_rate(
+                                input_other_tokens, input_cached_tokens
+                            ),
+                            "tool_steps": tool_steps,
+                            "raw_reply": raw_reply_text,
+                            "reply_text": final_reply_text,
+                        },
+                        "delivery": {
+                            "dry_run": dry_run,
+                            "reply_db_id": reply_db_id,
+                            "sticker_queries": sticker_queries,
+                            "sticker_debug": sticker_debug,
+                            "stickers_sent": [
+                                {
+                                    "id": r.id,
+                                    "description": r.description,
+                                    "category": r.category,
+                                }
+                                for r in resolved_stickers
+                            ],
+                            "poke_sent_targets": poke_sent_targets,
+                            "error": error,
+                        },
+                    }
+                    try:
+                        await self._trace_payload_store.save_payload(
+                            entry,
+                            payload,
+                            max_entries=self._config.trace.payload_max_entries,
+                        )
+                    except Exception:
+                        logger.warning(
+                            "Failed to save trace payload (session=%s).",
+                            decision.session_key,
+                            exc_info=True,
+                        )
 
     async def _collect_active_speaker_ids(
         self,

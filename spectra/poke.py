@@ -83,6 +83,7 @@ class PokeManager:
         adapter: NapCatAdapter,
         message_store: MessageStore,
         gate: EntryGate | None,
+        details_out: dict[str, Any] | None = None,
     ) -> str:
         """Handle an inbound OneBot v11 poke notice.
 
@@ -119,7 +120,7 @@ class PokeManager:
             if not sent:
                 return "send_failed"
             self.record_outbound_poke(event.group_id, event.user_id, now=now)
-            await message_store.append_message(
+            inbound_db_id = await message_store.append_message(
                 group_id=event.group_id,
                 user_id=event.user_id,
                 sender_name=sender_name,
@@ -130,7 +131,7 @@ class PokeManager:
             assistant_uid = (
                 event.self_id if event.group_id is not None else event.user_id
             )
-            await message_store.append_message(
+            reply_db_id = await message_store.append_message(
                 group_id=event.group_id,
                 user_id=assistant_uid,
                 sender_name=self._bot_name,
@@ -138,6 +139,14 @@ class PokeManager:
                 content=POKE_REVERSE_ACTION_TEXT,
                 created_at=event.timestamp,
             )
+            if details_out is not None:
+                details_out.update(
+                    {
+                        "inbound_db_id": inbound_db_id,
+                        "reply_db_id": reply_db_id,
+                        "sender_name": sender_name,
+                    }
+                )
             return "reversed"
 
         if not self._config.llm_reply_on_poke or gate is None:
