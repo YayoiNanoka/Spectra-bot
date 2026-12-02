@@ -12,6 +12,7 @@ import os
 import tempfile
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -606,6 +607,27 @@ class NapCatConfig(BaseModel):
             "留空则自动读取 NapCat 自动登录配置或上次在线账号。"
         ),
     )
+
+    @field_validator("webui_url")
+    @classmethod
+    def _validate_webui_url(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            return ""
+        parsed = urlsplit(cleaned)
+        if parsed.scheme not in {"http", "https"}:
+            raise ValueError("napcat.webui_url 仅支持 http 或 https 协议。")
+        if not parsed.hostname:
+            raise ValueError("napcat.webui_url 必须包含有效主机名。")
+        if parsed.username is not None or parsed.password is not None:
+            raise ValueError("napcat.webui_url 不允许包含用户名或密码。")
+        if parsed.query or parsed.fragment:
+            raise ValueError("napcat.webui_url 不允许包含查询参数或锚点。")
+        try:
+            _ = parsed.port
+        except ValueError as exc:
+            raise ValueError(f"napcat.webui_url 端口号无效：{exc}") from exc
+        return cleaned
 
     def is_dry_run(self, group_id: str | None = None) -> bool:
         """Return whether outbound QQ actions are suppressed for ``group_id``."""
@@ -2846,10 +2868,12 @@ HOT_RELOAD_ACCESS_FIELDS: frozenset[str] = frozenset({"owner_qq"})
 HOT_RELOAD_AFFINITY_FIELDS: frozenset[str] = frozenset(
     {"enabled", "estranged_avoid_direct_prob"}
 )
+HOT_RELOAD_SESSION_FIELDS: frozenset[str] = frozenset({"default_persona_id"})
 HOT_RELOAD_FIELDS_BY_SECTION: dict[str, frozenset[str]] = {
     "napcat": HOT_RELOAD_NAPCAT_FIELDS,
     "access": HOT_RELOAD_ACCESS_FIELDS,
     "affinity": HOT_RELOAD_AFFINITY_FIELDS,
+    "session": HOT_RELOAD_SESSION_FIELDS,
 }
 
 

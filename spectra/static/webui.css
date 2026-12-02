@@ -386,6 +386,16 @@ pre,
   background: var(--bg-hover);
 }
 
+.btn-danger {
+  background: var(--danger);
+  border: 1px solid var(--danger);
+  color: #fff;
+}
+
+.btn-danger:hover:not(:disabled) {
+  filter: brightness(1.08);
+}
+
 .btn-danger-ghost {
   background: transparent;
   border: 1px solid var(--border);
@@ -855,7 +865,7 @@ pre,
   padding: 8px 10px;
   border-radius: 8px;
   border: 1px solid var(--border);
-  background: var(--bg-soft, rgba(255, 255, 255, 0.02));
+  background: var(--bg-input);
 }
 
 .affinity-info,
@@ -917,7 +927,7 @@ pre,
   padding: 4px 8px;
   border-radius: 6px;
   border: 1px solid var(--border);
-  background: var(--surface, transparent);
+  background: var(--bg-input);
   color: var(--text);
   font-size: 12.5px;
 }
@@ -1822,6 +1832,10 @@ details.nested-collapsible[open] > .nested-summary .collapse-chevron {
   color: #a78bfa;
 }
 
+[data-theme="light"] .persona-badge-builtin {
+  color: #6d28d9;
+}
+
 .persona-badge-default {
   border-color: rgba(52, 211, 153, 0.45);
   background: var(--success-soft);
@@ -1838,6 +1852,12 @@ details.nested-collapsible[open] > .nested-summary .collapse-chevron {
   border-color: rgba(251, 191, 36, 0.4);
   background: var(--warning-soft);
   color: var(--warning);
+}
+
+.persona-badge-danger {
+  border-color: rgba(248, 113, 113, 0.45);
+  background: var(--danger-soft);
+  color: var(--danger);
 }
 
 .persona-preview {
@@ -2447,8 +2467,8 @@ details.nested-collapsible[open] > .nested-summary .collapse-chevron {
 /* ---------- QQ-Style Chatroom Replay & 4-Stage Trace Inspector ---------- */
 
 .chats-view {
-  height: calc(100vh - 44px);
-  max-height: calc(100vh - 44px);
+  height: calc(100vh - 72px);
+  max-height: calc(100vh - 72px);
   min-height: 540px;
   display: flex;
   flex-direction: column;
@@ -2890,8 +2910,8 @@ body.is-chat-resizing {
 
 @media (max-width: 900px) {
   .chats-view {
-    height: calc(100vh - var(--mobile-topbar-height) - 24px);
-    max-height: calc(100vh - var(--mobile-topbar-height) - 24px);
+    height: calc(100vh - var(--mobile-topbar-height) - 56px);
+    max-height: calc(100vh - var(--mobile-topbar-height) - 56px);
   }
   .chat-sessions-pane { display: none; }
   .chat-resizer { display: none !important; }
