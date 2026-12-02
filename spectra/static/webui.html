@@ -41,6 +41,10 @@
           <span class="rail-nav-icon" aria-hidden="true">&#9672;</span>
           <span class="rail-nav-label">概览</span>
         </button>
+        <button id="mode-chats" class="rail-nav-item" type="button" role="tab" aria-selected="false">
+          <span class="rail-nav-icon" aria-hidden="true">&#128172;</span>
+          <span class="rail-nav-label">聊天室调试</span>
+        </button>
         <button id="mode-personas" class="rail-nav-item" type="button" role="tab" aria-selected="false">
           <span class="rail-nav-icon" aria-hidden="true">&#10022;</span>
           <span class="rail-nav-label">人格预设</span>
@@ -89,6 +93,7 @@
             </p>
           </div>
           <div class="persona-header-actions">
+            <button type="button" class="btn btn-secondary" data-nav-page="chats">聊天室调试</button>
             <button id="btn-overview-refresh" type="button" class="btn btn-secondary">刷新概览</button>
             <button type="button" class="btn btn-primary" data-nav-page="settings">打开系统设置</button>
           </div>
@@ -105,6 +110,102 @@
           <article id="overview-features" class="overview-panel">
             <div class="loading-state">正在加载模型与模块状态...</div>
           </article>
+        </div>
+      </section>
+
+      <section id="chats-view" class="editor-view chats-view hidden">
+        <div class="chat-workspace">
+          <aside class="chat-sessions-pane" aria-label="聊天会话列表">
+            <div class="chat-sessions-head">
+              <div class="chat-sessions-title-row">
+                <h2 class="chat-pane-title">聊天室调试</h2>
+                <button id="btn-chats-refresh" class="btn btn-secondary btn-sm" type="button" title="刷新会话列表">刷新</button>
+              </div>
+              <div class="view-toggle chat-type-tabs" role="tablist" aria-label="会话类型筛选">
+                <button id="chat-type-all" class="toggle-btn active" type="button" role="tab" aria-selected="true" data-chat-type="all">全部</button>
+                <button id="chat-type-group" class="toggle-btn" type="button" role="tab" aria-selected="false" data-chat-type="group">群聊</button>
+                <button id="chat-type-private" class="toggle-btn" type="button" role="tab" aria-selected="false" data-chat-type="private">私聊</button>
+              </div>
+              <input
+                id="chat-session-search"
+                class="text-input chat-search-input"
+                type="search"
+                placeholder="搜索群名、昵称或 ID..."
+                autocomplete="off"
+                aria-label="搜索会话"
+              />
+            </div>
+            <div id="chat-session-list" class="chat-session-list">
+              <div class="loading-state">正在加载会话列表...</div>
+            </div>
+          </aside>
+
+          <div class="chat-stream-pane">
+            <div class="chat-stream-topbar">
+              <div class="chat-active-session">
+                <select id="chat-mobile-session-select" class="select-input chat-mobile-select" aria-label="切换会话">
+                  <option value="">选择群聊或私聊...</option>
+                </select>
+                <img id="chat-active-avatar" class="chat-avatar hidden" alt="" />
+                <div class="chat-active-meta">
+                  <div class="chat-active-title-row">
+                    <span id="chat-active-title" class="chat-active-title">请选择左侧会话</span>
+                    <span id="chat-active-badges" class="chat-badges-inline"></span>
+                  </div>
+                  <span id="chat-active-key" class="chat-active-key mono"></span>
+                </div>
+              </div>
+              <div class="chat-stream-actions">
+                <button type="button" class="btn btn-secondary btn-sm" data-jump-settings="trace">策略设置</button>
+                <button id="btn-chat-msgs-refresh" class="btn btn-secondary btn-sm" type="button">刷新对话</button>
+              </div>
+            </div>
+
+            <div class="chat-stream-filters">
+              <input
+                id="chat-msg-search"
+                class="text-input chat-msg-search-input"
+                type="search"
+                placeholder="筛选当前会话消息关键词..."
+                autocomplete="off"
+                aria-label="筛选消息关键词"
+              />
+              <label class="sticker-toggle-label">
+                <input id="chat-filter-bot-only" type="checkbox" />
+                <span>仅 Bot 相关</span>
+              </label>
+              <label class="sticker-toggle-label">
+                <input id="chat-filter-errors-only" type="checkbox" />
+                <span>仅异常</span>
+              </label>
+              <span id="chat-stream-status" class="chat-stream-status mono"></span>
+            </div>
+
+            <div id="chat-stream-scroll" class="chat-stream-scroll">
+              <div class="chat-load-more-wrap">
+                <button id="btn-chat-load-more" class="btn btn-secondary btn-sm hidden" type="button">加载更早消息</button>
+              </div>
+              <div id="chat-messages-stream" class="chat-messages-stream">
+                <div class="loading-state">请选择左侧会话查看 QQ 聊天室回放与全链路 Trace。</div>
+              </div>
+            </div>
+          </div>
+
+          <aside id="chat-trace-drawer" class="chat-trace-drawer collapsed" aria-label="全链路 Trace 透视">
+            <div class="chat-drawer-header">
+              <div class="chat-drawer-title-group">
+                <div class="chat-drawer-title-row">
+                  <h3 class="chat-drawer-title">全链路 Trace 透视</h3>
+                  <button id="btn-chat-copy-llm-msgs" class="btn btn-secondary btn-sm hidden" type="button">复制 LLM Messages</button>
+                  <button id="btn-chat-drawer-close" class="icon-btn chat-drawer-close-btn" type="button" title="收起 Trace 面板" aria-label="收起 Trace 面板">&times;</button>
+                </div>
+                <div id="chat-drawer-meta" class="chat-drawer-meta"></div>
+              </div>
+            </div>
+            <div id="chat-drawer-body" class="chat-drawer-body">
+              <div class="loading-state">点击任意消息气泡或 Trace 状态胶囊即可透视四阶段流水线。</div>
+            </div>
+          </aside>
         </div>
       </section>
 

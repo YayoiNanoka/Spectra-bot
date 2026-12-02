@@ -808,7 +808,7 @@ const state = {
   configExists: true,
   corruptedRecovery: null, // { detail, errors } when disk config is invalid
   activeSection: null,
-  activePage: "overview", // "overview" | "personas" | "stickers" | "diaries" | "memories" | "logs" | "settings"
+  activePage: "overview", // "overview" | "chats" | "personas" | "stickers" | "diaries" | "memories" | "logs" | "settings"
   settingsSubMode: "visual", // "visual" | "raw"
   searchQuery: "",
   errorsByPath: new Map(), // "a.b.c" -> string[]
@@ -853,6 +853,31 @@ const state = {
   tracesEntries: [],
   tracesStats: null,
   tracesEnabled: true,
+  avatarCache: new Map(),
+  avatarInflight: new Map(),
+  chatTypeFilter: "all", // "all" | "group" | "private"
+  chatSessionQuery: "",
+  chatSessionSearchTimer: null,
+  chatSessions: [],
+  chatActiveSessionKey: "",
+  chatActiveSession: null,
+  chatBotName: "Spectra",
+  chatBotSelfId: null,
+  chatMessages: [],
+  chatHasMore: false,
+  chatOldestId: null,
+  chatTracesById: new Map(),
+  chatTracesByMsgId: new Map(),
+  chatMsgQuery: "",
+  chatMsgSearchTimer: null,
+  chatFilterBotOnly: false,
+  chatFilterErrorsOnly: false,
+  chatSelectedTraceId: "",
+  chatTracePayloadCache: new Map(),
+  chatDrawerLoading: false,
+  chatLoadingMore: false,
+  chatSessionsReqSeq: 0,
+  chatMsgsReqSeq: 0,
   rawErrors: [],
   saving: false,
   restartRequired: false,
@@ -876,6 +901,7 @@ function initElements() {
     dirtyIndicator: document.getElementById("dirty-indicator"),
     navDirtyDot: document.getElementById("nav-dirty-dot"),
     modeOverview: document.getElementById("mode-overview"),
+    modeChats: document.getElementById("mode-chats"),
     modePersonas: document.getElementById("mode-personas"),
     modeStickers: document.getElementById("mode-stickers"),
     modeDiaries: document.getElementById("mode-diaries"),
@@ -896,6 +922,7 @@ function initElements() {
     sectionNav: document.getElementById("section-nav"),
     bannerStack: document.getElementById("banner-stack"),
     overviewView: document.getElementById("overview-view"),
+    chatsView: document.getElementById("chats-view"),
     personasView: document.getElementById("personas-view"),
     stickersView: document.getElementById("stickers-view"),
     diariesView: document.getElementById("diaries-view"),
@@ -908,6 +935,30 @@ function initElements() {
     overviewKpiGrid: document.getElementById("overview-kpi-grid"),
     overviewLatestDiary: document.getElementById("overview-latest-diary"),
     overviewFeatures: document.getElementById("overview-features"),
+    btnChatsRefresh: document.getElementById("btn-chats-refresh"),
+    chatTypeAll: document.getElementById("chat-type-all"),
+    chatTypeGroup: document.getElementById("chat-type-group"),
+    chatTypePrivate: document.getElementById("chat-type-private"),
+    chatSessionSearch: document.getElementById("chat-session-search"),
+    chatSessionList: document.getElementById("chat-session-list"),
+    chatMobileSessionSelect: document.getElementById("chat-mobile-session-select"),
+    chatActiveAvatar: document.getElementById("chat-active-avatar"),
+    chatActiveTitle: document.getElementById("chat-active-title"),
+    chatActiveBadges: document.getElementById("chat-active-badges"),
+    chatActiveKey: document.getElementById("chat-active-key"),
+    btnChatMsgsRefresh: document.getElementById("btn-chat-msgs-refresh"),
+    chatMsgSearch: document.getElementById("chat-msg-search"),
+    chatFilterBotOnly: document.getElementById("chat-filter-bot-only"),
+    chatFilterErrorsOnly: document.getElementById("chat-filter-errors-only"),
+    chatStreamStatus: document.getElementById("chat-stream-status"),
+    chatStreamScroll: document.getElementById("chat-stream-scroll"),
+    btnChatLoadMore: document.getElementById("btn-chat-load-more"),
+    chatMessagesStream: document.getElementById("chat-messages-stream"),
+    chatTraceDrawer: document.getElementById("chat-trace-drawer"),
+    btnChatCopyLlmMsgs: document.getElementById("btn-chat-copy-llm-msgs"),
+    btnChatDrawerClose: document.getElementById("btn-chat-drawer-close"),
+    chatDrawerMeta: document.getElementById("chat-drawer-meta"),
+    chatDrawerBody: document.getElementById("chat-drawer-body"),
     memoryCountBadge: document.getElementById("memory-count-badge"),
     btnMemoriesRefresh: document.getElementById("btn-memories-refresh"),
     memoriesTabItems: document.getElementById("memories-tab-items"),
@@ -1072,10 +1123,15 @@ function getAuthToken() {
 }
 
 function setAuthToken(token) {
-  if (token) {
-    sessionStorage.setItem(TOKEN_STORAGE_KEY, token);
+  const next = token || "";
+  const prev = getAuthToken();
+  if (next) {
+    sessionStorage.setItem(TOKEN_STORAGE_KEY, next);
   } else {
     sessionStorage.removeItem(TOKEN_STORAGE_KEY);
+  }
+  if (next !== prev) {
+    clearAvatarCache();
   }
 }
 
@@ -2848,6 +2904,7 @@ function applyPageDom() {
   const page = state.activePage;
   const navEntries = [
     ["overview", els.modeOverview, els.overviewView],
+    ["chats", els.modeChats, els.chatsView],
     ["personas", els.modePersonas, els.personasView],
     ["stickers", els.modeStickers, els.stickersView],
     ["diaries", els.modeDiaries, els.diariesView],
@@ -2969,6 +3026,8 @@ function switchPage(targetPage) {
 
   if (targetPage === "overview") {
     void loadOverview();
+  } else if (targetPage === "chats") {
+    void loadChatSessions();
   } else if (targetPage === "personas") {
     void loadPersonas();
   } else if (targetPage === "stickers") {
@@ -5635,6 +5694,1152 @@ async function loadMemories() {
   }
 }
 
+/* ---------- QQ Chatroom Replay & 4-Stage Trace Inspector ---------- */
+
+const AVATAR_CACHE_MAX_SIZE = 256;
+
+function clearAvatarCache() {
+  for (const objUrl of state.avatarCache.values()) {
+    URL.revokeObjectURL(objUrl);
+  }
+  state.avatarCache.clear();
+  state.avatarInflight.clear();
+}
+
+function bindAvatarImgSrc(imgEl, kind, targetId) {
+  const cid = String(targetId || "").trim() || "unknown";
+  const cacheKey = `${kind}:${cid}`;
+  imgEl.dataset.avatarKey = cacheKey;
+  const url = `/api/avatar/${encodeURIComponent(kind)}/${encodeURIComponent(cid)}`;
+  const token = getAuthToken();
+  if (!token) {
+    imgEl.src = url;
+    return;
+  }
+  const cached = state.avatarCache.get(cacheKey);
+  if (cached) {
+    state.avatarCache.delete(cacheKey);
+    state.avatarCache.set(cacheKey, cached);
+    imgEl.src = cached;
+    return;
+  }
+  let inflight = state.avatarInflight.get(cacheKey);
+  if (!inflight) {
+    const authSnapshot = token;
+    inflight = fetch(url, { headers: { Authorization: `Bearer ${authSnapshot}` } })
+      .then((resp) => (resp.ok ? resp.blob() : null))
+      .then((blob) => {
+        if (!blob || getAuthToken() !== authSnapshot) return null;
+        const existing = state.avatarCache.get(cacheKey);
+        if (existing) {
+          state.avatarCache.delete(cacheKey);
+          state.avatarCache.set(cacheKey, existing);
+          return existing;
+        }
+        const objUrl = URL.createObjectURL(blob);
+        state.avatarCache.set(cacheKey, objUrl);
+        while (state.avatarCache.size > AVATAR_CACHE_MAX_SIZE) {
+          const oldestKey = state.avatarCache.keys().next().value;
+          const oldestUrl = state.avatarCache.get(oldestKey);
+          state.avatarCache.delete(oldestKey);
+          if (oldestUrl) URL.revokeObjectURL(oldestUrl);
+        }
+        return objUrl;
+      })
+      .catch(() => null)
+      .finally(() => {
+        if (state.avatarInflight.get(cacheKey) === inflight) {
+          state.avatarInflight.delete(cacheKey);
+        }
+      });
+    state.avatarInflight.set(cacheKey, inflight);
+  }
+  inflight.then((objUrl) => {
+    if (objUrl && imgEl.dataset.avatarKey === cacheKey) {
+      imgEl.src = objUrl;
+    }
+  });
+}
+
+async function copyTextToClipboard(text, label = "内容") {
+  const str = String(text ?? "");
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(str);
+    } else {
+      const ta = document.createElement("textarea");
+      ta.value = str;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      ta.remove();
+    }
+    showToast(`已复制${label}`, "success");
+  } catch {
+    showToast(`复制${label}失败，请手动选中复制。`, "danger");
+  }
+}
+
+function formatChatTime(ts, short = false) {
+  if (ts == null || ts === "") return "";
+  const d = typeof ts === "number" ? new Date(ts * 1000) : new Date(String(ts));
+  if (Number.isNaN(d.getTime())) return String(ts);
+  const pad = (n) => String(n).padStart(2, "0");
+  const hhmm = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  const now = new Date();
+  const sameDay =
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate();
+  if (short) {
+    return sameDay ? hhmm : `${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  }
+  return sameDay
+    ? `${hhmm}:${pad(d.getSeconds())}`
+    : `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${hhmm}:${pad(d.getSeconds())}`;
+}
+
+function formatLatencyShort(ms) {
+  if (ms == null || ms === "" || !Number.isFinite(Number(ms))) return "";
+  const n = Number(ms);
+  return n >= 1000 ? `${(n / 1000).toFixed(1)}s` : `${Math.round(n)}ms`;
+}
+
+function makeChatBadge(text, extraCls = "") {
+  const span = document.createElement("span");
+  span.className = extraCls ? `chat-mini-badge ${extraCls}` : "chat-mini-badge";
+  span.textContent = text;
+  return span;
+}
+
+function renderBubbleContent(bubbleEl, rawText) {
+  bubbleEl.textContent = "";
+  let rest = String(rawText ?? "");
+  const quoteMatch = rest.match(/^(\[回复[^\]]*\])\s*/);
+  if (quoteMatch) {
+    const quoteDiv = document.createElement("div");
+    quoteDiv.className = "chat-quote-strip";
+    quoteDiv.textContent = quoteMatch[1];
+    bubbleEl.appendChild(quoteDiv);
+    rest = rest.slice(quoteMatch[0].length);
+  }
+  const mediaRe =
+    /(\[(?:表情包|梗图|图片|擦边\/色图|分享卡片|语音|视频|文件)(?::|：)[^\]]*\])/g;
+  const parts = rest.split(mediaRe);
+  for (let i = 0; i < parts.length; i += 1) {
+    const part = parts[i];
+    if (!part) continue;
+    if (i % 2 === 1) {
+      const chip = document.createElement("span");
+      chip.className = "chat-media-tag";
+      chip.textContent = part;
+      bubbleEl.appendChild(chip);
+    } else {
+      bubbleEl.appendChild(document.createTextNode(part));
+    }
+  }
+}
+
+function getTracePillMeta(tr) {
+  const lat = formatLatencyShort(tr.total_latency_ms ?? tr.decision_latency_ms);
+  const prob =
+    typeof tr.jev_reply_probability === "number"
+      ? `Jev ${tr.jev_reply_probability.toFixed(2)}`
+      : "";
+  if (tr.error) {
+    const parts = ["异常", tr.reason || "error"];
+    if (lat) parts.push(lat);
+    return { label: parts.join(" · "), cls: "is-error" };
+  }
+  if (tr.dry_run) {
+    const parts = ["DRY-RUN"];
+    if (prob) parts.push(prob);
+    if (lat) parts.push(lat);
+    return { label: parts.join(" · "), cls: "is-dryrun" };
+  }
+  if (tr.reply_sent || tr.should_reply) {
+    const parts = ["已回复"];
+    if (prob) parts.push(prob);
+    if (lat) parts.push(lat);
+    return { label: parts.join(" · "), cls: "is-replied" };
+  }
+  const parts = ["已过滤", tr.reason || "skip"];
+  if (prob) parts.push(prob);
+  return { label: parts.join(" · "), cls: "is-filtered" };
+}
+
+function syncChatTypeTabsDom() {
+  for (const [key, btn] of [
+    ["all", els.chatTypeAll],
+    ["group", els.chatTypeGroup],
+    ["private", els.chatTypePrivate],
+  ]) {
+    if (!btn) continue;
+    const active = state.chatTypeFilter === key;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-selected", String(active));
+  }
+}
+
+function renderChatSessionList() {
+  if (!els.chatSessionList) return;
+  els.chatSessionList.textContent = "";
+  const sessions = state.chatSessions;
+
+  if (els.chatMobileSessionSelect) {
+    els.chatMobileSessionSelect.textContent = "";
+    const placeholder = document.createElement("option");
+    placeholder.value = "";
+    placeholder.textContent = sessions.length
+      ? "切换群聊或私聊..."
+      : "暂无会话记录";
+    els.chatMobileSessionSelect.appendChild(placeholder);
+    for (const s of sessions) {
+      const opt = document.createElement("option");
+      opt.value = s.session_key;
+      const prefix = s.chat_type === "group" ? "[群]" : "[私]";
+      opt.textContent = `${prefix} ${s.display_name || s.session_key} (${s.message_count ?? 0})`;
+      els.chatMobileSessionSelect.appendChild(opt);
+    }
+    els.chatMobileSessionSelect.value = state.chatActiveSessionKey || "";
+  }
+
+  if (!sessions.length) {
+    const empty = document.createElement("div");
+    empty.className = "loading-state";
+    empty.textContent = "暂无匹配的群聊或私聊会话记录。";
+    els.chatSessionList.appendChild(empty);
+    return;
+  }
+
+  const frag = document.createDocumentFragment();
+  for (const sess of sessions) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "chat-session-item";
+    if (sess.session_key === state.chatActiveSessionKey) {
+      btn.classList.add("active");
+    }
+    btn.addEventListener("click", () => selectChatSession(sess.session_key));
+
+    const img = document.createElement("img");
+    img.className = "chat-avatar";
+    img.alt = sess.display_name || sess.session_key;
+    const isGrp = sess.chat_type === "group";
+    bindAvatarImgSrc(
+      img,
+      isGrp ? "group" : "user",
+      isGrp ? sess.group_id : sess.user_id
+    );
+
+    const body = document.createElement("div");
+    body.className = "chat-session-body";
+
+    const top = document.createElement("div");
+    top.className = "chat-session-top";
+    const nameEl = document.createElement("span");
+    nameEl.className = "chat-session-name";
+    nameEl.textContent = sess.display_name || sess.session_key;
+    const timeEl = document.createElement("span");
+    timeEl.className = "chat-session-time";
+    timeEl.textContent = formatChatTime(sess.last_created_at, true);
+    top.append(nameEl, timeEl);
+
+    const sub = document.createElement("div");
+    sub.className = "chat-session-sub";
+    sub.appendChild(
+      makeChatBadge(isGrp ? "群聊" : "私聊", isGrp ? "is-group" : "is-private")
+    );
+    const idSpan = document.createElement("span");
+    idSpan.className = "mono";
+    idSpan.textContent = `${isGrp ? sess.group_id || "" : sess.user_id || ""} · ${
+      sess.message_count ?? 0
+    }条`;
+    sub.appendChild(idSpan);
+    if (sess.is_muted) sub.appendChild(makeChatBadge("已禁言", "is-muted"));
+    if (sess.is_dry_run) sub.appendChild(makeChatBadge("DRY-RUN", "is-dryrun"));
+
+    const preview = document.createElement("div");
+    preview.className = "chat-session-preview";
+    const senderPrefix = sess.last_sender_name ? `${sess.last_sender_name}: ` : "";
+    preview.textContent = `${senderPrefix}${sess.last_content || ""}`;
+
+    body.append(top, sub, preview);
+    btn.append(img, body);
+    frag.appendChild(btn);
+  }
+  els.chatSessionList.appendChild(frag);
+}
+
+function renderActiveChatHeader() {
+  const sess = state.chatActiveSession;
+  if (!els.chatActiveTitle) return;
+  if (!sess) {
+    if (els.chatActiveAvatar) els.chatActiveAvatar.classList.add("hidden");
+    els.chatActiveTitle.textContent = "请选择左侧会话";
+    if (els.chatActiveKey) els.chatActiveKey.textContent = "";
+    if (els.chatActiveBadges) els.chatActiveBadges.textContent = "";
+    return;
+  }
+  const isGrp = sess.chat_type === "group";
+  if (els.chatActiveAvatar) {
+    els.chatActiveAvatar.classList.remove("hidden");
+    els.chatActiveAvatar.alt = sess.display_name || sess.session_key;
+    bindAvatarImgSrc(
+      els.chatActiveAvatar,
+      isGrp ? "group" : "user",
+      isGrp ? sess.group_id : sess.user_id
+    );
+  }
+  els.chatActiveTitle.textContent = sess.display_name || sess.session_key;
+  if (els.chatActiveKey) els.chatActiveKey.textContent = sess.session_key;
+  if (els.chatActiveBadges) {
+    els.chatActiveBadges.textContent = "";
+    els.chatActiveBadges.appendChild(
+      makeChatBadge(isGrp ? "群聊" : "私聊", isGrp ? "is-group" : "is-private")
+    );
+    if (sess.is_muted) {
+      els.chatActiveBadges.appendChild(makeChatBadge("已禁言", "is-muted"));
+    }
+    if (sess.is_dry_run) {
+      els.chatActiveBadges.appendChild(makeChatBadge("DRY-RUN", "is-dryrun"));
+    }
+  }
+}
+
+function selectChatSession(sessionKey) {
+  if (!sessionKey) return;
+  const found =
+    state.chatSessions.find((s) => s.session_key === sessionKey) || null;
+  state.chatActiveSessionKey = sessionKey;
+  state.chatActiveSession = found;
+  state.chatSelectedTraceId = "";
+  closeChatTraceDrawer();
+  renderChatSessionList();
+  renderActiveChatHeader();
+  void loadChatMessages({ reset: true });
+}
+
+async function loadChatSessions({ keepSelection = true } = {}) {
+  const reqSeq = ++state.chatSessionsReqSeq;
+  syncChatTypeTabsDom();
+  const params = new URLSearchParams();
+  params.set("chat_type", state.chatTypeFilter || "all");
+  if (state.chatSessionQuery) params.set("q", state.chatSessionQuery);
+  params.set("limit", "100");
+  try {
+    const res = await apiFetch(`/api/chats?${params.toString()}`);
+    if (reqSeq !== state.chatSessionsReqSeq) return;
+    if (res.status === 401) {
+      openAuthModal("访问令牌无效或已过期，请重新验证。");
+      return;
+    }
+    if (!res.ok) {
+      showToast(res.data?.detail || "加载聊天会话列表失败。", "danger");
+      return;
+    }
+    const data = res.data || {};
+    state.chatSessions = Array.isArray(data.sessions) ? data.sessions : [];
+    const activeStillExists =
+      keepSelection &&
+      state.chatActiveSessionKey &&
+      state.chatSessions.some(
+        (s) => s.session_key === state.chatActiveSessionKey
+      );
+    if (activeStillExists) {
+      state.chatActiveSession =
+        state.chatSessions.find(
+          (s) => s.session_key === state.chatActiveSessionKey
+        ) || state.chatActiveSession;
+      renderChatSessionList();
+      renderActiveChatHeader();
+    } else if (state.chatSessions.length > 0 && !state.chatActiveSessionKey) {
+      selectChatSession(state.chatSessions[0].session_key);
+    } else {
+      renderChatSessionList();
+      renderActiveChatHeader();
+    }
+  } catch (err) {
+    showToast(
+      `加载聊天会话失败：${err instanceof Error ? err.message : String(err)}`,
+      "danger"
+    );
+  }
+}
+
+async function loadChatMessages({ reset = true } = {}) {
+  const sk = state.chatActiveSessionKey;
+  if (!sk) return;
+  if (!reset && (state.chatLoadingMore || !state.chatHasMore || !state.chatOldestId)) {
+    return;
+  }
+  const reqSeq = ++state.chatMsgsReqSeq;
+  if (!reset) {
+    state.chatLoadingMore = true;
+    if (els.btnChatLoadMore) {
+      els.btnChatLoadMore.disabled = true;
+      els.btnChatLoadMore.textContent = "加载中...";
+    }
+  } else if (els.chatMessagesStream) {
+    els.chatMessagesStream.textContent = "";
+    const loading = document.createElement("div");
+    loading.className = "loading-state";
+    loading.textContent = "正在加载对话记录与决策 Trace...";
+    els.chatMessagesStream.appendChild(loading);
+  }
+
+  const prevScrollHeight = els.chatStreamScroll
+    ? els.chatStreamScroll.scrollHeight
+    : 0;
+  const prevScrollTop = els.chatStreamScroll ? els.chatStreamScroll.scrollTop : 0;
+
+  const params = new URLSearchParams();
+  params.set("limit", "50");
+  if (state.chatMsgQuery) params.set("q", state.chatMsgQuery);
+  if (!reset && state.chatOldestId != null) {
+    params.set("before_id", String(state.chatOldestId));
+  }
+
+  try {
+    const res = await apiFetch(
+      `/api/chats/${encodeURIComponent(sk)}/messages?${params.toString()}`
+    );
+    if (reqSeq !== state.chatMsgsReqSeq) return;
+    if (res.status === 401) {
+      openAuthModal("访问令牌无效或已过期，请重新验证。");
+      return;
+    }
+    if (!res.ok) {
+      showToast(res.data?.detail || "加载会话消息失败。", "danger");
+      return;
+    }
+    const data = res.data || {};
+    const pageMsgs = Array.isArray(data.messages) ? data.messages : [];
+    const pageTraces = Array.isArray(data.traces) ? data.traces : [];
+    const pageMap = data.traces_by_msg_id || {};
+
+    state.chatBotName = data.bot_name || state.chatBotName || "Spectra";
+    state.chatBotSelfId = data.bot_self_id || null;
+    state.chatHasMore = Boolean(data.has_more);
+
+    if (reset) {
+      state.chatMessages = pageMsgs;
+      state.chatOldestId = data.oldest_id ?? null;
+      state.chatTracesById = new Map();
+      state.chatTracesByMsgId = new Map();
+    } else {
+      const existingIds = new Set(state.chatMessages.map((m) => m.id));
+      const older = pageMsgs.filter((m) => !existingIds.has(m.id));
+      state.chatMessages = [...older, ...state.chatMessages];
+      if (data.oldest_id != null) state.chatOldestId = data.oldest_id;
+    }
+
+    for (const tr of pageTraces) {
+      if (tr && tr.trace_id) state.chatTracesById.set(tr.trace_id, tr);
+    }
+    for (const [mid, tids] of Object.entries(pageMap)) {
+      const prev = state.chatTracesByMsgId.get(mid) || [];
+      const merged = Array.from(new Set([...prev, ...(Array.isArray(tids) ? tids : [])]));
+      state.chatTracesByMsgId.set(mid, merged);
+    }
+
+    renderChatStream();
+
+    if (els.chatStreamScroll) {
+      if (reset) {
+        els.chatStreamScroll.scrollTop = els.chatStreamScroll.scrollHeight;
+      } else {
+        const newScrollHeight = els.chatStreamScroll.scrollHeight;
+        els.chatStreamScroll.scrollTop =
+          prevScrollTop + Math.max(0, newScrollHeight - prevScrollHeight);
+      }
+    }
+  } catch (err) {
+    showToast(
+      `加载会话消息失败：${err instanceof Error ? err.message : String(err)}`,
+      "danger"
+    );
+  } finally {
+    state.chatLoadingMore = false;
+    if (els.btnChatLoadMore) {
+      els.btnChatLoadMore.disabled = false;
+      els.btnChatLoadMore.textContent = "加载更早消息";
+      els.btnChatLoadMore.classList.toggle("hidden", !state.chatHasMore);
+    }
+  }
+}
+
+function getLinkedMsgIdSet(traceId) {
+  const set = new Set();
+  if (!traceId) return set;
+  const tr = state.chatTracesById.get(traceId);
+  if (!tr) return set;
+  if (typeof tr.reply_db_id === "number") set.add(tr.reply_db_id);
+  if (Array.isArray(tr.batch_db_ids)) {
+    for (const id of tr.batch_db_ids) {
+      if (typeof id === "number") set.add(id);
+    }
+  }
+  return set;
+}
+
+function renderChatStream() {
+  if (!els.chatMessagesStream) return;
+  els.chatMessagesStream.textContent = "";
+  if (els.btnChatLoadMore) {
+    els.btnChatLoadMore.classList.toggle("hidden", !state.chatHasMore);
+  }
+
+  const allMsgs = state.chatMessages;
+  const filtered = allMsgs.filter((msg) => {
+    const tids = state.chatTracesByMsgId.get(String(msg.id)) || [];
+    const traces = tids
+      .map((id) => state.chatTracesById.get(id))
+      .filter(Boolean);
+    if (state.chatFilterBotOnly && msg.role !== "assistant" && traces.length === 0) {
+      return false;
+    }
+    if (state.chatFilterErrorsOnly && !traces.some((tr) => Boolean(tr.error))) {
+      return false;
+    }
+    return true;
+  });
+
+  if (els.chatStreamStatus) {
+    els.chatStreamStatus.textContent = `显示 ${filtered.length} / ${allMsgs.length} 条 · Trace ${state.chatTracesById.size} 条`;
+  }
+
+  if (!filtered.length) {
+    const empty = document.createElement("div");
+    empty.className = "loading-state";
+    empty.textContent = allMsgs.length
+      ? "当前筛选条件下暂无匹配消息。"
+      : "该会话暂无历史消息记录。";
+    els.chatMessagesStream.appendChild(empty);
+    return;
+  }
+
+  // Determine the last visible user message id for each trace batch so pills attach cleanly
+  const lastBatchVisibleMsgId = new Map();
+  for (const msg of filtered) {
+    if (msg.role === "assistant") continue;
+    const tids = state.chatTracesByMsgId.get(String(msg.id)) || [];
+    for (const tid of tids) {
+      lastBatchVisibleMsgId.set(tid, msg.id);
+    }
+  }
+
+  const highlightedIds = getLinkedMsgIdSet(state.chatSelectedTraceId);
+  const shownEpisodeTraces = new Set();
+  const frag = document.createDocumentFragment();
+
+  for (const msg of filtered) {
+    const tids = state.chatTracesByMsgId.get(String(msg.id)) || [];
+    const linkedTraces = tids
+      .map((id) => state.chatTracesById.get(id))
+      .filter(Boolean);
+
+    // New Episode divider before the first message of any trace with new_episode === true
+    for (const tr of linkedTraces) {
+      if (tr.new_episode === true && !shownEpisodeTraces.has(tr.trace_id)) {
+        shownEpisodeTraces.add(tr.trace_id);
+        const div = document.createElement("div");
+        div.className = "chat-episode-divider";
+        const label = document.createElement("span");
+        label.className = "chat-episode-label";
+        const epNum = tr.episode_id != null ? `#${tr.episode_id}` : "";
+        const reason = tr.continuity_reason || "开启新话题";
+        label.textContent = `话题 ${epNum} · ${reason}`.replace(/\s+/g, " ").trim();
+        div.appendChild(label);
+        frag.appendChild(div);
+      }
+    }
+
+    const isBot = msg.role === "assistant";
+    const primaryTrace = linkedTraces[0] || null;
+    const row = document.createElement("div");
+    row.className = "chat-msg-row";
+    if (isBot) row.classList.add("is-bot");
+    if (linkedTraces.length > 0) row.classList.add("has-trace");
+    if (highlightedIds.has(msg.id)) row.classList.add("trace-highlighted");
+
+    const avatar = document.createElement("img");
+    avatar.className = "chat-avatar";
+    avatar.alt = isBot ? state.chatBotName : msg.sender_name || msg.user_id || "";
+    const avatarUid = isBot
+      ? state.chatBotSelfId || msg.user_id || state.chatBotName
+      : msg.user_id || msg.sender_name;
+    bindAvatarImgSrc(avatar, "user", avatarUid);
+
+    const col = document.createElement("div");
+    col.className = "chat-msg-col";
+
+    const meta = document.createElement("div");
+    meta.className = "chat-msg-meta";
+    const sender = document.createElement("span");
+    sender.className = "chat-msg-sender";
+    sender.textContent = isBot
+      ? state.chatBotName || msg.sender_name || "Spectra"
+      : msg.sender_name || msg.user_id || "未知用户";
+    if (!isBot && msg.user_id) sender.title = `QQ: ${msg.user_id}`;
+    const time = document.createElement("span");
+    time.textContent = formatChatTime(msg.created_at, false);
+    meta.append(sender, time);
+
+    if (isBot && primaryTrace) {
+      if (primaryTrace.dry_run) {
+        meta.appendChild(makeChatBadge("DRY-RUN 未发往 QQ", "is-dryrun"));
+      }
+      if (primaryTrace.source === "proactive") {
+        meta.appendChild(makeChatBadge("主动私聊", "is-source"));
+      } else if (primaryTrace.source === "poke") {
+        meta.appendChild(makeChatBadge("拍一拍", "is-source"));
+      }
+    }
+
+    const bubble = document.createElement("div");
+    bubble.className = "chat-bubble";
+    if (isBot && primaryTrace?.dry_run) bubble.classList.add("is-dryrun");
+    renderBubbleContent(bubble, msg.content);
+    if (primaryTrace) {
+      bubble.title = "点击查看全链路 Trace 透视";
+      bubble.addEventListener("click", () => selectChatTrace(primaryTrace.trace_id));
+    }
+
+    col.append(meta, bubble);
+
+    const pillsToShow = linkedTraces.filter(
+      (tr) => isBot || lastBatchVisibleMsgId.get(tr.trace_id) === msg.id
+    );
+    if (pillsToShow.length > 0) {
+      const pillsWrap = document.createElement("div");
+      pillsWrap.className = "chat-trace-pills";
+      for (const tr of pillsToShow) {
+        const { label, cls } = getTracePillMeta(tr);
+        const pill = document.createElement("button");
+        pill.type = "button";
+        pill.className = `chat-trace-pill ${cls}`;
+        if (tr.trace_id === state.chatSelectedTraceId) {
+          pill.classList.add("is-active");
+        }
+        pill.textContent = label;
+        pill.title = `Trace ID: ${tr.trace_id}`;
+        pill.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          selectChatTrace(tr.trace_id);
+        });
+        pillsWrap.appendChild(pill);
+      }
+      col.appendChild(pillsWrap);
+    }
+
+    row.append(avatar, col);
+    frag.appendChild(row);
+  }
+
+  els.chatMessagesStream.appendChild(frag);
+}
+
+function closeChatTraceDrawer() {
+  state.chatSelectedTraceId = "";
+  if (els.chatTraceDrawer) els.chatTraceDrawer.classList.add("collapsed");
+  if (els.btnChatCopyLlmMsgs) els.btnChatCopyLlmMsgs.classList.add("hidden");
+  renderChatStream();
+}
+
+async function selectChatTrace(traceId) {
+  if (!traceId) return;
+  state.chatSelectedTraceId = traceId;
+  if (els.chatTraceDrawer) els.chatTraceDrawer.classList.remove("collapsed");
+  renderChatStream();
+
+  const summary = state.chatTracesById.get(traceId) || { trace_id: traceId };
+  const cached = state.chatTracePayloadCache.get(traceId);
+  if (cached) {
+    renderChatTraceDrawer(summary, cached.missing ? null : cached);
+    return;
+  }
+  if (summary.has_payload === false) {
+    state.chatTracePayloadCache.set(traceId, { missing: true });
+    renderChatTraceDrawer(summary, null);
+    return;
+  }
+
+  renderChatTraceDrawer(summary, null, true);
+  try {
+    const res = await apiFetch(
+      `/api/traces/${encodeURIComponent(traceId)}/payload`
+    );
+    if (state.chatSelectedTraceId !== traceId) return;
+    if (res.status === 401) {
+      openAuthModal("访问令牌无效或已过期，请重新验证。");
+      return;
+    }
+    if (res.status === 404 || !res.ok) {
+      state.chatTracePayloadCache.set(traceId, { missing: true });
+      renderChatTraceDrawer(summary, null);
+      return;
+    }
+    const payloadRecord = res.data || {};
+    state.chatTracePayloadCache.set(traceId, payloadRecord);
+    renderChatTraceDrawer(payloadRecord.summary || summary, payloadRecord);
+  } catch {
+    if (state.chatSelectedTraceId === traceId) {
+      renderChatTraceDrawer(summary, null);
+    }
+  }
+}
+
+function createTraceKvGrid(items) {
+  const grid = document.createElement("div");
+  grid.className = "trace-kv-grid";
+  for (const [label, val] of items) {
+    const item = document.createElement("div");
+    item.className = "trace-kv-item";
+    const lbl = document.createElement("span");
+    lbl.className = "trace-kv-label";
+    lbl.textContent = label;
+    const v = document.createElement("span");
+    v.className = "trace-kv-val mono";
+    v.textContent = val == null || val === "" ? "—" : String(val);
+    item.append(lbl, v);
+    grid.appendChild(item);
+  }
+  return grid;
+}
+
+function createTraceJsonViewer(title, obj, open = false) {
+  const details = document.createElement("details");
+  details.className = "trace-json-block";
+  if (open) details.open = true;
+
+  const summary = document.createElement("summary");
+  summary.className = "trace-json-summary";
+  const labelSpan = document.createElement("span");
+  labelSpan.textContent = title;
+  const copyBtn = document.createElement("button");
+  copyBtn.type = "button";
+  copyBtn.className = "trace-copy-mini";
+  copyBtn.textContent = "复制 JSON";
+  const formatted =
+    typeof obj === "string" ? obj : JSON.stringify(obj ?? null, null, 2);
+  copyBtn.addEventListener("click", (ev) => {
+    ev.preventDefault();
+    ev.stopPropagation();
+    void copyTextToClipboard(formatted, title);
+  });
+  summary.append(labelSpan, copyBtn);
+
+  const pre = document.createElement("pre");
+  pre.className = "trace-pre mono";
+  pre.textContent = formatted;
+  details.append(summary, pre);
+  return details;
+}
+
+function createTraceStage(title, badgeText, open, buildBodyFn) {
+  const details = document.createElement("details");
+  details.className = "trace-stage";
+  if (open) details.open = true;
+
+  const summary = document.createElement("summary");
+  summary.className = "trace-stage-summary";
+  const tSpan = document.createElement("span");
+  tSpan.textContent = title;
+  summary.appendChild(tSpan);
+  if (badgeText) summary.appendChild(makeChatBadge(badgeText));
+
+  const body = document.createElement("div");
+  body.className = "trace-stage-body";
+  buildBodyFn(body);
+  details.append(summary, body);
+  return details;
+}
+
+function formatMessageContentText(content) {
+  if (content == null) return "";
+  if (typeof content === "string") return content;
+  try {
+    return JSON.stringify(content, null, 2);
+  } catch {
+    return String(content);
+  }
+}
+
+function renderChatTraceDrawer(summary, payloadRecord, loading = false) {
+  if (!els.chatDrawerBody || !els.chatDrawerMeta) return;
+  const sum = summary || {};
+  const payload = payloadRecord?.payload || null;
+
+  els.chatDrawerMeta.textContent = "";
+  if (sum.trace_id) els.chatDrawerMeta.appendChild(makeChatBadge(`ID: ${sum.trace_id}`));
+  if (sum.source) els.chatDrawerMeta.appendChild(makeChatBadge(`来源: ${sum.source}`, "is-source"));
+  if (sum.reason) els.chatDrawerMeta.appendChild(makeChatBadge(sum.reason));
+  const totalLat = formatLatencyShort(sum.total_latency_ms ?? sum.decision_latency_ms);
+  if (totalLat) els.chatDrawerMeta.appendChild(makeChatBadge(`总耗时 ${totalLat}`));
+
+  const llmMsgs = payload?.context?.llm_input_messages;
+  if (els.btnChatCopyLlmMsgs) {
+    els.btnChatCopyLlmMsgs.classList.toggle(
+      "hidden",
+      !(Array.isArray(llmMsgs) && llmMsgs.length > 0)
+    );
+  }
+
+  els.chatDrawerBody.textContent = "";
+  if (loading) {
+    const ld = document.createElement("div");
+    ld.className = "loading-state";
+    ld.textContent = "正在加载全链路 Trace 载荷...";
+    els.chatDrawerBody.appendChild(ld);
+    return;
+  }
+
+  if (!payload) {
+    const hint = document.createElement("div");
+    hint.className = "trace-legacy-hint";
+    hint.textContent =
+      "历史精简遥测：未采集完整载荷（仅展示轻量摘要指标）。";
+    els.chatDrawerBody.appendChild(hint);
+  }
+
+  const gate = payload?.gate || {};
+  const ctx = payload?.context || {};
+  const llm = payload?.llm || {};
+  const deliv = payload?.delivery || {};
+
+  // Stage 1: Gate & Jev
+  els.chatDrawerBody.appendChild(
+    createTraceStage(
+      "① 入站与门控判定（Gate & Jev）",
+      gate.reason || sum.reason || "",
+      true,
+      (body) => {
+        const batchIds = gate.batch_db_ids ?? sum.batch_db_ids;
+        const replyProb = gate.reply_probability ?? sum.jev_reply_probability;
+        const highProb =
+          gate.high_effort_probability ?? sum.jev_high_effort_probability;
+        body.appendChild(
+          createTraceKvGrid([
+            ["batch_db_ids", Array.isArray(batchIds) ? batchIds.join(", ") : "—"],
+            ["reason", gate.reason ?? sum.reason],
+            ["effort", gate.effort ?? sum.effort],
+            ["effective_threshold", gate.effective_threshold],
+            [
+              "decision_latency_ms",
+              formatLatencyShort(gate.decision_latency_ms ?? sum.decision_latency_ms),
+            ],
+            [
+              "reply_probability",
+              typeof replyProb === "number" ? replyProb.toFixed(4) : "—",
+            ],
+            [
+              "high_effort_probability",
+              typeof highProb === "number" ? highProb.toFixed(4) : "—",
+            ],
+            ["jev_model", sum.jev_model || "—"],
+          ])
+        );
+        if (gate.jev_input != null) {
+          body.appendChild(createTraceJsonViewer("jev_input（门控输入）", gate.jev_input));
+        }
+        if (gate.jev_raw_response != null) {
+          body.appendChild(
+            createTraceJsonViewer("jev_raw_response（门控原始响应）", gate.jev_raw_response)
+          );
+        }
+      }
+    )
+  );
+
+  // Stage 2: Episode & Context
+  const hasCtx = Boolean(payload?.context);
+  els.chatDrawerBody.appendChild(
+    createTraceStage(
+      "② 话题切段与上下文装配（Episode & Context）",
+      Array.isArray(llmMsgs) ? `${llmMsgs.length} 条消息` : "",
+      hasCtx,
+      (body) => {
+        const epId = ctx.episode_id ?? sum.episode_id;
+        const newEp = ctx.new_episode ?? sum.new_episode;
+        const contProb = ctx.continuity_probability ?? sum.continuity_probability;
+        const newcomers = Array.isArray(ctx.newcomer_profiles_injected)
+          ? ctx.newcomer_profiles_injected
+          : [];
+        const newcomerSummary = newcomers.length
+          ? `${newcomers.length} 人（${newcomers
+              .map((it) =>
+                typeof it === "string"
+                  ? it
+                  : String(it?.label || it?.user_id || "未知")
+              )
+              .join("、")}）`
+          : ctx.newcomer_profiles_injected != null &&
+              !Array.isArray(ctx.newcomer_profiles_injected)
+            ? String(ctx.newcomer_profiles_injected)
+            : "无";
+        body.appendChild(
+          createTraceKvGrid([
+            ["persona_id", ctx.persona_id ?? sum.persona_id],
+            ["episode_id", epId],
+            ["new_episode", newEp == null ? "—" : newEp ? "是 (new)" : "否 (continue)"],
+            ["continuity_reason", ctx.continuity_reason ?? sum.continuity_reason],
+            [
+              "continuity_probability",
+              typeof contProb === "number" ? contProb.toFixed(4) : "—",
+            ],
+            ["newcomer_profiles_injected", newcomerSummary],
+          ])
+        );
+
+        if (newcomers.length > 0) {
+          const sub = document.createElement("div");
+          sub.className = "trace-sub-label";
+          sub.textContent = `动态注入新发言者画像（${newcomers.length}）`;
+          const chips = document.createElement("div");
+          chips.className = "trace-chip-list";
+          for (const it of newcomers) {
+            const c = document.createElement("span");
+            c.className = "trace-chip";
+            if (typeof it === "string") {
+              c.textContent = it;
+            } else {
+              const name = String(it?.label || it?.user_id || "未知");
+              c.textContent = it?.brief ? `${name}：${it.brief}` : name;
+            }
+            chips.appendChild(c);
+          }
+          body.append(sub, chips);
+        }
+
+        if (Array.isArray(ctx.matched_jargon) && ctx.matched_jargon.length > 0) {
+          const sub = document.createElement("div");
+          sub.className = "trace-sub-label";
+          sub.textContent = `命中群黑话（${ctx.matched_jargon.length}）`;
+          const chips = document.createElement("div");
+          chips.className = "trace-chip-list";
+          for (const j of ctx.matched_jargon) {
+            const c = document.createElement("span");
+            c.className = "trace-chip";
+            c.textContent =
+              typeof j === "string"
+                ? j
+                : j?.term
+                  ? `${j.term}${j.meaning ? `: ${j.meaning}` : ""}`
+                  : JSON.stringify(j);
+            chips.appendChild(c);
+          }
+          body.append(sub, chips);
+        }
+
+        if (ctx.continuity_debug != null) {
+          body.appendChild(
+            createTraceJsonViewer("continuity_debug（话题连续性调试）", ctx.continuity_debug)
+          );
+        }
+
+        if (Array.isArray(llmMsgs) && llmMsgs.length > 0) {
+          const sub = document.createElement("div");
+          sub.className = "trace-sub-label";
+          sub.textContent = `完整 llm_input_messages（${llmMsgs.length} 条）`;
+          const list = document.createElement("div");
+          list.className = "trace-llm-msg-list";
+          llmMsgs.forEach((m, idx) => {
+            const role = String(m?.role || "unknown");
+            const text = formatMessageContentText(m?.content);
+            const card = document.createElement("details");
+            card.className = "trace-llm-msg-card";
+            const head = document.createElement("summary");
+            head.className = "trace-llm-msg-head";
+            const roleBadge = document.createElement("span");
+            roleBadge.className = `trace-role-badge role-${role}`;
+            roleBadge.textContent = role;
+            const idxSpan = document.createElement("span");
+            idxSpan.className = "mono";
+            idxSpan.textContent = `#${idx + 1}${m?.name ? ` (${m.name})` : ""}`;
+            const charSpan = document.createElement("span");
+            charSpan.className = "trace-msg-chars mono";
+            charSpan.textContent = `${text.length} 字符`;
+            const copyBtn = document.createElement("button");
+            copyBtn.type = "button";
+            copyBtn.className = "trace-copy-mini";
+            copyBtn.textContent = "复制";
+            copyBtn.addEventListener("click", (ev) => {
+              ev.preventDefault();
+              ev.stopPropagation();
+              void copyTextToClipboard(text, `消息 #${idx + 1} (${role})`);
+            });
+            head.append(roleBadge, idxSpan, charSpan, copyBtn);
+
+            const pre = document.createElement("pre");
+            pre.className = "trace-pre mono";
+            pre.textContent = text || "(empty)";
+            card.append(head, pre);
+            list.appendChild(card);
+          });
+          body.append(sub, list);
+        }
+      }
+    )
+  );
+
+  // Stage 3: LLM & Tool-Loop
+  const hasLlm = Boolean(payload?.llm);
+  els.chatDrawerBody.appendChild(
+    createTraceStage(
+      "③ 主模型推理与工具循环（LLM & Tool-Loop）",
+      llm.model || sum.llm_model || "",
+      hasLlm,
+      (body) => {
+        const inOther = llm.input_other_tokens ?? sum.input_other_tokens;
+        const inCached = llm.input_cached_tokens ?? sum.input_cached_tokens;
+        const outTok = llm.output_tokens ?? sum.output_tokens;
+        let hitRate = llm.cache_hit_rate;
+        if (hitRate == null && (inOther != null || inCached != null)) {
+          const tot = (Number(inOther) || 0) + (Number(inCached) || 0);
+          hitRate = tot > 0 ? (Number(inCached) || 0) / tot : 0;
+        }
+        const hitStr =
+          typeof hitRate === "number" ? `${(hitRate * 100).toFixed(1)}%` : "—";
+        body.appendChild(
+          createTraceKvGrid([
+            ["model", llm.model ?? sum.llm_model],
+            ["effort", llm.effort ?? sum.effort],
+            ["steps", llm.steps ?? sum.steps],
+            ["llm_latency_ms", formatLatencyShort(llm.llm_latency_ms ?? sum.llm_latency_ms)],
+            ["未命中输入 / 缓存命中", `${inOther ?? "—"} / ${inCached ?? "—"}`],
+            ["缓存命中率 / 输出", `${hitStr} / ${outTok ?? "—"}`],
+          ])
+        );
+
+        const toolSteps = Array.isArray(llm.tool_steps) ? llm.tool_steps : [];
+        if (toolSteps.length > 0) {
+          const sub = document.createElement("div");
+          sub.className = "trace-sub-label";
+          sub.textContent = `推理与工具步骤（${toolSteps.length}）`;
+          body.appendChild(sub);
+          toolSteps.forEach((step, idx) => {
+            const card = document.createElement("div");
+            card.className = "trace-step-card";
+            const head = document.createElement("div");
+            head.className = "chat-drawer-meta";
+            const rb = document.createElement("span");
+            rb.className = `trace-role-badge role-${step.role || "assistant"}`;
+            rb.textContent = step.role || "step";
+            const idxEl = document.createElement("span");
+            idxEl.className = "mono";
+            idxEl.textContent = `Step #${idx + 1}${step.name ? ` · ${step.name}` : ""}`;
+            head.append(rb, idxEl);
+            card.appendChild(head);
+
+            if (step.reasoning_content) {
+              card.appendChild(
+                createTraceJsonViewer("reasoning_content（思考过程）", step.reasoning_content)
+              );
+            }
+            if (Array.isArray(step.tool_calls) && step.tool_calls.length > 0) {
+              card.appendChild(
+                createTraceJsonViewer(
+                  `tool_calls（${step.tool_calls.length} 次调用）`,
+                  step.tool_calls,
+                  true
+                )
+              );
+            }
+            if (step.role === "tool" && step.content != null) {
+              card.appendChild(
+                createTraceJsonViewer("tool 返回结果", formatMessageContentText(step.content))
+              );
+            }
+            body.appendChild(card);
+          });
+        }
+
+        if (llm.raw_reply != null || llm.reply_text != null) {
+          const diff = document.createElement("div");
+          diff.className = "trace-diff-grid";
+          for (const [title, text] of [
+            ["raw_reply（清洗前原文）", llm.raw_reply],
+            ["reply_text（最终文本）", llm.reply_text],
+          ]) {
+            const box = document.createElement("div");
+            box.className = "trace-diff-box";
+            const t = document.createElement("div");
+            t.className = "trace-diff-title";
+            t.textContent = title;
+            const pre = document.createElement("pre");
+            pre.className = "trace-pre";
+            pre.textContent = text == null ? "—" : String(text);
+            box.append(t, pre);
+            diff.appendChild(box);
+          }
+          body.appendChild(diff);
+        }
+      }
+    )
+  );
+
+  // Stage 4: Sticker & Delivery
+  const finalErr = deliv.error ?? sum.error;
+  const hasDeliv = Boolean(payload?.delivery) || Boolean(finalErr);
+  els.chatDrawerBody.appendChild(
+    createTraceStage(
+      "④ 表情包与出站结果（Sticker & Delivery）",
+      finalErr ? "异常" : deliv.dry_run || sum.dry_run ? "DRY-RUN" : "",
+      hasDeliv,
+      (body) => {
+        const isDry = deliv.dry_run ?? sum.dry_run;
+        const pokeTargets = Array.isArray(deliv.poke_sent_targets)
+          ? deliv.poke_sent_targets
+          : [];
+        body.appendChild(
+          createTraceKvGrid([
+            ["dry_run", isDry ? "是（未实际发往 QQ）" : "否"],
+            ["reply_db_id", deliv.reply_db_id ?? sum.reply_db_id],
+            [
+              "sticker_queries",
+              Array.isArray(deliv.sticker_queries)
+                ? deliv.sticker_queries.join(", ") || "无"
+                : "—",
+            ],
+            ["poke_sent_targets", pokeTargets.length ? pokeTargets.join(", ") : "无"],
+          ])
+        );
+
+        if (Array.isArray(deliv.stickers_sent) && deliv.stickers_sent.length > 0) {
+          const sub = document.createElement("div");
+          sub.className = "trace-sub-label";
+          sub.textContent = `已发送表情包（${deliv.stickers_sent.length}）`;
+          const chips = document.createElement("div");
+          chips.className = "trace-chip-list";
+          for (const st of deliv.stickers_sent) {
+            const c = document.createElement("span");
+            c.className = "trace-chip";
+            c.textContent = `[${st.category || "sticker"}] ${st.description || st.id || ""}`;
+            chips.appendChild(c);
+          }
+          body.append(sub, chips);
+        }
+
+        if (deliv.sticker_debug != null) {
+          body.appendChild(
+            createTraceJsonViewer("sticker_debug（表情包检索调试）", deliv.sticker_debug)
+          );
+        }
+
+        if (finalErr) {
+          const errBox = document.createElement("div");
+          errBox.className = "trace-error-box";
+          errBox.textContent = `错误详情：${finalErr}`;
+          body.appendChild(errBox);
+        }
+      }
+    )
+  );
+}
+
 /* ---------- Event Listeners ---------- */
 
 function bindEvents() {
@@ -5675,6 +6880,9 @@ function bindEvents() {
 
   if (els.modeOverview) {
     els.modeOverview.addEventListener("click", () => switchPage("overview"));
+  }
+  if (els.modeChats) {
+    els.modeChats.addEventListener("click", () => switchPage("chats"));
   }
   if (els.modePersonas) {
     els.modePersonas.addEventListener("click", () => switchPage("personas"));
@@ -5717,6 +6925,89 @@ function bindEvents() {
   if (els.btnOverviewRefresh) {
     els.btnOverviewRefresh.addEventListener("click", () => {
       void loadOverview();
+    });
+  }
+  if (els.btnChatsRefresh) {
+    els.btnChatsRefresh.addEventListener("click", () => {
+      void loadChatSessions({ keepSelection: true });
+    });
+  }
+  for (const [typeKey, btn] of [
+    ["all", els.chatTypeAll],
+    ["group", els.chatTypeGroup],
+    ["private", els.chatTypePrivate],
+  ]) {
+    if (btn) {
+      btn.addEventListener("click", () => {
+        if (state.chatTypeFilter === typeKey) return;
+        state.chatTypeFilter = typeKey;
+        syncChatTypeTabsDom();
+        void loadChatSessions({ keepSelection: true });
+      });
+    }
+  }
+  if (els.chatSessionSearch) {
+    els.chatSessionSearch.addEventListener("input", () => {
+      state.chatSessionQuery = els.chatSessionSearch.value.trim();
+      if (state.chatSessionSearchTimer) {
+        window.clearTimeout(state.chatSessionSearchTimer);
+      }
+      state.chatSessionSearchTimer = window.setTimeout(() => {
+        void loadChatSessions({ keepSelection: true });
+      }, 250);
+    });
+  }
+  if (els.chatMobileSessionSelect) {
+    els.chatMobileSessionSelect.addEventListener("change", () => {
+      const sk = els.chatMobileSessionSelect.value;
+      if (sk) selectChatSession(sk);
+    });
+  }
+  if (els.btnChatMsgsRefresh) {
+    els.btnChatMsgsRefresh.addEventListener("click", () => {
+      void loadChatMessages({ reset: true });
+    });
+  }
+  if (els.btnChatLoadMore) {
+    els.btnChatLoadMore.addEventListener("click", () => {
+      void loadChatMessages({ reset: false });
+    });
+  }
+  if (els.chatMsgSearch) {
+    els.chatMsgSearch.addEventListener("input", () => {
+      state.chatMsgQuery = els.chatMsgSearch.value.trim();
+      if (state.chatMsgSearchTimer) {
+        window.clearTimeout(state.chatMsgSearchTimer);
+      }
+      state.chatMsgSearchTimer = window.setTimeout(() => {
+        void loadChatMessages({ reset: true });
+      }, 250);
+    });
+  }
+  if (els.chatFilterBotOnly) {
+    els.chatFilterBotOnly.addEventListener("change", () => {
+      state.chatFilterBotOnly = els.chatFilterBotOnly.checked;
+      renderChatStream();
+    });
+  }
+  if (els.chatFilterErrorsOnly) {
+    els.chatFilterErrorsOnly.addEventListener("change", () => {
+      state.chatFilterErrorsOnly = els.chatFilterErrorsOnly.checked;
+      renderChatStream();
+    });
+  }
+  if (els.btnChatDrawerClose) {
+    els.btnChatDrawerClose.addEventListener("click", closeChatTraceDrawer);
+  }
+  if (els.btnChatCopyLlmMsgs) {
+    els.btnChatCopyLlmMsgs.addEventListener("click", () => {
+      const cached = state.chatTracePayloadCache.get(state.chatSelectedTraceId);
+      const msgs = cached?.payload?.context?.llm_input_messages;
+      if (!Array.isArray(msgs) || msgs.length === 0) {
+        showToast("当前 Trace 没有可复制的 LLM Messages。", "info");
+        return;
+      }
+      void copyTextToClipboard(JSON.stringify(msgs, null, 2), " LLM Messages");
     });
   }
   if (els.btnMemoriesRefresh) {
@@ -5984,6 +7275,17 @@ function bindEvents() {
     if (ok) {
       if (state.activePage === "overview") {
         await loadOverview();
+      } else if (state.activePage === "chats") {
+        const hadActiveSession = Boolean(state.chatActiveSessionKey);
+        const prevSelectedTrace = state.chatSelectedTraceId;
+        state.chatTracePayloadCache.clear();
+        await loadChatSessions({ keepSelection: true });
+        if (hadActiveSession && state.chatActiveSessionKey) {
+          await loadChatMessages({ reset: true });
+          if (prevSelectedTrace && state.chatTracesById.has(prevSelectedTrace)) {
+            void selectChatTrace(prevSelectedTrace);
+          }
+        }
       } else if (state.activePage === "personas") {
         await loadPersonas();
       } else if (state.activePage === "stickers") {
@@ -6037,6 +7339,15 @@ function bindEvents() {
     if (ev.key === "Escape" && els.appRail?.classList.contains("open")) {
       ev.preventDefault();
       closeMobileRail();
+      return;
+    }
+    if (
+      ev.key === "Escape" &&
+      state.activePage === "chats" &&
+      state.chatSelectedTraceId
+    ) {
+      ev.preventDefault();
+      closeChatTraceDrawer();
       return;
     }
     if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "s") {
