@@ -88,7 +88,7 @@ uv run python -m spectra --config config.json --log-level DEBUG
 | `napcat` | 必填 | 反向 WebSocket 监听地址（默认 `0.0.0.0:6199`）、分段回复、Dry-Run 静默开关、群禁言感知、心跳自动重连与 NapCat 管理地址（支持 WebUI 扫码登录）等。 |
 | `access` | 推荐 | 主人 QQ（`owner_qq`）、管理员、忽略用户（默认忽略 Q 群管家）以及群聊/私聊黑白名单。 |
 | `vision` | 可选 | 看图和表情包识别；不开可以把 `vision.enabled` 设为 `false`。 |
-| `embedding` | 可选 | 向量嵌入模型，用于长期记忆与表情包语义检索；未填 `api_key` 时相关检索自动跳过。 |
+| `embedding` | 可选 | 向量嵌入模型，用于长期记忆与表情包语义检索；未填 `model` 时相关检索自动跳过（支持免 `api_key` 的本地 Ollama / vLLM 端点）。 |
 | `jev` | 可选 | 轻量决策模型，负责读空气插话判断、思考深度路由、话题连续性和记忆重排；不配会自动回退。 |
 | `web_search` | 可选 | 联网搜索开关和 9 家搜索源的 API Key，按需开启。 |
 | `webui` | 可选 | 本地控制台配置，默认开启并仅监听 `127.0.0.1:6200`；如需外网访问建议配上 `auth_token`。 |
