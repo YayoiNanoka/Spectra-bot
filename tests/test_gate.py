@@ -2017,3 +2017,64 @@ async def test_pure_sticker_spam_filter_and_refusal_cooldown_with_negation(
         )
         await gate.submit(resumed)
         assert (await decisions.wait_count(7)).reason == "proactive_astrbot_prob"
+
+
+async def test_gate_filters_album_sticker_via_is_pure_sticker_but_allows_meme(
+    message_store: MessageStore,
+) -> None:
+    """Album images classified as sticker obey pure_sticker_pass_prob; memes pass."""
+    clock = FakeClock(start=5000.0)
+    cfg = AppConfig(
+        gate={
+            "group_debounce_sec": 0.0,
+            "proactive_cooldown_sec": 0.0,
+            "hot_window_sec": 60.0,
+            "pure_sticker_pass_prob": 0.0,
+            "active_reply": {"possibility_reply": 1.0},
+        }
+    )
+    decisions = DecisionRecorder()
+    async with EntryGate(
+        cfg,
+        message_store,
+        on_decision=decisions,
+        clock_fn=clock,
+        sleep_fn=clock.sleep,
+        rand_fn=lambda: 0.0,
+    ) as gate:
+        # Album image classified as sticker (is_pure_sticker=True) -> filtered.
+        db_id_1 = await message_store.append_message(
+            group_id="g_st",
+            user_id="u1",
+            sender_name="A",
+            role="user",
+            content="[表情包: 流泪猫猫头（配字：我裂开了）]",
+            created_at=5000,
+        )
+        album_sticker = InboundMessage(
+            db_id=db_id_1,
+            message_id="st1",
+            self_id="99999",
+            group_id="g_st",
+            user_id="u1",
+            sender_name="A",
+            content="[表情包: 流泪猫猫头（配字：我裂开了）]",
+            is_mentioned_bot=False,
+            starts_with_at_other=False,
+            timestamp=5000,
+            is_pure_sticker=True,
+        )
+        await gate.submit(album_sticker)
+        assert (await decisions.wait_count(1)).reason == "filtered_sticker_spam"
+
+        # Meme image (is_pure_sticker=False) -> NOT filtered as sticker spam.
+        meme_msg = await _persist_inbound(
+            message_store,
+            group_id="g_st",
+            user_id="u2",
+            sender_name="B",
+            content="[梗图: 多格反转吐槽梗图]",
+            message_id="st2",
+        )
+        await gate.submit(meme_msg)
+        assert (await decisions.wait_count(2)).reason == "proactive_astrbot_prob"

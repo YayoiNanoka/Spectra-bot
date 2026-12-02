@@ -24,16 +24,26 @@ DEFAULT_MONTAGE_PROMPT_NOTE = (
     "请结合整体动作变化和文字内容进行简短描述。）"
 )
 DEFAULT_VISION_CLASSIFY_PROMPT = (
-    "请先判断这张图片的类别，仅可归类为以下三类之一："
-    '"meme"（搞笑梗图、沙雕图、小漫画、情绪配字玩梗图）、'
-    '"nsfw"（色图、擦边图、泳装/内衣/性感挑逗类图片）、'
-    '"other"（其他一切非梗图非擦边图片，包括游戏/聊天/新闻/公告/报错截图、'
+    "请先判断这张图片的类别，仅可归类为以下四类之一：\n"
+    '- "sticker"（聊天斗图/情绪回应表情包，如熊猫头、猫猫狗子配字表情、'
+    "动漫角色情绪反应图、Q版/简笔表情包等，核心用途是在群聊中直接表达情绪或态度回应）；\n"
+    '- "meme"（搞笑梗图、沙雕长图、玩梗小漫画、多格/二创玩梗图等，'
+    "核心用途是讲段子、玩梗或呈现完整笑点/反转，而非单纯情绪反应表情）；\n"
+    '- "nsfw"（色图、擦边图、泳装/内衣/性感挑逗类图片）；\n'
+    '- "other"（其他一切非表情包非梗图非擦边图片，包括游戏/聊天/新闻/公告/报错截图、'
     "日常照片、风景实物等）。\n"
+    "注意区分 sticker 与 meme：单张用于聊天即时回应情绪/态度的表情包优先归类为 "
+    "sticker；以讲段子、二创玩梗、多格漫画或长图吐槽为主的归类为 meme。\n"
     "严格按照下方对应类别的描述规则，仅输出一个合法 JSON 对象，"
     "不要包含 Markdown 代码块或任何额外说明：\n"
-    '{"category": "meme|nsfw|other", '
+    '{"category": "sticker|meme|nsfw|other", '
     '"summary": "按对应类别规则生成的中文描述", '
     '"ocr_text": "图中关键文字，无则留空字符串"}'
+)
+DEFAULT_VISION_STICKER_PROMPT = (
+    "用 20~35 字简短描述表情包的主体形象、神态或动作、传递的情绪态度与图中配字"
+    "（例如“一只流泪猫猫头配字‘我裂开了’，表达崩溃委屈”），"
+    "不要堆砌无关背景细节。"
 )
 DEFAULT_VISION_MEME_PROMPT = (
     "重点提炼笑点、梗文化或反转点、情绪态度与图内关键配字（约 30~60 字），"
@@ -642,10 +652,10 @@ class VisionConfig(BaseModel):
     )
     enable_typed_classification: bool = Field(
         default=True,
-        title="启用入站图片三分类处理",
+        title="启用入站图片四分类处理",
         description=(
-            "开启后单次调用视觉模型将普通图片分为 meme（梗图）、nsfw（色图/擦边）"
-            "与 other（其他）三类并按对应提示词生成差异化描述；"
+            "开启后单次调用视觉模型将普通图片分为 sticker（表情包）、meme（梗图）、"
+            "nsfw（色图/擦边）与 other（其他）四类并按对应提示词生成差异化描述；"
             "关闭则回退为传统通用识图提示词。"
         ),
     )
@@ -659,11 +669,20 @@ class VisionConfig(BaseModel):
     )
     classify_prompt: str = Field(
         default=DEFAULT_VISION_CLASSIFY_PROMPT,
-        title="三分类总判断提示词",
+        title="四分类总判断提示词",
         description=(
-            "入站图片三分类的总判断指令与 JSON 输出格式约定（留空则回退内置默认值）。"
+            "入站图片四分类的总判断指令与 JSON 输出格式约定（留空则回退内置默认值）。"
         ),
         json_schema_extra={"x_widget": "textarea", "x_rows": 5},
+    )
+    sticker_prompt: str = Field(
+        default=DEFAULT_VISION_STICKER_PROMPT,
+        title="Sticker（表情包）识图提示词",
+        description=(
+            "当图片归类为 sticker（聊天斗图/情绪回应表情包，如熊猫头、猫猫狗子配字、"
+            "动漫角色情绪反应图、Q版表情包等）时使用的描述规则（留空则回退内置默认值）。"
+        ),
+        json_schema_extra={"x_widget": "textarea", "x_rows": 4},
     )
     meme_prompt: str = Field(
         default=DEFAULT_VISION_MEME_PROMPT,
@@ -696,7 +715,7 @@ class VisionConfig(BaseModel):
         default=DEFAULT_VISION_PROMPT,
         title="通用识图提示词（回退 / 表情包）",
         description=(
-            "关闭三分类处理时的回退识图指令，以及入站表情包（动画表情）识图时使用的提示词。"
+            "关闭四分类处理时的回退识图指令，以及入站原生表情包（动画表情）识图时使用的提示词。"
         ),
         json_schema_extra={"x_widget": "textarea", "x_rows": 3},
     )
