@@ -140,6 +140,7 @@ class OutboundSticker:
     file_uri: str
     description: str = ""
     summary: str = "[动画表情]"
+    sticker_id: int | None = None
 
 
 @dataclass(slots=True, frozen=True)
@@ -808,6 +809,7 @@ class NapCatAdapter:
         saw_substantive_segment = False
         reply_to_message_id: str | None = None
         tokens: list[tuple[bool, str]] = []
+        media_items: list[dict[str, Any]] = []
 
         for seg in raw_segments:
             if not isinstance(seg, Mapping):
@@ -896,30 +898,85 @@ class NapCatAdapter:
                 source = str(data.get("url") or data.get("file") or "").strip()
                 if is_sticker:
                     caption: str | None = None
+                    media_sha = ""
+                    media_mime = ""
                     if source and self._captioner is not None:
-                        caption = await self._captioner.caption(source)
+                        cap_with_media = getattr(
+                            self._captioner, "caption_with_media", None
+                        )
+                        if callable(cap_with_media):
+                            caption, media_sha, media_mime = await cap_with_media(
+                                source
+                            )
+                        else:
+                            caption = await self._captioner.caption(source)
                     label = caption or _extract_inner_summary(summary)
                     if label:
                         tokens.append((False, f"[表情包: {label}]"))
                     else:
                         tokens.append((False, "[表情包]"))
+                    if media_sha:
+                        media_items.append(
+                            {
+                                "kind": "sticker",
+                                "sha256": media_sha,
+                                "caption": label,
+                                "category": "sticker",
+                                "mime_type": media_mime,
+                            }
+                        )
                 else:
                     typed_tag: str | None = None
+                    media_sha = ""
+                    media_mime = ""
+                    media_category = "other"
+                    media_caption = ""
                     if source and self._captioner is not None:
+                        analyze_with_media = getattr(
+                            self._captioner, "analyze_inbound_image_with_media", None
+                        )
                         analyze_fn = getattr(
                             self._captioner, "analyze_inbound_image", None
                         )
-                        if callable(analyze_fn):
+                        if callable(analyze_with_media):
+                            typed_res, media_sha, media_mime = await analyze_with_media(
+                                source
+                            )
+                            if typed_res is not None:
+                                typed_tag = typed_res.format_tag(
+                                    nsfw_mode=self._config.vision.nsfw_mode
+                                )
+                                media_category = typed_res.category
+                                media_caption = typed_res.summary or typed_res.ocr_text
+                        elif callable(analyze_fn):
                             typed_res = await analyze_fn(source)
                             if typed_res is not None:
                                 typed_tag = typed_res.format_tag(
                                     nsfw_mode=self._config.vision.nsfw_mode
                                 )
+                                media_category = typed_res.category
+                                media_caption = typed_res.summary or typed_res.ocr_text
                         else:
                             caption = await self._captioner.caption(source)
                             if caption:
                                 typed_tag = f"[图片: {caption}]"
+                                media_caption = caption
                     tokens.append((False, typed_tag or "[图片]"))
+                    if media_sha:
+                        media_kind = (
+                            "meme"
+                            if media_category == "meme"
+                            else ("nsfw" if media_category == "nsfw" else "image")
+                        )
+                        media_items.append(
+                            {
+                                "kind": media_kind,
+                                "sha256": media_sha,
+                                "caption": media_caption,
+                                "category": media_category,
+                                "mime_type": media_mime,
+                            }
+                        )
             elif seg_type == "json":
                 tokens.append((False, _format_json_card(data)))
             elif seg_type == "forward":
@@ -935,14 +992,32 @@ class NapCatAdapter:
             elif seg_type == "mface":
                 source = str(data.get("url") or "").strip()
                 caption = None
+                media_sha = ""
+                media_mime = ""
                 if source and self._captioner is not None:
-                    caption = await self._captioner.caption(source)
+                    cap_with_media = getattr(
+                        self._captioner, "caption_with_media", None
+                    )
+                    if callable(cap_with_media):
+                        caption, media_sha, media_mime = await cap_with_media(source)
+                    else:
+                        caption = await self._captioner.caption(source)
                 summary = str(data.get("summary") or "").strip()
                 label = caption or _extract_inner_summary(summary)
                 if label:
                     tokens.append((False, f"[表情包: {label}]"))
                 else:
                     tokens.append((False, "[表情包]"))
+                if media_sha:
+                    media_items.append(
+                        {
+                            "kind": "sticker",
+                            "sha256": media_sha,
+                            "caption": label,
+                            "category": "sticker",
+                            "mime_type": media_mime,
+                        }
+                    )
             elif seg_type == "face":
                 tokens.append((False, "[表情]"))
             elif seg_type == "record":
@@ -968,6 +1043,7 @@ class NapCatAdapter:
             created_at=timestamp,
             platform_message_id=message_id.strip() or None,
             reply_to_message_id=reply_to_message_id,
+            media=media_items or None,
         )
         inbound = InboundMessage(
             db_id=db_id,
@@ -1762,6 +1838,16 @@ class NapCatAdapter:
         persisted_user_id = (
             (resolved_self_id or "bot") if group_id is not None else str(user_id)
         )
+        outbound_media: list[dict[str, Any]] = []
+        for s in sticker_list:
+            media_entry: dict[str, Any] = {
+                "kind": "sticker",
+                "caption": (s.description or s.summary or "").strip(),
+                "category": "sticker",
+            }
+            if s.sticker_id is not None:
+                media_entry["sticker_id"] = int(s.sticker_id)
+            outbound_media.append(media_entry)
         return await self._message_store.append_message(
             group_id=group_id,
             user_id=persisted_user_id,
@@ -1770,6 +1856,7 @@ class NapCatAdapter:
             content=persisted_content,
             platform_message_id=collected_ids[0] if collected_ids else None,
             extra_platform_ids=collected_ids,
+            media=outbound_media or None,
         )
 
     async def run(self) -> None:

@@ -6,10 +6,11 @@ incremental schema migrations.
 
 from __future__ import annotations
 
+import json
 import re
 import time
-from collections.abc import Sequence
-from dataclasses import dataclass
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
 from typing import Any, Literal
 
 import aiosqlite
@@ -56,11 +57,14 @@ _MIGRATIONS: tuple[str, ...] = (
     CREATE INDEX idx_message_platform_ids_lookup
         ON message_platform_ids (platform_message_id, message_id);
     """,
+    """
+    ALTER TABLE messages ADD COLUMN media_json TEXT NOT NULL DEFAULT '[]';
+    """,
 )
 
 _SELECT_COLUMNS = (
     "id, group_id, user_id, sender_name, role, content, created_at, "
-    "platform_message_id, reply_to_message_id"
+    "platform_message_id, reply_to_message_id, media_json"
 )
 _MEDIA_TAG_RE = re.compile(
     r"\[(?:表情包|图片|梗图|擦边/色图|表情)(?:\s*[:：][^\]]*)?\]"
@@ -106,6 +110,7 @@ class MessageRecord:
     created_at: int
     platform_message_id: str | None = None
     reply_to_message_id: str | None = None
+    media: list[dict[str, Any]] = field(default_factory=list)
 
 
 def _normalize_optional_id(value: str | None) -> str | None:
@@ -115,7 +120,29 @@ def _normalize_optional_id(value: str | None) -> str | None:
     return cleaned or None
 
 
+def _parse_media_json(raw: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw, str) or not raw.strip():
+        return []
+    try:
+        parsed = json.loads(raw)
+    except Exception:
+        return []
+    if not isinstance(parsed, list):
+        return []
+    return [dict(item) for item in parsed if isinstance(item, Mapping)]
+
+
+def _serialize_media_json(media: Sequence[Mapping[str, Any]] | None) -> str:
+    if not media:
+        return "[]"
+    items = [dict(item) for item in media if isinstance(item, Mapping)]
+    if not items:
+        return "[]"
+    return json.dumps(items, ensure_ascii=False, separators=(",", ":"))
+
+
 def _row_to_record(row: aiosqlite.Row) -> MessageRecord:
+    raw_media = row["media_json"] if "media_json" in row.keys() else "[]"
     return MessageRecord(
         id=int(row["id"]),
         group_id=row["group_id"],
@@ -126,6 +153,7 @@ def _row_to_record(row: aiosqlite.Row) -> MessageRecord:
         created_at=int(row["created_at"]),
         platform_message_id=row["platform_message_id"],
         reply_to_message_id=row["reply_to_message_id"],
+        media=_parse_media_json(raw_media),
     )
 
 
@@ -155,6 +183,7 @@ class MessageStore:
         platform_message_id: str | None = None,
         reply_to_message_id: str | None = None,
         extra_platform_ids: Sequence[str] = (),
+        media: Sequence[Mapping[str, Any]] | None = None,
     ) -> int:
         """Insert a single chat message row and return its generated ID.
 
@@ -203,6 +232,7 @@ class MessageStore:
                 seen_ids.add(pid)
 
         primary_platform_id = platform_ids[0] if platform_ids else None
+        media_json = _serialize_media_json(media)
 
         if platform_ids:
             async with self._db.transaction() as tx:
@@ -210,9 +240,10 @@ class MessageStore:
                     """
                     INSERT INTO messages (
                         group_id, user_id, sender_name, role, content,
-                        created_at, platform_message_id, reply_to_message_id
+                        created_at, platform_message_id, reply_to_message_id,
+                        media_json
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         group_id,
@@ -223,6 +254,7 @@ class MessageStore:
                         ts,
                         primary_platform_id,
                         norm_reply_to,
+                        media_json,
                     ),
                 )
                 msg_id = result.lastrowid
@@ -242,11 +274,21 @@ class MessageStore:
             """
             INSERT INTO messages (
                 group_id, user_id, sender_name, role, content,
-                created_at, platform_message_id, reply_to_message_id
+                created_at, platform_message_id, reply_to_message_id,
+                media_json
             )
-            VALUES (?, ?, ?, ?, ?, ?, NULL, ?)
+            VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?)
             """,
-            (group_id, str(user_id), sender_name, role, content, ts, norm_reply_to),
+            (
+                group_id,
+                str(user_id),
+                sender_name,
+                role,
+                content,
+                ts,
+                norm_reply_to,
+                media_json,
+            ),
         )
         return result.lastrowid
 
@@ -661,6 +703,7 @@ class MessageStore:
                 "created_at": int(r["created_at"]),
                 "platform_message_id": r["platform_message_id"],
                 "reply_to_message_id": r["reply_to_message_id"],
+                "media": _parse_media_json(r["media_json"]),
             }
             for r in page_rows
         ]

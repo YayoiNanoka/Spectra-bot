@@ -603,6 +603,7 @@ class ProactiveChatScheduler:
                             OutboundSticker(
                                 file_uri=uri,
                                 description=rec.description,
+                                sticker_id=rec.id,
                             )
                         )
 
@@ -618,7 +619,11 @@ class ProactiveChatScheduler:
                     content=POKE_OUTBOUND_ACTION_TEXT,
                     created_at=now_ts,
                 )
-                await self._session_store.record_turn(session_key, message_at=now_ts)
+                await self._session_store.record_turn(
+                    session_key,
+                    message_at=now_ts,
+                    message_id=reply_db_id,
+                )
                 reply_sent = True
         else:
             send_kwargs: dict[str, Any] = {
@@ -632,7 +637,11 @@ class ProactiveChatScheduler:
                 reply_db_id = sent_res
             if resolved_stickers and self._sticker_store is not None:
                 await self._sticker_store.record_used([r.id for r in resolved_stickers])
-            await self._session_store.record_turn(session_key, message_at=now_ts)
+            await self._session_store.record_turn(
+                session_key,
+                message_at=now_ts,
+                message_id=reply_db_id,
+            )
             reply_sent = True
 
         if self._trace_logger is not None or self._trace_payload_store is not None:

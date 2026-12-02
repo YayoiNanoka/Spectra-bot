@@ -1218,6 +1218,7 @@ class SpectraBot:
                                 OutboundSticker(
                                     file_uri=uri,
                                     description=rec.description,
+                                    sticker_id=rec.id,
                                 )
                             )
 
@@ -1240,6 +1241,7 @@ class SpectraBot:
                     await self._session_store.record_turn(
                         decision.session_key,
                         message_at=batch_ts,
+                        message_id=reply_db_id,
                     )
                     if pending_injected_ids:
                         await self._session_store.record_injected_speakers(
@@ -1272,6 +1274,7 @@ class SpectraBot:
             await self._session_store.record_turn(
                 decision.session_key,
                 message_at=batch_ts,
+                message_id=reply_db_id,
             )
             if pending_injected_ids:
                 await self._session_store.record_injected_speakers(
