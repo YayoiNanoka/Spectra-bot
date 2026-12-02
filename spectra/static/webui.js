@@ -7607,6 +7607,13 @@ function _findQuoteBlockEnd(raw, startIdx) {
   return -1;
 }
 
+const _GENERIC_MEDIA_CAPTIONS = new Set([
+  "[动画表情]",
+  "[表情包]",
+  "[表情]",
+  "[图片]",
+]);
+
 export function stripRedundantMediaText(content, media) {
   const raw = String(content ?? "");
   if (!Array.isArray(media) || media.length === 0) {
@@ -7614,11 +7621,15 @@ export function stripRedundantMediaText(content, media) {
   }
   const pool = media
     .filter((item) => item && typeof item === "object")
-    .map((item) => ({
-      item,
-      captionNorm: _normMediaCaption(item.caption),
-      used: false,
-    }));
+    .map((item) => {
+      const rawNorm = _normMediaCaption(item.caption);
+      const captionNorm = _GENERIC_MEDIA_CAPTIONS.has(rawNorm) ? "" : rawNorm;
+      return {
+        item,
+        captionNorm,
+        used: false,
+      };
+    });
   if (pool.length === 0) {
     return raw;
   }
@@ -7723,7 +7734,8 @@ export function stripRedundantMediaText(content, media) {
     }
   }
 
-  // Pass 2: match standalone bare tags only against remaining unconsumed bare media items.
+  // Pass 2: match standalone bare tags against remaining unconsumed bare media items
+  // (and allow bare `[擦边/色图]` to match unconsumed `nsfw` items for placeholder mode).
   for (const tok of tokens) {
     if (tok.strip || tok.bodyNorm) continue;
     let matchedIdx = pool.findIndex(
@@ -7732,6 +7744,14 @@ export function stripRedundantMediaText(content, media) {
         !entry.captionNorm &&
         _isTagCompatibleWithMedia(tok.tag, entry.item)
     );
+    if (matchedIdx < 0 && tok.tag === "擦边/色图") {
+      matchedIdx = pool.findIndex((entry) => {
+        if (entry.used) return false;
+        const kind = String(entry.item?.kind || "").toLowerCase();
+        const cat = String(entry.item?.category || "").toLowerCase();
+        return kind === "nsfw" || cat === "nsfw";
+      });
+    }
     if (matchedIdx < 0) {
       matchedIdx = pool.findIndex((entry) => !entry.used && !entry.captionNorm);
     }

@@ -101,7 +101,8 @@ _SENSITIVE_HEADER_NAMES: frozenset[str] = frozenset(
     }
 )
 _RAW_SECRET_JSON_RE = re.compile(
-    r'("[^"]*(?:api_key|_token|_secret|authorization|cookie|x-api-key)[^"]*"\s*:\s*")([^"]+)(")',
+    r'("[^"]*(?:_key|_token|_secret|_password|authorization|cookie|x-api-key)[^"]*"'
+    r'\s*:\s*")([^"]+)(")',
     re.IGNORECASE,
 )
 
@@ -238,7 +239,7 @@ def _serialize_validation_errors(exc: ValidationError) -> list[dict[str, Any]]:
 
 def _is_secret_key_name(key: str) -> bool:
     low = key.lower()
-    return low == "api_key" or low.endswith(("_token", "_secret", "_api_key"))
+    return low == "api_key" or low.endswith(("_token", "_secret", "_key", "_password"))
 
 
 def _is_secret_keys_list_name(key: str) -> bool:
@@ -1335,9 +1336,16 @@ def create_webui_app(
             return None
         raw_host = (request.host or "").strip()
         try:
-            hostname = urlsplit(f"http://{raw_host}").hostname
+            parsed_host = urlsplit(f"http://{raw_host}")
         except ValueError:
-            hostname = None
+            parsed_host = None
+        hostname = (
+            parsed_host.hostname
+            if parsed_host is not None
+            and parsed_host.username is None
+            and parsed_host.password is None
+            else None
+        )
         if not hostname or hostname.lower() not in _LOOPBACK_HOSTNAMES:
             return (
                 jsonify(

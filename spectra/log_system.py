@@ -26,7 +26,8 @@ _SK_KEY_RE = re.compile(r"\bsk-[A-Za-z0-9_-]{8,}\b")
 _TVLY_KEY_RE = re.compile(r"\btvly-[A-Za-z0-9_-]{8,}\b")
 _FC_KEY_RE = re.compile(r"\bfc-[A-Za-z0-9_-]{8,}\b")
 _AUTH_TOKEN_RE = re.compile(
-    r"(?i)(['\"]?(?:auth_token|webui_token|access_token|api_key)['\"]?\s*[:=]\s*['\"]?)[^'\"\s,;)}\]]+"
+    r"(?i)(['\"]?(?:auth_token|webui_token|access_token|api_key|"
+    r"baidu_app_builder_key)['\"]?\s*[:=]\s*['\"]?)[^'\"\s,;)}\]]+"
 )
 
 _LOG_LINE_RE = re.compile(

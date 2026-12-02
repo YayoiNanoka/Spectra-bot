@@ -57,7 +57,10 @@ async def test_config_secret_masking_and_sentinel_restore(tmp_path: Path) -> Non
             "webui_token": "nc-webui-secret",
             "dry_run": False,
         },
-        web_search={"tavily_keys": ["tvly-key-1", "tvly-key-2"]},
+        web_search={
+            "tavily_keys": ["tvly-key-1", "tvly-key-2"],
+            "baidu_app_builder_key": "baidu-secret-key",
+        },
         webui={"auth_token": "ui-auth-secret"},
     )
     save_config(initial, cfg_path)
@@ -89,6 +92,7 @@ async def test_config_secret_masking_and_sentinel_restore(tmp_path: Path) -> Non
             "nc-webui-secret",
             "tvly-key-1",
             "tvly-key-2",
+            "baidu-secret-key",
             "ui-auth-secret",
         ):
             assert secret not in raw_text
@@ -101,6 +105,7 @@ async def test_config_secret_masking_and_sentinel_restore(tmp_path: Path) -> Non
         assert cfg_view["napcat"]["access_token"] == SECRET_MASK
         assert cfg_view["napcat"]["webui_token"] == SECRET_MASK
         assert cfg_view["web_search"]["tavily_keys"] == [SECRET_MASK, SECRET_MASK]
+        assert cfg_view["web_search"]["baidu_app_builder_key"] == SECRET_MASK
         assert cfg_view["webui"]["auth_token"] == SECRET_MASK
 
         # 2. POST /api/config/validate restores sentinels and returns masked config.
@@ -126,6 +131,7 @@ async def test_config_secret_masking_and_sentinel_restore(tmp_path: Path) -> Non
         assert disk1.llm.custom_headers["Authorization"] == "Bearer hdr-secret"
         assert disk1.napcat.webui_token == "nc-webui-secret"
         assert disk1.web_search.tavily_keys == ["tvly-key-1", "tvly-key-2"]
+        assert disk1.web_search.baidu_app_builder_key == "baidu-secret-key"
         assert disk1.webui.auth_token == "ui-auth-secret"
 
         # 4. PUT with new secret value overwrites it, and clearing to "" clears it.
@@ -167,10 +173,11 @@ async def test_corrupted_config_422_masks_secrets(tmp_path: Path) -> None:
 def test_log_redaction_and_mask_helpers() -> None:
     line = (
         'webui_token=abc123 access_token="def456" '
-        '"api_key": "my-custom-key" auth_token=xyz789'
+        '"api_key": "my-custom-key" auth_token=xyz789 '
+        "baidu_app_builder_key=bd-secret-01"
     )
     redacted = redact_secrets(line)
-    for leaked in ("abc123", "def456", "my-custom-key", "xyz789"):
+    for leaked in ("abc123", "def456", "my-custom-key", "xyz789", "bd-secret-01"):
         assert leaked not in redacted
 
     masked = mask_config_secrets({"llm": {"api_key": ""}})
@@ -194,11 +201,13 @@ async def test_dns_rebinding_and_csrf_guards(tmp_path: Path) -> None:
         # Loopback host allowed
         ok_resp = await c.get("/api/meta", headers={"Host": "127.0.0.1:6200"})
         assert ok_resp.status_code == 200
-        # DNS Rebinding external Host blocked with 403
+        # DNS Rebinding external Host & userinfo-spoofed Host blocked with 403
         rebind_resp = await c.get(
             "/api/config", headers={"Host": "evil.attacker.example:6200"}
         )
         assert rebind_resp.status_code == 403
+        spoof_resp = await c.get("/api/config", headers={"Host": "evil.com@localhost"})
+        assert spoof_resp.status_code == 403
 
         # Sec-Fetch-Site: cross-site blocked on mutating route
         sfs_resp = await c.post(
@@ -485,6 +494,33 @@ assert.equal(
     [{{ kind: "image", caption: "选项 1] 确认按钮" }}]
   ),
   "[图片: 选项 1] 确认按钮]"
+);
+
+// 5. Generic placeholder caption [动画表情] is treated as bare and stripped cleanly
+assert.equal(
+  stripRedundantMediaText(
+    "[动画表情]",
+    [{{ kind: "sticker", sticker_id: 1, caption: "[动画表情]" }}]
+  ),
+  ""
+);
+
+// 6. Bare [擦边/色图] placeholder matches unconsumed nsfw media item
+assert.equal(
+  stripRedundantMediaText(
+    "[擦边/色图]",
+    [{{ kind: "nsfw", sha256: "abc", caption: "二次元泳装插画" }}]
+  ),
+  ""
+);
+
+// 7. Bare [图片] in normal prose is preserved when media has a real caption
+assert.equal(
+  stripRedundantMediaText(
+    "我说了一句 [图片] 哈哈",
+    [{{ kind: "image", caption: "二次元插画" }}]
+  ),
+  "我说了一句 [图片] 哈哈"
 );
 """
     proc = subprocess.run(
