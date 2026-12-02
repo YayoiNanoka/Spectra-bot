@@ -8,10 +8,12 @@ and Gemini tool schema handling align directly with AstrBot's
 from __future__ import annotations
 
 import ast
+import asyncio
 import copy
 import inspect
 import json
 import logging
+import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal, Self
@@ -35,6 +37,7 @@ from spectra.providers import (
     should_omit_empty_tool_parameters,
 )
 from spectra.sanitizer import clean_assistant_text
+from spectra.usage import UsageCallback, UsageRecord, emit_usage
 
 logger = logging.getLogger(__name__)
 
@@ -76,6 +79,7 @@ class TokenUsage:
     input_other: int = 0
     input_cached: int = 0
     output: int = 0
+    reasoning: int = 0
 
     @property
     def total_input(self) -> int:
@@ -94,6 +98,7 @@ class TokenUsage:
             input_other=self.input_other + other.input_other,
             input_cached=self.input_cached + other.input_cached,
             output=self.output + other.output,
+            reasoning=self.reasoning + other.reasoning,
         )
 
 
@@ -182,6 +187,7 @@ class AgentResult:
     steps: int
     usage: TokenUsage
     messages: list[dict[str, Any]]
+    model: str = ""
 
 
 def _is_empty_content(content: Any) -> bool:
@@ -362,35 +368,81 @@ def _as_non_negative_int(value: Any) -> int:
     return 0
 
 
+def _get_field(obj: Any, name: str, default: Any = None) -> Any:
+    if obj is None:
+        return default
+    if isinstance(obj, Mapping):
+        return obj.get(name, default)
+    val = getattr(obj, name, None)
+    if val is not None:
+        return val
+    extra = getattr(obj, "model_extra", None)
+    if isinstance(extra, Mapping) and name in extra:
+        return extra[name]
+    return default
+
+
 def _extract_usage(usage: Any) -> TokenUsage:
     """Extract :class:`TokenUsage` from an OpenAI usage object or mapping."""
     if usage is None:
         return TokenUsage()
 
-    if isinstance(usage, Mapping):
-        ptd = usage.get("prompt_tokens_details")
-        raw_prompt = usage.get("prompt_tokens", 0)
-        raw_completion = usage.get("completion_tokens", 0)
-    else:
-        ptd = getattr(usage, "prompt_tokens_details", None)
-        raw_prompt = getattr(usage, "prompt_tokens", 0)
-        raw_completion = getattr(usage, "completion_tokens", 0)
+    raw_prompt = _get_field(usage, "prompt_tokens")
+    if raw_prompt is None:
+        raw_prompt = _get_field(usage, "input_tokens", 0)
+    raw_completion = _get_field(usage, "completion_tokens")
+    if raw_completion is None:
+        raw_completion = _get_field(usage, "output_tokens", 0)
 
-    if isinstance(ptd, Mapping):
-        raw_cached = ptd.get("cached_tokens", 0)
-    elif ptd is not None:
-        raw_cached = getattr(ptd, "cached_tokens", 0)
-    else:
-        raw_cached = 0
+    ptd = _get_field(usage, "prompt_tokens_details")
+    itd = _get_field(usage, "input_tokens_details")
+    raw_cached = _get_field(ptd, "cached_tokens")
+    if not _as_non_negative_int(raw_cached):
+        raw_cached = _get_field(itd, "cached_tokens")
+    if not _as_non_negative_int(raw_cached):
+        raw_cached = _get_field(usage, "cache_read_input_tokens", 0)
+
+    ctd = _get_field(usage, "completion_tokens_details")
+    otd = _get_field(usage, "output_tokens_details")
+    raw_reasoning = _get_field(ctd, "reasoning_tokens")
+    if not _as_non_negative_int(raw_reasoning):
+        raw_reasoning = _get_field(otd, "reasoning_tokens")
+    if not _as_non_negative_int(raw_reasoning):
+        raw_reasoning = _get_field(usage, "reasoning_tokens", 0)
 
     prompt_tokens = _as_non_negative_int(raw_prompt)
     cached_tokens = _as_non_negative_int(raw_cached)
     completion_tokens = _as_non_negative_int(raw_completion)
+    reasoning_tokens = _as_non_negative_int(raw_reasoning)
     return TokenUsage(
         input_other=max(0, prompt_tokens - cached_tokens),
         input_cached=cached_tokens,
         output=completion_tokens,
+        reasoning=reasoning_tokens,
     )
+
+
+def _infer_llm_scene(scene: str, session_key: str | None) -> str:
+    cleaned = (scene or "").strip()
+    if cleaned:
+        return cleaned
+    if session_key:
+        sk = session_key.strip()
+        if sk.startswith(("group:", "private:")):
+            return "chat_reply"
+        if sk.startswith("owner"):
+            return "owner_notify"
+        if sk.startswith("proactive"):
+            return "proactive"
+        if sk.startswith("spectra:consolidate:"):
+            return "memory_extract"
+        if sk.startswith("diary-sub:"):
+            return "diary_session"
+        if sk.startswith("diary-sup:"):
+            return "diary_summary"
+        if sk.startswith("signature:"):
+            return "signature"
+    return "llm"
 
 
 def _extract_text_parts(parts: list[Any]) -> str | None:
@@ -685,6 +737,7 @@ class LLMClient:
         openai_client: AsyncOpenAI | None = None,
         *,
         retry_wait: wait_base | None = None,
+        usage_callback: UsageCallback | None = None,
     ) -> None:
         self._config = config
         self._compat: OpenAICompatProfile = resolve_openai_compat(
@@ -696,11 +749,16 @@ class LLMClient:
         self._openai_client = openai_client
         self._owns_client = openai_client is None
         self._closed = False
+        self._usage_callback = usage_callback
         self._retry_wait = retry_wait or wait_exponential(
             multiplier=1,
             min=REQUEST_RETRY_WAIT_MIN_S,
             max=REQUEST_RETRY_WAIT_MAX_S,
         )
+
+    def set_usage_callback(self, callback: UsageCallback | None) -> None:
+        """Attach or replace the model usage telemetry callback."""
+        self._usage_callback = callback
 
     @property
     def compat(self) -> OpenAICompatProfile:
@@ -775,6 +833,7 @@ class LLMClient:
         effort_value: str,
         tools: Sequence[ToolSpec],
         session_key: str | None = None,
+        scene: str = "llm",
     ) -> LLMResponse:
         kwargs: dict[str, Any] = {
             "model": model,
@@ -803,14 +862,47 @@ class LLMClient:
             reraise=True,
         )
 
-        async for attempt in retrying:
-            with attempt:
-                completion = await client.chat.completions.create(**kwargs)
-                return _parse_completion(
-                    completion,
-                    model,
-                    reasoning_key=self._compat.reasoning_key,
-                )
+        started = time.monotonic()
+        try:
+            async for attempt in retrying:
+                with attempt:
+                    completion = await client.chat.completions.create(**kwargs)
+                    resp = _parse_completion(
+                        completion,
+                        model,
+                        reasoning_key=self._compat.reasoning_key,
+                    )
+                    latency_ms = max(0.0, (time.monotonic() - started) * 1000.0)
+                    await emit_usage(
+                        self._usage_callback,
+                        UsageRecord(
+                            kind="llm",
+                            scene=scene,
+                            model=resp.model or model,
+                            ok=True,
+                            input_tokens=resp.usage.total_input,
+                            cached_tokens=resp.usage.input_cached,
+                            output_tokens=resp.usage.output,
+                            reasoning_tokens=resp.usage.reasoning,
+                            latency_ms=latency_ms,
+                        ),
+                    )
+                    return resp
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            latency_ms = max(0.0, (time.monotonic() - started) * 1000.0)
+            await emit_usage(
+                self._usage_callback,
+                UsageRecord(
+                    kind="llm",
+                    scene=scene,
+                    model=model,
+                    ok=False,
+                    latency_ms=latency_ms,
+                ),
+            )
+            raise
 
         raise LLMError("LLM retry loop exited unexpectedly.")
 
@@ -821,6 +913,7 @@ class LLMClient:
         effort: Literal["default", "high"] = "default",
         tools: Sequence[ToolSpec] = (),
         session_key: str | None = None,
+        scene: str = "",
     ) -> LLMResponse:
         """Send a chat completion request with sanitization, retries, and fallback.
 
@@ -830,6 +923,7 @@ class LLMClient:
             tools: Optional tool specifications exposed to the model.
             session_key: Optional conversation session key forwarded to gateways
                 requiring session affinity headers (e.g. OpenCode Go).
+            scene: Optional business scene identifier for usage accounting.
 
         Returns:
             Parsed :class:`LLMResponse`.
@@ -850,6 +944,7 @@ class LLMClient:
             messages,
             reasoning_key=self._compat.reasoning_key,
         )
+        resolved_scene = _infer_llm_scene(scene, session_key)
 
         try:
             return await self._complete_with_model(
@@ -859,6 +954,7 @@ class LLMClient:
                 effort_value=effort_value,
                 tools=tools,
                 session_key=session_key,
+                scene=resolved_scene,
             )
         except openai.AuthenticationError:
             raise
@@ -879,6 +975,7 @@ class LLMClient:
                     effort_value=effort_value,
                     tools=tools,
                     session_key=session_key,
+                    scene=resolved_scene,
                 )
             raise
 
@@ -890,6 +987,7 @@ class LLMClient:
         effort: Literal["default", "high"] = "default",
         max_steps: int | None = None,
         session_key: str | None = None,
+        scene: str = "",
     ) -> AgentResult:
         """Execute an iterative tool-calling loop until a final response or step limit.
 
@@ -900,6 +998,7 @@ class LLMClient:
             max_steps: Optional override for ``config.max_tool_steps`` (must be >= 1).
             session_key: Optional conversation session key forwarded to each
                 :meth:`complete` call.
+            scene: Optional business scene identifier for usage accounting.
 
         Returns:
             :class:`AgentResult` containing the final text, step count,
@@ -926,6 +1025,7 @@ class LLMClient:
             copy.deepcopy(dict(msg)) for msg in messages
         ]
         total_usage = TokenUsage()
+        last_model = ""
 
         for step in range(1, effective_max_steps + 1):
             resp = await self.complete(
@@ -933,8 +1033,11 @@ class LLMClient:
                 effort=effort,
                 tools=tools,
                 session_key=session_key,
+                scene=scene,
             )
             total_usage = total_usage + resp.usage
+            if resp.model:
+                last_model = resp.model
             working_messages.append(
                 resp.to_assistant_message(reasoning_key=self._compat.reasoning_key)
             )
@@ -948,6 +1051,7 @@ class LLMClient:
                     steps=step,
                     usage=total_usage,
                     messages=working_messages,
+                    model=last_model,
                 )
 
             for tc in resp.tool_calls:

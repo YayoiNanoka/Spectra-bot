@@ -117,7 +117,12 @@ class ProfileSynthesisManager:
         body = json.dumps(payload, ensure_ascii=False)
         msgs = [{"role": "system", "content": sys_p}, {"role": "user", "content": body}]
         try:
-            resp = await self._llm.complete(msgs, effort="default", session_key=skey)
+            resp = await self._llm.complete(
+                msgs,
+                effort="default",
+                session_key=skey,
+                scene="profile_synthesis",
+            )
         except asyncio.CancelledError:
             raise
         except Exception as exc:

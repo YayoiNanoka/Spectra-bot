@@ -31,6 +31,7 @@ class _FakeLLM:
         tools: Any = (),
         effort: str = "default",
         session_key: str | None = None,
+        scene: str = "",
     ) -> AgentResult:
         self.calls.append(
             {

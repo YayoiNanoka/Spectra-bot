@@ -12,6 +12,7 @@ import asyncio
 import json
 import logging
 import math
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, Self
@@ -47,10 +48,19 @@ from spectra.providers import (
     resolve_decision_endpoint,
     resolve_decision_profile,
 )
+from spectra.usage import UsageCallback, UsageRecord, emit_usage
 
 logger = logging.getLogger(__name__)
 
 EffortLevel = Literal["default", "high"]
+
+_JEV_OPERATION_SCENES: dict[str, str] = {
+    "evaluate": "jev_gate",
+    "evaluate_continuity": "jev_continuity",
+    "rerank_memories": "jev_rerank",
+    "select_sticker": "jev_sticker",
+    "evaluate_diary_worth": "jev_diary",
+}
 
 
 def resolve_jev_endpoint(base_url: str) -> str:
@@ -349,13 +359,20 @@ class JevClient:
         self,
         config: JevConfig,
         http_client: httpx.AsyncClient | None = None,
+        *,
+        usage_callback: UsageCallback | None = None,
     ) -> None:
         self._config = config
         self._http_client = http_client
         self._owns_client = http_client is None
         self._closed = False
+        self._usage_callback = usage_callback
         self._profile: DecisionEndpointProfile = resolve_decision_profile(config)
         self._endpoint = self._profile.endpoint_url
+
+    def set_usage_callback(self, callback: UsageCallback | None) -> None:
+        """Attach or replace the model usage telemetry callback."""
+        self._usage_callback = callback
 
     @property
     def endpoint(self) -> str:
@@ -417,6 +434,23 @@ class JevClient:
         if "content-type" not in {k.lower() for k in headers}:
             headers["Content-Type"] = "application/json"
 
+        scene = _JEV_OPERATION_SCENES.get(operation, f"jev_{operation}")
+        fallback_model = self._profile.model or self._config.model.strip() or "jev"
+        started = time.monotonic()
+
+        async def _report_error() -> None:
+            latency_ms = max(0.0, (time.monotonic() - started) * 1000.0)
+            await emit_usage(
+                self._usage_callback,
+                UsageRecord(
+                    kind="jev",
+                    scene=scene,
+                    model=fallback_model,
+                    ok=False,
+                    latency_ms=latency_ms,
+                ),
+            )
+
         client = self._get_http_client()
         try:
             payload = build_decision_payload(
@@ -440,10 +474,12 @@ class JevClient:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            await _report_error()
             logger.warning("Jev %s request failed (%s); degrading.", operation, exc)
             return None
 
         if response.status_code < 200 or response.status_code >= 300:
+            await _report_error()
             logger.warning(
                 "Jev %s returned HTTP %d; degrading.",
                 operation,
@@ -454,6 +490,7 @@ class JevClient:
         try:
             data = response.json()
         except Exception as exc:
+            await _report_error()
             logger.warning(
                 "Jev %s returned invalid JSON (%s); degrading.",
                 operation,
@@ -462,6 +499,7 @@ class JevClient:
             return None
 
         if not isinstance(data, Mapping):
+            await _report_error()
             logger.warning(
                 "Jev %s response root is not a JSON object; degrading.", operation
             )
@@ -473,6 +511,7 @@ class JevClient:
 
         answers = normalize_decision_answers(data, protocol=self._profile.protocol)
         if answers is None:
+            await _report_error()
             logger.warning(
                 "Jev %s response (%s) missing or invalid 'answers'; degrading.",
                 operation,
@@ -484,6 +523,9 @@ class JevClient:
         model = raw_model if isinstance(raw_model, str) else ""
 
         input_tokens = 0
+        cached_tokens = 0
+        output_tokens = 0
+        reasoning_tokens = 0
         usage = data.get("usage")
         if isinstance(usage, Mapping):
             raw_tokens = usage.get("input_tokens")
@@ -495,6 +537,50 @@ class JevClient:
                 and raw_tokens >= 0
             ):
                 input_tokens = raw_tokens
+
+            raw_out = usage.get("output_tokens")
+            if raw_out is None:
+                raw_out = usage.get("completion_tokens")
+            if (
+                isinstance(raw_out, int)
+                and not isinstance(raw_out, bool)
+                and raw_out >= 0
+            ):
+                output_tokens = raw_out
+
+            raw_cached = usage.get("cached_tokens")
+            if raw_cached is None:
+                raw_cached = usage.get("cache_read_input_tokens")
+            if (
+                isinstance(raw_cached, int)
+                and not isinstance(raw_cached, bool)
+                and raw_cached >= 0
+            ):
+                cached_tokens = raw_cached
+
+            raw_reason = usage.get("reasoning_tokens")
+            if (
+                isinstance(raw_reason, int)
+                and not isinstance(raw_reason, bool)
+                and raw_reason >= 0
+            ):
+                reasoning_tokens = raw_reason
+
+        latency_ms = max(0.0, (time.monotonic() - started) * 1000.0)
+        await emit_usage(
+            self._usage_callback,
+            UsageRecord(
+                kind="jev",
+                scene=scene,
+                model=model.strip() or fallback_model,
+                ok=True,
+                input_tokens=input_tokens,
+                cached_tokens=cached_tokens,
+                output_tokens=output_tokens,
+                reasoning_tokens=reasoning_tokens,
+                latency_ms=latency_ms,
+            ),
+        )
 
         return _NormalizedDecisionResponse(
             answers=answers,

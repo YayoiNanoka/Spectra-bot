@@ -627,6 +627,7 @@ class MemoryConsolidator:
                 call1_messages,
                 effort="default",
                 session_key=f"spectra:consolidate:{episode.session_key}",
+                scene="memory_extract",
             )
         except asyncio.CancelledError:
             raise
@@ -904,6 +905,7 @@ class MemoryConsolidator:
                 msgs,
                 effort="default",
                 session_key=f"spectra:consolidate:{episode.session_key}",
+                scene="profile_observe",
             )
         except asyncio.CancelledError:
             raise

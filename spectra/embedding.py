@@ -14,6 +14,7 @@ import json
 import logging
 import math
 import struct
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Self
@@ -34,6 +35,7 @@ from spectra.providers import (
     resolve_embedding_profile,
     should_send_embedding_dimensions,
 )
+from spectra.usage import UsageCallback, UsageRecord, emit_usage
 
 logger = logging.getLogger(__name__)
 
@@ -244,11 +246,13 @@ class EmbeddingClient:
         http_client: httpx.AsyncClient | None = None,
         *,
         retry_wait: wait_base | None = None,
+        usage_callback: UsageCallback | None = None,
     ) -> None:
         self._config = config
         self._http_client = http_client
         self._owns_client = http_client is None
         self._closed = False
+        self._usage_callback = usage_callback
         self._profile: EmbeddingEndpointProfile = resolve_embedding_profile(config)
         self._endpoint = self._profile.endpoint_url
         self._api_key = config.api_key.strip()
@@ -256,6 +260,10 @@ class EmbeddingClient:
             multiplier=0.2,
             max=10.0,
         )
+
+    def set_usage_callback(self, callback: UsageCallback | None) -> None:
+        """Attach or replace the model usage telemetry callback."""
+        self._usage_callback = callback
 
     @property
     def profile(self) -> EmbeddingEndpointProfile:
@@ -391,7 +399,25 @@ class EmbeddingClient:
         body_bytes: bytes,
         headers: dict[str, str],
         expected_count: int,
+        *,
+        scene: str = "embedding",
     ) -> list[EmbeddingResult]:
+        resolved_scene = (scene or "").strip() or "embedding"
+        started = time.monotonic()
+
+        async def _report_error() -> None:
+            latency_ms = max(0.0, (time.monotonic() - started) * 1000.0)
+            await emit_usage(
+                self._usage_callback,
+                UsageRecord(
+                    kind="embedding",
+                    scene=resolved_scene,
+                    model=self._profile.model,
+                    ok=False,
+                    latency_ms=latency_ms,
+                ),
+            )
+
         try:
             response = await client.post(
                 self._endpoint,
@@ -402,16 +428,19 @@ class EmbeddingClient:
         except asyncio.CancelledError:
             raise
         except (httpx.TransportError, TimeoutError) as exc:
+            await _report_error()
             raise _RetryableEmbeddingError(
                 self._redact(f"{type(exc).__name__}: {exc}")
             ) from None
         except Exception as exc:
+            await _report_error()
             raise _NonRetryableEmbeddingError(
                 self._redact(f"{type(exc).__name__}: {exc}")
             ) from None
 
         status = response.status_code
         if status < 200 or status >= 300:
+            await _report_error()
             preview = " ".join(response.text[:_ERROR_BODY_PREVIEW_CHARS].split())
             detail = self._redact(
                 f"HTTP {status}: {preview}" if preview else f"HTTP {status}"
@@ -423,13 +452,56 @@ class EmbeddingClient:
         try:
             data = response.json()
         except Exception as exc:
+            await _report_error()
             raise _NonRetryableEmbeddingError(
                 self._redact(f"Invalid JSON response: {exc}")
             ) from None
 
-        return self._parse_batch_response(data, expected_count)
+        try:
+            parsed = self._parse_batch_response(data, expected_count)
+        except Exception:
+            await _report_error()
+            raise
 
-    async def _embed_batch(self, batch_texts: Sequence[str]) -> list[EmbeddingResult]:
+        latency_ms = max(0.0, (time.monotonic() - started) * 1000.0)
+        input_tokens = 0
+        actual_model = self._profile.model
+        if isinstance(data, Mapping):
+            raw_model = data.get("model")
+            if isinstance(raw_model, str) and raw_model.strip():
+                actual_model = raw_model.strip()
+            usage = data.get("usage")
+            if isinstance(usage, Mapping):
+                raw_tokens = usage.get("prompt_tokens")
+                if raw_tokens is None:
+                    raw_tokens = usage.get("input_tokens")
+                if raw_tokens is None:
+                    raw_tokens = usage.get("total_tokens")
+                if (
+                    isinstance(raw_tokens, int)
+                    and not isinstance(raw_tokens, bool)
+                    and raw_tokens >= 0
+                ):
+                    input_tokens = raw_tokens
+        await emit_usage(
+            self._usage_callback,
+            UsageRecord(
+                kind="embedding",
+                scene=resolved_scene,
+                model=actual_model,
+                ok=True,
+                input_tokens=input_tokens,
+                latency_ms=latency_ms,
+            ),
+        )
+        return parsed
+
+    async def _embed_batch(
+        self,
+        batch_texts: Sequence[str],
+        *,
+        scene: str = "embedding",
+    ) -> list[EmbeddingResult]:
         headers = dict(self._profile.headers)
         if "content-type" not in {k.lower() for k in headers}:
             headers["Content-Type"] = "application/json"
@@ -456,10 +528,16 @@ class EmbeddingClient:
                     body_bytes,
                     headers,
                     len(batch_texts),
+                    scene=scene,
                 )
         raise AssertionError("Unreachable: tenacity AsyncRetrying exhausted.")
 
-    async def embed_texts(self, texts: Sequence[str]) -> list[EmbeddingResult | None]:
+    async def embed_texts(
+        self,
+        texts: Sequence[str],
+        *,
+        scene: str = "embedding",
+    ) -> list[EmbeddingResult | None]:
         """Embed a sequence of texts, preserving 1:1 input indices.
 
         Blank or whitespace-only inputs map directly to ``None`` without issuing
@@ -470,6 +548,7 @@ class EmbeddingClient:
 
         Args:
             texts: Sequence of input text strings.
+            scene: Optional business scene identifier for usage accounting.
 
         Returns:
             List of :class:`EmbeddingResult` or ``None`` aligned 1:1 with ``texts``.
@@ -501,7 +580,7 @@ class EmbeddingClient:
             chunk = non_blank[start : start + batch_size]
             chunk_texts = [text for _, text in chunk]
             try:
-                batch_results = await self._embed_batch(chunk_texts)
+                batch_results = await self._embed_batch(chunk_texts, scene=scene)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -518,6 +597,11 @@ class EmbeddingClient:
 
         return results
 
-    async def embed_one(self, text: str) -> EmbeddingResult | None:
+    async def embed_one(
+        self,
+        text: str,
+        *,
+        scene: str = "embedding",
+    ) -> EmbeddingResult | None:
         """Embed a single text string, returning ``None`` on blank input or error."""
-        return (await self.embed_texts([text]))[0]
+        return (await self.embed_texts([text], scene=scene))[0]

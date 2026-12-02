@@ -181,6 +181,7 @@ class SignatureManager:
                     {"role": "user", "content": user_content},
                 ],
                 session_key=f"signature:diary:{diary.diary_date}",
+                scene="signature",
             )
         except Exception:
             logger.exception(

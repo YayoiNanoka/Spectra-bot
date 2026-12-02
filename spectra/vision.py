@@ -48,7 +48,9 @@ from spectra.config import (
     VisionConfig,
 )
 from spectra.db import Database
+from spectra.llm import _extract_usage as _extract_openai_usage
 from spectra.providers import OpenAICompatProfile, resolve_openai_compat
+from spectra.usage import UsageCallback, UsageRecord, emit_usage
 
 logger = logging.getLogger(__name__)
 
@@ -706,9 +708,11 @@ class ImageCaptioner:
         *,
         retry_wait: wait_base | None = None,
         media_cache_dir: Path | None = None,
+        usage_callback: UsageCallback | None = None,
     ) -> None:
         self._db = db
         self._config = config
+        self._usage_callback = usage_callback
         self._media_cache_dir: Path | None = (
             media_cache_dir
             if media_cache_dir is not None
@@ -738,6 +742,10 @@ class ImageCaptioner:
     def compat(self) -> OpenAICompatProfile:
         """Return the resolved gateway compatibility profile."""
         return self._compat
+
+    def set_usage_callback(self, callback: UsageCallback | None) -> None:
+        """Attach or replace the model usage telemetry callback."""
+        self._usage_callback = callback
 
     async def init(self) -> None:
         """Apply schema migrations for the ``image_cache`` module."""
@@ -965,7 +973,13 @@ class ImageCaptioner:
             ),
         )
 
-    async def _request_caption(self, data_url: str, prompt: str) -> str:
+    async def _request_caption(
+        self,
+        data_url: str,
+        prompt: str,
+        *,
+        scene: str = "vision_inbound",
+    ) -> str:
         client = self._get_openai_client()
         kwargs: dict[str, Any] = {
             "model": self._config.model,
@@ -992,17 +1006,53 @@ class ImageCaptioner:
         if self._compat.extra_body:
             kwargs["extra_body"] = copy.deepcopy(self._compat.extra_body)
 
-        async for attempt in AsyncRetrying(
-            retry=retry_if_exception_type(_TRANSIENT_OPENAI_ERRORS),
-            stop=stop_after_attempt(3),
-            wait=self._retry_wait,
-            reraise=True,
-        ):
-            with attempt:
-                response = await client.chat.completions.create(**kwargs)
-                if not response.choices:
-                    return ""
-                return _extract_message_text(response.choices[0].message.content)
+        started = time.monotonic()
+        try:
+            async for attempt in AsyncRetrying(
+                retry=retry_if_exception_type(_TRANSIENT_OPENAI_ERRORS),
+                stop=stop_after_attempt(3),
+                wait=self._retry_wait,
+                reraise=True,
+            ):
+                with attempt:
+                    response = await client.chat.completions.create(**kwargs)
+                    latency_ms = max(0.0, (time.monotonic() - started) * 1000.0)
+                    usage = _extract_openai_usage(getattr(response, "usage", None))
+                    actual_model = str(
+                        getattr(response, "model", None) or self._config.model
+                    )
+                    await emit_usage(
+                        self._usage_callback,
+                        UsageRecord(
+                            kind="vision",
+                            scene=scene,
+                            model=actual_model,
+                            ok=True,
+                            input_tokens=usage.total_input,
+                            cached_tokens=usage.input_cached,
+                            output_tokens=usage.output,
+                            reasoning_tokens=usage.reasoning,
+                            latency_ms=latency_ms,
+                        ),
+                    )
+                    if not response.choices:
+                        return ""
+                    return _extract_message_text(response.choices[0].message.content)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            latency_ms = max(0.0, (time.monotonic() - started) * 1000.0)
+            await emit_usage(
+                self._usage_callback,
+                UsageRecord(
+                    kind="vision",
+                    scene=scene,
+                    model=self._config.model,
+                    ok=False,
+                    latency_ms=latency_ms,
+                ),
+            )
+            raise
         return ""
 
     async def _caption_uncached(
@@ -1014,6 +1064,16 @@ class ImageCaptioner:
         try:
             cached = await self._get_cached_caption(digest, prompt_hash)
             if cached is not None:
+                await emit_usage(
+                    self._usage_callback,
+                    UsageRecord(
+                        kind="vision",
+                        scene="vision_inbound",
+                        model=self._config.model,
+                        ok=True,
+                        local_cache_hit=True,
+                    ),
+                )
                 return cached
 
             prepared_bytes, mime_type, is_montage = await asyncio.to_thread(
@@ -1056,6 +1116,16 @@ class ImageCaptioner:
         try:
             cached = await self._get_cached_typed_result(digest, prompt_hash)
             if cached is not None:
+                await emit_usage(
+                    self._usage_callback,
+                    UsageRecord(
+                        kind="vision",
+                        scene="vision_inbound",
+                        model=self._config.model,
+                        ok=True,
+                        local_cache_hit=True,
+                    ),
+                )
                 return cached
 
             prepared_bytes, mime_type, is_montage = await asyncio.to_thread(
@@ -1100,6 +1170,7 @@ class ImageCaptioner:
         *,
         prompt: str,
         include_montage_note: bool = True,
+        scene: str = "vision_sticker",
     ) -> str | None:
         """Run the vision model on raw image bytes with a custom prompt.
 
@@ -1131,7 +1202,7 @@ class ImageCaptioner:
                 )
             else:
                 full_prompt = base_prompt
-            raw_text = await self._request_caption(data_url, full_prompt)
+            raw_text = await self._request_caption(data_url, full_prompt, scene=scene)
             stripped = raw_text.strip()
             return stripped or None
         except (
@@ -1177,6 +1248,16 @@ class ImageCaptioner:
         prompt_hash = self._legacy_prompt_hash()
         cached = await self._get_cached_caption(digest, prompt_hash)
         if cached is not None:
+            await emit_usage(
+                self._usage_callback,
+                UsageRecord(
+                    kind="vision",
+                    scene="vision_inbound",
+                    model=self._config.model,
+                    ok=True,
+                    local_cache_hit=True,
+                ),
+            )
             return cached
 
         inflight_key = (digest, prompt_hash)
@@ -1214,6 +1295,16 @@ class ImageCaptioner:
         prompt_hash = self._typed_prompt_hash()
         cached = await self._get_cached_typed_result(digest, prompt_hash)
         if cached is not None:
+            await emit_usage(
+                self._usage_callback,
+                UsageRecord(
+                    kind="vision",
+                    scene="vision_inbound",
+                    model=self._config.model,
+                    ok=True,
+                    local_cache_hit=True,
+                ),
+            )
             return cached
 
         inflight_key = (digest, prompt_hash)

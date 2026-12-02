@@ -544,6 +544,7 @@ class ProactiveChatScheduler:
             tools=turn_tools,
             effort="default",
             session_key=session_key,
+            scene="proactive",
         )
         llm_latency_ms = max(0.0, (time.monotonic() - llm_started) * 1000.0)
         tool_steps = extract_tool_steps(

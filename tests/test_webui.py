@@ -591,6 +591,7 @@ async def test_run_bot_starts_and_closes_webui_when_enabled(
     sentinel_message_store = object()
     sentinel_session_store = object()
     sentinel_trace_payload_store = object()
+    sentinel_usage_store = object()
     sentinel_adapter = object()
     sentinel_napcat_webui = object()
     sentinel_owner_channel = object()
@@ -607,6 +608,8 @@ async def test_run_bot_starts_and_closes_webui_when_enabled(
             self.message_store: Any = None
             self.session_store: Any = None
             self.trace_payload_store: Any = None
+            self.usage_store: Any = None
+            self.started_at: float | None = None
             self.adapter: Any = None
             self.napcat_webui: Any = None
 
@@ -620,9 +623,14 @@ async def test_run_bot_starts_and_closes_webui_when_enabled(
             self.message_store = sentinel_message_store
             self.session_store = sentinel_session_store
             self.trace_payload_store = sentinel_trace_payload_store
+            self.usage_store = sentinel_usage_store
+            self.started_at = 1000.0
             self.adapter = sentinel_adapter
             self.napcat_webui = sentinel_napcat_webui
             self.owner_channel = sentinel_owner_channel
+
+        def get_uptime_seconds(self) -> float | None:
+            return 12.5
 
         async def apply_hot_config(self, new_config: AppConfig) -> None:
             self.config = new_config
@@ -653,6 +661,8 @@ async def test_run_bot_starts_and_closes_webui_when_enabled(
             message_store: Any = None,
             session_store: Any = None,
             trace_payload_store: Any = None,
+            usage_store: Any = None,
+            uptime_provider: Any = None,
             adapter: Any = None,
             napcat_webui: Any = None,
             owner_channel: Any = None,
@@ -669,6 +679,9 @@ async def test_run_bot_starts_and_closes_webui_when_enabled(
             assert message_store is sentinel_message_store
             assert session_store is sentinel_session_store
             assert trace_payload_store is sentinel_trace_payload_store
+            assert usage_store is sentinel_usage_store
+            assert callable(uptime_provider)
+            assert uptime_provider() == (1000.0, 12.5)
             assert adapter is sentinel_adapter
             assert napcat_webui is sentinel_napcat_webui
             assert owner_channel is sentinel_owner_channel
@@ -1627,7 +1640,7 @@ class _FakeStickerEmbeddingClient:
     def __init__(self) -> None:
         self.calls: list[str] = []
 
-    async def embed_one(self, text: str) -> EmbeddingResult:
+    async def embed_one(self, text: str, *, scene: str = "") -> EmbeddingResult:
         self.calls.append(text)
         val = float(len(self.calls))
         blob, dim = pack_normalized_vector([val, 1.0])

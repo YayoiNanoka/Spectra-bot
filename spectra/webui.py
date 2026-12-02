@@ -59,6 +59,11 @@ from spectra.qrcode_gen import render_qr_png
 from spectra.sessions import SessionStore
 from spectra.stickers import StickerRecord, StickerStore
 from spectra.trace import TracePayloadStore, read_recent_traces
+from spectra.usage import (
+    VALID_USAGE_KINDS,
+    VALID_USAGE_WINDOWS,
+    UsageStore,
+)
 from spectra.vision import (
     ImageCaptioner,
     find_cached_media_file,
@@ -604,6 +609,8 @@ def create_webui_app(
     message_store: MessageStore | None = None,
     session_store: SessionStore | None = None,
     trace_payload_store: TracePayloadStore | None = None,
+    usage_store: UsageStore | None = None,
+    uptime_provider: Callable[[], tuple[float | None, float | None]] | None = None,
     adapter: NapCatAdapter | None = None,
     napcat_webui: NapCatWebUIClient | None = None,
     owner_channel: OwnerChannel | None = None,
@@ -643,6 +650,7 @@ def create_webui_app(
     owned_message_store: MessageStore | None = None
     owned_session_store: SessionStore | None = None
     owned_trace_payload_store: TracePayloadStore | None = None
+    owned_usage_store: UsageStore | None = None
     owned_avatar_client: httpx.AsyncClient | None = None
     owned_napcat_webui: NapCatWebUIClient | None = None
     owned_napcat_webui_sig: tuple[str, str, float] | None = None
@@ -854,6 +862,68 @@ def create_webui_app(
             owned_trace_payload_store = store
             return store
 
+    async def _get_usage_store() -> UsageStore:
+        nonlocal owned_usage_store
+        if usage_store is not None:
+            return usage_store
+        if owned_usage_store is not None:
+            return owned_usage_store
+        async with store_lock:
+            if owned_usage_store is not None:
+                return owned_usage_store
+            shared_db: Database | None = None
+            for candidate in (
+                persona_store,
+                sticker_store,
+                diary_store,
+                memory_store,
+                message_store,
+                session_store,
+                trace_payload_store,
+            ):
+                cand_db = getattr(candidate, "_db", None)
+                if isinstance(cand_db, Database):
+                    shared_db = cand_db
+                    break
+            if shared_db is not None:
+                db = shared_db
+            else:
+                cfg = await asyncio.to_thread(
+                    _load_standalone_app_config,
+                    resolved_config_path,
+                )
+                db_path = _resolve_relative_path(
+                    cfg.db.path,
+                    resolved_config_path.parent,
+                )
+                db = await _ensure_owned_db(db_path)
+            store = UsageStore(db)
+            await store.init()
+            owned_usage_store = store
+            return store
+
+    def _get_uptime_info() -> tuple[float | None, float | None]:
+        if uptime_provider is None:
+            return None, None
+        try:
+            started_at, uptime_sec = uptime_provider()
+        except Exception:
+            logger.warning("Failed to query bot uptime.", exc_info=True)
+            return None, None
+        rounded = (
+            round(max(0.0, float(uptime_sec)), 1) if uptime_sec is not None else None
+        )
+        return started_at, rounded
+
+    def _get_muted_groups_summary() -> list[dict[str, Any]]:
+        if adapter is None or not hasattr(adapter, "get_muted_groups_summary"):
+            return []
+        try:
+            return list(adapter.get_muted_groups_summary())
+        except Exception:
+            logger.warning("Failed to query muted groups summary.", exc_info=True)
+            return []
+
     def _get_avatar_client() -> httpx.AsyncClient:
         nonlocal owned_avatar_client
         if owned_avatar_client is None:
@@ -918,8 +988,8 @@ def create_webui_app(
         nonlocal owned_db, owned_persona_store, owned_captioner
         nonlocal owned_embedding_client, owned_sticker_store, owned_diary_store
         nonlocal owned_memory_store, owned_message_store, owned_session_store
-        nonlocal owned_trace_payload_store, owned_avatar_client, import_task
-        nonlocal owned_napcat_webui, owned_napcat_webui_sig
+        nonlocal owned_trace_payload_store, owned_usage_store, owned_avatar_client
+        nonlocal import_task, owned_napcat_webui, owned_napcat_webui_sig
         task = import_task
         import_task = None
         if task is not None and not task.done():
@@ -942,6 +1012,7 @@ def create_webui_app(
             owned_message_store = None
             owned_session_store = None
             owned_trace_payload_store = None
+            owned_usage_store = None
             owned_persona_store = None
             owned_db = None
             avatar_cache.clear()
@@ -2093,6 +2164,51 @@ def create_webui_app(
             200,
         )
 
+    @app.get("/api/usage")
+    async def _get_usage() -> Response | tuple[Response, int]:
+        denied = _check_auth()
+        if denied is not None:
+            return denied
+        window = (request.args.get("window") or "today").strip().lower()
+        kind = (request.args.get("kind") or "all").strip().lower()
+        if window not in VALID_USAGE_WINDOWS:
+            return (
+                jsonify(
+                    {
+                        "error": "BadRequest",
+                        "detail": (
+                            f"Invalid window {window!r}; expected one of "
+                            f"{sorted(VALID_USAGE_WINDOWS)}."
+                        ),
+                    }
+                ),
+                400,
+            )
+        if kind != "all" and kind not in VALID_USAGE_KINDS:
+            return (
+                jsonify(
+                    {
+                        "error": "BadRequest",
+                        "detail": (
+                            f"Invalid kind {kind!r}; expected 'all' or one of "
+                            f"{sorted(VALID_USAGE_KINDS)}."
+                        ),
+                    }
+                ),
+                400,
+            )
+        cfg = await asyncio.to_thread(
+            _load_standalone_app_config,
+            resolved_config_path,
+        )
+        u_store = await _get_usage_store()
+        summary = await u_store.query_summary(
+            window=window,
+            kind=kind,
+            tz_name=cfg.session.timezone,
+        )
+        return jsonify(summary), 200
+
     @app.get("/api/overview")
     async def _get_overview() -> Response | tuple[Response, int]:
         denied = _check_auth()
@@ -2106,6 +2222,7 @@ def create_webui_app(
         s_store = await _get_sticker_store()
         d_store = await _get_diary_store()
         mem_store = await _get_memory_store()
+        u_store = await _get_usage_store()
 
         personas = await p_store.list_personas()
         bindings = await p_store.list_bindings()
@@ -2157,12 +2274,31 @@ def create_webui_app(
             else []
         )
 
+        started_at, uptime_sec = _get_uptime_info()
+        muted_groups = _get_muted_groups_summary()
+        today_usage = (
+            await u_store.query_summary(
+                window="today",
+                kind="all",
+                tz_name=cfg.session.timezone,
+            )
+        )["totals"]
+
         return (
             jsonify(
                 {
                     "bot_running": bot_running,
                     "version": version,
                     "config_path": str(resolved_config_path),
+                    "started_at": started_at,
+                    "uptime_sec": uptime_sec,
+                    "muted_groups": muted_groups,
+                    "status": {
+                        "started_at": started_at,
+                        "uptime_sec": uptime_sec,
+                        "muted_groups": muted_groups,
+                    },
+                    "today_usage": today_usage,
                     "owner_transports": owner_transports,
                     "napcat_connection": _get_adapter_connection_status(cfg),
                     "dry_run": bool(cfg.napcat.dry_run),
@@ -2868,6 +3004,8 @@ class WebUIServer:
         message_store: MessageStore | None = None,
         session_store: SessionStore | None = None,
         trace_payload_store: TracePayloadStore | None = None,
+        usage_store: UsageStore | None = None,
+        uptime_provider: Callable[[], tuple[float | None, float | None]] | None = None,
         adapter: NapCatAdapter | None = None,
         napcat_webui: NapCatWebUIClient | None = None,
         owner_channel: OwnerChannel | None = None,
@@ -2897,6 +3035,8 @@ class WebUIServer:
             message_store=message_store,
             session_store=session_store,
             trace_payload_store=trace_payload_store,
+            usage_store=usage_store,
+            uptime_provider=uptime_provider,
             adapter=adapter,
             napcat_webui=napcat_webui,
             owner_channel=owner_channel,

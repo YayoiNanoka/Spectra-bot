@@ -803,6 +803,7 @@ async def test_consolidation_empty_episode_fifo_serialization_cleanup_and_close(
         effort: Any = "default",
         tools: Any = (),
         session_key: str | None = None,
+        scene: str = "",
     ) -> Any:
         user_content = messages[0]["content"]
         if "已有活跃记忆" in messages[1]["content"]:
