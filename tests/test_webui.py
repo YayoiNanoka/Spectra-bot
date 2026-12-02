@@ -308,13 +308,15 @@ async def test_validate_and_put_config_round_trip_and_errors(tmp_path: Path) -> 
         == "自定义群聊记忆系统提示词"
     )
 
-    # Subsequent GET /api/config reflects persisted file.
+    # Subsequent GET /api/config reflects persisted file with secrets masked.
     get_resp = await client.get("/api/config")
     assert get_resp.status_code == 200
     get_body = await get_resp.get_json()
     assert get_body["exists"] is True
     assert get_body["valid"] is True
     assert get_body["config"]["napcat"]["port"] == 6299
+    assert get_body["config"]["llm"]["api_key"] != "sk-test-123"
+    assert get_body["config"]["llm"]["api_key"] == "••••••••"
 
 
 async def test_corrupted_config_recovery_responses(tmp_path: Path) -> None:
@@ -1762,11 +1764,15 @@ async def test_sticker_api_crud_image_import_sync_auth_and_csrf(tmp_path: Path) 
         assert [s["id"] for s in by_cat["stickers"]] == [rec1.id]
         assert by_cat["categories"] == ["angry", "happy"]
 
-        # 4. GET /api/stickers/<id>/image returns raw PNG with cache header.
+        # 4. GET /api/stickers/<id>/image returns raw PNG with private cache & CSP.
         img_resp = await client.get(f"/api/stickers/{rec1.id}/image", headers=headers)
         assert img_resp.status_code == 200
         assert img_resp.content_type == "image/png"
-        assert img_resp.headers["Cache-Control"] == "public, max-age=86400"
+        assert img_resp.headers["Cache-Control"] == "private, max-age=86400"
+        assert (
+            img_resp.headers["Content-Security-Policy"] == "default-src 'none'; sandbox"
+        )
+        assert img_resp.headers["X-Content-Type-Options"] == "nosniff"
         assert len(await img_resp.get_data()) > 0
         assert (
             await client.get("/api/stickers/999999/image", headers=headers)

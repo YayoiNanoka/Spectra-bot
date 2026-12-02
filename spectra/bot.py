@@ -17,6 +17,7 @@ from spectra.config import (
     DEFAULT_STICKER_USAGE_PROMPT,
     HOT_RELOAD_AFFINITY_FIELDS,
     HOT_RELOAD_NAPCAT_FIELDS,
+    HOT_RELOAD_SESSION_FIELDS,
     AppConfig,
 )
 from spectra.consolidation import MemoryConsolidator
@@ -486,6 +487,12 @@ class SpectraBot:
                 self._config.affinity,
                 field_name,
                 getattr(new_config.affinity, field_name),
+            )
+        for field_name in HOT_RELOAD_SESSION_FIELDS:
+            setattr(
+                self._config.session,
+                field_name,
+                getattr(new_config.session, field_name),
             )
 
         new_webui_url = self._config.napcat.webui_url.strip().rstrip("/")

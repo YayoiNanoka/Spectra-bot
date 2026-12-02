@@ -842,6 +842,7 @@ const state = {
   stickerSearchTimer: null,
   stickerModal: null, // { id, saving }
   stickerImageCache: new Map(),
+  stickerImageInflight: new Map(),
   diaries: [],
   diaryCanGenerate: false,
   selectedDiaryDate: "",
@@ -856,10 +857,12 @@ const state = {
   usageReqSeq: 0,
   napcatStatus: null,
   napcatLoading: false,
+  napcatStatusInFlight: false,
   napcatBusy: false,
   napcatPollTimer: null,
   napcatQrBlobUrl: null,
   napcatQrUrlKey: "",
+  napcatQrReqSeq: 0,
   napcatClearAutoLoginOnRestart: false,
   dryRun: false,
   dryRunGroups: [],
@@ -1185,7 +1188,16 @@ function setAuthToken(token) {
   if (next !== prev) {
     clearAvatarCache();
     clearMediaCache();
+    clearStickerImageCache();
+    revokeNapcatQrBlob();
+    closeChatMediaLightbox();
   }
+}
+
+function stopAllPolling() {
+  stopLogsPolling();
+  stopNapcatPolling();
+  stopStickerPolling();
 }
 
 function openAuthModal(errorMessage = "") {
@@ -1247,7 +1259,10 @@ function showToast(message, variant = "info", durationMs = 4200) {
 
 /* ---------- Secret & Constraint Helpers ---------- */
 
-function isSecretField(fieldKey) {
+function isSecretField(fieldKey, fieldSchema = null) {
+  if (fieldSchema && fieldSchema.x_secret === true) {
+    return true;
+  }
   return SECRET_SCALAR_RE.test(fieldKey);
 }
 
@@ -2710,7 +2725,7 @@ function renderField(path, fieldKey, rawFieldSchema, sectionTitle = "") {
   // String (default)
   else {
     const strVal = currentValue == null ? "" : String(currentValue);
-    if (isSecretField(fieldKey)) {
+    if (isSecretField(fieldKey, schema)) {
       const secretWrap = document.createElement("div");
       secretWrap.className = "secret-input-wrap";
 
@@ -3084,6 +3099,7 @@ function switchPage(targetPage) {
   if (targetPage === "overview") {
     void loadOverview();
   } else if (targetPage === "chats") {
+    reclampChatColumns();
     void loadChatSessions();
   } else if (targetPage === "personas") {
     void loadPersonas();
@@ -3802,27 +3818,66 @@ function scheduleStickerPolling() {
   }
 }
 
+const STICKER_IMAGE_CACHE_MAX_SIZE = 256;
+
+function clearStickerImageCache() {
+  for (const objUrl of state.stickerImageCache.values()) {
+    URL.revokeObjectURL(objUrl);
+  }
+  state.stickerImageCache.clear();
+  state.stickerImageInflight.clear();
+}
+
 function bindStickerImageSrc(imgEl, stickerId) {
   const url = `/api/stickers/${encodeURIComponent(String(stickerId))}/image`;
   const token = getAuthToken();
+  imgEl.dataset.stickerId = String(stickerId);
   if (!token) {
     imgEl.src = url;
     return;
   }
   const cached = state.stickerImageCache.get(stickerId);
   if (cached) {
+    state.stickerImageCache.delete(stickerId);
+    state.stickerImageCache.set(stickerId, cached);
     imgEl.src = cached;
     return;
   }
-  fetch(url, { headers: { Authorization: `Bearer ${token}` } })
-    .then((resp) => (resp.ok ? resp.blob() : null))
-    .then((blob) => {
-      if (!blob) return;
-      const objUrl = URL.createObjectURL(blob);
-      state.stickerImageCache.set(stickerId, objUrl);
-      imgEl.src = objUrl;
-    })
-    .catch(() => {});
+  let inflight = state.stickerImageInflight.get(stickerId);
+  if (!inflight) {
+    const authSnapshot = token;
+    inflight = fetch(url, { headers: { Authorization: `Bearer ${authSnapshot}` } })
+      .then((resp) => (resp.ok ? resp.blob() : null))
+      .then((blob) => {
+        if (!blob || getAuthToken() !== authSnapshot) return null;
+        const existing = state.stickerImageCache.get(stickerId);
+        if (existing) {
+          state.stickerImageCache.delete(stickerId);
+          state.stickerImageCache.set(stickerId, existing);
+          return existing;
+        }
+        const objUrl = URL.createObjectURL(blob);
+        state.stickerImageCache.set(stickerId, objUrl);
+        while (state.stickerImageCache.size > STICKER_IMAGE_CACHE_MAX_SIZE) {
+          const oldestKey = state.stickerImageCache.keys().next().value;
+          const oldestUrl = state.stickerImageCache.get(oldestKey);
+          state.stickerImageCache.delete(oldestKey);
+          if (oldestUrl) URL.revokeObjectURL(oldestUrl);
+        }
+        return objUrl;
+      })
+      .catch(() => null)
+      .finally(() => {
+        if (state.stickerImageInflight.get(stickerId) === inflight) {
+          state.stickerImageInflight.delete(stickerId);
+        }
+      });
+    state.stickerImageInflight.set(stickerId, inflight);
+  }
+  inflight.then((objUrl) => {
+    if (!objUrl || imgEl.dataset.stickerId !== String(stickerId)) return;
+    imgEl.src = objUrl;
+  });
 }
 
 function renderStickerImportJob() {
@@ -4776,6 +4831,11 @@ async function handleGenerateDiary() {
       body: JSON.stringify({ diary_date: dateVal, force: true }),
     });
     const data = res.data || {};
+    if (res.status === 401) {
+      stopAllPolling();
+      openAuthModal("访问令牌无效或已过期，请重新验证后再生成日记。");
+      return;
+    }
     if (!res.ok) {
       showToast(data.detail || "生成日记失败。", "danger");
       return;
@@ -4915,6 +4975,7 @@ async function loadRuntimeLogs() {
     const res = await apiFetch(`/api/logs?${params.toString()}`);
     const data = res.data || {};
     if (res.status === 401) {
+      stopAllPolling();
       openAuthModal("请输入访问令牌以查看运行日志。");
       return;
     }
@@ -4938,6 +4999,11 @@ async function handleClearLogs() {
   try {
     const res = await apiFetch("/api/logs/clear", { method: "POST" });
     const data = res.data || {};
+    if (res.status === 401) {
+      stopAllPolling();
+      openAuthModal("访问令牌无效或已过期，请重新验证后再清空日志。");
+      return;
+    }
     if (!res.ok) {
       showToast(data.detail || "清空日志缓冲失败。", "danger");
       return;
@@ -5069,6 +5135,7 @@ async function loadTraces() {
     const res = await apiFetch(`/api/traces?${params.toString()}`);
     const data = res.data || {};
     if (res.status === 401) {
+      stopAllPolling();
       openAuthModal("请输入访问令牌以查看决策遥测。");
       return;
     }
@@ -5606,6 +5673,7 @@ function syncNapcatPolling() {
 
 async function loadNapcatQrImage(imgEl, qrKey) {
   if (!imgEl) return;
+  const reqSeq = ++state.napcatQrReqSeq;
   const headers = new Headers();
   const token = getAuthToken();
   if (token) {
@@ -5619,12 +5687,22 @@ async function loadNapcatQrImage(imgEl, qrKey) {
     if (!resp.ok) return;
     const blob = await resp.blob();
     const objUrl = URL.createObjectURL(blob);
+    const login = state.napcatStatus && state.napcatStatus.login_status;
+    const isLoggedIn = Boolean(login && login.isLogin && !login.isOffline);
+    if (
+      reqSeq !== state.napcatQrReqSeq ||
+      !imgEl.isConnected ||
+      state.activePage !== "overview" ||
+      isLoggedIn ||
+      getAuthToken() !== token
+    ) {
+      URL.revokeObjectURL(objUrl);
+      return;
+    }
     revokeNapcatQrBlob();
     state.napcatQrBlobUrl = objUrl;
     state.napcatQrUrlKey = qrKey;
-    if (imgEl.isConnected) {
-      imgEl.src = objUrl;
-    }
+    imgEl.src = objUrl;
   } catch {
     // Ignore transient image fetch errors; next poll will retry.
   }
@@ -5806,15 +5884,20 @@ function renderNapcatCard() {
 async function loadNapcatStatus(options = {}) {
   const silent = Boolean(options.silent);
   const forceQrReload = Boolean(options.forceQrReload);
+  if (silent && state.napcatStatusInFlight) {
+    return;
+  }
+  state.napcatStatusInFlight = true;
   if (!silent) {
     state.napcatLoading = true;
     renderNapcatCard();
   }
+  let shouldRender = !silent;
   try {
     const res = await apiFetch("/api/napcat/status");
     const data = res.data || {};
     if (res.status === 401) {
-      stopNapcatPolling();
+      stopAllPolling();
       if (!silent) openAuthModal("请输入访问令牌以查看 NapCat 状态。");
       return;
     }
@@ -5832,7 +5915,7 @@ async function loadNapcatStatus(options = {}) {
         Array.isArray(data.dry_run_groups) ? data.dry_run_groups : state.dryRunGroups
       );
     }
-    renderNapcatCard();
+    shouldRender = true;
     syncNapcatPolling();
   } catch (err) {
     if (!silent) {
@@ -5842,8 +5925,11 @@ async function loadNapcatStatus(options = {}) {
       );
     }
   } finally {
+    state.napcatStatusInFlight = false;
     if (!silent) {
       state.napcatLoading = false;
+    }
+    if (shouldRender) {
       renderNapcatCard();
     }
   }
@@ -5864,6 +5950,11 @@ async function handleNapcatRefreshQr() {
   await runNapcatAction(async () => {
     const res = await apiFetch("/api/napcat/qrcode/refresh", { method: "POST" });
     const data = res.data || {};
+    if (res.status === 401) {
+      stopAllPolling();
+      openAuthModal("访问令牌无效或已过期，请重新验证。");
+      return;
+    }
     if (!res.ok) return showToast(data.detail || "刷新二维码失败。", "danger");
     revokeNapcatQrBlob();
     showToast(
@@ -5880,6 +5971,11 @@ async function handleNapcatQuickLogin(uin) {
       method: "POST",
       body: JSON.stringify({ uin }),
     });
+    if (res.status === 401) {
+      stopAllPolling();
+      openAuthModal("访问令牌无效或已过期，请重新验证。");
+      return;
+    }
     if (!res.ok) return showToast((res.data && res.data.detail) || "快速登录请求失败。", "danger");
     showToast(`已触发 QQ ${uin} 快速登录，正在等待上线...`, "success");
     await loadNapcatStatus();
@@ -5893,6 +5989,11 @@ async function handleNapcatReconnect() {
       body: JSON.stringify({ reset_quick_login: true }),
     });
     const data = res.data || {};
+    if (res.status === 401) {
+      stopAllPolling();
+      openAuthModal("访问令牌无效或已过期，请重新验证。");
+      return;
+    }
     if (!res.ok) return showToast(data.detail || "手动重连失败。", "danger");
     showToast(
       data.ok
@@ -5915,6 +6016,11 @@ async function handleNapcatRestart() {
       method: "POST",
       body: JSON.stringify(clearAuto ? { auto_login_uin: "" } : {}),
     });
+    if (res.status === 401) {
+      stopAllPolling();
+      openAuthModal("访问令牌无效或已过期，请重新验证。");
+      return;
+    }
     if (!res.ok) return showToast((res.data && res.data.detail) || "重启 NapCat 失败。", "danger");
     revokeNapcatQrBlob();
     showToast("已发送重启 NapCat 指令，正在等待重新上线...", "success");
@@ -5959,8 +6065,26 @@ function syncConfigDryRun(dryRun, dryRunGroups) {
       }
     }
   }
-  if (els.rawEditor && state.draftConfig && !state.dirty) {
-    els.rawEditor.value = JSON.stringify(state.draftConfig, null, 2);
+  if (els.rawEditor) {
+    if (state.draftConfig && !state.dirty) {
+      els.rawEditor.value = JSON.stringify(state.draftConfig, null, 2);
+    } else if (els.rawEditor.value && els.rawEditor.value.trim()) {
+      try {
+        const parsedRaw = JSON.parse(els.rawEditor.value);
+        if (parsedRaw && typeof parsedRaw === "object" && !Array.isArray(parsedRaw)) {
+          if (!parsedRaw.napcat || typeof parsedRaw.napcat !== "object") {
+            parsedRaw.napcat = {};
+          }
+          parsedRaw.napcat.dry_run = Boolean(dryRun);
+          if (Array.isArray(dryRunGroups)) {
+            parsedRaw.napcat.dry_run_groups = [...dryRunGroups];
+          }
+          els.rawEditor.value = JSON.stringify(parsedRaw, null, 2);
+        }
+      } catch {
+        // Leave user's in-progress invalid raw JSON untouched.
+      }
+    }
   }
   if (
     state.activePage === "settings" &&
@@ -7085,6 +7209,7 @@ function clearAvatarCache() {
 }
 
 function clearMediaCache() {
+  closeChatMediaLightbox();
   for (const objUrl of state.mediaCache.values()) {
     URL.revokeObjectURL(objUrl);
   }
@@ -7234,6 +7359,29 @@ function applyChatColumnWidth(side, widthPx, persist = false) {
   }
 }
 
+function reclampChatColumns() {
+  if (!els.chatWorkspace || els.chatWorkspace.clientWidth <= 0) return;
+  const curLeft = readCssPxVar(
+    els.chatWorkspace,
+    "--chat-sessions-w",
+    CHAT_SESSIONS_W_DEFAULT
+  );
+  const curRight = readCssPxVar(
+    els.chatWorkspace,
+    "--chat-drawer-w",
+    CHAT_DRAWER_W_DEFAULT
+  );
+  applyChatColumnWidth("left", curLeft, false);
+  applyChatColumnWidth("right", curRight, false);
+  // Re-clamp left once more after right is clamped so stream stays >= 320px.
+  const nextLeft = readCssPxVar(
+    els.chatWorkspace,
+    "--chat-sessions-w",
+    CHAT_SESSIONS_W_DEFAULT
+  );
+  applyChatColumnWidth("left", nextLeft, false);
+}
+
 function initChatColumnResizers() {
   if (!els.chatWorkspace) return;
   try {
@@ -7244,6 +7392,12 @@ function initChatColumnResizers() {
   } catch {
     // ignore storage errors
   }
+
+  window.addEventListener("resize", () => {
+    if (state.activePage === "chats") {
+      reclampChatColumns();
+    }
+  });
 
   const attachResizer = (handleEl, side) => {
     if (!handleEl) return;
@@ -7269,6 +7423,8 @@ function initChatColumnResizers() {
         side === "left" ? CHAT_SESSIONS_W_DEFAULT : CHAT_DRAWER_W_DEFAULT
       );
       let latestW = startW;
+      let moved = false;
+      let finished = false;
       handleEl.classList.add("is-dragging");
       document.body.classList.add("is-chat-resizing");
       if (typeof handleEl.setPointerCapture === "function") {
@@ -7276,20 +7432,29 @@ function initChatColumnResizers() {
       }
       const onMove = (moveEv) => {
         const dx = moveEv.clientX - startX;
+        if (Math.abs(dx) > 0) moved = true;
         latestW = side === "left" ? startW + dx : startW - dx;
         applyChatColumnWidth(side, latestW, false);
       };
-      const onEnd = () => {
+      const finish = (shouldPersist) => {
+        if (finished) return;
+        finished = true;
         handleEl.classList.remove("is-dragging");
         document.body.classList.remove("is-chat-resizing");
         handleEl.removeEventListener("pointermove", onMove);
-        handleEl.removeEventListener("pointerup", onEnd);
-        handleEl.removeEventListener("pointercancel", onEnd);
-        applyChatColumnWidth(side, latestW, true);
+        handleEl.removeEventListener("pointerup", onUp);
+        handleEl.removeEventListener("pointercancel", onCancel);
+        handleEl.removeEventListener("lostpointercapture", onCancel);
+        if (shouldPersist && moved) {
+          applyChatColumnWidth(side, latestW, true);
+        }
       };
+      const onUp = () => finish(true);
+      const onCancel = () => finish(false);
       handleEl.addEventListener("pointermove", onMove);
-      handleEl.addEventListener("pointerup", onEnd);
-      handleEl.addEventListener("pointercancel", onEnd);
+      handleEl.addEventListener("pointerup", onUp);
+      handleEl.addEventListener("pointercancel", onCancel);
+      handleEl.addEventListener("lostpointercapture", onCancel);
     });
   };
 
@@ -7427,6 +7592,21 @@ function _isTagCompatibleWithMedia(tag, item) {
   return !isSticker;
 }
 
+function _findQuoteBlockEnd(raw, startIdx) {
+  let depth = 0;
+  for (let i = startIdx; i < raw.length && raw[i] !== "\n"; i += 1) {
+    if (raw[i] === "[") {
+      depth += 1;
+    } else if (raw[i] === "]") {
+      depth -= 1;
+      if (depth === 0) {
+        return i + 1;
+      }
+    }
+  }
+  return -1;
+}
+
 export function stripRedundantMediaText(content, media) {
   const raw = String(content ?? "");
   if (!Array.isArray(media) || media.length === 0) {
@@ -7443,22 +7623,32 @@ export function stripRedundantMediaText(content, media) {
     return raw;
   }
 
-  let strippedAny = false;
-  let out = "";
+  // Scan candidate media tags while skipping outer `[回复 ...]` quote blocks by bracket depth.
+  const tokens = [];
   let cursor = 0;
-
   while (cursor < raw.length) {
+    if (raw.startsWith("[回复", cursor)) {
+      const qEnd = _findQuoteBlockEnd(raw, cursor);
+      if (qEnd > cursor) {
+        cursor = qEnd;
+        continue;
+      }
+    }
     _MEDIA_TAG_START_RE.lastIndex = cursor;
     const match = _MEDIA_TAG_START_RE.exec(raw);
-    if (!match) {
-      out += raw.slice(cursor);
-      break;
+    if (!match) break;
+
+    const quoteIdx = raw.indexOf("[回复", cursor);
+    if (quoteIdx >= 0 && quoteIdx < match.index) {
+      const qEnd = _findQuoteBlockEnd(raw, quoteIdx);
+      if (qEnd > quoteIdx) {
+        cursor = qEnd;
+        continue;
+      }
     }
 
     const startIdx = match.index;
     const tag = match[1];
-    out += raw.slice(cursor, startIdx);
-
     let endIdx = -1;
     let body = "";
     if (match[0].endsWith("]")) {
@@ -7484,57 +7674,86 @@ export function stripRedundantMediaText(content, media) {
         endIdx = firstCloseIdx + 1;
       }
       if (endIdx < 0) {
-        out += raw[startIdx];
         cursor = startIdx + 1;
         continue;
       }
       body = raw.slice(bodyStart, endIdx - 1);
     }
 
-    const bodyNorm = _normMediaCaption(body);
-    let matchedIdx = -1;
+    tokens.push({
+      startIdx,
+      endIdx,
+      tag,
+      bodyNorm: _normMediaCaption(body),
+      strip: false,
+    });
+    cursor = endIdx;
+  }
 
-    if (bodyNorm) {
-      // 1. Exact or containment caption match
+  if (tokens.length === 0) {
+    return raw;
+  }
+
+  let strippedAny = false;
+
+  // Pass 1: match captioned tags first with type compatibility and safe caption matching.
+  for (const tok of tokens) {
+    if (!tok.bodyNorm) continue;
+    let matchedIdx = pool.findIndex(
+      (entry) =>
+        !entry.used &&
+        entry.captionNorm &&
+        _isTagCompatibleWithMedia(tok.tag, entry.item) &&
+        (entry.captionNorm === tok.bodyNorm ||
+          (entry.captionNorm.length >= 4 &&
+            tok.bodyNorm.startsWith(entry.captionNorm)))
+    );
+    if (matchedIdx < 0) {
       matchedIdx = pool.findIndex(
         (entry) =>
           !entry.used &&
-          entry.captionNorm &&
-          (entry.captionNorm === bodyNorm ||
-            bodyNorm.includes(entry.captionNorm) ||
-            entry.captionNorm.includes(bodyNorm))
+          !entry.captionNorm &&
+          _isTagCompatibleWithMedia(tok.tag, entry.item)
       );
-      // 2. Fallback: media card has empty caption but compatible kind
-      if (matchedIdx < 0) {
-        matchedIdx = pool.findIndex(
-          (entry) =>
-            !entry.used &&
-            !entry.captionNorm &&
-            _isTagCompatibleWithMedia(tag, entry.item)
-        );
-      }
-    } else {
-      // Bare tag like [图片] or [表情包]: match compatible unused media item
-      matchedIdx = pool.findIndex(
-        (entry) => !entry.used && _isTagCompatibleWithMedia(tag, entry.item)
-      );
-      if (matchedIdx < 0) {
-        matchedIdx = pool.findIndex((entry) => !entry.used);
-      }
     }
-
     if (matchedIdx >= 0) {
       pool[matchedIdx].used = true;
+      tok.strip = true;
       strippedAny = true;
-    } else {
-      out += raw.slice(startIdx, endIdx);
     }
-    cursor = endIdx;
+  }
+
+  // Pass 2: match standalone bare tags only against remaining unconsumed bare media items.
+  for (const tok of tokens) {
+    if (tok.strip || tok.bodyNorm) continue;
+    let matchedIdx = pool.findIndex(
+      (entry) =>
+        !entry.used &&
+        !entry.captionNorm &&
+        _isTagCompatibleWithMedia(tok.tag, entry.item)
+    );
+    if (matchedIdx < 0) {
+      matchedIdx = pool.findIndex((entry) => !entry.used && !entry.captionNorm);
+    }
+    if (matchedIdx >= 0) {
+      pool[matchedIdx].used = true;
+      tok.strip = true;
+      strippedAny = true;
+    }
   }
 
   if (!strippedAny) {
     return raw;
   }
+
+  let out = "";
+  let pos = 0;
+  for (const tok of tokens) {
+    if (!tok.strip) continue;
+    out += raw.slice(pos, tok.startIdx);
+    pos = tok.endIdx;
+  }
+  out += raw.slice(pos);
 
   return out
     .replace(/[ \t]+\n/g, "\n")
@@ -7627,10 +7846,17 @@ function renderBubbleMedia(bubbleEl, mediaItems) {
       };
 
       bindMediaImgSrc(img, mediaKey, url, handleMissing);
+      let maskBtn = null;
+      const setRevealed = (revealed) => {
+        wrap.classList.toggle("is-revealed", Boolean(revealed));
+        if (maskBtn) {
+          maskBtn.textContent = revealed ? "隐藏" : "NSFW · 点击查看";
+        }
+      };
       img.addEventListener("click", (ev) => {
         ev.stopPropagation();
         if (isNsfw && !wrap.classList.contains("is-revealed")) {
-          wrap.classList.add("is-revealed");
+          setRevealed(true);
           return;
         }
         if (img.src) {
@@ -7640,14 +7866,13 @@ function renderBubbleMedia(bubbleEl, mediaItems) {
       wrap.appendChild(img);
 
       if (isNsfw) {
-        const maskBtn = document.createElement("button");
+        maskBtn = document.createElement("button");
         maskBtn.type = "button";
         maskBtn.className = "chat-media-nsfw-mask";
         maskBtn.textContent = "NSFW · 点击查看";
         maskBtn.addEventListener("click", (ev) => {
           ev.stopPropagation();
-          const revealed = wrap.classList.toggle("is-revealed");
-          maskBtn.textContent = revealed ? "隐藏" : "NSFW · 点击查看";
+          setRevealed(!wrap.classList.contains("is-revealed"));
         });
         wrap.appendChild(maskBtn);
       }
@@ -7930,6 +8155,13 @@ function selectChatSession(sessionKey) {
   state.chatActiveSessionKey = sessionKey;
   state.chatActiveSession = found;
   state.chatSelectedTraceId = "";
+  state.chatMessages = [];
+  state.chatEpisodes = [];
+  state.chatOldestId = null;
+  state.chatHasMore = false;
+  state.chatLoadingMore = false;
+  state.chatTracesById = new Map();
+  state.chatTracesByMsgId = new Map();
   closeChatTraceDrawer();
   renderChatSessionList();
   renderActiveChatHeader();
@@ -8085,11 +8317,13 @@ async function loadChatMessages({ reset = true } = {}) {
       "danger"
     );
   } finally {
-    state.chatLoadingMore = false;
-    if (els.btnChatLoadMore) {
-      els.btnChatLoadMore.disabled = false;
-      els.btnChatLoadMore.textContent = "加载更早消息";
-      els.btnChatLoadMore.classList.toggle("hidden", !state.chatHasMore);
+    if (reqSeq === state.chatMsgsReqSeq) {
+      state.chatLoadingMore = false;
+      if (els.btnChatLoadMore) {
+        els.btnChatLoadMore.disabled = false;
+        els.btnChatLoadMore.textContent = "加载更早消息";
+        els.btnChatLoadMore.classList.toggle("hidden", !state.chatHasMore);
+      }
     }
   }
 }
@@ -8318,6 +8552,7 @@ async function selectChatTrace(traceId) {
   state.chatSelectedTraceId = traceId;
   if (els.chatTraceDrawer) els.chatTraceDrawer.classList.remove("collapsed");
   if (els.chatResizerRight) els.chatResizerRight.classList.remove("hidden");
+  reclampChatColumns();
   renderChatStream();
 
   const summary = state.chatTracesById.get(traceId) || { trace_id: traceId };
@@ -9005,15 +9240,6 @@ function bindEvents() {
   if (els.chatLightboxClose) {
     els.chatLightboxClose.addEventListener("click", closeChatMediaLightbox);
   }
-  document.addEventListener("keydown", (ev) => {
-    if (
-      ev.key === "Escape" &&
-      els.chatMediaLightbox &&
-      !els.chatMediaLightbox.classList.contains("hidden")
-    ) {
-      closeChatMediaLightbox();
-    }
-  });
   initChatColumnResizers();
   if (els.btnMemoriesRefresh) {
     els.btnMemoriesRefresh.addEventListener("click", () => {
@@ -9264,6 +9490,7 @@ function bindEvents() {
   });
 
   els.authClearBtn.addEventListener("click", () => {
+    stopAllPolling();
     setAuthToken("");
     els.authInput.value = "";
     els.authClearBtn.classList.add("hidden");
@@ -9328,6 +9555,15 @@ function bindEvents() {
   }
 
   document.addEventListener("keydown", (ev) => {
+    if (
+      ev.key === "Escape" &&
+      els.chatMediaLightbox &&
+      !els.chatMediaLightbox.classList.contains("hidden")
+    ) {
+      ev.preventDefault();
+      closeChatMediaLightbox();
+      return;
+    }
     if (ev.key === "Escape" && state.stickerModal) {
       ev.preventDefault();
       closeStickerModal();

@@ -13,12 +13,12 @@ import logging
 import re
 import socket
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from datetime import date, datetime
 from html import escape as html_escape
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Self
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -31,6 +31,7 @@ from quart import Quart, Response, jsonify, request
 
 from spectra.affinity import make_affinity_snapshot
 from spectra.config import (
+    HOT_RELOAD_FIELDS_BY_SECTION,
     AppConfig,
     WebUIConfig,
     config_change_requires_restart,
@@ -46,7 +47,7 @@ from spectra.diary import (
     diary_date_for_dt,
 )
 from spectra.embedding import EmbeddingClient
-from spectra.log_system import RingBufferLogHandler, read_log_file_tail
+from spectra.log_system import RingBufferLogHandler, read_log_file_tail, redact_secrets
 from spectra.memory import MemoryStore
 from spectra.messages import MessageStore
 from spectra.napcat_webui import NapCatWebUIClient, NapCatWebUIError
@@ -78,7 +79,31 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 MAX_CONFIG_BODY_BYTES = 1 * 1024 * 1024  # 1 MiB
+SECRET_MASK = "••••••••"
 _PACKAGE_VERSION_FALLBACK = "0.1.0"
+_SAFE_RASTER_IMAGE_MIMES: frozenset[str] = frozenset(
+    {"image/png", "image/jpeg", "image/webp", "image/gif"}
+)
+_AVATAR_MAX_BYTES = 512 * 1024  # 512 KiB
+_AVATAR_MAX_REDIRECTS = 3
+_SANDBOX_MEDIA_CSP = "default-src 'none'; sandbox"
+_LOOPBACK_HOSTNAMES: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
+_SENSITIVE_HEADER_NAMES: frozenset[str] = frozenset(
+    {
+        "authorization",
+        "proxy-authorization",
+        "x-api-key",
+        "api-key",
+        "x-auth-token",
+        "x-access-token",
+        "cookie",
+        "set-cookie",
+    }
+)
+_RAW_SECRET_JSON_RE = re.compile(
+    r'("[^"]*(?:api_key|_token|_secret|authorization|cookie|x-api-key)[^"]*"\s*:\s*")([^"]+)(")',
+    re.IGNORECASE,
+)
 
 _STATIC_ASSETS: dict[str, tuple[str, str]] = {
     "webui.html": ("webui.html", "text/html; charset=utf-8"),
@@ -211,6 +236,215 @@ def _serialize_validation_errors(exc: ValidationError) -> list[dict[str, Any]]:
     return errors
 
 
+def _is_secret_key_name(key: str) -> bool:
+    low = key.lower()
+    return low == "api_key" or low.endswith(("_token", "_secret", "_api_key"))
+
+
+def _is_secret_keys_list_name(key: str) -> bool:
+    return key.lower().endswith("_keys")
+
+
+def _is_sensitive_header_name(header_name: str) -> bool:
+    low = header_name.strip().lower()
+    if low in _SENSITIVE_HEADER_NAMES:
+        return True
+    return any(
+        tok in low for tok in ("token", "secret", "api-key", "apikey", "auth", "cookie")
+    )
+
+
+def _resolve_schema_node(
+    node: dict[str, Any] | None, defs: dict[str, Any]
+) -> dict[str, Any]:
+    if not isinstance(node, dict):
+        return {}
+    ref = node.get("$ref")
+    if isinstance(ref, str) and ref.startswith("#/$defs/"):
+        target = defs.get(ref.removeprefix("#/$defs/"))
+        if isinstance(target, dict):
+            merged = dict(target)
+            for k, v in node.items():
+                if k != "$ref":
+                    merged[k] = v
+            return merged
+    any_of = node.get("anyOf")
+    if isinstance(any_of, list):
+        for option in any_of:
+            if isinstance(option, dict) and option.get("type") != "null":
+                resolved = _resolve_schema_node(option, defs)
+                if resolved:
+                    merged = dict(resolved)
+                    for k, v in node.items():
+                        if k != "anyOf":
+                            merged[k] = v
+                    return merged
+    return node
+
+
+def _mask_node(
+    value: Any,
+    schema_node: dict[str, Any] | None,
+    defs: dict[str, Any],
+    key_name: str = "",
+) -> Any:
+    resolved = _resolve_schema_node(schema_node, defs)
+    is_x_secret = resolved.get("x_secret") is True
+
+    if isinstance(value, dict):
+        if key_name == "custom_headers":
+            return {
+                hk: (
+                    SECRET_MASK
+                    if _is_sensitive_header_name(str(hk))
+                    and isinstance(hv, str)
+                    and hv != ""
+                    else hv
+                )
+                for hk, hv in value.items()
+            }
+        props = resolved.get("properties")
+        prop_map = props if isinstance(props, dict) else {}
+        return {
+            k: _mask_node(v, prop_map.get(k), defs, str(k)) for k, v in value.items()
+        }
+
+    if isinstance(value, list):
+        if is_x_secret or _is_secret_keys_list_name(key_name):
+            return [
+                SECRET_MASK if isinstance(item, str) and item != "" else item
+                for item in value
+            ]
+        item_schema = resolved.get("items")
+        return [_mask_node(item, item_schema, defs) for item in value]
+
+    if isinstance(value, str):
+        if (is_x_secret or _is_secret_key_name(key_name)) and value != "":
+            return SECRET_MASK
+        return value
+
+    return value
+
+
+def mask_config_secrets(
+    data: Any,
+    schema: dict[str, Any] | None = None,
+) -> Any:
+    """Recursively mask non-empty secret values in ``data`` with ``SECRET_MASK``."""
+    resolved_schema = schema if schema is not None else AppConfig.model_json_schema()
+    defs = resolved_schema.get("$defs")
+    defs_map = defs if isinstance(defs, dict) else {}
+    return _mask_node(data, resolved_schema, defs_map)
+
+
+def _restore_node(
+    incoming: Any,
+    existing: Any,
+    schema_node: dict[str, Any] | None,
+    defs: dict[str, Any],
+    key_name: str = "",
+) -> Any:
+    resolved = _resolve_schema_node(schema_node, defs)
+    is_x_secret = resolved.get("x_secret") is True
+
+    if isinstance(incoming, dict):
+        existing_map = existing if isinstance(existing, dict) else {}
+        if key_name == "custom_headers":
+            existing_ci = {
+                str(ek).strip().lower(): ev
+                for ek, ev in existing_map.items()
+                if isinstance(ev, str)
+            }
+            out_headers: dict[Any, Any] = {}
+            for hk, hv in incoming.items():
+                if _is_sensitive_header_name(str(hk)) and hv == SECRET_MASK:
+                    if isinstance(existing_map.get(hk), str):
+                        out_headers[hk] = existing_map[hk]
+                    else:
+                        out_headers[hk] = existing_ci.get(str(hk).strip().lower(), "")
+                else:
+                    out_headers[hk] = hv
+            return out_headers
+        props = resolved.get("properties")
+        prop_map = props if isinstance(props, dict) else {}
+        return {
+            k: _restore_node(v, existing_map.get(k), prop_map.get(k), defs, str(k))
+            for k, v in incoming.items()
+        }
+
+    if isinstance(incoming, list):
+        existing_list = existing if isinstance(existing, list) else []
+        if is_x_secret or _is_secret_keys_list_name(key_name):
+            out_list: list[Any] = []
+            for idx, item in enumerate(incoming):
+                if item == SECRET_MASK:
+                    if idx < len(existing_list) and isinstance(existing_list[idx], str):
+                        out_list.append(existing_list[idx])
+                    else:
+                        out_list.append("")
+                else:
+                    out_list.append(item)
+            return out_list
+        item_schema = resolved.get("items")
+        return [
+            _restore_node(
+                item,
+                existing_list[idx] if idx < len(existing_list) else None,
+                item_schema,
+                defs,
+            )
+            for idx, item in enumerate(incoming)
+        ]
+
+    if isinstance(incoming, str):
+        if (is_x_secret or _is_secret_key_name(key_name)) and incoming == SECRET_MASK:
+            return existing if isinstance(existing, str) else ""
+        return incoming
+
+    return incoming
+
+
+def restore_masked_secrets(
+    incoming: Any,
+    existing: Any,
+    schema: dict[str, Any] | None = None,
+) -> Any:
+    """Restore unchanged ``SECRET_MASK`` sentinel values from ``existing`` config."""
+    resolved_schema = schema if schema is not None else AppConfig.model_json_schema()
+    defs = resolved_schema.get("$defs")
+    defs_map = defs if isinstance(defs, dict) else {}
+    return _restore_node(incoming, existing, resolved_schema, defs_map)
+
+
+def _redact_raw_config_text(raw_text: str) -> str:
+    """Best-effort redaction of secrets inside unparseable raw JSON text."""
+    masked = _RAW_SECRET_JSON_RE.sub(rf"\1{SECRET_MASK}\3", raw_text)
+    return redact_secrets(masked)
+
+
+def _apply_hot_fields_to_baseline(baseline: AppConfig, updated: AppConfig) -> AppConfig:
+    """Return a copy of ``baseline`` with all hot-reloadable fields updated."""
+    next_base = baseline.model_copy(deep=True)
+    for section, fields in HOT_RELOAD_FIELDS_BY_SECTION.items():
+        base_sec = getattr(next_base, section, None)
+        upd_sec = getattr(updated, section, None)
+        if base_sec is None or upd_sec is None:
+            continue
+        for field_name in fields:
+            val = getattr(upd_sec, field_name)
+            if isinstance(val, list):
+                val = list(val)
+            setattr(base_sec, field_name, val)
+    return next_base
+
+
+def _is_allowed_avatar_host(hostname: str | None) -> bool:
+    if not hostname:
+        return False
+    low = hostname.strip().lower().rstrip(".")
+    return low == "qlogo.cn" or low.endswith(".qlogo.cn")
+
+
 def _read_config_file_state(config_path: Path) -> tuple[int, dict[str, Any]]:
     """Read and validate ``config_path`` from disk for ``GET /api/config``."""
     if not config_path.exists():
@@ -219,7 +453,7 @@ def _read_config_file_state(config_path: Path) -> tuple[int, dict[str, Any]]:
             {
                 "exists": False,
                 "valid": True,
-                "config": AppConfig().model_dump(mode="json"),
+                "config": mask_config_secrets(AppConfig().model_dump(mode="json")),
                 "errors": [],
             },
         )
@@ -301,7 +535,7 @@ def _read_config_file_state(config_path: Path) -> tuple[int, dict[str, Any]]:
                 "detail": (
                     f"JSON 语法无效（第 {exc.lineno} 行，第 {exc.colno} 列）：{exc.msg}"
                 ),
-                "raw_text": raw_text,
+                "raw_text": _redact_raw_config_text(raw_text),
                 "raw_config": None,
                 "errors": [
                     {
@@ -323,7 +557,7 @@ def _read_config_file_state(config_path: Path) -> tuple[int, dict[str, Any]]:
                 "valid": False,
                 "error_type": "json_decode_error",
                 "detail": f"JSON 数值无效：{exc}",
-                "raw_text": raw_text,
+                "raw_text": _redact_raw_config_text(raw_text),
                 "raw_config": None,
                 "errors": [
                     {
@@ -338,6 +572,12 @@ def _read_config_file_state(config_path: Path) -> tuple[int, dict[str, Any]]:
     try:
         cfg = AppConfig.model_validate(parsed)
     except ValidationError as exc:
+        masked_raw = mask_config_secrets(parsed) if isinstance(parsed, dict) else None
+        safe_raw_text = (
+            json.dumps(masked_raw, ensure_ascii=False, indent=2)
+            if masked_raw is not None
+            else _redact_raw_config_text(raw_text)
+        )
         return (
             422,
             {
@@ -345,8 +585,8 @@ def _read_config_file_state(config_path: Path) -> tuple[int, dict[str, Any]]:
                 "valid": False,
                 "error_type": "validation_error",
                 "detail": "配置文件未通过 Schema 校验。",
-                "raw_text": raw_text,
-                "raw_config": parsed if isinstance(parsed, dict) else None,
+                "raw_text": safe_raw_text,
+                "raw_config": masked_raw,
                 "errors": _serialize_validation_errors(exc),
             },
         )
@@ -356,7 +596,7 @@ def _read_config_file_state(config_path: Path) -> tuple[int, dict[str, Any]]:
         {
             "exists": True,
             "valid": True,
-            "config": cfg.model_dump(mode="json"),
+            "config": mask_config_secrets(cfg.model_dump(mode="json")),
             "errors": [],
         },
     )
@@ -509,30 +749,56 @@ def _serialize_sticker(rec: StickerRecord) -> dict[str, Any]:
 
 
 def _read_sticker_bytes(file_path: Path, fallback_dir: Path | None) -> bytes | None:
-    """Read raw sticker image bytes, falling back to ``fallback_dir / name``."""
-    target = file_path
-    if not target.is_file() and fallback_dir is not None:
-        candidate = fallback_dir / file_path.name
-        if candidate.is_file():
-            target = candidate
-    if not target.is_file():
-        return None
-    try:
-        return target.read_bytes()
-    except OSError:
-        return None
-
-
-def _resolve_pack_dir(raw_pack_dir: str, config_path: Path) -> Path | None:
-    """Resolve a user-supplied meme pack directory if it exists on disk."""
-    raw = Path(raw_pack_dir.strip())
-    if raw.is_dir():
-        return raw
-    if not raw.is_absolute():
-        rel = config_path.parent / raw
-        if rel.is_dir():
-            return rel
+    """Read raw sticker image bytes strictly within ``fallback_dir`` when set."""
+    resolved_root = fallback_dir.resolve() if fallback_dir is not None else None
+    candidates: list[Path] = [file_path]
+    if fallback_dir is not None:
+        candidates.append(fallback_dir / file_path.name)
+    for candidate in candidates:
+        try:
+            resolved = candidate.resolve()
+        except OSError:
+            continue
+        if resolved_root is not None and not resolved.is_relative_to(resolved_root):
+            continue
+        if not resolved.is_file():
+            continue
+        try:
+            return resolved.read_bytes()
+        except OSError:
+            return None
     return None
+
+
+def _resolve_pack_dir(
+    raw_pack_dir: str,
+    config_path: Path,
+    allowed_roots: Sequence[Path],
+) -> tuple[Path | None, bool]:
+    """Resolve ``raw_pack_dir`` and enforce ``allowed_roots`` directory boundary.
+
+    Returns ``(resolved_dir, allowed)`` where ``allowed=False`` means the path
+    points outside ``allowed_roots`` (caller should return 403 without leaking
+    directory existence).
+    """
+    raw = Path(raw_pack_dir.strip())
+    resolved_roots = [root.resolve() for root in allowed_roots]
+
+    def _within_allowed(path: Path) -> bool:
+        return any(path.is_relative_to(root) for root in resolved_roots)
+
+    if raw.is_absolute():
+        candidate = raw.resolve()
+        if not _within_allowed(candidate):
+            return None, False
+        return (candidate if candidate.is_dir() else None), True
+
+    rel_candidate = (config_path.parent / raw).resolve()
+    if _within_allowed(rel_candidate):
+        if rel_candidate.is_dir():
+            return rel_candidate, True
+        return None, True
+    return None, False
 
 
 _DIARY_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -618,6 +884,8 @@ def create_webui_app(
     log_buffer: RingBufferLogHandler | None = None,
     media_cache_dir: Path | None = None,
     on_config_saved: Callable[[AppConfig], Awaitable[None]] | None = None,
+    bind_host: str | None = None,
+    allowed_import_roots: Sequence[Path | str] | None = None,
 ) -> Quart:
     """Build the Quart ASGI application for the Spectra-bot Config WebUI.
 
@@ -637,8 +905,14 @@ def create_webui_app(
         Configured :class:`quart.Quart` ASGI application.
     """
     resolved_config_path = Path(config_path)
+    effective_bind_host = webui_config.host if bind_host is None else bind_host
     expected_token = webui_config.auth_token.strip()
     auth_required = bool(expected_token)
+    extra_import_roots = [Path(p) for p in (allowed_import_roots or ())]
+    try:
+        runtime_baseline_cfg: AppConfig | None = load_config(resolved_config_path)
+    except (ValidationError, UnicodeDecodeError, json.JSONDecodeError, OSError):
+        runtime_baseline_cfg = None
     write_lock = asyncio.Lock()
     store_lock = asyncio.Lock()
     owned_db: Database | None = None
@@ -930,7 +1204,7 @@ def create_webui_app(
         if owned_avatar_client is None:
             owned_avatar_client = httpx.AsyncClient(
                 timeout=3.0,
-                follow_redirects=True,
+                follow_redirects=False,
             )
         return owned_avatar_client
 
@@ -1055,31 +1329,65 @@ def create_webui_app(
             return _unauthorized_response()
         return None
 
-    def _check_same_origin() -> tuple[Response, int] | None:
-        origin = request.headers.get("Origin", "").strip()
-        if not origin:
+    @app.before_request
+    async def _guard_loopback_dns_rebinding() -> tuple[Response, int] | None:
+        if auth_required or not _is_loopback_host(effective_bind_host):
             return None
-        parsed = urlsplit(origin)
-        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raw_host = (request.host or "").strip()
+        try:
+            hostname = urlsplit(f"http://{raw_host}").hostname
+        except ValueError:
+            hostname = None
+        if not hostname or hostname.lower() not in _LOOPBACK_HOSTNAMES:
             return (
                 jsonify(
                     {
                         "error": "Forbidden",
-                        "detail": "不允许跨源请求。",
+                        "detail": "回环免认证模式仅允许通过本机地址访问。",
                     }
                 ),
                 403,
             )
-        if parsed.netloc.lower() != request.host.lower():
-            return (
-                jsonify(
-                    {
-                        "error": "Forbidden",
-                        "detail": "不允许跨源请求。",
-                    }
-                ),
-                403,
-            )
+        return None
+
+    def _forbidden_cross_origin() -> tuple[Response, int]:
+        return (
+            jsonify(
+                {
+                    "error": "Forbidden",
+                    "detail": "不允许跨源请求。",
+                }
+            ),
+            403,
+        )
+
+    def _check_same_origin() -> tuple[Response, int] | None:
+        sec_fetch_site = request.headers.get("Sec-Fetch-Site", "").strip().lower()
+        if sec_fetch_site == "cross-site":
+            return _forbidden_cross_origin()
+        req_scheme = (request.scheme or "http").lower()
+        req_host = (request.host or "").lower()
+        origin = request.headers.get("Origin", "").strip()
+        if origin:
+            parsed = urlsplit(origin)
+            if (
+                parsed.scheme not in {"http", "https"}
+                or not parsed.netloc
+                or parsed.scheme.lower() != req_scheme
+                or parsed.netloc.lower() != req_host
+            ):
+                return _forbidden_cross_origin()
+            return None
+        referer = request.headers.get("Referer", "").strip()
+        if referer:
+            parsed_ref = urlsplit(referer)
+            if (
+                parsed_ref.scheme not in {"http", "https"}
+                or not parsed_ref.netloc
+                or parsed_ref.scheme.lower() != req_scheme
+                or parsed_ref.netloc.lower() != req_host
+            ):
+                return _forbidden_cross_origin()
         return None
 
     async def _parse_json_object() -> tuple[
@@ -1250,6 +1558,20 @@ def create_webui_app(
             )
         return jsonify(body), status_code
 
+    def _load_existing_config_dict_sync() -> dict[str, Any]:
+        try:
+            return load_config(resolved_config_path).model_dump(mode="json")
+        except (ValidationError, UnicodeDecodeError, json.JSONDecodeError, OSError):
+            pass
+        try:
+            raw_obj = json.loads(
+                resolved_config_path.read_text(encoding="utf-8"),
+                parse_constant=_reject_json_constant,
+            )
+            return raw_obj if isinstance(raw_obj, dict) else {}
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError, OSError):
+            return {}
+
     @app.post("/api/config/validate")
     async def _validate_config() -> Response | tuple[Response, int]:
         csrf_denied = _check_same_origin()
@@ -1263,8 +1585,10 @@ def create_webui_app(
             assert err_resp is not None
             return err_resp, err_status
 
+        existing_dict = await asyncio.to_thread(_load_existing_config_dict_sync)
+        restored_payload = restore_masked_secrets(payload, existing_dict)
         try:
-            cfg = AppConfig.model_validate(payload)
+            cfg = AppConfig.model_validate(restored_payload)
         except ValidationError as exc:
             return (
                 jsonify(
@@ -1275,10 +1599,19 @@ def create_webui_app(
                 ),
                 422,
             )
-        return jsonify({"valid": True, "normalized": cfg.model_dump(mode="json")}), 200
+        return (
+            jsonify(
+                {
+                    "valid": True,
+                    "normalized": mask_config_secrets(cfg.model_dump(mode="json")),
+                }
+            ),
+            200,
+        )
 
     @app.put("/api/config")
     async def _put_config() -> Response | tuple[Response, int]:
+        nonlocal runtime_baseline_cfg
         csrf_denied = _check_same_origin()
         if csrf_denied is not None:
             return csrf_denied
@@ -1290,33 +1623,23 @@ def create_webui_app(
             assert err_resp is not None
             return err_resp, err_status
 
-        try:
-            cfg = AppConfig.model_validate(payload)
-        except ValidationError as exc:
-            return (
-                jsonify(
-                    {
-                        "saved": False,
-                        "errors": _serialize_validation_errors(exc),
-                    }
-                ),
-                422,
-            )
-
-        before_cfg: AppConfig | None = None
         async with write_lock:
+            existing_dict = await asyncio.to_thread(_load_existing_config_dict_sync)
+            restored_payload = restore_masked_secrets(payload, existing_dict)
             try:
-                try:
-                    before_cfg = await asyncio.to_thread(
-                        load_config, resolved_config_path
-                    )
-                except (
-                    ValidationError,
-                    UnicodeDecodeError,
-                    json.JSONDecodeError,
-                    OSError,
-                ):
-                    before_cfg = None
+                cfg = AppConfig.model_validate(restored_payload)
+            except ValidationError as exc:
+                return (
+                    jsonify(
+                        {
+                            "saved": False,
+                            "errors": _serialize_validation_errors(exc),
+                        }
+                    ),
+                    422,
+                )
+
+            try:
                 await asyncio.to_thread(save_config, cfg, resolved_config_path)
             except OSError as exc:
                 logger.warning("Failed to save configuration file: %s", exc)
@@ -1331,19 +1654,38 @@ def create_webui_app(
                     500,
                 )
 
+            restart_required = (
+                True
+                if runtime_baseline_cfg is None
+                else config_change_requires_restart(runtime_baseline_cfg, cfg)
+            )
+            hot_reloaded = False
             if on_config_saved is not None:
-                await on_config_saved(cfg)
+                try:
+                    await on_config_saved(cfg)
+                except Exception:
+                    logger.warning(
+                        "Failed to hot-reload configuration after saving.",
+                        exc_info=True,
+                    )
+                    hot_reloaded = False
+                    restart_required = True
+                else:
+                    if runtime_baseline_cfg is not None:
+                        runtime_baseline_cfg = _apply_hot_fields_to_baseline(
+                            runtime_baseline_cfg, cfg
+                        )
+                    hot_reloaded = not restart_required
             elif napcat_webui is not None:
                 update_fn = getattr(napcat_webui, "update_config", None)
                 if callable(update_fn):
-                    await update_fn(cfg.napcat)
-
-        restart_required = (
-            True
-            if before_cfg is None
-            else config_change_requires_restart(before_cfg, cfg)
-        )
-        hot_reloaded = not restart_required
+                    try:
+                        await update_fn(cfg.napcat)
+                    except Exception:
+                        logger.warning(
+                            "Failed to update NapCat WebUI client after saving config.",
+                            exc_info=True,
+                        )
 
         logger.info(
             "Saved updated configuration to %s (restart_required=%s, hot_reloaded=%s)",
@@ -1357,7 +1699,7 @@ def create_webui_app(
                     "saved": True,
                     "restart_required": restart_required,
                     "hot_reloaded": hot_reloaded,
-                    "config": cfg.model_dump(mode="json"),
+                    "config": mask_config_secrets(cfg.model_dump(mode="json")),
                 }
             ),
             200,
@@ -1611,11 +1953,26 @@ def create_webui_app(
                 ),
                 404,
             )
+        mime_type = (rec.mime_type or "").split(";", 1)[0].strip().lower()
+        if mime_type not in _SAFE_RASTER_IMAGE_MIMES:
+            return (
+                jsonify(
+                    {
+                        "error": "Unsupported Media Type",
+                        "detail": "表情包图片 MIME 类型不受支持。",
+                    }
+                ),
+                415,
+            )
         return Response(
             raw_bytes,
             status=200,
-            content_type=rec.mime_type,
-            headers={"Cache-Control": "public, max-age=86400"},
+            content_type=mime_type,
+            headers={
+                "Cache-Control": "private, max-age=86400",
+                "Content-Security-Policy": _SANDBOX_MEDIA_CSP,
+                "X-Content-Type-Options": "nosniff",
+            },
         )
 
     @app.put("/api/stickers/<int:sticker_id>")
@@ -1721,9 +2078,33 @@ def create_webui_app(
                 ),
                 400,
             )
-        target_dir = await asyncio.to_thread(
-            _resolve_pack_dir, raw_pack_dir, resolved_config_path
+        allowed_roots: list[Path] = [resolved_config_path.parent, *extra_import_roots]
+        store = await _get_sticker_store()
+        storage_dir = getattr(getattr(store, "_config", None), "storage_dir", None)
+        if storage_dir is not None:
+            allowed_roots.append(Path(storage_dir).parent)
+        else:
+            cfg = await asyncio.to_thread(
+                _load_standalone_app_config, resolved_config_path
+            )
+            allowed_roots.append(
+                _resolve_relative_path(
+                    cfg.stickers.storage_dir, resolved_config_path.parent
+                ).parent
+            )
+        target_dir, allowed = await asyncio.to_thread(
+            _resolve_pack_dir, raw_pack_dir, resolved_config_path, allowed_roots
         )
+        if not allowed:
+            return (
+                jsonify(
+                    {
+                        "error": "Forbidden",
+                        "detail": "表情包导入目录必须位于允许的数据目录范围内。",
+                    }
+                ),
+                403,
+            )
         if target_dir is None:
             return (
                 jsonify(
@@ -1747,7 +2128,6 @@ def create_webui_app(
                 409,
             )
 
-        store = await _get_sticker_store()
         trusted = bool(payload.get("trusted", True))
         import_job.update(
             {
@@ -2434,7 +2814,7 @@ def create_webui_app(
             if guard is not None:
                 return guard
         uid = str(user_id or "").strip()
-        if not uid or not uid.isdigit():
+        if not uid or not (uid.isascii() and uid.isdigit()):
             return _json_err(400, "Bad Request", "user_id 必须为纯数字 QQ 号。")
         body = await request.get_json(silent=True)
         if not isinstance(body, dict):
@@ -2707,6 +3087,7 @@ def create_webui_app(
             content_type=mime_type,
             headers={
                 "Cache-Control": "private, max-age=86400",
+                "Content-Security-Policy": _SANDBOX_MEDIA_CSP,
                 "X-Content-Type-Options": "nosniff",
             },
         )
@@ -2738,32 +3119,77 @@ def create_webui_app(
                 cached[0],
                 status=200,
                 mimetype=cached[1],
-                headers={"Cache-Control": "public, max-age=3600"},
+                headers={
+                    "Cache-Control": "private, max-age=3600",
+                    "Content-Security-Policy": _SANDBOX_MEDIA_CSP,
+                    "X-Content-Type-Options": "nosniff",
+                },
             )
         if cid.isascii() and cid.isdigit() and 5 <= len(cid) <= 15:
-            url = (
+            current_url = (
                 f"https://q1.qlogo.cn/g?b=qq&nk={cid}&s=100"
                 if ck == "user"
                 else f"https://p.qlogo.cn/gh/{cid}/{cid}/100"
             )
             try:
-                resp = await _get_avatar_client().get(url)
-                ct = (
-                    resp.headers.get("content-type", "")
-                    .split(";", 1)[0]
-                    .strip()
-                    .lower()
-                )
-                if resp.status_code == 200 and ct.startswith("image/") and resp.content:
-                    avatar_cache[key] = (resp.content, ct)
+                client = _get_avatar_client()
+                fetched_bytes: bytes | None = None
+                fetched_ct = ""
+                for _ in range(_AVATAR_MAX_REDIRECTS + 1):
+                    parsed_cur = urlsplit(current_url)
+                    if parsed_cur.scheme not in {
+                        "http",
+                        "https",
+                    } or not _is_allowed_avatar_host(parsed_cur.hostname):
+                        break
+                    async with client.stream("GET", current_url) as resp:
+                        if resp.status_code in {301, 302, 303, 307, 308}:
+                            loc = resp.headers.get("location", "").strip()
+                            if not loc:
+                                break
+                            current_url = urljoin(current_url, loc)
+                            continue
+                        ct = (
+                            resp.headers.get("content-type", "")
+                            .split(";", 1)[0]
+                            .strip()
+                            .lower()
+                        )
+                        if (
+                            resp.status_code != 200
+                            or ct not in _SAFE_RASTER_IMAGE_MIMES
+                        ):
+                            break
+                        raw_cl = resp.headers.get("content-length", "").strip()
+                        if raw_cl.isdigit() and int(raw_cl) > _AVATAR_MAX_BYTES:
+                            break
+                        chunks: list[bytes] = []
+                        total_len = 0
+                        too_large = False
+                        async for chunk in resp.aiter_bytes():
+                            total_len += len(chunk)
+                            if total_len > _AVATAR_MAX_BYTES:
+                                too_large = True
+                                break
+                            chunks.append(chunk)
+                        if not too_large and total_len > 0:
+                            fetched_bytes = b"".join(chunks)
+                            fetched_ct = ct
+                        break
+                if fetched_bytes is not None and fetched_ct:
+                    avatar_cache[key] = (fetched_bytes, fetched_ct)
                     avatar_cache.move_to_end(key)
                     while len(avatar_cache) > _AVATAR_CACHE_MAX_SIZE:
                         avatar_cache.popitem(last=False)
                     return Response(
-                        resp.content,
+                        fetched_bytes,
                         status=200,
-                        mimetype=ct,
-                        headers={"Cache-Control": "public, max-age=3600"},
+                        mimetype=fetched_ct,
+                        headers={
+                            "Cache-Control": "private, max-age=3600",
+                            "Content-Security-Policy": _SANDBOX_MEDIA_CSP,
+                            "X-Content-Type-Options": "nosniff",
+                        },
                     )
             except Exception:
                 pass
@@ -2771,7 +3197,11 @@ def create_webui_app(
             _build_fallback_avatar_svg(ck, cid),
             status=200,
             mimetype="image/svg+xml",
-            headers={"Cache-Control": "public, max-age=300"},
+            headers={
+                "Cache-Control": "private, max-age=300",
+                "Content-Security-Policy": _SANDBOX_MEDIA_CSP,
+                "X-Content-Type-Options": "nosniff",
+            },
         )
 
     def _napcat_unconfigured() -> tuple[Response, int]:
@@ -2890,7 +3320,11 @@ def create_webui_app(
             png_bytes,
             status=200,
             mimetype="image/png",
-            headers={"Cache-Control": "no-store"},
+            headers={
+                "Cache-Control": "private, no-store",
+                "Content-Security-Policy": _SANDBOX_MEDIA_CSP,
+                "X-Content-Type-Options": "nosniff",
+            },
         )
 
     @app.post("/api/napcat/quick-login")
@@ -2903,7 +3337,7 @@ def create_webui_app(
             assert err_resp is not None
             return err_resp, err_status
         uin = str(payload.get("uin") or "").strip()
-        if not uin or not uin.isdigit():
+        if not uin or not (uin.isascii() and uin.isdigit()):
             return jsonify(
                 {"error": "Invalid UIN", "detail": "QQ 号必须为纯数字。"}
             ), 422
@@ -2977,7 +3411,7 @@ def create_webui_app(
             return _napcat_unconfigured()
         if "auto_login_uin" in payload:
             auto_uin = str(payload.get("auto_login_uin") or "").strip()
-            if auto_uin and not auto_uin.isdigit():
+            if auto_uin and not (auto_uin.isascii() and auto_uin.isdigit()):
                 return (
                     jsonify(
                         {
@@ -2999,6 +3433,7 @@ def create_webui_app(
 
     @app.post("/api/napcat/dry-run")
     async def _napcat_dry_run() -> Response | tuple[Response, int]:
+        nonlocal runtime_baseline_cfg
         for guard in (_check_same_origin(), _check_auth()):
             if guard is not None:
                 return guard
@@ -3065,8 +3500,21 @@ def create_webui_app(
                     500,
                 )
 
+            hot_reloaded = False
             if on_config_saved is not None:
-                await on_config_saved(cfg)
+                try:
+                    await on_config_saved(cfg)
+                except Exception:
+                    logger.warning(
+                        "Failed to hot-reload dry-run configuration.",
+                        exc_info=True,
+                    )
+                else:
+                    if runtime_baseline_cfg is not None:
+                        runtime_baseline_cfg = _apply_hot_fields_to_baseline(
+                            runtime_baseline_cfg, cfg
+                        )
+                    hot_reloaded = True
 
         return (
             jsonify(
@@ -3074,7 +3522,7 @@ def create_webui_app(
                     "ok": True,
                     "dry_run": bool(cfg.napcat.dry_run),
                     "dry_run_groups": list(cfg.napcat.dry_run_groups),
-                    "hot_reloaded": True,
+                    "hot_reloaded": hot_reloaded,
                 }
             ),
             200,
@@ -3122,6 +3570,7 @@ class WebUIServer:
         log_buffer: RingBufferLogHandler | None = None,
         media_cache_dir: Path | None = None,
         on_config_saved: Callable[[AppConfig], Awaitable[None]] | None = None,
+        allowed_import_roots: Sequence[Path | str] | None = None,
     ) -> None:
         self._config = config
         self._config_path = Path(config_path)
@@ -3153,6 +3602,8 @@ class WebUIServer:
             log_buffer=log_buffer,
             media_cache_dir=media_cache_dir,
             on_config_saved=on_config_saved,
+            bind_host=self._bind_host,
+            allowed_import_roots=allowed_import_roots,
         )
         self._shutdown_event = asyncio.Event()
         self._ready_event = asyncio.Event()
