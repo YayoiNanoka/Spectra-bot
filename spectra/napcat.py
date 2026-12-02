@@ -1343,6 +1343,15 @@ class NapCatAdapter:
         summary: list[dict[str, Any]] = []
         for gid in sorted(muted):
             state = muted[gid]
+            if (
+                state.kind == "self"
+                and state.muted_until is not None
+                and ts >= state.muted_until
+            ):
+                whole = self._whole_muted_groups.get(gid)
+                if whole is None:
+                    continue
+                state = whole
             if state.kind == "self" and state.muted_until is not None:
                 remaining_sec: int | None = max(0, int(state.muted_until - ts))
             else:

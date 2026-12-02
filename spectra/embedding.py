@@ -399,25 +399,7 @@ class EmbeddingClient:
         body_bytes: bytes,
         headers: dict[str, str],
         expected_count: int,
-        *,
-        scene: str = "embedding",
-    ) -> list[EmbeddingResult]:
-        resolved_scene = (scene or "").strip() or "embedding"
-        started = time.monotonic()
-
-        async def _report_error() -> None:
-            latency_ms = max(0.0, (time.monotonic() - started) * 1000.0)
-            await emit_usage(
-                self._usage_callback,
-                UsageRecord(
-                    kind="embedding",
-                    scene=resolved_scene,
-                    model=self._profile.model,
-                    ok=False,
-                    latency_ms=latency_ms,
-                ),
-            )
-
+    ) -> tuple[list[EmbeddingResult], str, int]:
         try:
             response = await client.post(
                 self._endpoint,
@@ -428,19 +410,16 @@ class EmbeddingClient:
         except asyncio.CancelledError:
             raise
         except (httpx.TransportError, TimeoutError) as exc:
-            await _report_error()
             raise _RetryableEmbeddingError(
                 self._redact(f"{type(exc).__name__}: {exc}")
             ) from None
         except Exception as exc:
-            await _report_error()
             raise _NonRetryableEmbeddingError(
                 self._redact(f"{type(exc).__name__}: {exc}")
             ) from None
 
         status = response.status_code
         if status < 200 or status >= 300:
-            await _report_error()
             preview = " ".join(response.text[:_ERROR_BODY_PREVIEW_CHARS].split())
             detail = self._redact(
                 f"HTTP {status}: {preview}" if preview else f"HTTP {status}"
@@ -452,18 +431,11 @@ class EmbeddingClient:
         try:
             data = response.json()
         except Exception as exc:
-            await _report_error()
             raise _NonRetryableEmbeddingError(
                 self._redact(f"Invalid JSON response: {exc}")
             ) from None
 
-        try:
-            parsed = self._parse_batch_response(data, expected_count)
-        except Exception:
-            await _report_error()
-            raise
-
-        latency_ms = max(0.0, (time.monotonic() - started) * 1000.0)
+        parsed = self._parse_batch_response(data, expected_count)
         input_tokens = 0
         actual_model = self._profile.model
         if isinstance(data, Mapping):
@@ -483,18 +455,7 @@ class EmbeddingClient:
                     and raw_tokens >= 0
                 ):
                     input_tokens = raw_tokens
-        await emit_usage(
-            self._usage_callback,
-            UsageRecord(
-                kind="embedding",
-                scene=resolved_scene,
-                model=actual_model,
-                ok=True,
-                input_tokens=input_tokens,
-                latency_ms=latency_ms,
-            ),
-        )
-        return parsed
+        return parsed, actual_model, input_tokens
 
     async def _embed_batch(
         self,
@@ -502,6 +463,7 @@ class EmbeddingClient:
         *,
         scene: str = "embedding",
     ) -> list[EmbeddingResult]:
+        resolved_scene = (scene or "").strip() or "embedding"
         headers = dict(self._profile.headers)
         if "content-type" not in {k.lower() for k in headers}:
             headers["Content-Type"] = "application/json"
@@ -521,15 +483,44 @@ class EmbeddingClient:
             before_sleep=self._log_retry,
             reraise=True,
         )
-        async for attempt in retrying:
-            with attempt:
-                return await self._send_batch_once(
-                    client,
-                    body_bytes,
-                    headers,
-                    len(batch_texts),
-                    scene=scene,
-                )
+        started = time.monotonic()
+        try:
+            async for attempt in retrying:
+                with attempt:
+                    parsed, actual_model, input_tokens = await self._send_batch_once(
+                        client,
+                        body_bytes,
+                        headers,
+                        len(batch_texts),
+                    )
+                    latency_ms = max(0.0, (time.monotonic() - started) * 1000.0)
+                    await emit_usage(
+                        self._usage_callback,
+                        UsageRecord(
+                            kind="embedding",
+                            scene=resolved_scene,
+                            model=actual_model,
+                            ok=True,
+                            input_tokens=input_tokens,
+                            latency_ms=latency_ms,
+                        ),
+                    )
+                    return parsed
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            latency_ms = max(0.0, (time.monotonic() - started) * 1000.0)
+            await emit_usage(
+                self._usage_callback,
+                UsageRecord(
+                    kind="embedding",
+                    scene=resolved_scene,
+                    model=self._profile.model,
+                    ok=False,
+                    latency_ms=latency_ms,
+                ),
+            )
+            raise
         raise AssertionError("Unreachable: tenacity AsyncRetrying exhausted.")
 
     async def embed_texts(

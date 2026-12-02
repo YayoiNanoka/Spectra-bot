@@ -374,32 +374,36 @@ async def test_vision_captioner_usage_remote_cache_hit_and_sticker_scene() -> No
 
 async def test_embedding_client_usage_success_and_error() -> None:
     records: list[UsageRecord] = []
-    should_fail = False
-
-    def _handler(request: httpx.Request) -> httpx.Response:
-        if should_fail:
-            return httpx.Response(400, text="bad request")
-        return httpx.Response(
+    responses: list[httpx.Response] = [
+        # First call: transient 503 then 200 -> must emit only ONE ok=True record!
+        httpx.Response(503, text="temporary outage"),
+        httpx.Response(
             200,
             json={
                 "model": "text-embedding-3-small",
                 "data": [{"index": 0, "embedding": [1.0, 0.0, 0.0]}],
                 "usage": {"prompt_tokens": 42, "total_tokens": 42},
             },
-        )
+        ),
+        # Second call: 2x 503 exhausts retries -> must emit only ONE ok=False record!
+        httpx.Response(503, text="still down"),
+        httpx.Response(503, text="still down"),
+    ]
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        return responses.pop(0)
 
     cfg = EmbeddingConfig(
         api_key="sk-emb",
         base_url="https://api.example.test/v1",
         model="text-embedding-3-small",
-        max_retries=0,
+        max_retries=1,
     )
     async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as http:
         client = EmbeddingClient(
             cfg, http_client=http, retry_wait=wait_none(), usage_callback=records.append
         )
         assert await client.embed_one("hello", scene="embedding_memory") is not None
-        should_fail = True
         assert await client.embed_one("fail", scene="embedding_sticker") is None
 
     assert [(r.kind, r.scene, r.ok, r.input_tokens) for r in records] == [
@@ -557,6 +561,20 @@ async def test_napcat_get_muted_groups_summary() -> None:
         assert summary[0]["kind"] == "whole" and summary[0]["remaining_sec"] is None
         assert summary[1]["group_name"] == "测试二群"
         assert summary[1]["kind"] == "self" and summary[1]["remaining_sec"] == 305
+
+        # Explicit now past self mute expiry filters it out (or falls back to whole)
+        expired_summary = adapter.get_muted_groups_summary(now=now_ts + 400.0)
+        assert [item["group_id"] for item in expired_summary] == ["10001"]
+        adapter._whole_muted_groups["20002"] = GroupMuteState(
+            group_id="20002", kind="whole", muted_until=None, muted_at=now_ts
+        )
+        fallback_summary = adapter.get_muted_groups_summary(now=now_ts + 400.0)
+        assert [
+            (i["group_id"], i["kind"], i["remaining_sec"]) for i in fallback_summary
+        ] == [
+            ("10001", "whole", None),
+            ("20002", "whole", None),
+        ]
 
 
 async def test_webui_usage_and_overview_endpoints(tmp_path: Path) -> None:
