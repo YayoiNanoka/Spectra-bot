@@ -505,6 +505,44 @@ export function countCustomizedEntries(
   return count;
 }
 
+export const SETTINGS_CATEGORY_GROUPS = [
+  { id: "connection", label: "连接与权限", keys: ["access", "napcat", "webui"] },
+  {
+    id: "models",
+    label: "模型与服务",
+    keys: ["llm", "vision", "embedding", "jev", "web_search"],
+  },
+  { id: "conversation", label: "对话与记忆", keys: ["gate", "session", "memory"] },
+  {
+    id: "companion",
+    label: "陪伴与主动行为",
+    keys: ["stickers", "poke", "proactive", "diary", "signature"],
+  },
+  { id: "storage", label: "存储与可观测性", keys: ["db", "logging", "trace"] },
+];
+
+export function groupSchemaSections(schema) {
+  const properties = schema?.properties || {};
+  const available = new Set(Object.keys(properties));
+  const assigned = new Set();
+  const groups = [];
+  for (const group of SETTINGS_CATEGORY_GROUPS) {
+    const keys = group.keys.filter((k) => {
+      if (!available.has(k) || assigned.has(k)) return false;
+      assigned.add(k);
+      return true;
+    });
+    if (keys.length > 0) {
+      groups.push({ id: group.id, label: group.label, keys });
+    }
+  }
+  const extraKeys = Object.keys(properties).filter((k) => !assigned.has(k));
+  if (extraKeys.length > 0) {
+    groups.push({ id: "other", label: "其他设置", keys: extraKeys });
+  }
+  return groups;
+}
+
 export function partitionSectionFields(fields, rootSchema) {
   const regularEntries = [];
   const collapsedLeafEntries = [];
@@ -767,7 +805,8 @@ const state = {
   configExists: true,
   corruptedRecovery: null, // { detail, errors } when disk config is invalid
   activeSection: null,
-  viewMode: "visual", // "visual" | "personas" | "stickers" | "diaries" | "logs" | "raw"
+  activePage: "overview", // "overview" | "personas" | "stickers" | "diaries" | "memories" | "logs" | "settings"
+  settingsSubMode: "visual", // "visual" | "raw"
   searchQuery: "",
   errorsByPath: new Map(), // "a.b.c" -> string[]
   widgetParseErrors: new Map(), // "a.b.c" -> string (live local widget error)
@@ -817,7 +856,9 @@ let els = {};
 
 function initElements() {
   els = {
-    topbar: document.querySelector(".topbar"),
+    appRail: document.getElementById("app-rail"),
+    appRailBackdrop: document.getElementById("app-rail-backdrop"),
+    settingsTopbar: document.querySelector(".settings-topbar"),
     topbarSearchWrap: document.getElementById("topbar-search-wrap"),
     metaVersion: document.getElementById("meta-version"),
     metaStatus: document.getElementById("meta-status"),
@@ -826,11 +867,15 @@ function initElements() {
     searchInput: document.getElementById("search-input"),
     searchClear: document.getElementById("search-clear"),
     dirtyIndicator: document.getElementById("dirty-indicator"),
-    modeVisual: document.getElementById("mode-visual"),
+    navDirtyDot: document.getElementById("nav-dirty-dot"),
+    modeOverview: document.getElementById("mode-overview"),
     modePersonas: document.getElementById("mode-personas"),
     modeStickers: document.getElementById("mode-stickers"),
     modeDiaries: document.getElementById("mode-diaries"),
+    modeMemories: document.getElementById("mode-memories"),
     modeLogs: document.getElementById("mode-logs"),
+    modeSettings: document.getElementById("mode-settings"),
+    modeVisual: document.getElementById("mode-visual"),
     modeRaw: document.getElementById("mode-raw"),
     btnDefaults: document.getElementById("btn-defaults"),
     btnReload: document.getElementById("btn-reload"),
@@ -843,11 +888,14 @@ function initElements() {
     sectionCount: document.getElementById("section-count"),
     sectionNav: document.getElementById("section-nav"),
     bannerStack: document.getElementById("banner-stack"),
-    visualView: document.getElementById("visual-view"),
+    overviewView: document.getElementById("overview-view"),
     personasView: document.getElementById("personas-view"),
     stickersView: document.getElementById("stickers-view"),
     diariesView: document.getElementById("diaries-view"),
+    memoriesView: document.getElementById("memories-view"),
     logsView: document.getElementById("logs-view"),
+    settingsView: document.getElementById("settings-view"),
+    visualView: document.getElementById("visual-view"),
     rawView: document.getElementById("raw-view"),
     logsTabRuntime: document.getElementById("logs-tab-runtime"),
     logsTabTraces: document.getElementById("logs-tab-traces"),
@@ -1160,10 +1208,12 @@ function recomputeDirty() {
   } else {
     state.dirty = false;
   }
-  els.dirtyIndicator.classList.toggle(
-    "hidden",
-    !state.dirty || state.viewMode === "personas"
-  );
+  if (els.dirtyIndicator) {
+    els.dirtyIndicator.classList.toggle("hidden", !state.dirty);
+  }
+  if (els.navDirtyDot) {
+    els.navDirtyDot.classList.toggle("hidden", !state.dirty);
+  }
 }
 
 /* ---------- Banners ---------- */
@@ -1312,70 +1362,97 @@ function renderSidebar() {
   const sectionKeys = Object.keys(properties);
   els.sectionCount.textContent = String(sectionKeys.length);
 
-  for (const key of sectionKeys) {
-    const { schema: sectionSchema } = unwrapSchema(properties[key], state.schema);
-    const title = sectionSchema.title || key;
-    const matchCount = countSectionMatches(key, state.searchQuery);
-    const errorCount = countSectionErrors(key);
-
-    if (state.searchQuery && matchCount === 0) {
-      continue;
+  const groups = groupSchemaSections(state.schema);
+  for (const group of groups) {
+    const visibleKeys = [];
+    for (const key of group.keys) {
+      const matchCount = countSectionMatches(key, state.searchQuery);
+      if (state.searchQuery && matchCount === 0) continue;
+      visibleKeys.push({ key, matchCount });
     }
+    if (visibleKeys.length === 0) continue;
 
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = "nav-item";
-    if (!state.searchQuery && state.activeSection === key) {
-      btn.classList.add("active");
-    }
-    btn.title = sectionSchema.description || title;
+    const groupEl = document.createElement("div");
+    groupEl.className = "subnav-group";
 
-    const textWrap = document.createElement("div");
-    textWrap.className = "nav-item-text";
+    const labelEl = document.createElement("div");
+    labelEl.className = "subnav-group-label";
+    labelEl.textContent = group.label;
+    groupEl.appendChild(labelEl);
 
-    const titleEl = document.createElement("span");
-    titleEl.className = "nav-item-title";
-    titleEl.textContent = title;
+    for (const { key, matchCount } of visibleKeys) {
+      const { schema: sectionSchema } = unwrapSchema(properties[key], state.schema);
+      const title = sectionSchema.title || key;
+      const errorCount = countSectionErrors(key);
+      const customizedCount =
+        state.draftConfig && state.defaultsConfig
+          ? countCustomizedFields(
+              sectionSchema,
+              state.draftConfig,
+              state.defaultsConfig,
+              state.schema,
+              [key]
+            )
+          : 0;
 
-    const keyEl = document.createElement("span");
-    keyEl.className = "nav-item-key";
-    keyEl.textContent = key;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "nav-item";
+      if (!state.searchQuery && state.activeSection === key) {
+        btn.classList.add("active");
+      }
+      btn.title = sectionSchema.description
+        ? `${title} (${key}) — ${sectionSchema.description}`
+        : `${title} (${key})`;
 
-    textWrap.append(titleEl, keyEl);
+      const titleEl = document.createElement("span");
+      titleEl.className = "nav-item-title";
+      titleEl.textContent = title;
 
-    const badges = document.createElement("div");
-    badges.className = "nav-badges";
+      const badges = document.createElement("div");
+      badges.className = "nav-badges";
 
-    if (errorCount > 0) {
-      const errBadge = document.createElement("span");
-      errBadge.className = "badge-error";
-      errBadge.textContent = String(errorCount);
-      errBadge.title = `${errorCount} 处校验错误`;
-      badges.appendChild(errBadge);
-    }
+      if (errorCount > 0) {
+        const errBadge = document.createElement("span");
+        errBadge.className = "badge-error";
+        errBadge.textContent = String(errorCount);
+        errBadge.title = `${errorCount} 处校验错误`;
+        badges.appendChild(errBadge);
+      }
 
-    const countBadge = document.createElement("span");
-    countBadge.className = "badge-count";
-    countBadge.textContent = String(matchCount);
-    badges.appendChild(countBadge);
-
-    btn.append(textWrap, badges);
-    btn.addEventListener("click", () => {
-      state.activeSection = key;
       if (state.searchQuery) {
-        state.searchQuery = "";
-        els.searchInput.value = "";
-        els.searchClear.classList.add("hidden");
+        const countBadge = document.createElement("span");
+        countBadge.className = "badge-count";
+        countBadge.textContent = String(matchCount);
+        badges.appendChild(countBadge);
+      } else {
+        const customDot = document.createElement("span");
+        customDot.className = "customized-dot";
+        customDot.setAttribute("data-section-customized", key);
+        customDot.title = "包含已自定义配置项";
+        customDot.classList.toggle("hidden", customizedCount === 0);
+        badges.appendChild(customDot);
       }
-      if (state.viewMode !== "visual") {
-        switchViewMode("visual");
-      }
-      els.sidebar.classList.remove("open");
-      renderSidebar();
-      renderForm();
-    });
 
-    els.sectionNav.appendChild(btn);
+      btn.append(titleEl, badges);
+      btn.addEventListener("click", () => {
+        state.activeSection = key;
+        if (state.searchQuery) {
+          state.searchQuery = "";
+          els.searchInput.value = "";
+          els.searchClear.classList.add("hidden");
+        }
+        if (state.settingsSubMode !== "visual") {
+          switchSettingsSubMode("visual");
+        }
+        renderSidebar();
+        renderForm();
+      });
+
+      groupEl.appendChild(btn);
+    }
+
+    els.sectionNav.appendChild(groupEl);
   }
 }
 
@@ -1520,6 +1597,23 @@ function syncCustomizedBadges() {
     } else {
       badge.textContent = "";
       badge.classList.add("hidden");
+    }
+  }
+  if (els.sectionNav && state.draftConfig) {
+    const dots = els.sectionNav.querySelectorAll("[data-section-customized]");
+    for (const dot of dots) {
+      const secKey = dot.getAttribute("data-section-customized");
+      const rawSec = secKey ? state.schema.properties?.[secKey] : null;
+      if (!rawSec) continue;
+      const { schema: secSchema } = unwrapSchema(rawSec, state.schema);
+      const count = countCustomizedFields(
+        secSchema,
+        state.draftConfig,
+        state.defaultsConfig,
+        state.schema,
+        [secKey]
+      );
+      dot.classList.toggle("hidden", count === 0);
     }
   }
 }
@@ -2245,7 +2339,7 @@ function renderField(path, fieldKey, rawFieldSchema, sectionTitle = "") {
     info.appendChild(desc);
   }
 
-  // Non-nullable boolean -> inline switch on the right
+  // Non-nullable boolean -> accessible pill switch on the right
   if (schema.type === "boolean" && !nullable) {
     const row = document.createElement("div");
     row.className = "field-card-row";
@@ -2254,21 +2348,28 @@ function renderField(path, fieldKey, rawFieldSchema, sectionTitle = "") {
     controlWrap.className = "field-control-inline";
 
     const switchLabel = document.createElement("label");
-    switchLabel.className = "switch";
+    switchLabel.className = "switch-toggle";
 
     const checkbox = document.createElement("input");
     checkbox.id = inputId;
     checkbox.type = "checkbox";
-    checkbox.role = "switch";
+    checkbox.className = "switch-input";
+    checkbox.setAttribute("role", "switch");
     checkbox.checked = Boolean(currentValue);
-    checkbox.addEventListener("change", () => {
-      onFieldMutated(path, checkbox.checked);
-    });
 
     const slider = document.createElement("span");
     slider.className = "switch-slider";
 
-    switchLabel.append(checkbox, slider);
+    const switchText = document.createElement("span");
+    switchText.className = "switch-text";
+    switchText.textContent = checkbox.checked ? "已启用" : "已关闭";
+
+    checkbox.addEventListener("change", () => {
+      switchText.textContent = checkbox.checked ? "已启用" : "已关闭";
+      onFieldMutated(path, checkbox.checked);
+    });
+
+    switchLabel.append(checkbox, slider, switchText);
     controlWrap.appendChild(switchLabel);
     row.append(info, controlWrap);
     card.appendChild(row);
@@ -2711,85 +2812,77 @@ function parseRawEditorJson() {
   }
 }
 
-function applyViewModeDom(targetMode) {
-  state.viewMode = targetMode;
-  const isVisual = targetMode === "visual";
-  const isPersonas = targetMode === "personas";
-  const isStickers = targetMode === "stickers";
-  const isDiaries = targetMode === "diaries";
-  const isLogs = targetMode === "logs";
-  const isRaw = targetMode === "raw";
-  const isSubManager = isPersonas || isStickers || isDiaries || isLogs;
-
-  els.modeVisual.classList.toggle("active", isVisual);
-  els.modeVisual.setAttribute("aria-selected", String(isVisual));
-  if (els.modePersonas) {
-    els.modePersonas.classList.toggle("active", isPersonas);
-    els.modePersonas.setAttribute("aria-selected", String(isPersonas));
+function closeMobileRail() {
+  if (els.appRail) {
+    els.appRail.classList.remove("open");
   }
-  if (els.modeStickers) {
-    els.modeStickers.classList.toggle("active", isStickers);
-    els.modeStickers.setAttribute("aria-selected", String(isStickers));
+  if (els.appRailBackdrop) {
+    els.appRailBackdrop.classList.add("hidden");
   }
-  if (els.modeDiaries) {
-    els.modeDiaries.classList.toggle("active", isDiaries);
-    els.modeDiaries.setAttribute("aria-selected", String(isDiaries));
-  }
-  if (els.modeLogs) {
-    els.modeLogs.classList.toggle("active", isLogs);
-    els.modeLogs.setAttribute("aria-selected", String(isLogs));
-  }
-  els.modeRaw.classList.toggle("active", isRaw);
-  els.modeRaw.setAttribute("aria-selected", String(isRaw));
-
-  els.visualView.classList.toggle("hidden", !isVisual);
-  if (els.personasView) {
-    els.personasView.classList.toggle("hidden", !isPersonas);
-  }
-  if (els.stickersView) {
-    els.stickersView.classList.toggle("hidden", !isStickers);
-  }
-  if (els.diariesView) {
-    els.diariesView.classList.toggle("hidden", !isDiaries);
-  }
-  if (els.logsView) {
-    els.logsView.classList.toggle("hidden", !isLogs);
-  }
-  els.rawView.classList.toggle("hidden", !isRaw);
-
-  els.sidebar.classList.toggle("hidden", !isVisual);
-  if (els.mobileNavBtn) {
-    els.mobileNavBtn.classList.toggle("hidden", !isVisual);
-  }
-  if (els.mainPane) {
-    els.mainPane.classList.toggle("wide-pane", isSubManager);
-  }
-  if (els.topbarSearchWrap) {
-    els.topbarSearchWrap.classList.toggle("hidden", isSubManager);
-  }
-  els.btnDefaults.classList.toggle("hidden", isSubManager);
-  els.btnReload.classList.toggle("hidden", isSubManager);
-  els.btnSave.classList.toggle("hidden", isSubManager);
-  els.dirtyIndicator.classList.toggle("hidden", !state.dirty || isSubManager);
 }
 
-function switchViewMode(targetMode) {
-  if (targetMode === state.viewMode) return;
+function applyPageDom() {
+  const page = state.activePage;
+  const navEntries = [
+    ["overview", els.modeOverview, els.overviewView],
+    ["personas", els.modePersonas, els.personasView],
+    ["stickers", els.modeStickers, els.stickersView],
+    ["diaries", els.modeDiaries, els.diariesView],
+    ["memories", els.modeMemories, els.memoriesView],
+    ["logs", els.modeLogs, els.logsView],
+    ["settings", els.modeSettings, els.settingsView],
+  ];
 
-  const prevMode = state.viewMode;
-  if (prevMode === "stickers" && targetMode !== "stickers") {
-    stopStickerPolling();
-  }
-  if (prevMode === "logs" && targetMode !== "logs") {
-    stopLogsPolling();
+  for (const [key, btn, view] of navEntries) {
+    const active = page === key;
+    if (btn) {
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-selected", String(active));
+    }
+    if (view) {
+      view.classList.toggle("hidden", !active);
+    }
   }
 
-  if (prevMode === "raw" && targetMode === "visual") {
+  const isVisual = state.settingsSubMode === "visual";
+  const isRaw = state.settingsSubMode === "raw";
+  if (els.modeVisual) {
+    els.modeVisual.classList.toggle("active", isVisual);
+    els.modeVisual.setAttribute("aria-selected", String(isVisual));
+  }
+  if (els.modeRaw) {
+    els.modeRaw.classList.toggle("active", isRaw);
+    els.modeRaw.setAttribute("aria-selected", String(isRaw));
+  }
+  if (els.visualView) {
+    els.visualView.classList.toggle("hidden", !isVisual);
+  }
+  if (els.rawView) {
+    els.rawView.classList.toggle("hidden", !isRaw);
+  }
+  if (els.sidebar) {
+    els.sidebar.classList.toggle("hidden", !isVisual);
+  }
+  if (els.dirtyIndicator) {
+    els.dirtyIndicator.classList.toggle("hidden", !state.dirty);
+  }
+  if (els.navDirtyDot) {
+    els.navDirtyDot.classList.toggle("hidden", !state.dirty);
+  }
+  if (page === "settings") {
+    syncSettingsTopbarHeight();
+  }
+}
+
+function switchSettingsSubMode(targetSubMode) {
+  if (targetSubMode === state.settingsSubMode) return true;
+
+  if (state.settingsSubMode === "raw" && targetSubMode === "visual") {
     const parsed = parseRawEditorJson();
     if (!parsed.ok) {
       setRawError(`请先修复 JSON 语法错误再切换回表单视图：${parsed.error}`);
       showToast("JSON 格式无效，请先修复语法错误再切换到表单视图。", "danger");
-      return;
+      return false;
     }
     clearLocalWidgetState();
     state.draftConfig = parsed.value;
@@ -2797,13 +2890,38 @@ function switchViewMode(targetMode) {
     recomputeDirty();
     renderSidebar();
     renderForm();
-  } else if (
-    prevMode === "raw" &&
-    (targetMode === "personas" ||
-      targetMode === "stickers" ||
-      targetMode === "diaries" ||
-      targetMode === "logs")
-  ) {
+  } else if (targetSubMode === "raw") {
+    if (state.widgetParseErrors.size > 0) {
+      const first = focusFirstWidgetError();
+      showToast(
+        `请先修正「${first.path}」中的无效输入再切换到原始 JSON：${first.message}`,
+        "danger"
+      );
+      return false;
+    }
+    if (state.draftConfig && !state.corruptedRecovery) {
+      els.rawEditor.value = JSON.stringify(state.draftConfig, null, 2);
+      setRawError("");
+    }
+  }
+
+  state.settingsSubMode = targetSubMode;
+  applyPageDom();
+  return true;
+}
+
+function switchPage(targetPage) {
+  closeMobileRail();
+  if (targetPage === state.activePage) return;
+
+  const prevPage = state.activePage;
+  if (prevPage === "stickers" && targetPage !== "stickers") {
+    stopStickerPolling();
+  }
+  if (prevPage === "logs" && targetPage !== "logs") {
+    stopLogsPolling();
+  }
+  if (prevPage === "settings" && state.settingsSubMode === "raw") {
     const parsed = parseRawEditorJson();
     if (parsed.ok) {
       clearLocalWidgetState();
@@ -2811,37 +2929,58 @@ function switchViewMode(targetMode) {
       setRawError("");
       recomputeDirty();
     }
-  } else if (targetMode === "raw") {
-    if (state.widgetParseErrors.size > 0) {
-      const first = focusFirstWidgetError();
-      showToast(
-        `请先修正「${first.path}」中的无效输入再切换到原始 JSON：${first.message}`,
-        "danger"
-      );
-      return;
-    }
-    if (state.draftConfig && !state.corruptedRecovery) {
+  }
+
+  state.activePage = targetPage;
+  if (targetPage === "settings") {
+    if (state.settingsSubMode === "visual") {
+      renderSidebar();
+      renderForm();
+    } else if (state.draftConfig && !state.corruptedRecovery) {
       els.rawEditor.value = JSON.stringify(state.draftConfig, null, 2);
       setRawError("");
     }
-  } else if (targetMode === "visual") {
-    renderSidebar();
-    renderForm();
   }
 
-  applyViewModeDom(targetMode);
+  applyPageDom();
 
-  if (targetMode === "personas") {
+  if (targetPage === "personas") {
     void loadPersonas();
-  } else if (targetMode === "stickers") {
+  } else if (targetPage === "stickers") {
     void loadStickers();
-  } else if (targetMode === "diaries") {
+  } else if (targetPage === "diaries") {
     void loadDiaries();
-  } else if (targetMode === "logs") {
+  } else if (targetPage === "logs") {
     void refreshActiveLogsView();
     if (state.logsAutoRefresh) {
       startLogsPolling();
     }
+  }
+}
+
+function openSettingsSection(sectionKey) {
+  if (sectionKey) {
+    state.activeSection = sectionKey;
+  }
+  if (state.searchQuery) {
+    state.searchQuery = "";
+    if (els.searchInput) els.searchInput.value = "";
+    if (els.searchClear) els.searchClear.classList.add("hidden");
+  }
+  if (state.settingsSubMode !== "visual") {
+    if (!switchSettingsSubMode("visual")) {
+      switchPage("settings");
+      return;
+    }
+  }
+  if (state.activePage !== "settings") {
+    switchPage("settings");
+  } else {
+    renderSidebar();
+    renderForm();
+  }
+  if (typeof window !== "undefined") {
+    window.scrollTo({ top: 0, behavior: "smooth" });
   }
 }
 
@@ -3496,7 +3635,7 @@ function stopStickerPolling() {
 
 function scheduleStickerPolling() {
   stopStickerPolling();
-  if (state.viewMode === "stickers" && state.stickerImportJob?.running) {
+  if (state.activePage === "stickers" && state.stickerImportJob?.running) {
     state.stickerPollTimer = window.setTimeout(() => {
       void loadStickers({ silent: true });
     }, 1500);
@@ -3984,7 +4123,9 @@ async function loadSchemaAndConfig() {
       typeof configRes.data.raw_text === "string" && configRes.data.raw_text !== ""
         ? configRes.data.raw_text
         : JSON.stringify(state.draftConfig, null, 2);
-    applyViewModeDom("raw");
+    state.settingsSubMode = "raw";
+    state.activePage = "settings";
+    applyPageDom();
     const errSummary = formatRawErrorsSummary(configRes.data.errors || []);
     setRawError(errSummary || state.corruptedRecovery.detail);
   } else if (configRes.ok && configRes.data) {
@@ -4033,7 +4174,7 @@ async function handleLoadDefaults() {
 }
 
 function getPayloadForSubmit() {
-  if (state.viewMode === "raw") {
+  if (state.settingsSubMode === "raw") {
     const parsed = parseRawEditorJson();
     if (!parsed.ok) {
       setRawError(`JSON 语法错误：${parsed.error}`);
@@ -4133,7 +4274,7 @@ async function handleSave() {
     renderBanners();
     renderSidebar();
 
-    if (state.viewMode === "raw") {
+    if (state.settingsSubMode === "raw") {
       const formatted = formatRawErrorsSummary(errors);
       setRawError(formatted || res.data?.detail || "保存配置失败。");
     } else {
@@ -4488,9 +4629,9 @@ function stopLogsPolling() {
 
 function startLogsPolling() {
   stopLogsPolling();
-  if (!state.logsAutoRefresh || state.viewMode !== "logs") return;
+  if (!state.logsAutoRefresh || state.activePage !== "logs") return;
   state.logsPollTimer = window.setInterval(() => {
-    if (state.viewMode !== "logs") {
+    if (state.activePage !== "logs") {
       stopLogsPolling();
       return;
     }
@@ -4768,15 +4909,23 @@ function bindEvents() {
     applyTheme(current === "dark" ? "light" : "dark");
   });
 
-  els.mobileNavBtn.addEventListener("click", () => {
-    els.sidebar.classList.toggle("open");
-  });
+  if (els.mobileNavBtn && els.appRail) {
+    els.mobileNavBtn.addEventListener("click", () => {
+      const opened = els.appRail.classList.toggle("open");
+      if (els.appRailBackdrop) {
+        els.appRailBackdrop.classList.toggle("hidden", !opened);
+      }
+    });
+  }
+  if (els.appRailBackdrop) {
+    els.appRailBackdrop.addEventListener("click", closeMobileRail);
+  }
 
   els.searchInput.addEventListener("input", () => {
     state.searchQuery = els.searchInput.value.trim();
     els.searchClear.classList.toggle("hidden", !state.searchQuery);
-    if (state.viewMode !== "visual" && state.searchQuery) {
-      switchViewMode("visual");
+    if (state.settingsSubMode !== "visual" && state.searchQuery) {
+      switchSettingsSubMode("visual");
     }
     renderSidebar();
     renderForm();
@@ -4790,20 +4939,46 @@ function bindEvents() {
     renderForm();
   });
 
-  els.modeVisual.addEventListener("click", () => switchViewMode("visual"));
+  if (els.modeOverview) {
+    els.modeOverview.addEventListener("click", () => switchPage("overview"));
+  }
   if (els.modePersonas) {
-    els.modePersonas.addEventListener("click", () => switchViewMode("personas"));
+    els.modePersonas.addEventListener("click", () => switchPage("personas"));
   }
   if (els.modeStickers) {
-    els.modeStickers.addEventListener("click", () => switchViewMode("stickers"));
+    els.modeStickers.addEventListener("click", () => switchPage("stickers"));
   }
   if (els.modeDiaries) {
-    els.modeDiaries.addEventListener("click", () => switchViewMode("diaries"));
+    els.modeDiaries.addEventListener("click", () => switchPage("diaries"));
+  }
+  if (els.modeMemories) {
+    els.modeMemories.addEventListener("click", () => switchPage("memories"));
   }
   if (els.modeLogs) {
-    els.modeLogs.addEventListener("click", () => switchViewMode("logs"));
+    els.modeLogs.addEventListener("click", () => switchPage("logs"));
   }
-  els.modeRaw.addEventListener("click", () => switchViewMode("raw"));
+  if (els.modeSettings) {
+    els.modeSettings.addEventListener("click", () => switchPage("settings"));
+  }
+  els.modeVisual.addEventListener("click", () => switchSettingsSubMode("visual"));
+  els.modeRaw.addEventListener("click", () => switchSettingsSubMode("raw"));
+
+  if (els.mainPane) {
+    els.mainPane.addEventListener("click", (ev) => {
+      const target = ev.target instanceof Element ? ev.target : null;
+      if (!target) return;
+      const jumpBtn = target.closest("[data-jump-settings]");
+      if (jumpBtn) {
+        openSettingsSection(jumpBtn.getAttribute("data-jump-settings") || "");
+        return;
+      }
+      const navBtn = target.closest("[data-nav-page]");
+      if (navBtn) {
+        const page = navBtn.getAttribute("data-nav-page");
+        if (page) switchPage(page);
+      }
+    });
+  }
 
   if (els.logsTabRuntime) {
     els.logsTabRuntime.addEventListener("click", () => switchLogsSubTab("runtime"));
@@ -5037,13 +5212,13 @@ function bindEvents() {
     els.authError.classList.add("hidden");
     const ok = await loadSchemaAndConfig();
     if (ok) {
-      if (state.viewMode === "personas") {
+      if (state.activePage === "personas") {
         await loadPersonas();
-      } else if (state.viewMode === "stickers") {
+      } else if (state.activePage === "stickers") {
         await loadStickers();
-      } else if (state.viewMode === "diaries") {
+      } else if (state.activePage === "diaries") {
         await loadDiaries();
-      } else if (state.viewMode === "logs") {
+      } else if (state.activePage === "logs") {
         await refreshActiveLogsView();
       }
       closeAuthModal();
@@ -5085,6 +5260,11 @@ function bindEvents() {
       closePromptModal();
       return;
     }
+    if (ev.key === "Escape" && els.appRail?.classList.contains("open")) {
+      ev.preventDefault();
+      closeMobileRail();
+      return;
+    }
     if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "s") {
       ev.preventDefault();
       if (state.stickerModal) {
@@ -5095,12 +5275,7 @@ function bindEvents() {
         void handleSavePersona();
         return;
       }
-      if (
-        state.viewMode === "personas" ||
-        state.viewMode === "stickers" ||
-        state.viewMode === "diaries" ||
-        state.viewMode === "logs"
-      ) {
+      if (state.activePage !== "settings") {
         return;
       }
       if (state.promptModal) {
@@ -5112,10 +5287,7 @@ function bindEvents() {
       !state.promptModal &&
       !state.personaModal &&
       !state.stickerModal &&
-      state.viewMode !== "personas" &&
-      state.viewMode !== "stickers" &&
-      state.viewMode !== "diaries" &&
-      state.viewMode !== "logs" &&
+      state.activePage === "settings" &&
       document.activeElement?.tagName !== "INPUT" &&
       document.activeElement?.tagName !== "TEXTAREA" &&
       document.activeElement?.tagName !== "SELECT"
@@ -5135,28 +5307,32 @@ function bindEvents() {
 
 /* ---------- Bootstrap ---------- */
 
-function syncTopbarHeight() {
-  if (!els.topbar) return;
-  const height = els.topbar.getBoundingClientRect().height;
+function syncSettingsTopbarHeight() {
+  if (!els.settingsTopbar) return;
+  const height = els.settingsTopbar.getBoundingClientRect().height;
   if (height > 0) {
-    document.documentElement.style.setProperty("--topbar-height", `${height}px`);
+    document.documentElement.style.setProperty(
+      "--settings-topbar-height",
+      `${height}px`
+    );
   }
 }
 
-function observeTopbarHeight() {
-  syncTopbarHeight();
-  if (typeof ResizeObserver !== "undefined" && els.topbar) {
+function observeSettingsTopbarHeight() {
+  syncSettingsTopbarHeight();
+  if (typeof ResizeObserver !== "undefined" && els.settingsTopbar) {
     const observer = new ResizeObserver(() => {
-      window.requestAnimationFrame(syncTopbarHeight);
+      window.requestAnimationFrame(syncSettingsTopbarHeight);
     });
-    observer.observe(els.topbar);
+    observer.observe(els.settingsTopbar);
   }
-  window.addEventListener("resize", syncTopbarHeight);
+  window.addEventListener("resize", syncSettingsTopbarHeight);
 }
 
 async function bootstrap() {
   initElements();
-  observeTopbarHeight();
+  applyPageDom();
+  observeSettingsTopbarHeight();
   initTheme();
   bindEvents();
   try {

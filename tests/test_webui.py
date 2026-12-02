@@ -49,12 +49,24 @@ async def test_static_assets_and_path_traversal_blocked(tmp_path: Path) -> None:
     assert '<html lang="zh-CN"' in html
     assert "Spectra-bot 配置台" in html
     assert 'id="prompt-modal"' in html
+    assert 'id="app-rail"' in html
+    assert 'id="mode-overview"' in html
+    assert 'id="overview-view"' in html
     assert 'id="mode-personas"' in html
     assert 'id="personas-view"' in html
     assert 'id="persona-modal"' in html
     assert 'id="mode-stickers"' in html
     assert 'id="stickers-view"' in html
     assert 'id="sticker-modal"' in html
+    assert 'id="mode-memories"' in html
+    assert 'id="memories-view"' in html
+    assert 'id="mode-settings"' in html
+    assert 'id="settings-view"' in html
+    assert 'id="nav-dirty-dot"' in html
+    assert 'data-jump-settings="session"' in html
+    assert 'data-jump-settings="stickers"' in html
+    assert 'data-jump-settings="diary"' in html
+    assert 'data-jump-settings="logging"' in html
     assert "人格预设管理" in html
     assert "表情包图库管理" in html
     assert "会话专属人格绑定" in html
@@ -774,6 +786,8 @@ import {{
   hasErrorsUnderPath,
   countCustomizedFields,
   countCustomizedEntries,
+  SETTINGS_CATEGORY_GROUPS,
+  groupSchemaSections,
   partitionSectionFields,
   fieldMatchesSearch,
   defaultValueForNonScalarNullable,
@@ -1214,6 +1228,33 @@ assert.match(
   formatBindingTimestamp(1700000000),
   /^\\d{{4}}-\\d{{2}}-\\d{{2}} \\d{{2}}:\\d{{2}}$/,
 );
+
+// Settings 5-category grouping maps all 19 AppConfig keys without gaps or dups
+assert.equal(SETTINGS_CATEGORY_GROUPS.length, 5);
+const groupedSections = groupSchemaSections(rootSchema);
+assert.equal(groupedSections.length, 5);
+assert.deepEqual(
+  groupedSections.map((g) => g.label),
+  ["连接与权限", "模型与服务", "对话与记忆", "陪伴与主动行为", "存储与可观测性"],
+);
+const flattenedKeys = groupedSections.flatMap((g) => g.keys);
+const expectedKeys = Object.keys(rootSchema.properties);
+assert.equal(flattenedKeys.length, expectedKeys.length);
+assert.equal(new Set(flattenedKeys).size, expectedKeys.length);
+assert.deepEqual([...flattenedKeys].sort(), [...expectedKeys].sort());
+
+// Unknown future schema keys must gracefully fall into 其他设置
+const extendedSchema = {{
+  ...rootSchema,
+  properties: {{
+    ...rootSchema.properties,
+    future_plugin: {{ type: "object", title: "未来插件", properties: {{}} }},
+  }},
+}};
+const extendedGroups = groupSchemaSections(extendedSchema);
+assert.equal(extendedGroups.length, 6);
+assert.equal(extendedGroups[5].label, "其他设置");
+assert.deepEqual(extendedGroups[5].keys, ["future_plugin"]);
 """
     proc = subprocess.run(
         ["node", "--input-type=module", "-e", script],
