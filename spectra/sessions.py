@@ -9,6 +9,7 @@ block-rollover cursor advancement, and strict alternating ``user`` /
 
 from __future__ import annotations
 
+import json
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
@@ -38,11 +39,16 @@ _MIGRATIONS: tuple[str, ...] = (
         updated_at INTEGER NOT NULL
     );
     """,
+    """
+    ALTER TABLE sessions
+        ADD COLUMN injected_speaker_ids_json TEXT NOT NULL DEFAULT '[]';
+    """,
 )
 
 _SESSION_COLUMNS = (
     "session_key, episode_id, episode_start_id, window_start_id, "
-    "last_message_at, last_extracted_id, profile_snapshot, updated_at"
+    "last_message_at, last_extracted_id, profile_snapshot, "
+    "injected_speaker_ids_json, updated_at"
 )
 _MESSAGE_COLUMNS = (
     "id, group_id, user_id, sender_name, role, content, created_at, "
@@ -95,6 +101,7 @@ class SessionRecord:
     last_extracted_id: int
     profile_snapshot: str
     updated_at: int
+    injected_speaker_ids: tuple[str, ...] = ()
 
 
 @dataclass(slots=True, frozen=True)
@@ -121,6 +128,31 @@ class EpisodeResolution:
     closed_episode: ClosedEpisode | None = None
 
 
+def _normalize_injected_speaker_ids(user_ids: Sequence[str]) -> tuple[str, ...]:
+    if isinstance(user_ids, (str, bytes, bytearray)):
+        raise TypeError("user_ids must be a sequence of user IDs, not a single str.")
+    seen: set[str] = set()
+    result: list[str] = []
+    for raw in user_ids:
+        uid = str(raw).strip()
+        if uid and uid not in seen:
+            seen.add(uid)
+            result.append(uid)
+    return tuple(result)
+
+
+def _parse_injected_speaker_ids_json(raw: Any) -> tuple[str, ...]:
+    if not isinstance(raw, str):
+        return ()
+    try:
+        parsed = json.loads(raw)
+    except Exception:
+        return ()
+    if not isinstance(parsed, list):
+        return ()
+    return _normalize_injected_speaker_ids([str(item) for item in parsed])
+
+
 def _row_to_session(row: aiosqlite.Row) -> SessionRecord:
     return SessionRecord(
         session_key=str(row["session_key"]),
@@ -131,6 +163,9 @@ def _row_to_session(row: aiosqlite.Row) -> SessionRecord:
         last_extracted_id=int(row["last_extracted_id"]),
         profile_snapshot=str(row["profile_snapshot"]),
         updated_at=int(row["updated_at"]),
+        injected_speaker_ids=_parse_injected_speaker_ids_json(
+            row["injected_speaker_ids_json"]
+        ),
     )
 
 
@@ -354,6 +389,75 @@ class SessionStore:
             (session_key, int(last_extracted_id), ts),
         )
 
+    async def set_injected_speakers(
+        self,
+        session_key: str,
+        user_ids: Sequence[str],
+        *,
+        now: int | None = None,
+    ) -> tuple[str, ...]:
+        """Replace the current episode's injected speaker ID list."""
+        normalized = _normalize_injected_speaker_ids(user_ids)
+        payload = json.dumps(list(normalized), ensure_ascii=False)
+        ts = int(time.time()) if now is None else int(now)
+        await self._db.execute(
+            """
+            INSERT INTO sessions (
+                session_key, episode_id, episode_start_id, window_start_id,
+                last_message_at, last_extracted_id, profile_snapshot,
+                injected_speaker_ids_json, updated_at
+            )
+            VALUES (?, 1, 0, 0, 0, 0, '', ?, ?)
+            ON CONFLICT(session_key) DO UPDATE SET
+                injected_speaker_ids_json = excluded.injected_speaker_ids_json,
+                updated_at = MAX(updated_at, excluded.updated_at)
+            """,
+            (session_key, payload, ts),
+        )
+        return normalized
+
+    async def record_injected_speakers(
+        self,
+        session_key: str,
+        user_ids: Sequence[str],
+        *,
+        now: int | None = None,
+    ) -> tuple[str, ...]:
+        """Append newly injected speaker IDs for the current episode without dupes."""
+        additions = _normalize_injected_speaker_ids(user_ids)
+        ts = int(time.time()) if now is None else int(now)
+        async with self._db.transaction() as tx:
+            row = await tx.fetchone(
+                "SELECT injected_speaker_ids_json FROM sessions WHERE session_key = ?",
+                (session_key,),
+            )
+            existing = (
+                _parse_injected_speaker_ids_json(row["injected_speaker_ids_json"])
+                if row is not None
+                else ()
+            )
+            if not additions:
+                return existing
+            merged = _normalize_injected_speaker_ids([*existing, *additions])
+            if row is not None and merged == existing:
+                return existing
+            payload = json.dumps(list(merged), ensure_ascii=False)
+            await tx.execute(
+                """
+                INSERT INTO sessions (
+                    session_key, episode_id, episode_start_id, window_start_id,
+                    last_message_at, last_extracted_id, profile_snapshot,
+                    injected_speaker_ids_json, updated_at
+                )
+                VALUES (?, 1, 0, 0, 0, 0, '', ?, ?)
+                ON CONFLICT(session_key) DO UPDATE SET
+                    injected_speaker_ids_json = excluded.injected_speaker_ids_json,
+                    updated_at = MAX(updated_at, excluded.updated_at)
+                """,
+                (session_key, payload, ts),
+            )
+        return merged
+
     async def min_protected_message_id(
         self,
         *,
@@ -527,6 +631,32 @@ class SessionStore:
             return None
         return int(row["min_id"]), int(row["max_id"])
 
+    async def _load_initial_profile_and_speakers(
+        self,
+        profile_loader: (
+            Callable[[], Awaitable[str | tuple[str, Sequence[str]]]] | None
+        ),
+        initial_injected_speakers_loader: (
+            Callable[[], Awaitable[Sequence[str]]] | None
+        ),
+    ) -> tuple[str, tuple[str, ...]]:
+        snapshot = ""
+        injected: tuple[str, ...] = ()
+        if profile_loader is not None:
+            loaded = await profile_loader()
+            if isinstance(loaded, tuple):
+                raw_snap, raw_ids = loaded
+                snapshot = str(raw_snap).strip()
+                injected = _normalize_injected_speaker_ids(raw_ids)
+            else:
+                snapshot = str(loaded).strip()
+        if initial_injected_speakers_loader is not None:
+            extra = _normalize_injected_speaker_ids(
+                await initial_injected_speakers_loader()
+            )
+            injected = _normalize_injected_speaker_ids([*injected, *extra])
+        return snapshot, injected
+
     async def resolve_episode(
         self,
         *,
@@ -535,7 +665,12 @@ class SessionStore:
         user_id: str,
         batch_messages: Sequence[Any],
         jev_client: JevClient | None = None,
-        profile_loader: Callable[[], Awaitable[str]] | None = None,
+        profile_loader: (
+            Callable[[], Awaitable[str | tuple[str, Sequence[str]]]] | None
+        ) = None,
+        initial_injected_speakers_loader: (
+            Callable[[], Awaitable[Sequence[str]]] | None
+        ) = None,
         advance_extracted_on_close: bool = True,
     ) -> EpisodeResolution:
         """Decide whether an inbound batch continues or starts a new episode.
@@ -586,9 +721,11 @@ class SessionStore:
                 batch_min_id=batch_min_id,
                 batch_first_ts=batch_first_ts,
             )
-            snapshot = (
-                (await profile_loader()).strip() if profile_loader is not None else ""
+            snapshot, injected_speakers = await self._load_initial_profile_and_speakers(
+                profile_loader,
+                initial_injected_speakers_loader,
             )
+            injected_json = json.dumps(list(injected_speakers), ensure_ascii=False)
             next_episode_id = max(1, session.episode_id)
             next_extracted = max(
                 session.last_extracted_id,
@@ -603,6 +740,7 @@ class SessionStore:
                 last_extracted_id=next_extracted,
                 profile_snapshot=snapshot,
                 updated_at=batch_ts,
+                injected_speaker_ids=injected_speakers,
             )
             await self._db.execute(
                 """
@@ -613,6 +751,7 @@ class SessionStore:
                     last_message_at = ?,
                     last_extracted_id = ?,
                     profile_snapshot = ?,
+                    injected_speaker_ids_json = ?,
                     updated_at = ?
                 WHERE session_key = ?
                 """,
@@ -623,6 +762,7 @@ class SessionStore:
                     updated.last_message_at,
                     updated.last_extracted_id,
                     updated.profile_snapshot,
+                    injected_json,
                     updated.updated_at,
                     session_key,
                 ),
@@ -669,6 +809,7 @@ class SessionStore:
                 last_extracted_id=session.last_extracted_id,
                 profile_snapshot=session.profile_snapshot,
                 updated_at=next_updated,
+                injected_speaker_ids=session.injected_speaker_ids,
             )
             return EpisodeResolution(
                 session=updated,
@@ -780,6 +921,7 @@ class SessionStore:
                 last_extracted_id=session.last_extracted_id,
                 profile_snapshot=session.profile_snapshot,
                 updated_at=next_updated,
+                injected_speaker_ids=session.injected_speaker_ids,
             )
             return EpisodeResolution(
                 session=updated,
@@ -809,9 +951,11 @@ class SessionStore:
                 closed_at=batch_ts,
             )
 
-        snapshot = (
-            (await profile_loader()).strip() if profile_loader is not None else ""
+        snapshot, injected_speakers = await self._load_initial_profile_and_speakers(
+            profile_loader,
+            initial_injected_speakers_loader,
         )
+        injected_json = json.dumps(list(injected_speakers), ensure_ascii=False)
         next_extracted = (
             max(session.last_extracted_id, closed_episode.end_msg_id)
             if (advance_extracted_on_close and closed_episode is not None)
@@ -828,6 +972,7 @@ class SessionStore:
             last_extracted_id=next_extracted,
             profile_snapshot=snapshot,
             updated_at=next_updated,
+            injected_speaker_ids=injected_speakers,
         )
         await self._db.execute(
             """
@@ -838,6 +983,7 @@ class SessionStore:
                 last_message_at = ?,
                 last_extracted_id = ?,
                 profile_snapshot = ?,
+                injected_speaker_ids_json = ?,
                 updated_at = ?
             WHERE session_key = ?
             """,
@@ -848,6 +994,7 @@ class SessionStore:
                 updated.last_message_at,
                 updated.last_extracted_id,
                 updated.profile_snapshot,
+                injected_json,
                 updated.updated_at,
                 session_key,
             ),

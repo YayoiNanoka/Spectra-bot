@@ -2410,3 +2410,49 @@ async def test_standalone_webui_overview_and_memories_lifecycle(
             assert mem_json["users"] == []
 
     assert (tmp_path / "data" / "standalone_overview.db").is_file()
+
+
+async def test_webui_memories_profile_summary_and_two_tier_assets(
+    tmp_path: Path,
+) -> None:
+    db = Database(tmp_path / "mem_v2.db")
+    await db.connect()
+    try:
+        mem_store = MemoryStore(db, AppConfig().memory)
+        await mem_store.init()
+        await mem_store.upsert_group_profile_summary(
+            "1001",
+            "【氛围】轻松技术群\n【话题】AI与咖啡",
+            last_source_msg_id=10,
+            now=1000,
+        )
+        await mem_store.upsert_user_brief_profile(
+            "2002", "热爱咖啡的后端工程师", add_aliases=["小明"], now=1000
+        )
+        await mem_store.upsert_user_detailed_profile(
+            "2002", "私聊里曾聊到正在准备换工作", now=1000
+        )
+
+        cfg_path = tmp_path / "mem_v2.json"
+        save_config(AppConfig(db={"path": tmp_path / "mem_v2.db"}), cfg_path)
+        app = create_webui_app(
+            WebUIConfig(),
+            config_path=cfg_path,
+            memory_store=mem_store,
+        )
+        client = app.test_client()
+        resp = await client.get("/api/memories")
+        assert resp.status_code == 200
+        payload = await resp.get_json()
+        assert payload["groups"][0]["summary"] == "【氛围】轻松技术群\n【话题】AI与咖啡"
+        assert payload["users"][0]["brief_profile"] == "热爱咖啡的后端工程师"
+        assert payload["users"][0]["detailed_profile"] == "私聊里曾聊到正在准备换工作"
+
+        js_text = await (await client.get("/static/webui.js")).get_data(as_text=True)
+        css_text = await (await client.get("/static/webui.css")).get_data(as_text=True)
+        assert "memory-summary-block" in js_text
+        assert "群聊精简版（公开 ≤100字）" in js_text
+        assert "私聊详细版（私密 ≤800字）" in js_text
+        assert ".memory-summary-block" in css_text
+    finally:
+        await db.close()

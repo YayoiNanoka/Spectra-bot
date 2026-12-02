@@ -487,6 +487,22 @@ def _row_to_user_profile(row: aiosqlite.Row) -> UserProfile:
     )
 
 
+def _extract_public_brief_text(profile: PublicUserProfile) -> str:
+    """Extract compact public brief text from a :class:`PublicUserProfile`."""
+    if profile.brief_profile.strip():
+        return profile.brief_profile.strip()
+    parts: list[str] = []
+    if profile.interaction_style.strip():
+        parts.append(f"相处风格：{profile.interaction_style.strip()}")
+    if profile.topic_preferences.strip():
+        parts.append(f"话题偏好：{profile.topic_preferences.strip()}")
+    if profile.relationship.strip():
+        parts.append(f"关系：{profile.relationship.strip()}")
+    if profile.recent_focus.strip():
+        parts.append(f"近期关注：{profile.recent_focus.strip()}")
+    return "；".join(parts)
+
+
 def _row_to_public_user_profile(row: aiosqlite.Row) -> PublicUserProfile:
     return PublicUserProfile(
         user_id=str(row["user_id"]),
@@ -1085,6 +1101,57 @@ class MemoryStore:
     async def render_public_user_brief(self, user_id: str) -> str:
         """Render a compact public brief line for ``user_id`` (public SQL only)."""
         return await self.render_public_user_hint(user_id)
+
+    async def get_public_user_brief_entry(
+        self,
+        user_id: str,
+        *,
+        fallback_name: str = "",
+    ) -> tuple[str, str] | None:
+        """Return ``(display_label, brief_text)`` using public SQL columns only.
+
+        NEVER reads ``private_notes`` or ``detailed_profile``. Returns ``None``
+        when the user has no public profile or no non-empty public brief.
+        """
+        profile = await self.get_public_user_profile(user_id)
+        if profile is None:
+            return None
+        brief_text = _extract_public_brief_text(profile)
+        if not brief_text:
+            return None
+        display_name = (
+            profile.aliases[0] if profile.aliases else (fallback_name.strip() or "用户")
+        )
+        return (f"{display_name}({profile.user_id})", brief_text)
+
+    async def render_group_snapshot_with_top_users(
+        self,
+        group_id: str,
+        top_user_ids: Sequence[str],
+    ) -> tuple[str, tuple[str, ...]]:
+        """Render group profile plus public briefs for top active members.
+
+        Strictly uses :meth:`get_public_user_profile` (never touches
+        ``private_notes`` or ``detailed_profile``) and returns
+        ``(combined_snapshot_text, actually_included_user_ids)``.
+        """
+        group_block = await self.render_group_profile(group_id)
+        member_lines: list[str] = []
+        included_ids: list[str] = []
+        for uid in _normalize_speaker_ids(top_user_ids):
+            entry = await self.get_public_user_brief_entry(uid)
+            if entry is None:
+                continue
+            label, brief_text = entry
+            member_lines.append(f"- {label}：{brief_text}")
+            included_ids.append(uid)
+
+        sections: list[str] = []
+        if group_block:
+            sections.append(group_block)
+        if member_lines:
+            sections.append("## 本群核心活跃成员印象\n" + "\n".join(member_lines))
+        return "\n\n".join(sections), tuple(included_ids)
 
     async def render_public_user_hint(self, user_id: str) -> str:
         """Render a public user hint using :meth:`get_public_user_profile` only."""
@@ -2097,6 +2164,28 @@ def format_jargon_reminder(entries: Sequence[JargonEntry]) -> str:
         f"{body}\n"
         "</system_reminder>"
     )
+
+
+def format_mid_episode_user_reminder(
+    entries: Sequence[tuple[str, str]],
+) -> str:
+    """Format mid-episode newcomer public briefs as an ephemeral reminder block."""
+    lines: list[str] = []
+    for label, brief in entries:
+        clean_brief = str(brief).strip()
+        if not clean_brief:
+            continue
+        clean_label = str(label).strip()
+        if clean_brief.startswith("- "):
+            lines.append(clean_brief)
+        elif clean_label:
+            lines.append(f"- {clean_label}：{clean_brief}")
+        else:
+            lines.append(f"- {clean_brief}")
+    if not lines:
+        return ""
+    body = "\n".join(lines)
+    return f"<system_reminder>\n【新加入对话成员印象】\n{body}\n</system_reminder>"
 
 
 def build_recall_memory_tool(

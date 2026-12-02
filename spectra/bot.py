@@ -29,6 +29,7 @@ from spectra.memory import (
     MemoryStore,
     build_recall_memory_tool,
     format_jargon_reminder,
+    format_mid_episode_user_reminder,
 )
 from spectra.messages import MessageStore
 from spectra.napcat import (
@@ -47,6 +48,7 @@ from spectra.poke import (
     build_send_poke_tool,
 )
 from spectra.proactive import ProactiveChatScheduler
+from spectra.profile_synthesis import ProfileSynthesisManager
 from spectra.prompts import PromptLoader
 from spectra.sanitizer import clean_assistant_text
 from spectra.sessions import ClosedEpisode, SessionStore
@@ -201,6 +203,7 @@ class SpectraBot:
             Callable[[DailyDiaryRecord], Awaitable[None]] | None
         ) = None,
         consolidator: MemoryConsolidator | None = None,
+        profile_synthesizer: ProfileSynthesisManager | None = None,
         on_episode_closed: Callable[[ClosedEpisode], Awaitable[None]] | None = None,
         tools: Sequence[ToolSpec] = (),
         sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
@@ -233,6 +236,8 @@ class SpectraBot:
         self._on_daily_diary_created = on_daily_diary_created
         self._consolidator = consolidator
         self._owns_consolidator = consolidator is None
+        self._profile_synthesizer = profile_synthesizer
+        self._owns_profile_synthesizer = profile_synthesizer is None
         self._on_episode_closed = on_episode_closed
         self._base_tools: tuple[ToolSpec, ...] = _merge_tools(tools, ())
         self._tools: tuple[ToolSpec, ...] = self._base_tools
@@ -364,6 +369,11 @@ class SpectraBot:
         return self._consolidator
 
     @property
+    def profile_synthesizer(self) -> ProfileSynthesisManager | None:
+        """Return the active :class:`ProfileSynthesisManager`, if initialized."""
+        return self._profile_synthesizer
+
+    @property
     def tools(self) -> tuple[ToolSpec, ...]:
         """Return the deduplicated tuple of tools registered for the LLM loop."""
         return self._tools
@@ -451,6 +461,23 @@ class SpectraBot:
                     memory_store=self._memory_store,
                     llm_client=self._llm_client,
                 )
+            if (
+                self._profile_synthesizer is None
+                and self._config.memory.enabled
+                and self._config.memory.profile_synthesis_enabled
+                and self._memory_store is not None
+                and self._message_store is not None
+                and self._llm_client is not None
+            ):
+                self._profile_synthesizer = ProfileSynthesisManager(
+                    config=self._config,
+                    message_store=self._message_store,
+                    memory_store=self._memory_store,
+                    llm_client=self._llm_client,
+                    time_fn=self._wall_clock_fn,
+                    sleep_fn=asyncio.sleep,
+                )
+                self._profile_synthesizer.start()
             if self._web_search is None and self._config.web_search.enabled:
                 self._web_search = WebSearchToolkit(self._config.web_search)
             self._tools = _merge_tools(
@@ -696,14 +723,35 @@ class SpectraBot:
 
         try:
 
-            async def _load_profile() -> str:
+            async def _load_profile() -> tuple[str, tuple[str, ...]]:
                 if not self._config.memory.enabled or self._memory_store is None:
-                    return ""
+                    return "", ()
                 if decision.group_id is not None:
-                    return await self._memory_store.render_group_profile(
-                        decision.group_id
+                    top_ids: list[str] = []
+                    top_n = self._config.memory.group_top_active_users
+                    if top_n > 0 and self._message_store is not None:
+                        top_ref_ts = max(int(m.timestamp) for m in decision.messages)
+                        window_days = self._config.memory.group_top_users_window_days
+                        since_ts = max(0, top_ref_ts - window_days * 86400)
+                        top_ids = await self._message_store.list_top_active_group_users(
+                            decision.group_id,
+                            since_ts=since_ts,
+                            limit=top_n,
+                            min_chars=self._config.memory.profile_min_message_chars,
+                        )
+                        self_id = str(decision.self_id).strip()
+                        if self_id:
+                            top_ids = [uid for uid in top_ids if uid != self_id]
+                    return (
+                        await self._memory_store.render_group_snapshot_with_top_users(
+                            decision.group_id,
+                            top_ids,
+                        )
                     )
-                return await self._memory_store.render_private_profile(decision.user_id)
+                return (
+                    await self._memory_store.render_private_profile(decision.user_id),
+                    (),
+                )
 
             resolution = await self._session_store.resolve_episode(
                 session_key=decision.session_key,
@@ -815,6 +863,7 @@ class SpectraBot:
 
             turn_tools = self._tools
             poke_sent_targets: list[str] = []
+            pending_injected_ids: list[str] = []
             if (
                 self._config.poke.enabled
                 and self._config.poke.enable_send_poke_tool
@@ -893,6 +942,51 @@ class SpectraBot:
                                     "content": f"{base_text}\n\n{reminder}",
                                 }
                                 break
+
+                    already_injected = set(resolution.session.injected_speaker_ids)
+                    self_id = str(decision.self_id).strip()
+                    newcomer_ids: list[str] = []
+                    newcomer_names: dict[str, str] = {}
+                    seen_newcomers: set[str] = set()
+                    for msg in decision.messages:
+                        uid = str(msg.user_id).strip()
+                        if not uid or uid == self_id or uid in already_injected:
+                            continue
+                        if msg.sender_name and str(msg.sender_name).strip():
+                            newcomer_names[uid] = str(msg.sender_name).strip()
+                        if uid not in seen_newcomers:
+                            seen_newcomers.add(uid)
+                            newcomer_ids.append(uid)
+
+                    newcomer_entries: list[tuple[str, str]] = []
+                    newly_injected_ids: list[str] = []
+                    for uid in newcomer_ids:
+                        entry = await self._memory_store.get_public_user_brief_entry(
+                            uid,
+                            fallback_name=newcomer_names.get(uid, ""),
+                        )
+                        if entry is not None:
+                            newcomer_entries.append(entry)
+                            newly_injected_ids.append(uid)
+
+                    newcomer_reminder = format_mid_episode_user_reminder(
+                        newcomer_entries
+                    )
+                    if newcomer_reminder:
+                        injected_into_context = False
+                        for idx in range(len(context_messages) - 1, prefix_len - 1, -1):
+                            if context_messages[idx].get("role") == "user":
+                                base_text = str(
+                                    context_messages[idx].get("content") or ""
+                                )
+                                context_messages[idx] = {
+                                    **context_messages[idx],
+                                    "content": f"{base_text}\n\n{newcomer_reminder}",
+                                }
+                                injected_into_context = True
+                                break
+                        if injected_into_context and newly_injected_ids:
+                            pending_injected_ids = newly_injected_ids
 
             if decision.group_id is not None:
                 consume_fn = getattr(self._adapter, "consume_unmute_anchor", None)
@@ -993,6 +1087,12 @@ class SpectraBot:
                         decision.session_key,
                         message_at=batch_ts,
                     )
+                    if pending_injected_ids:
+                        await self._session_store.record_injected_speakers(
+                            decision.session_key,
+                            pending_injected_ids,
+                            now=batch_ts,
+                        )
                     reply_sent = True
                     return True
                 return False
@@ -1017,6 +1117,12 @@ class SpectraBot:
                 decision.session_key,
                 message_at=batch_ts,
             )
+            if pending_injected_ids:
+                await self._session_store.record_injected_speakers(
+                    decision.session_key,
+                    pending_injected_ids,
+                    now=batch_ts,
+                )
             return True
         except asyncio.CancelledError:
             cancelled = True
@@ -1197,6 +1303,8 @@ class SpectraBot:
             steps.append(("adapter", self._adapter.shutdown))
         if self._gate is not None:
             steps.append(("gate", self._gate.close))
+        if self._owns_profile_synthesizer and self._profile_synthesizer is not None:
+            steps.append(("profile_synthesizer", self._profile_synthesizer.close))
         if self._owns_consolidator and self._consolidator is not None:
             steps.append(("consolidator", self._consolidator.close))
         if self._owns_web_search and self._web_search is not None:
