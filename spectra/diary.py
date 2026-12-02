@@ -31,6 +31,7 @@ from spectra.llm import LLMClient, ToolSpec
 from spectra.memory import MemoryStore
 from spectra.messages import MessageRecord, MessageStore, _row_to_record
 from spectra.napcat import NapCatAdapter
+from spectra.owner_channel import OwnerChannel
 from spectra.personas import PersonaStore
 
 logger = logging.getLogger(__name__)
@@ -606,6 +607,7 @@ class DiaryManager:
         memory_store: MemoryStore | None = None,
         jev_client: JevClient | None = None,
         adapter: NapCatAdapter | None = None,
+        owner_channel: OwnerChannel | None = None,
         on_daily_diary_created: Callable[[DailyDiaryRecord], Awaitable[None]]
         | None = None,
         sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
@@ -620,6 +622,7 @@ class DiaryManager:
         self._memory_store = memory_store
         self._jev_client = jev_client
         self._adapter = adapter
+        self._owner_channel = owner_channel
         self._on_daily_diary_created = on_daily_diary_created
         self._sleep_fn = sleep_fn
         self._wall_clock_fn = wall_clock_fn
@@ -954,18 +957,37 @@ class DiaryManager:
         owner_qq = self._config.access.owner_qq.strip()
         if (
             cfg.push_brief_to_owner
-            and owner_qq
-            and self._adapter is not None
+            and (
+                self._owner_channel is not None
+                or (owner_qq and self._adapter is not None)
+            )
             and (local_dt.hour, local_dt.minute)
             >= (cfg.push_brief_hour, cfg.push_brief_minute)
         ):
             yesterday = (today_diary - timedelta(days=1)).isoformat()
             rec = await self._store.get_daily_diary(yesterday)
             if rec is not None and rec.owner_brief.strip() and rec.brief_pushed_at == 0:
-                await self._adapter.send_reply(
-                    rec.owner_brief.strip(), group_id=None, user_id=owner_qq
-                )
-                await self._store.mark_brief_pushed(yesterday, ts)
+                brief_text = rec.owner_brief.strip()
+                if self._owner_channel is not None:
+                    delivery = await self._owner_channel.notify(
+                        "diary_brief",
+                        facts={
+                            "diary_date": rec.diary_date,
+                            "title": rec.title,
+                            "mood": rec.mood,
+                            "draft_brief": brief_text,
+                        },
+                        kind="diary_brief",
+                        fallback_text=brief_text,
+                        metadata={"diary_date": rec.diary_date},
+                    )
+                    if delivery.ok:
+                        await self._store.mark_brief_pushed(yesterday, ts)
+                elif self._adapter is not None and owner_qq:
+                    await self._adapter.send_reply(
+                        brief_text, group_id=None, user_id=owner_qq
+                    )
+                    await self._store.mark_brief_pushed(yesterday, ts)
         return generated
 
     def start(self) -> None:

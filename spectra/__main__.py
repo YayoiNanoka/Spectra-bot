@@ -249,6 +249,7 @@ async def _run_bot(
                 session_store=bot.session_store,
                 trace_payload_store=bot.trace_payload_store,
                 adapter=bot.adapter,
+                owner_channel=bot.owner_channel,
                 log_buffer=log_buffer,
             )
             await webui.start()

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import random
 import time
@@ -40,6 +41,15 @@ from spectra.napcat import (
     OutboundSticker,
     UnmuteAnchor,
     sanitize_outbound_reply_text,
+)
+from spectra.owner_channel import (
+    OwnerChannel,
+    OwnerDeliveryResult,
+    OwnerInboundEvent,
+    OwnerMessageKind,
+    OwnerOutboundMessage,
+    OwnerPriority,
+    QQOwnerTransport,
 )
 from spectra.personas import EffectivePersona, PersonaStore
 from spectra.poke import (
@@ -196,6 +206,7 @@ class SpectraBot:
         jev_client: JevClient | None = None,
         llm_client: LLMClient | None = None,
         adapter: NapCatAdapter | None = None,
+        owner_channel: OwnerChannel | None = None,
         web_search: WebSearchToolkit | None = None,
         embedding_client: EmbeddingClient | None = None,
         memory_store: MemoryStore | None = None,
@@ -260,6 +271,28 @@ class SpectraBot:
         self._trace_logger: TraceLogger | None = None
         self._trace_payload_store: TracePayloadStore | None = None
         self._gate: EntryGate | None = None
+        self._owner_turn_lock = asyncio.Lock()
+        self._owns_owner_channel = owner_channel is None
+        self._owner_channel: OwnerChannel = (
+            owner_channel
+            if owner_channel is not None
+            else OwnerChannel(
+                config=self._config,
+                wall_clock_fn=self._wall_clock_fn,
+            )
+        )
+        if self._adapter is not None and not any(
+            t.name == "qq" for t in self._owner_channel.list_transports()
+        ):
+            self._owner_channel.register_transport(
+                QQOwnerTransport(adapter=self._adapter, config=self._config),
+                primary=(
+                    self._owns_owner_channel
+                    or self._owner_channel.get_primary_transport() is None
+                ),
+            )
+        self._owner_channel.set_agent_turn_handler(self._run_owner_notify_turn)
+        self._owner_channel.set_inbound_dispatcher(self._dispatch_owner_inbound)
 
         self._started = False
         self._closed = False
@@ -330,6 +363,11 @@ class SpectraBot:
     def adapter(self) -> NapCatAdapter | None:
         """Return the active :class:`NapCatAdapter`, if initialized."""
         return self._adapter
+
+    @property
+    def owner_channel(self) -> OwnerChannel:
+        """Return the unified :class:`OwnerChannel` orchestrator."""
+        return self._owner_channel
 
     @property
     def web_search(self) -> WebSearchToolkit | None:
@@ -539,6 +577,25 @@ class SpectraBot:
                 if self._adapter._on_self_connected is None:
                     self._adapter._on_self_connected = self._handle_self_connected
 
+            self._owner_channel.configure(
+                config=self._config,
+                message_store=self._message_store,
+                session_store=self._session_store,
+                trace_logger=self._trace_logger,
+                trace_payload_store=self._trace_payload_store,
+            )
+            has_qq = any(t.name == "qq" for t in self._owner_channel.list_transports())
+            if self._owns_owner_channel or not has_qq:
+                self._owner_channel.register_transport(
+                    QQOwnerTransport(adapter=self._adapter, config=self._config),
+                    primary=(
+                        self._owns_owner_channel
+                        or self._owner_channel.get_primary_transport() is None
+                    ),
+                )
+            self._owner_channel.set_agent_turn_handler(self._run_owner_notify_turn)
+            self._owner_channel.set_inbound_dispatcher(self._dispatch_owner_inbound)
+
             if self._diary_store is None:
                 self._diary_store = DiaryStore(
                     self._db,
@@ -556,6 +613,7 @@ class SpectraBot:
                     persona_store=self._persona_store,
                     llm_client=self._llm_client,
                     adapter=self._adapter,
+                    owner_channel=self._owner_channel,
                     memory_store=self._memory_store,
                     sticker_store=self._sticker_store,
                     jev_client=self._jev_client,
@@ -595,6 +653,7 @@ class SpectraBot:
                     memory_store=self._memory_store,
                     jev_client=self._jev_client,
                     adapter=self._adapter,
+                    owner_channel=self._owner_channel,
                     on_daily_diary_created=self._handle_daily_diary_created,
                     sleep_fn=asyncio.sleep,
                     wall_clock_fn=self._wall_clock_fn,
@@ -631,6 +690,412 @@ class SpectraBot:
             )
         if self._gate is not None:
             await self._gate.submit(msg)
+
+    async def _dispatch_owner_inbound(self, event: OwnerInboundEvent) -> Any:
+        """Route a non-QQ inbound owner event into the standard private chat flow."""
+        content = event.content.strip()
+        if not content:
+            return None
+        owner_qq = self._config.access.owner_qq.strip() or event.sender_id.strip()
+        if not owner_qq:
+            return None
+        ts = int(event.timestamp) if event.timestamp > 0 else int(self._wall_clock_fn())
+        sender_name = str(event.metadata.get("sender_name") or "").strip() or owner_qq
+        platform_msg_id = str(event.metadata.get("message_id") or "").strip() or (
+            f"{event.transport}:{ts}"
+        )
+        db_id = 0
+        if self._message_store is not None:
+            db_id = await self._message_store.append_message(
+                group_id=None,
+                user_id=owner_qq,
+                sender_name=sender_name,
+                role="user",
+                content=content,
+                created_at=ts,
+                platform_message_id=platform_msg_id,
+                reply_to_message_id=event.reply_to,
+            )
+        inbound = InboundMessage(
+            db_id=db_id,
+            message_id=platform_msg_id,
+            self_id=str(event.metadata.get("self_id") or "owner_channel"),
+            group_id=None,
+            user_id=owner_qq,
+            sender_name=sender_name,
+            content=content,
+            is_mentioned_bot=True,
+            starts_with_at_other=False,
+            timestamp=ts,
+            reply_to_message_id=event.reply_to,
+        )
+        await self._handle_inbound_message(inbound)
+        return inbound
+
+    async def _run_owner_notify_turn(
+        self,
+        event_type: str,
+        facts: dict[str, Any] | str,
+        kind: OwnerMessageKind,
+        metadata: dict[str, Any],
+    ) -> OwnerDeliveryResult:
+        """Compose and deliver an agent-mediated owner notification in private chat."""
+        async with self._owner_turn_lock:
+            owner_qq = self._config.access.owner_qq.strip()
+            if (
+                not owner_qq
+                or self._session_store is None
+                or self._persona_store is None
+                or self._llm_client is None
+            ):
+                return OwnerDeliveryResult(
+                    ok=False,
+                    transport="",
+                    error="owner notify turn dependencies unavailable",
+                    skipped=True,
+                )
+
+            started = self._clock_fn()
+            now_ts = int(self._wall_clock_fn())
+            session_key = f"private:{owner_qq}"
+            persona = await self._persona_store.resolve_effective_persona(
+                group_id=None,
+                user_id=owner_qq,
+                default_persona_id=self._config.session.default_persona_id,
+            )
+            effective_system_prompt = persona.system_prompt
+            if (
+                self._config.stickers.enabled
+                and self._config.stickers.inject_system_prompt
+                and self._sticker_store is not None
+                and await self._sticker_store.has_enabled_stickers(
+                    group_id=None,
+                    user_id=owner_qq,
+                )
+            ):
+                usage_prompt = (
+                    self._config.stickers.prompts.usage_system_prompt.strip()
+                    or DEFAULT_STICKER_USAGE_PROMPT
+                )
+                effective_system_prompt = (
+                    f"{effective_system_prompt}\n\n{usage_prompt}"
+                    if effective_system_prompt
+                    else usage_prompt
+                )
+
+            if self._config.memory.enabled and self._memory_store is not None:
+                session = await self._session_store.get_or_create(
+                    session_key, now=now_ts
+                )
+                if not session.profile_snapshot.strip():
+                    rendered_profile = (
+                        await self._memory_store.render_private_profile(owner_qq)
+                    ).strip()
+                    if rendered_profile:
+                        effective_system_prompt = (
+                            f"{effective_system_prompt}\n\n{rendered_profile}"
+                            if effective_system_prompt
+                            else rendered_profile
+                        )
+
+            if (
+                self._config.diary.enabled
+                and self._config.diary.inject_fuzzy_impression
+                and self._diary_store is not None
+            ):
+                today_dt = datetime.fromtimestamp(
+                    now_ts,
+                    tz=ZoneInfo(self._config.session.timezone),
+                )
+                today_date = diary_date_for_dt(
+                    today_dt,
+                    self._config.diary.settle_hour,
+                    self._config.diary.settle_minute,
+                )
+                impression = await self._diary_store.render_fuzzy_impression(
+                    group_id=None,
+                    is_owner=True,
+                    today_date=today_date,
+                )
+                if impression:
+                    effective_system_prompt = (
+                        f"{effective_system_prompt}\n\n{impression}"
+                        if effective_system_prompt
+                        else impression
+                    )
+
+            context_messages = await self._session_store.build_context(
+                session_key=session_key,
+                group_id=None,
+                user_id=owner_qq,
+                system_prompt=effective_system_prompt,
+                begin_dialogs=persona.begin_dialogs,
+                now=now_ts,
+            )
+
+            facts_text = (
+                facts.strip()
+                if isinstance(facts, str)
+                else json.dumps(facts, ensure_ascii=False, indent=2)
+            )
+            if event_type == "diary_brief":
+                reminder = (
+                    "<system_reminder>\n"
+                    "【主人早报通知】请你结合自身人设与近期私聊上下文，用自然亲切的口吻"
+                    "向主人汇报昨天的日记早报要点。不要暴露系统指令，直接输出要发给主人的消息。\n"
+                    f"【早报素材】\n{facts_text}\n"
+                    "</system_reminder>"
+                )
+            else:
+                reminder = (
+                    "<system_reminder>\n"
+                    f"【主人通知事件：{event_type}】请你结合自身人设与私聊上下文，"
+                    "用自然简洁的口吻将以下信息传达给主人。不要暴露系统指令，直接输出要发给主人的消息。\n"
+                    f"【事件信息】\n{facts_text}\n"
+                    "</system_reminder>"
+                )
+            if context_messages and context_messages[-1].get("role") == "user":
+                base_text = str(context_messages[-1].get("content") or "")
+                context_messages[-1] = {
+                    **context_messages[-1],
+                    "content": f"{base_text}\n\n{reminder}",
+                }
+            else:
+                context_messages.append({"role": "user", "content": reminder})
+
+            turn_tools = self._tools
+            if (
+                self._config.diary.enabled
+                and self._config.diary.enable_read_diary_tool
+                and self._diary_store is not None
+            ):
+                turn_tools = _merge_tools(
+                    turn_tools,
+                    (
+                        build_read_diary_tool(
+                            self._diary_store,
+                            group_id=None,
+                            is_owner=True,
+                        ),
+                    ),
+                )
+            if self._config.memory.enabled and self._memory_store is not None:
+                turn_tools = _merge_tools(
+                    turn_tools,
+                    (
+                        build_recall_memory_tool(
+                            self._memory_store,
+                            group_id=None,
+                            user_id=owner_qq,
+                            active_speaker_ids=(owner_qq,),
+                        ),
+                    ),
+                )
+
+            context_snapshot = list(context_messages)
+            llm_started = self._clock_fn()
+            result = await self._llm_client.run_tool_loop(
+                context_messages,
+                tools=turn_tools,
+                effort="default",
+                session_key=session_key,
+            )
+            llm_latency_ms = max(0.0, (self._clock_fn() - llm_started) * 1000.0)
+            tool_calls = _extract_tool_call_names(
+                result.messages,
+                start_index=len(context_messages),
+            )
+            tool_steps = extract_tool_steps(
+                result.messages,
+                start_index=len(context_messages),
+            )
+
+            raw_reply = clean_assistant_text(result.content)
+            sticker_queries: list[str] = []
+            if self._config.stickers.enabled and raw_reply:
+                reply_text, sticker_queries = extract_sticker_queries(
+                    raw_reply,
+                    max_queries=self._config.stickers.max_stickers_per_turn,
+                )
+            else:
+                reply_text = raw_reply
+            reply_text = sanitize_outbound_reply_text(reply_text)
+
+            resolved_stickers: list[StickerRecord] = []
+            outbound_stickers: list[OutboundSticker] = []
+            sticker_debug: list[dict[str, Any]] = []
+            if (
+                sticker_queries
+                and self._config.stickers.enabled
+                and self._sticker_store is not None
+            ):
+                prob_hit = (not reply_text) or (
+                    self._rand_fn() < self._config.stickers.send_probability
+                )
+                if prob_hit:
+                    recent_rows = (
+                        await self._message_store.get_private_messages(
+                            owner_qq, limit=4
+                        )
+                        if self._message_store is not None
+                        else []
+                    )
+                    resolved_stickers = (
+                        await self._sticker_store.resolve_stickers_for_queries(
+                            sticker_queries,
+                            group_id=None,
+                            user_id=owner_qq,
+                            jev_client=self._jev_client,
+                            reply_text=reply_text,
+                            recent_messages=[r.content for r in recent_rows],
+                            debug_out=sticker_debug
+                            if self._config.trace.capture_payloads
+                            else None,
+                        )
+                    )
+                    for rec in resolved_stickers:
+                        uri = load_sticker_base64_uri(
+                            rec,
+                            storage_dir=self._config.stickers.storage_dir,
+                        )
+                        if uri is not None:
+                            outbound_stickers.append(
+                                OutboundSticker(
+                                    file_uri=uri,
+                                    description=rec.description,
+                                    sticker_id=rec.id,
+                                )
+                            )
+
+            if not reply_text and not outbound_stickers:
+                return OwnerDeliveryResult(
+                    ok=False,
+                    transport="",
+                    error="empty agent reply for owner notify",
+                )
+
+            raw_priority = str(metadata.get("priority") or "normal")
+            priority: OwnerPriority = (
+                raw_priority if raw_priority in ("low", "normal", "high") else "normal"
+            )  # type: ignore[assignment]
+            channel_hint = metadata.get("channel_hint")
+            delivery = await self._owner_channel.send_direct(
+                OwnerOutboundMessage(
+                    kind=kind,
+                    text=reply_text,
+                    stickers=tuple(outbound_stickers),
+                    priority=priority,
+                    channel_hint=str(channel_hint)
+                    if isinstance(channel_hint, str) and channel_hint
+                    else None,
+                    persist_to_history=True,
+                    sync_session=True,
+                    record_trace=False,
+                    metadata=metadata,
+                )
+            )
+            if delivery.ok and resolved_stickers and self._sticker_store is not None:
+                await self._sticker_store.record_used([r.id for r in resolved_stickers])
+
+            if self._trace_logger is not None or self._trace_payload_store is not None:
+                capture = bool(
+                    self._config.trace.capture_payloads
+                    and self._trace_payload_store is not None
+                )
+                entry = TraceEntry(
+                    timestamp=datetime.fromtimestamp(
+                        now_ts, tz=ZoneInfo("UTC")
+                    ).isoformat(timespec="milliseconds"),
+                    session_key=session_key,
+                    group_id=None,
+                    user_id=owner_qq,
+                    batch_size=0,
+                    batch_db_ids=[],
+                    batch_mentioned=False,
+                    should_reply=True,
+                    shadow=False,
+                    reason=kind,
+                    effort="default",
+                    decision_latency_ms=0.0,
+                    llm_model=self._config.llm.model,
+                    steps=result.steps,
+                    tool_calls=tool_calls,
+                    input_other_tokens=result.usage.input_other,
+                    input_cached_tokens=result.usage.input_cached,
+                    output_tokens=result.usage.output,
+                    reply_chars=len(reply_text),
+                    reply_sent=delivery.ok,
+                    llm_latency_ms=round(llm_latency_ms, 3),
+                    total_latency_ms=round(
+                        max(0.0, (self._clock_fn() - started) * 1000.0), 3
+                    ),
+                    error=delivery.error,
+                    dry_run=delivery.dry_run,
+                    trace_id=new_trace_id(),
+                    reply_db_id=delivery.message_db_id,
+                    persona_id=persona.persona_id,
+                    has_payload=capture,
+                    source="owner_channel",
+                )
+                if self._trace_logger is not None:
+                    await self._trace_logger.write(entry)
+                if capture and self._trace_payload_store is not None:
+                    payload = {
+                        "gate": {
+                            "source": "owner_channel",
+                            "reason": kind,
+                            "event_type": event_type,
+                            "transport": delivery.transport,
+                        },
+                        "context": {
+                            "persona_id": persona.persona_id,
+                            "llm_input_messages": context_snapshot,
+                        },
+                        "llm": {
+                            "model": self._config.llm.model,
+                            "effort": "default",
+                            "steps": result.steps,
+                            "llm_latency_ms": round(llm_latency_ms, 3),
+                            "input_other_tokens": result.usage.input_other,
+                            "input_cached_tokens": result.usage.input_cached,
+                            "output_tokens": result.usage.output,
+                            "cache_hit_rate": compute_cache_hit_rate(
+                                result.usage.input_other, result.usage.input_cached
+                            ),
+                            "tool_steps": tool_steps,
+                            "raw_reply": raw_reply,
+                            "reply_text": reply_text,
+                        },
+                        "delivery": {
+                            "dry_run": delivery.dry_run,
+                            "reply_db_id": delivery.message_db_id,
+                            "transport": delivery.transport,
+                            "sticker_queries": sticker_queries,
+                            "sticker_debug": sticker_debug,
+                            "stickers_sent": [
+                                {
+                                    "id": r.id,
+                                    "description": r.description,
+                                    "category": r.category,
+                                }
+                                for r in resolved_stickers
+                            ],
+                            "error": delivery.error,
+                        },
+                    }
+                    try:
+                        await self._trace_payload_store.save_payload(
+                            entry,
+                            payload,
+                            max_entries=self._config.trace.payload_max_entries,
+                            created_at=now_ts,
+                        )
+                    except Exception:
+                        logger.warning(
+                            "Failed to save owner_channel notify trace payload.",
+                            exc_info=True,
+                        )
+            return delivery
 
     async def _handle_poke(self, event: InboundPokeEvent) -> None:
         """Route inbound poke events through :class:`PokeManager`."""
@@ -1256,17 +1721,39 @@ class SpectraBot:
             reply_to = (
                 decision.reply_to_msg_id if decision.group_id is not None else None
             )
-            send_kwargs: dict[str, Any] = {
-                "group_id": decision.group_id,
-                "user_id": decision.user_id,
-                "reply_to_msg_id": reply_to,
-                "self_id": decision.self_id,
-            }
-            if outbound_stickers:
-                send_kwargs["stickers"] = outbound_stickers
-            sent_res = await self._adapter.send_reply(reply_text, **send_kwargs)
-            if isinstance(sent_res, int) and not isinstance(sent_res, bool):
-                reply_db_id = sent_res
+            if is_owner:
+                delivery = await self._owner_channel.send_direct(
+                    OwnerOutboundMessage(
+                        kind="reply",
+                        text=reply_text,
+                        stickers=tuple(outbound_stickers),
+                        persist_to_history=True,
+                        sync_session=False,
+                        record_trace=False,
+                        metadata={
+                            "self_id": decision.self_id,
+                            "session_key": decision.session_key,
+                            "reason": decision.reason,
+                        },
+                    )
+                )
+                if not delivery.ok:
+                    raise RuntimeError(
+                        delivery.error or "OwnerChannel delivery failed."
+                    )
+                reply_db_id = delivery.message_db_id
+            else:
+                send_kwargs: dict[str, Any] = {
+                    "group_id": decision.group_id,
+                    "user_id": decision.user_id,
+                    "reply_to_msg_id": reply_to,
+                    "self_id": decision.self_id,
+                }
+                if outbound_stickers:
+                    send_kwargs["stickers"] = outbound_stickers
+                sent_res = await self._adapter.send_reply(reply_text, **send_kwargs)
+                if isinstance(sent_res, int) and not isinstance(sent_res, bool):
+                    reply_db_id = sent_res
             reply_sent = True
             if resolved_stickers and self._sticker_store is not None:
                 await self._sticker_store.record_used([r.id for r in resolved_stickers])

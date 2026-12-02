@@ -546,6 +546,15 @@ export function groupSchemaSections(schema) {
   return groups;
 }
 
+export function getDefaultSettingsSection(schema) {
+  const groups = groupSchemaSections(schema);
+  if (groups.length > 0 && groups[0].keys.length > 0) {
+    return groups[0].keys[0];
+  }
+  const sectionKeys = Object.keys(schema?.properties || {});
+  return sectionKeys[0] || null;
+}
+
 export function partitionSectionFields(fields, rootSchema) {
   const regularEntries = [];
   const collapsedLeafEntries = [];
@@ -2794,7 +2803,7 @@ function renderForm() {
     return;
   }
 
-  const activeKey = state.activeSection || sectionKeys[0];
+  const activeKey = state.activeSection || getDefaultSettingsSection(state.schema);
   if (!activeKey || !properties[activeKey]) {
     return;
   }
@@ -3056,7 +3065,7 @@ function switchPage(targetPage) {
   }
 }
 
-function openSettingsSection(sectionKey) {
+function openSettingsSection(sectionKey, focusField = "") {
   if (sectionKey) {
     state.activeSection = sectionKey;
   }
@@ -3076,6 +3085,21 @@ function openSettingsSection(sectionKey) {
   } else {
     renderSidebar();
     renderForm();
+  }
+  if (focusField && typeof document !== "undefined") {
+    const inputId = `field-${String(focusField).replace(/[^a-zA-Z0-9_-]/g, "_")}`;
+    const inputEl = document.getElementById(inputId);
+    const cardEl = els.formRoot
+      ? els.formRoot.querySelector(`[data-path="${focusField}"]`)
+      : null;
+    const scrollTarget = inputEl || cardEl;
+    if (scrollTarget && typeof scrollTarget.scrollIntoView === "function") {
+      scrollTarget.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+    if (inputEl && typeof inputEl.focus === "function") {
+      inputEl.focus();
+    }
+    return;
   }
   if (typeof window !== "undefined") {
     window.scrollTo({ top: 0, behavior: "smooth" });
@@ -4198,7 +4222,7 @@ async function loadSchemaAndConfig() {
     defaultsRes.ok && defaultsRes.data ? deepClone(defaultsRes.data) : null;
   const sectionKeys = Object.keys(state.schema.properties || {});
   if (!state.activeSection || !sectionKeys.includes(state.activeSection)) {
-    state.activeSection = sectionKeys[0] || null;
+    state.activeSection = getDefaultSettingsSection(state.schema);
   }
 
   if (configRes.status === 422 && configRes.data) {
@@ -5030,6 +5054,18 @@ function renderOverview() {
     const traces = d.traces || {};
     const diaries = d.diaries || {};
 
+    const ownerTransports = Array.isArray(d.owner_transports)
+      ? d.owner_transports
+      : [];
+    const transportLabels = ownerTransports
+      .map((t) => String(t?.name || "").trim().toUpperCase())
+      .filter(Boolean);
+    const ownerStatusText = bot.owner_qq
+      ? `主人 QQ：${bot.owner_qq}${
+          transportLabels.length > 0 ? `（通道：${transportLabels.join(" / ")}）` : ""
+        }`
+      : "主人 QQ：未配置（点击设置）";
+
     const kpis = [
       {
         title: "运行与连接",
@@ -5040,8 +5076,9 @@ function renderOverview() {
         value: d.bot_running ? "随 Bot 运行" : "独立配置台",
         sub: `${bot.napcat_ws || "ws://127.0.0.1:8080/onebot/v11/ws"} · ${formatEnumLabel(
           bot.access_mode || "blacklist"
-        )}${bot.owner_qq ? ` · 主人 ${bot.owner_qq}` : ""}`,
+        )} · ${ownerStatusText}`,
         jumpSettings: "access",
+        focusField: "access.owner_qq",
       },
       {
         title: "人格预设",
@@ -5103,6 +5140,7 @@ function renderOverview() {
       btn.className = "kpi-card";
       if (item.navPage) btn.setAttribute("data-nav-page", item.navPage);
       if (item.jumpSettings) btn.setAttribute("data-jump-settings", item.jumpSettings);
+      if (item.focusField) btn.setAttribute("data-focus-field", item.focusField);
 
       const head = document.createElement("div");
       head.className = "kpi-card-head";
@@ -7345,7 +7383,10 @@ function bindEvents() {
       if (!target) return;
       const jumpBtn = target.closest("[data-jump-settings]");
       if (jumpBtn) {
-        openSettingsSection(jumpBtn.getAttribute("data-jump-settings") || "");
+        openSettingsSection(
+          jumpBtn.getAttribute("data-jump-settings") || "",
+          jumpBtn.getAttribute("data-focus-field") || ""
+        );
         return;
       }
       const navBtn = target.closest("[data-nav-page]");

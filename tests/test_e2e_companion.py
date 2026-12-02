@@ -1421,6 +1421,11 @@ async def test_e2e_diary_signature_owner_brief_privacy_firewall_and_webui(
                 200,
                 json=_chat_completion_json(content="翻完昨天日记啦，记得清清楚楚！"),
             )
+        if "【主人早报通知】" in user_text:
+            return httpx.Response(
+                200,
+                json=_chat_completion_json(content=owner_brief_text),
+            )
         if "昨天干嘛了" in user_text or "看看昨天日记" in user_text:
             return httpx.Response(
                 200,
@@ -1513,6 +1518,7 @@ async def test_e2e_diary_signature_owner_brief_privacy_firewall_and_webui(
         # 2) Advance clock to 2026-05-10 08:30 -> pushes owner_brief once.
         wall_clock[0] = float(_ts(2026, 5, 10, 8, 30))
         await bot.diary_manager.run_once()
+        trace_count += 1
         priv_sends = rpc_stub.calls_for("send_private_msg")
         assert len(priv_sends) == 1
         assert priv_sends[0]["user_id"] == OWNER_UID

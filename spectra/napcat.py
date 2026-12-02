@@ -1656,8 +1656,10 @@ class NapCatAdapter:
         self_id: str | None = None,
         segmented: bool | None = None,
         stickers: Sequence[OutboundSticker] = (),
+        persist: bool = True,
+        platform_ids_out: list[str] | None = None,
     ) -> int | None:
-        """Send an outbound reply via NapCat and persist one merged assistant row.
+        """Send an outbound reply via NapCat and optionally persist one assistant row.
 
         Args:
             text: Full reply text to send.
@@ -1672,10 +1674,17 @@ class NapCatAdapter:
                 ``config.napcat.segmented_reply.enable``.
             stickers: Optional sequence of :class:`OutboundSticker` attachments
                 sent after text bubbles (or standalone when text is empty).
+            persist: When ``True`` (default), persists one merged assistant row
+                to :class:`MessageStore`. Set ``False`` when an outer layer
+                (such as :class:`spectra.owner_channel.OwnerChannel`) handles
+                persistence centrally.
+            platform_ids_out: Optional list populated with sent OneBot platform
+                message IDs.
 
         Returns:
             Inserted ``messages.id`` for the persisted assistant row, or
-            ``None`` if both cleaned text and ``stickers`` are empty.
+            ``None`` if both cleaned text and ``stickers`` are empty or
+            ``persist`` is ``False``.
         """
         sticker_list = list(stickers)
         cleaned = sanitize_outbound_reply_text(text, has_stickers=bool(sticker_list))
@@ -1826,6 +1835,11 @@ class NapCatAdapter:
                 if sent_id is not None:
                     collected_ids.append(sent_id)
                 sent_any = True
+
+        if platform_ids_out is not None and collected_ids:
+            platform_ids_out.extend(collected_ids)
+        if not persist:
+            return None
 
         persisted_content = (
             cleaned
