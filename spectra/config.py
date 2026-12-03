@@ -1087,7 +1087,8 @@ class JevConfig(BaseModel):
         title="Jev 决策接口地址",
         description=(
             "决策接口完整端点或 Base URL（默认使用 OpenRouter Alpha Decisions，"
-            "兼容 System One 与 OpenAI Decisions 网关）。"
+            "兼容 System One、OpenAI Decisions 与通用 OpenAI Chat 兼容网关，"
+            "如 DeepSeek）。"
         ),
     )
     api_key: str = Field(
@@ -1098,14 +1099,19 @@ class JevConfig(BaseModel):
     model: str = Field(
         default="typesafe/jev-1.14",
         title="Jev 决策模型",
-        description="用于 System One / OpenAI 决策请求的模型标识符。",
+        description=(
+            "用于决策请求的模型标识符；当 protocol=openai_chat（如 DeepSeek）时，"
+            "建议使用非思考模型（如 deepseek-chat）。"
+        ),
     )
-    protocol: Literal["auto", "system_one", "openai_decision"] = Field(
+    protocol: Literal["auto", "system_one", "openai_decision", "openai_chat"] = Field(
         default="auto",
         title="决策接口协议",
         description=(
             "决策通信协议：auto 按地址自动识别，system_one 使用 System One 协议，"
-            "openai_decision 使用 OpenAI 决策协议。"
+            "openai_decision 使用 OpenAI 决策协议，openai_chat 使用通用 OpenAI "
+            "/v1/chat/completions 兼容模型转接层（如 DeepSeek，建议使用非思考模型"
+            "如 deepseek-chat 并将 timeout_sec 设为 5.0~8.0 秒）。"
         ),
     )
     custom_headers: dict[str, str] = Field(
@@ -1120,7 +1126,38 @@ class JevConfig(BaseModel):
         gt=0.0,
         allow_inf_nan=False,
         title="Jev 请求超时（秒）",
-        description="单次决策 HTTP 请求的硬超时时间（秒），超时后安全降级。",
+        description=(
+            "单次决策 HTTP 请求的硬超时时间（秒），超时后安全降级；"
+            "使用 openai_chat（如 DeepSeek）时建议设为 5.0~8.0 秒。"
+        ),
+    )
+    openai_chat_max_tokens: int = Field(
+        default=256,
+        ge=16,
+        le=4096,
+        title="OpenAI Chat 最大输出 Token",
+        description=(
+            "仅在 protocol=openai_chat 时生效，单次 JSON 决策响应的最大输出 Token 数"
+            "（多题批量请求会自动保障下限）。"
+        ),
+    )
+    openai_chat_temperature: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=2.0,
+        allow_inf_nan=False,
+        title="OpenAI Chat 采样温度",
+        description=(
+            "仅在 protocol=openai_chat 时生效，默认 0.0 以保证 JSON 决策输出稳定。"
+        ),
+    )
+    openai_chat_extra_body: dict[str, Any] = Field(
+        default_factory=dict,
+        title="OpenAI Chat 附加请求体参数",
+        description=(
+            "仅在 protocol=openai_chat 时生效，合并到 /chat/completions 请求体中的"
+            "额外 JSON 参数（例如关闭思考模式的参数）。"
+        ),
     )
     reply_threshold: float = Field(
         default=0.65,

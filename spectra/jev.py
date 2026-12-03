@@ -9,9 +9,11 @@ so online chat never stalls.
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import logging
 import math
+import re
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -61,6 +63,380 @@ _JEV_OPERATION_SCENES: dict[str, str] = {
     "select_sticker": "jev_sticker",
     "evaluate_diary_worth": "jev_diary",
 }
+
+_CODE_FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.IGNORECASE)
+_JSON_DECODER = json.JSONDecoder()
+
+
+def _non_neg_int(value: Any) -> int | None:
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    return None
+
+
+def _extract_jev_usage(usage: Any) -> tuple[int, int, int, int]:
+    """Extract ``(input, cached, output, reasoning)`` token counts from usage."""
+    if not isinstance(usage, Mapping):
+        return 0, 0, 0, 0
+
+    raw_in = usage.get("input_tokens")
+    if raw_in is None:
+        raw_in = usage.get("prompt_tokens")
+    input_tokens = _non_neg_int(raw_in) or 0
+
+    raw_out = usage.get("output_tokens")
+    if raw_out is None:
+        raw_out = usage.get("completion_tokens")
+    output_tokens = _non_neg_int(raw_out) or 0
+
+    cached_candidates: list[Any] = []
+    ptd = usage.get("prompt_tokens_details")
+    if isinstance(ptd, Mapping):
+        cached_candidates.append(ptd.get("cached_tokens"))
+    itd = usage.get("input_tokens_details")
+    if isinstance(itd, Mapping):
+        cached_candidates.append(itd.get("cached_tokens"))
+    cached_candidates.extend(
+        (
+            usage.get("prompt_cache_hit_tokens"),
+            usage.get("cached_tokens"),
+            usage.get("cache_read_input_tokens"),
+        )
+    )
+    cached_tokens = 0
+    for candidate in cached_candidates:
+        parsed = _non_neg_int(candidate)
+        if parsed is not None:
+            cached_tokens = parsed
+            break
+
+    reasoning_candidates: list[Any] = []
+    ctd = usage.get("completion_tokens_details")
+    if isinstance(ctd, Mapping):
+        reasoning_candidates.append(ctd.get("reasoning_tokens"))
+    otd = usage.get("output_tokens_details")
+    if isinstance(otd, Mapping):
+        reasoning_candidates.append(otd.get("reasoning_tokens"))
+    reasoning_candidates.append(usage.get("reasoning_tokens"))
+    reasoning_tokens = 0
+    for candidate in reasoning_candidates:
+        parsed = _non_neg_int(candidate)
+        if parsed is not None:
+            reasoning_tokens = parsed
+            break
+
+    return input_tokens, cached_tokens, output_tokens, reasoning_tokens
+
+
+def _extract_question_options(
+    spec: Mapping[str, Any],
+) -> tuple[list[str], dict[str, str]]:
+    """Extract ordered option keys and optional descriptions for choice/enum specs."""
+    criteria = spec.get("criteria")
+    if isinstance(criteria, Mapping) and criteria:
+        keys = [str(k) for k in criteria]
+        descs = {str(k): str(v).strip() for k, v in criteria.items()}
+        return keys, descs
+
+    options = spec.get("options")
+    if isinstance(options, Mapping) and options:
+        keys = [str(k) for k in options]
+        descs = {str(k): str(v).strip() for k, v in options.items()}
+        return keys, descs
+    if isinstance(options, Sequence) and not isinstance(options, str | bytes):
+        keys = [str(o).strip() for o in options if str(o).strip()]
+        return keys, {}
+    return [], {}
+
+
+def _build_openai_chat_system_prompt(
+    questions: Mapping[str, Mapping[str, Any]],
+) -> str:
+    """Build a deterministic, Prefix-Cache-friendly system prompt for decisions.
+
+    All static evaluator rules, question definitions, criteria, and the strict
+    JSON output schema live in the ``system`` message so dynamic ``state`` JSON
+    in the ``user`` message never invalidates the cached prefix.
+    """
+    lines: list[str] = [
+        "你是高精度的结构化 JSON 决策评估器。",
+        (
+            "请阅读用户消息中的动态 `state` JSON，一次性评估下方全部问题，"
+            "并严格只输出一个合法 JSON 对象。"
+        ),
+        "严禁输出 Markdown 代码块、解释文字、注释或任何额外字段。",
+        "",
+        "## 问题定义",
+    ]
+    schema_answers: dict[str, Any] = {}
+
+    for key, spec in questions.items():
+        q_type = str(spec.get("type") or "").strip().lower()
+        instructions = str(spec.get("instructions") or "").strip()
+        if q_type in ("noul", "predicate", "boolean"):
+            lines.append(f"- `{key}` (type: boolean)")
+            if instructions:
+                lines.append(f"  - 指令：{instructions}")
+            criteria = spec.get("criteria")
+            if isinstance(criteria, Mapping):
+                true_desc = str(criteria.get("true") or "").strip()
+                false_desc = str(criteria.get("false") or "").strip()
+                if true_desc:
+                    lines.append(f"  - true 判据：{true_desc}")
+                if false_desc:
+                    lines.append(f"  - false 判据：{false_desc}")
+            schema_answers[key] = {"probability": 0.0}
+        elif q_type in ("choice", "enum"):
+            options, descs = _extract_question_options(spec)
+            lines.append(f"- `{key}` (type: enum)")
+            if instructions:
+                lines.append(f"  - 指令：{instructions}")
+            if options:
+                lines.append(
+                    f"  - 可选值（必须严格使用以下之一）：{', '.join(options)}"
+                )
+                for opt in options:
+                    desc = descs.get(opt, "")
+                    if desc:
+                        lines.append(f"    - `{opt}`: {desc}")
+            schema_answers[key] = {
+                "choice": "|".join(options) if options else "",
+                "confidence": 0.0,
+            }
+        else:
+            lines.append(f"- `{key}` (type: {q_type or 'unknown'})")
+            if instructions:
+                lines.append(f"  - 指令：{instructions}")
+            schema_answers[key] = {"probability": 0.0}
+
+    schema_example = json.dumps(
+        {"answers": schema_answers},
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    lines.extend(
+        [
+            "",
+            "## 输出 JSON Schema 约定",
+            '- 必须返回根对象 `{"answers": {...}}`，且包含上述全部问题键。',
+            (
+                '- `boolean` 题返回 `{"probability": <0.0~1.0浮点数>}`，'
+                "表示判定为 true 的概率。"
+            ),
+            (
+                '- `enum` 题返回 `{"choice": "<合法选项键>", '
+                '"confidence": <0.0~1.0浮点数>}`。'
+            ),
+            f"- 目标结构示例：{schema_example}",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def _extract_chat_message_text(data: Mapping[str, Any]) -> str | None:
+    """Extract assistant text content from an OpenAI Chat Completions payload."""
+    choices = data.get("choices")
+    if not isinstance(choices, list) or not choices:
+        return None
+    first = choices[0]
+    if not isinstance(first, Mapping):
+        return None
+    message = first.get("message")
+    if not isinstance(message, Mapping):
+        return None
+    content = message.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, Mapping):
+                text = item.get("text")
+                if isinstance(text, str):
+                    parts.append(text)
+        return "\n".join(parts) if parts else None
+    return None
+
+
+def _parse_json_object_from_text(text: str) -> dict[str, Any] | None:
+    """Parse a JSON object from bare JSON, markdown fences, or embedded ``{...}``."""
+    cleaned = text.strip()
+    if not cleaned:
+        return None
+
+    try:
+        parsed = json.loads(cleaned)
+        if isinstance(parsed, dict):
+            return parsed
+    except json.JSONDecodeError:
+        pass
+
+    for match in _CODE_FENCE_RE.finditer(cleaned):
+        candidate = match.group(1).strip()
+        if not candidate:
+            continue
+        try:
+            parsed = json.loads(candidate)
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            continue
+
+    start = cleaned.find("{")
+    while start != -1:
+        try:
+            obj, _ = _JSON_DECODER.raw_decode(cleaned, start)
+            if isinstance(obj, dict):
+                return obj
+        except json.JSONDecodeError:
+            pass
+        start = cleaned.find("{", start + 1)
+
+    return None
+
+
+def _coerce_openai_chat_probability(value: Any) -> float | None:
+    """Coerce flexible LLM boolean/probability outputs into ``[0.0, 1.0]``."""
+    if isinstance(value, bool):
+        return 1.0 if value else 0.0
+
+    if isinstance(value, int | float):
+        num = float(value)
+        if not math.isfinite(num):
+            return None
+        if 1.0 < num <= 100.0:
+            num = num / 100.0
+        return max(0.0, min(1.0, num))
+
+    if isinstance(value, str):
+        cleaned = value.strip().lower()
+        if cleaned in ("true", "yes", "是"):
+            return 1.0
+        if cleaned in ("false", "no", "否"):
+            return 0.0
+        if cleaned.endswith("%"):
+            try:
+                num = float(cleaned[:-1].strip())
+            except ValueError:
+                return None
+            if not math.isfinite(num):
+                return None
+            return max(0.0, min(1.0, num / 100.0))
+        try:
+            num = float(cleaned)
+        except ValueError:
+            return None
+        if not math.isfinite(num):
+            return None
+        if 1.0 < num <= 100.0:
+            num = num / 100.0
+        return max(0.0, min(1.0, num))
+
+    if isinstance(value, Mapping):
+        for field in ("probability", "noul", "score", "answer", "value"):
+            if field in value and value[field] is not None:
+                prob = _coerce_openai_chat_probability(value[field])
+                if prob is not None:
+                    return prob
+        return None
+
+    return None
+
+
+def _normalize_openai_chat_choice(
+    raw_val: Any,
+    valid_options: Sequence[str],
+) -> dict[str, Any] | None:
+    """Validate and normalize an enum/choice answer with case-insensitive match."""
+    if not valid_options:
+        return None
+    exact_set = set(valid_options)
+    lower_map = {opt.lower(): opt for opt in valid_options}
+
+    def _match(candidate: Any) -> str | None:
+        if not isinstance(candidate, str):
+            return None
+        stripped = candidate.strip()
+        if stripped in exact_set:
+            return stripped
+        return lower_map.get(stripped.lower())
+
+    if isinstance(raw_val, str):
+        matched = _match(raw_val)
+        return {"choice": matched} if matched is not None else None
+
+    if not isinstance(raw_val, Mapping):
+        return None
+
+    raw_probs = raw_val.get("probabilities")
+    if isinstance(raw_probs, Mapping):
+        probs_map: dict[str, float] = {}
+        for k, v in raw_probs.items():
+            matched_k = _match(k)
+            if matched_k is None:
+                continue
+            prob = _coerce_openai_chat_probability(v)
+            if prob is None:
+                return None
+            probs_map[matched_k] = prob
+        if probs_map:
+            chosen = _match(raw_val.get("choice"))
+            if chosen is None or chosen not in probs_map:
+                chosen = max(probs_map, key=probs_map.__getitem__)
+            return {
+                "choice": chosen,
+                "confidence": probs_map[chosen],
+                "probabilities": probs_map,
+            }
+
+    matched_choice: str | None = None
+    for field in ("choice", "answer", "value", "selected"):
+        if field in raw_val:
+            matched_choice = _match(raw_val[field])
+            if matched_choice is not None:
+                break
+    if matched_choice is None:
+        return None
+
+    result: dict[str, Any] = {"choice": matched_choice}
+    for conf_field in ("confidence", "probability"):
+        if conf_field in raw_val and raw_val[conf_field] is not None:
+            conf = _coerce_openai_chat_probability(raw_val[conf_field])
+            if conf is not None:
+                result["confidence"] = conf
+            break
+    return result
+
+
+def _normalize_openai_chat_answers(
+    parsed: Mapping[str, Any],
+    questions: Mapping[str, Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Normalize parsed LLM JSON object into Jev-compatible ``answers`` dict."""
+    raw_answers = parsed.get("answers")
+    source: Mapping[str, Any] = (
+        raw_answers if isinstance(raw_answers, Mapping) else parsed
+    )
+
+    normalized: dict[str, Any] = {}
+    for q_name, q_spec in questions.items():
+        if q_name not in source:
+            continue
+        raw_val = source[q_name]
+        q_type = str(q_spec.get("type") or "").strip().lower()
+        if q_type in ("noul", "predicate", "boolean"):
+            prob = _coerce_openai_chat_probability(raw_val)
+            if prob is not None:
+                normalized[q_name] = {
+                    "probability": prob,
+                    "answer": prob >= 0.5,
+                }
+        elif q_type in ("choice", "enum"):
+            valid_options, _ = _extract_question_options(q_spec)
+            choice_obj = _normalize_openai_chat_choice(raw_val, valid_options)
+            if choice_obj is not None:
+                normalized[q_name] = choice_obj
+    return normalized
 
 
 def resolve_jev_endpoint(base_url: str) -> str:
@@ -381,7 +757,7 @@ class JevClient:
 
     @property
     def protocol(self) -> DecisionProtocol:
-        """Return the resolved wire protocol (``system_one`` or ``openai_decision``)."""
+        """Return the resolved wire protocol."""
         return self._profile.protocol
 
     @property
@@ -437,6 +813,18 @@ class JevClient:
         scene = _JEV_OPERATION_SCENES.get(operation, f"jev_{operation}")
         fallback_model = self._profile.model or self._config.model.strip() or "jev"
         started = time.monotonic()
+
+        if self._profile.protocol == "openai_chat":
+            return await self._post_openai_chat_decision(
+                state=state,
+                questions=questions,
+                operation=operation,
+                headers=headers,
+                scene=scene,
+                fallback_model=fallback_model,
+                started=started,
+                debug_out=debug_out,
+            )
 
         async def _report_error() -> None:
             latency_ms = max(0.0, (time.monotonic() - started) * 1000.0)
@@ -527,49 +915,212 @@ class JevClient:
         raw_model = data.get("model")
         model = raw_model if isinstance(raw_model, str) else ""
 
-        input_tokens = 0
-        cached_tokens = 0
-        output_tokens = 0
-        reasoning_tokens = 0
-        usage = data.get("usage")
-        if isinstance(usage, Mapping):
-            raw_tokens = usage.get("input_tokens")
-            if raw_tokens is None:
-                raw_tokens = usage.get("prompt_tokens")
-            if (
-                isinstance(raw_tokens, int)
-                and not isinstance(raw_tokens, bool)
-                and raw_tokens >= 0
-            ):
-                input_tokens = raw_tokens
+        input_tokens, cached_tokens, output_tokens, reasoning_tokens = (
+            _extract_jev_usage(data.get("usage"))
+        )
 
-            raw_out = usage.get("output_tokens")
-            if raw_out is None:
-                raw_out = usage.get("completion_tokens")
-            if (
-                isinstance(raw_out, int)
-                and not isinstance(raw_out, bool)
-                and raw_out >= 0
-            ):
-                output_tokens = raw_out
+        latency_ms = max(0.0, (time.monotonic() - started) * 1000.0)
+        await emit_usage(
+            self._usage_callback,
+            UsageRecord(
+                kind="jev",
+                scene=scene,
+                model=model.strip() or fallback_model,
+                ok=True,
+                input_tokens=input_tokens,
+                cached_tokens=cached_tokens,
+                output_tokens=output_tokens,
+                reasoning_tokens=reasoning_tokens,
+                latency_ms=latency_ms,
+            ),
+        )
 
-            raw_cached = usage.get("cached_tokens")
-            if raw_cached is None:
-                raw_cached = usage.get("cache_read_input_tokens")
-            if (
-                isinstance(raw_cached, int)
-                and not isinstance(raw_cached, bool)
-                and raw_cached >= 0
-            ):
-                cached_tokens = raw_cached
+        return _NormalizedDecisionResponse(
+            answers=answers,
+            model=model,
+            input_tokens=input_tokens,
+            input_payload=payload,
+            raw_response=raw_response,
+        )
 
-            raw_reason = usage.get("reasoning_tokens")
-            if (
-                isinstance(raw_reason, int)
-                and not isinstance(raw_reason, bool)
-                and raw_reason >= 0
-            ):
-                reasoning_tokens = raw_reason
+    async def _post_openai_chat_decision(
+        self,
+        *,
+        state: Mapping[str, Any],
+        questions: Mapping[str, Mapping[str, Any]],
+        operation: str,
+        headers: dict[str, str],
+        scene: str,
+        fallback_model: str,
+        started: float,
+        debug_out: dict[str, Any] | None = None,
+    ) -> _NormalizedDecisionResponse | None:
+        async def _report_error() -> None:
+            latency_ms = max(0.0, (time.monotonic() - started) * 1000.0)
+            await emit_usage(
+                self._usage_callback,
+                UsageRecord(
+                    kind="jev",
+                    scene=scene,
+                    model=fallback_model,
+                    ok=False,
+                    latency_ms=latency_ms,
+                ),
+            )
+
+        system_prompt = _build_openai_chat_system_prompt(questions)
+        try:
+            user_content = json.dumps(
+                dict(state) if isinstance(state, Mapping) else state,
+                ensure_ascii=False,
+                allow_nan=False,
+                separators=(",", ":"),
+            )
+        except Exception as exc:
+            await _report_error()
+            logger.warning(
+                "Jev openai_chat %s failed to serialize state (%s); degrading.",
+                operation,
+                exc,
+            )
+            return None
+
+        min_tokens = min(4096, max(64, len(questions) * 48 + 32))
+        max_tokens = max(self._config.openai_chat_max_tokens, min_tokens)
+        payload: dict[str, Any] = {
+            "model": self._profile.model,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_content},
+            ],
+            "temperature": self._config.openai_chat_temperature,
+            "max_tokens": max_tokens,
+            "response_format": {"type": "json_object"},
+        }
+        if self._config.openai_chat_extra_body:
+            for k, v in self._config.openai_chat_extra_body.items():
+                if k not in ("model", "messages"):
+                    payload[k] = copy.deepcopy(v)
+
+        client = self._get_http_client()
+        try:
+            if debug_out is not None:
+                debug_out["input_payload"] = payload
+            body_bytes = json.dumps(
+                payload,
+                ensure_ascii=False,
+                allow_nan=False,
+            ).encode("utf-8")
+            response = await client.post(
+                self._endpoint,
+                content=body_bytes,
+                headers=headers,
+                timeout=self._config.timeout_sec,
+            )
+            if response.status_code == 400 and "response_format" in payload:
+                err_lower = response.text.lower()
+                if "response_format" in err_lower or "json_object" in err_lower:
+                    remaining = self._config.timeout_sec - (time.monotonic() - started)
+                    if remaining > 0.1:
+                        logger.info(
+                            "Jev openai_chat %s endpoint rejected response_format; "
+                            "retrying once without it.",
+                            operation,
+                        )
+                        payload = {
+                            k: v for k, v in payload.items() if k != "response_format"
+                        }
+                        if debug_out is not None:
+                            debug_out["input_payload"] = payload
+                        retry_bytes = json.dumps(
+                            payload,
+                            ensure_ascii=False,
+                            allow_nan=False,
+                        ).encode("utf-8")
+                        response = await client.post(
+                            self._endpoint,
+                            content=retry_bytes,
+                            headers=headers,
+                            timeout=remaining,
+                        )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            await _report_error()
+            logger.warning(
+                "Jev openai_chat %s request failed (%s: %s); degrading.",
+                operation,
+                type(exc).__name__,
+                exc,
+            )
+            return None
+
+        if response.status_code < 200 or response.status_code >= 300:
+            await _report_error()
+            logger.warning(
+                "Jev openai_chat %s returned HTTP %d; degrading.",
+                operation,
+                response.status_code,
+            )
+            return None
+
+        try:
+            data = response.json()
+        except Exception as exc:
+            await _report_error()
+            logger.warning(
+                "Jev openai_chat %s returned invalid JSON (%s); degrading.",
+                operation,
+                exc,
+            )
+            return None
+
+        if not isinstance(data, Mapping):
+            await _report_error()
+            logger.warning(
+                "Jev openai_chat %s response root is not a JSON object; degrading.",
+                operation,
+            )
+            return None
+
+        raw_response = dict(data)
+        if debug_out is not None:
+            debug_out["raw_response"] = raw_response
+
+        content_text = _extract_chat_message_text(data)
+        if not content_text:
+            await _report_error()
+            logger.warning(
+                "Jev openai_chat %s response missing assistant content; degrading.",
+                operation,
+            )
+            return None
+
+        parsed_obj = _parse_json_object_from_text(content_text)
+        if parsed_obj is None:
+            await _report_error()
+            logger.warning(
+                "Jev openai_chat %s assistant content is not a valid JSON object; "
+                "degrading.",
+                operation,
+            )
+            return None
+
+        answers = _normalize_openai_chat_answers(parsed_obj, questions)
+        if questions and not answers:
+            await _report_error()
+            logger.warning(
+                "Jev openai_chat %s normalized answers are empty; degrading.",
+                operation,
+            )
+            return None
+
+        raw_model = data.get("model")
+        model = raw_model if isinstance(raw_model, str) else ""
+
+        input_tokens, cached_tokens, output_tokens, reasoning_tokens = (
+            _extract_jev_usage(data.get("usage"))
+        )
 
         latency_ms = max(0.0, (time.monotonic() - started) * 1000.0)
         await emit_usage(
