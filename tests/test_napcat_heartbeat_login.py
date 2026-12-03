@@ -568,6 +568,7 @@ async def test_napcat_dry_run_quick_toggle_endpoint(tmp_path: Path) -> None:
             "dry_run": True,
             "dry_run_groups": ["10001"],
             "hot_reloaded": True,
+            "restart_required": False,
         }
         assert load_config(cfg_path).napcat.dry_run is True
         assert load_config(cfg_path).napcat.dry_run_groups == ["10001"]

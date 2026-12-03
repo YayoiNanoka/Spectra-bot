@@ -971,6 +971,8 @@ function initElements() {
     rawView: document.getElementById("raw-view"),
     overviewDryRunToggle: document.getElementById("overview-dry-run-toggle"),
     chatDryRunToggle: document.getElementById("chat-dry-run-toggle"),
+    chatGroupDryRunToggle: document.getElementById("chat-group-dry-run-toggle"),
+    chatPrivateDryRunHint: document.getElementById("chat-private-dry-run-hint"),
     btnOverviewRefresh: document.getElementById("btn-overview-refresh"),
     overviewKpiGrid: document.getElementById("overview-kpi-grid"),
     overviewMutedGroups: document.getElementById("overview-muted-groups"),
@@ -3000,6 +3002,9 @@ function applyPageDom() {
     if (view) {
       view.classList.toggle("hidden", !active);
     }
+  }
+  if (els.mainPane) {
+    els.mainPane.classList.toggle("is-chats-page", page === "chats");
   }
 
   const isVisual = state.settingsSubMode === "visual";
@@ -6041,23 +6046,115 @@ async function handleNapcatRestart() {
   });
 }
 
+function renderGroupDryRunToggle() {
+  const btn = els.chatGroupDryRunToggle;
+  const hint = els.chatPrivateDryRunHint;
+  const sess = state.chatActiveSession;
+  if (!btn) return;
+
+  if (!sess) {
+    btn.classList.add("hidden");
+    if (hint) hint.classList.add("hidden");
+    return;
+  }
+
+  const isGroup = sess.chat_type === "group" && Boolean(String(sess.group_id || "").trim());
+  if (!isGroup) {
+    btn.classList.add("hidden");
+    if (hint) {
+      hint.classList.remove("hidden");
+      hint.textContent = state.dryRun ? "私聊随全局 Dry-Run（静默中）" : "私聊随全局 Dry-Run";
+    }
+    return;
+  }
+
+  if (hint) hint.classList.add("hidden");
+  btn.classList.remove("hidden");
+
+  const gid = String(sess.group_id).trim();
+  const globalActive = Boolean(state.dryRun);
+  const groupSet = new Set(Array.isArray(state.dryRunGroups) ? state.dryRunGroups : []);
+  const groupActive = groupSet.has(gid);
+  const lbl = btn.querySelector(".dry-run-label");
+
+  if (globalActive) {
+    btn.classList.remove("dry-run-group-active");
+    btn.classList.add("dry-run-global-override");
+    btn.setAttribute("aria-pressed", "true");
+    btn.disabled = true;
+    btn.title = "全局 Dry-Run 生效中，请先关闭全局总开关后再单独调整本群";
+    if (lbl) lbl.textContent = "本群 Dry-Run：全局生效中";
+    return;
+  }
+
+  btn.classList.remove("dry-run-global-override");
+  btn.classList.toggle("dry-run-group-active", groupActive);
+  btn.setAttribute("aria-pressed", groupActive ? "true" : "false");
+  btn.disabled = Boolean(state.dryRunPending);
+  btn.title = groupActive
+    ? "点击关闭本群静默测试（恢复本群正常 QQ 发送）"
+    : "点击仅对本群开启静默测试（仅记录落库与调试，不发往 QQ）";
+  if (lbl) lbl.textContent = groupActive ? "本群 Dry-Run：开" : "本群 Dry-Run：关";
+}
+
 function renderDryRunToggles() {
   const active = Boolean(state.dryRun);
   const groupCount = Array.isArray(state.dryRunGroups) ? state.dryRunGroups.length : 0;
-  const labelText = active
-    ? "静默测试中（Dry-Run · 仅记录不发 QQ）"
+  const overviewLabel = active
+    ? "全局 Dry-Run：全局静默中（仅记录不发 QQ）"
     : groupCount > 0
-      ? `静默测试（Dry-Run）：关闭（按群静默 ${groupCount} 个）`
-      : "静默测试（Dry-Run）：关闭";
-  for (const btn of [els.overviewDryRunToggle, els.chatDryRunToggle]) {
+      ? `全局 Dry-Run：关闭（另有 ${groupCount} 个群单独静默）`
+      : "全局 Dry-Run：关闭";
+  const chatGlobalLabel = active
+    ? "全局 Dry-Run：静默中"
+    : groupCount > 0
+      ? `全局 Dry-Run：关（+${groupCount}群）`
+      : "全局 Dry-Run：关";
+  const globalTitle = active
+    ? "全局 Dry-Run 静默中：所有群聊与私聊均不发往 QQ，点击恢复正常发送"
+    : groupCount > 0
+      ? `全局 Dry-Run 已关闭（另有 ${groupCount} 个群单独静默），点击开启全局静默`
+      : "切换全局静默测试模式（开启后拦截全部 QQ 发送，仅记录落库与调试）";
+
+  const pairs = [
+    [els.overviewDryRunToggle, overviewLabel],
+    [els.chatDryRunToggle, chatGlobalLabel],
+  ];
+  for (const [btn, labelText] of pairs) {
     if (!btn) continue;
     btn.classList.toggle("dry-run-active", active);
     btn.classList.toggle("dry-run-group-only", !active && groupCount > 0);
     btn.setAttribute("aria-pressed", active ? "true" : "false");
     btn.disabled = Boolean(state.dryRunPending);
+    btn.title = globalTitle;
     const lbl = btn.querySelector(".dry-run-label");
     if (lbl) lbl.textContent = labelText;
   }
+  renderGroupDryRunToggle();
+}
+
+function syncChatSessionsDryRunFlags() {
+  const globalActive = Boolean(state.dryRun);
+  const groupSet = new Set(Array.isArray(state.dryRunGroups) ? state.dryRunGroups : []);
+  const computeIsDryRun = (sess) => {
+    if (!sess) return false;
+    if (globalActive) return true;
+    if (sess.chat_type === "group" && sess.group_id) {
+      return groupSet.has(String(sess.group_id).trim());
+    }
+    return false;
+  };
+  if (Array.isArray(state.chatSessions)) {
+    for (const sess of state.chatSessions) {
+      sess.is_dry_run = computeIsDryRun(sess);
+    }
+    state.chatSessionsSignature = buildChatSessionsSignature(state.chatSessions);
+  }
+  if (state.chatActiveSession) {
+    state.chatActiveSession.is_dry_run = computeIsDryRun(state.chatActiveSession);
+  }
+  renderChatSessionList();
+  renderActiveChatHeader();
 }
 
 function syncDryRunState(dryRun, dryRunGroups) {
@@ -6135,16 +6232,70 @@ async function handleToggleDryRun() {
       : state.dryRunGroups;
     syncDryRunState(confirmed, groups);
     syncConfigDryRun(confirmed, state.dryRunGroups);
+    syncChatSessionsDryRunFlags();
     showToast(
       confirmed
-        ? "已开启静默测试（Dry-Run）：已拦截全部 QQ 发消息并立即生效。"
-        : "已关闭静默测试（Dry-Run）：已恢复正常 QQ 发消息并立即生效。",
+        ? "已开启全局静默测试（Dry-Run）：已拦截全部 QQ 发消息并立即生效。"
+        : "已关闭全局静默测试（Dry-Run）：已恢复正常 QQ 发消息并立即生效。",
       confirmed ? "warning" : "success"
     );
   } catch (err) {
     syncDryRunState(prevDryRun, state.dryRunGroups);
     showToast(
       `切换静默测试模式失败：${err instanceof Error ? err.message : String(err)}`,
+      "danger"
+    );
+  } finally {
+    state.dryRunPending = false;
+    renderDryRunToggles();
+  }
+}
+
+async function handleToggleGroupDryRun() {
+  if (state.dryRunPending || state.dryRun) return;
+  const sess = state.chatActiveSession;
+  if (!sess || sess.chat_type !== "group") return;
+  const gid = String(sess.group_id || "").trim();
+  if (!gid) return;
+
+  const prevDryRun = Boolean(state.dryRun);
+  const prevGroups = [...(Array.isArray(state.dryRunGroups) ? state.dryRunGroups : [])];
+  const nextGroupDryRun = !prevGroups.includes(gid);
+  state.dryRunPending = true;
+  renderDryRunToggles();
+  try {
+    const res = await apiFetch("/api/napcat/dry-run", {
+      method: "POST",
+      body: JSON.stringify({ group_id: gid, group_dry_run: nextGroupDryRun }),
+    });
+    if (res.status === 401) {
+      openAuthModal("访问令牌无效，请重新输入。");
+      syncDryRunState(prevDryRun, prevGroups);
+      return;
+    }
+    if (!res.ok || !res.data?.ok) {
+      syncDryRunState(prevDryRun, prevGroups);
+      showToast(res.data?.detail || "切换本群静默测试模式失败。", "danger");
+      return;
+    }
+    const confirmed = Boolean(res.data.dry_run);
+    const groups = Array.isArray(res.data.dry_run_groups)
+      ? res.data.dry_run_groups
+      : prevGroups;
+    syncDryRunState(confirmed, groups);
+    syncConfigDryRun(confirmed, state.dryRunGroups);
+    syncChatSessionsDryRunFlags();
+    const isNowDry = state.dryRunGroups.includes(gid);
+    showToast(
+      isNowDry
+        ? `已开启群 ${gid} 的静默测试（Dry-Run）：本群将仅记录落库，不发往 QQ。`
+        : `已关闭群 ${gid} 的静默测试（Dry-Run）：本群已恢复正常 QQ 发送。`,
+      isNowDry ? "warning" : "success"
+    );
+  } catch (err) {
+    syncDryRunState(prevDryRun, prevGroups);
+    showToast(
+      `切换本群静默测试模式失败：${err instanceof Error ? err.message : String(err)}`,
       "danger"
     );
   } finally {
@@ -8153,6 +8304,7 @@ function renderActiveChatHeader() {
     els.chatActiveTitle.textContent = "请选择左侧会话";
     if (els.chatActiveKey) els.chatActiveKey.textContent = "";
     if (els.chatActiveBadges) els.chatActiveBadges.textContent = "";
+    renderGroupDryRunToggle();
     return;
   }
   const isGrp = sess.chat_type === "group";
@@ -8179,6 +8331,7 @@ function renderActiveChatHeader() {
       els.chatActiveBadges.appendChild(makeChatBadge("DRY-RUN", "is-dryrun"));
     }
   }
+  renderGroupDryRunToggle();
 }
 
 const CHAT_AUTO_REFRESH_STORAGE_KEY = "spectra.chatAutoRefresh";
@@ -9505,6 +9658,11 @@ function bindEvents() {
         void handleToggleDryRun();
       });
     }
+  }
+  if (els.chatGroupDryRunToggle) {
+    els.chatGroupDryRunToggle.addEventListener("click", () => {
+      void handleToggleGroupDryRun();
+    });
   }
   if (els.btnOverviewRefresh) {
     els.btnOverviewRefresh.addEventListener("click", () => {
