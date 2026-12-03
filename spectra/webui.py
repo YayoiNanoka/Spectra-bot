@@ -3525,8 +3525,36 @@ def create_webui_app(
             assert err_resp is not None
             return err_resp, err_status
 
+        def _dedupe_groups(items: list[str]) -> list[str]:
+            seen: set[str] = set()
+            deduped: list[str] = []
+            for item in items:
+                cleaned = str(item).strip()
+                if cleaned and cleaned not in seen:
+                    seen.add(cleaned)
+                    deduped.append(cleaned)
+            return deduped
+
+        has_global = "dry_run" in payload
+        has_group_id = "group_id" in payload
+        has_group_dry_run = "group_dry_run" in payload
+        has_group_toggle = has_group_id or has_group_dry_run
+
+        if not has_global and not has_group_toggle:
+            return (
+                jsonify(
+                    {
+                        "error": "Invalid Request",
+                        "detail": (
+                            "请至少提供 dry_run 或 (group_id, group_dry_run) 参数。"
+                        ),
+                    }
+                ),
+                400,
+            )
+
         raw_dry_run = payload.get("dry_run")
-        if "dry_run" not in payload or not isinstance(raw_dry_run, bool):
+        if has_global and not isinstance(raw_dry_run, bool):
             return (
                 jsonify(
                     {
@@ -3536,6 +3564,61 @@ def create_webui_app(
                 ),
                 400,
             )
+
+        target_group_id: str | None = None
+        raw_group_dry_run: bool | None = None
+        if has_group_toggle:
+            if not (has_group_id and has_group_dry_run):
+                return (
+                    jsonify(
+                        {
+                            "error": "Invalid Request",
+                            "detail": (
+                                "按群切换静默测试需同时提供 group_id 和 group_dry_run。"
+                            ),
+                        }
+                    ),
+                    400,
+                )
+            raw_gid = payload.get("group_id")
+            if not isinstance(raw_gid, str):
+                return (
+                    jsonify(
+                        {
+                            "error": "Invalid Request",
+                            "detail": "group_id 必须为非空合法群号字符串。",
+                        }
+                    ),
+                    400,
+                )
+            cleaned_gid = raw_gid.strip()
+            if (
+                not cleaned_gid
+                or len(cleaned_gid) > 32
+                or not (cleaned_gid.isascii() and cleaned_gid.isdigit())
+            ):
+                return (
+                    jsonify(
+                        {
+                            "error": "Invalid Request",
+                            "detail": "group_id 必须为非空合法群号字符串。",
+                        }
+                    ),
+                    400,
+                )
+            raw_gdry = payload.get("group_dry_run")
+            if not isinstance(raw_gdry, bool):
+                return (
+                    jsonify(
+                        {
+                            "error": "Invalid Request",
+                            "detail": "group_dry_run 必须为布尔值（true 或 false）。",
+                        }
+                    ),
+                    400,
+                )
+            target_group_id = cleaned_gid
+            raw_group_dry_run = raw_gdry
 
         has_groups = "dry_run_groups" in payload
         normalized_groups: list[str] | None = None
@@ -3553,14 +3636,27 @@ def create_webui_app(
                     ),
                     400,
                 )
-            normalized_groups = [item.strip() for item in raw_groups if item.strip()]
+            normalized_groups = _dedupe_groups(raw_groups)
 
         async with write_lock:
             try:
                 cfg = await asyncio.to_thread(load_config, resolved_config_path)
-                cfg.napcat.dry_run = raw_dry_run
+                if has_global:
+                    assert isinstance(raw_dry_run, bool)
+                    cfg.napcat.dry_run = raw_dry_run
                 if normalized_groups is not None:
                     cfg.napcat.dry_run_groups = normalized_groups
+                if target_group_id is not None:
+                    assert isinstance(raw_group_dry_run, bool)
+                    current_groups = _dedupe_groups(cfg.napcat.dry_run_groups)
+                    if raw_group_dry_run:
+                        if target_group_id not in current_groups:
+                            current_groups.append(target_group_id)
+                    else:
+                        current_groups = [
+                            g for g in current_groups if g != target_group_id
+                        ]
+                    cfg.napcat.dry_run_groups = current_groups
                 await asyncio.to_thread(save_config, cfg, resolved_config_path)
             except (ValidationError, UnicodeDecodeError, json.JSONDecodeError) as exc:
                 return (
@@ -3606,6 +3702,7 @@ def create_webui_app(
                     "dry_run": bool(cfg.napcat.dry_run),
                     "dry_run_groups": list(cfg.napcat.dry_run_groups),
                     "hot_reloaded": hot_reloaded,
+                    "restart_required": False,
                 }
             ),
             200,

@@ -105,7 +105,7 @@
               title="切换全局静默测试模式（开启后拦截全部 QQ 发送，仅记录落库与调试）"
             >
               <span class="dry-run-dot" aria-hidden="true"></span>
-              <span class="dry-run-label">静默测试（Dry-Run）：关闭</span>
+              <span class="dry-run-label">全局 Dry-Run：关闭</span>
             </button>
             <button type="button" class="btn btn-secondary" data-nav-page="chats">聊天室调试</button>
             <button id="btn-overview-refresh" type="button" class="btn btn-secondary">刷新概览</button>
@@ -189,6 +189,21 @@
               </div>
               <div class="chat-stream-actions">
                 <button
+                  id="chat-group-dry-run-toggle"
+                  type="button"
+                  class="btn btn-sm dry-run-group-toggle hidden"
+                  aria-pressed="false"
+                  title="仅切换当前群的静默测试模式（开启后本群不发往 QQ，仅记录落库与调试）"
+                >
+                  <span class="dry-run-dot" aria-hidden="true"></span>
+                  <span class="dry-run-label">本群 Dry-Run：关</span>
+                </button>
+                <span
+                  id="chat-private-dry-run-hint"
+                  class="chat-dry-run-hint hidden"
+                  title="私聊静默测试由全局 Dry-Run 总开关统一控制"
+                >私聊随全局 Dry-Run</span>
+                <button
                   id="chat-dry-run-toggle"
                   type="button"
                   class="btn btn-sm dry-run-toggle"
@@ -196,7 +211,7 @@
                   title="切换全局静默测试模式（开启后拦截全部 QQ 发送，仅记录落库与调试）"
                 >
                   <span class="dry-run-dot" aria-hidden="true"></span>
-                  <span class="dry-run-label">静默测试（Dry-Run）：关闭</span>
+                  <span class="dry-run-label">全局 Dry-Run：关</span>
                 </button>
                 <button
                   id="chat-auto-refresh-toggle"

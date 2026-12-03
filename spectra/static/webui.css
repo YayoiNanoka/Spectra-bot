@@ -483,6 +483,13 @@ pre,
   padding: 24px 28px 48px;
 }
 
+.main-pane.is-chats-page {
+  padding: 0;
+  height: 100vh;
+  max-height: 100vh;
+  overflow: hidden;
+}
+
 .editor-view {
   max-width: 1180px;
   margin: 0 auto;
@@ -646,6 +653,42 @@ pre,
 @keyframes dryRunPulse {
   0%, 100% { box-shadow: 0 0 0 0 rgba(245, 158, 11, 0.65); }
   60% { box-shadow: 0 0 0 6px rgba(245, 158, 11, 0); }
+}
+
+.dry-run-group-toggle {
+  display: inline-flex; align-items: center; gap: 6px; border-radius: 999px;
+  border: 1px dashed var(--border); background: var(--bg-input); color: var(--text-muted);
+  font-weight: 600; white-space: nowrap;
+  transition: border-color 0.16s ease, background 0.16s ease, color 0.16s ease, opacity 0.16s ease;
+}
+.dry-run-group-toggle:hover:not(:disabled) {
+  border-color: #0284c7; color: var(--text);
+}
+.dry-run-group-toggle .dry-run-dot {
+  width: 7px; height: 7px; border-radius: 50%; background: var(--text-subtle); flex-shrink: 0;
+}
+.dry-run-group-toggle.dry-run-group-active {
+  border-style: solid; border-color: #0284c7;
+  background: rgba(14, 165, 233, 0.14); color: #0369a1;
+  box-shadow: 0 0 0 1px rgba(14, 165, 233, 0.16);
+}
+[data-theme="dark"] .dry-run-group-toggle.dry-run-group-active { color: #38bdf8; }
+.dry-run-group-toggle.dry-run-group-active .dry-run-dot { background: #0ea5e9; }
+.dry-run-group-toggle.dry-run-global-override,
+.dry-run-group-toggle:disabled {
+  opacity: 0.6; cursor: not-allowed;
+}
+.dry-run-group-toggle.dry-run-global-override {
+  border-style: dashed; border-color: rgba(245, 158, 11, 0.45);
+  background: var(--bg-input); color: var(--text-subtle); box-shadow: none;
+}
+.dry-run-group-toggle.dry-run-global-override .dry-run-dot {
+  background: var(--warning); opacity: 0.7;
+}
+.chat-dry-run-hint {
+  display: inline-flex; align-items: center; padding: 3px 9px; border-radius: 999px;
+  border: 1px dashed var(--border); background: var(--bg-input);
+  color: var(--text-subtle); font-size: 11.5px; white-space: nowrap; user-select: none;
 }
 
 .overview-panel {
@@ -2466,10 +2509,13 @@ details.nested-collapsible[open] > .nested-summary .collapse-chevron {
 
 /* ---------- QQ-Style Chatroom Replay & 4-Stage Trace Inspector ---------- */
 
-.chats-view {
-  height: calc(100vh - 72px);
-  max-height: calc(100vh - 72px);
-  min-height: 540px;
+.editor-view.chats-view {
+  max-width: none;
+  margin: 0;
+  width: 100%;
+  height: 100vh;
+  max-height: 100vh;
+  min-height: 0;
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -2479,7 +2525,7 @@ details.nested-collapsible[open] > .nested-summary .collapse-chevron {
   --chat-sessions-w: 264px;
   --chat-drawer-w: 440px;
   display: flex; flex: 1 1 auto; height: 100%; max-height: 100%; min-height: 0; position: relative;
-  border: 1px solid var(--border); border-radius: 12px;
+  border: none; border-radius: 0;
   background: var(--bg-elevated); overflow: hidden;
 }
 
@@ -2943,9 +2989,9 @@ body.is-chat-resizing {
 }
 
 @media (max-width: 900px) {
-  .chats-view {
-    height: calc(100vh - var(--mobile-topbar-height) - 56px);
-    max-height: calc(100vh - var(--mobile-topbar-height) - 56px);
+  .editor-view.chats-view {
+    height: calc(100vh - var(--mobile-topbar-height));
+    max-height: calc(100vh - var(--mobile-topbar-height));
   }
   .chat-sessions-pane { display: none; }
   .chat-resizer { display: none !important; }
@@ -2977,6 +3023,13 @@ body.is-chat-resizing {
 
   .main-pane {
     padding: 16px 14px 40px;
+  }
+
+  .main-pane.is-chats-page {
+    padding: 0;
+    height: calc(100vh - var(--mobile-topbar-height));
+    max-height: calc(100vh - var(--mobile-topbar-height));
+    overflow: hidden;
   }
 
   .settings-topbar {
