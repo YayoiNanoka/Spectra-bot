@@ -906,6 +906,7 @@ const state = {
   chatTracePayloadCache: new Map(),
   chatDrawerLoading: false,
   chatLoadingMore: false,
+  chatMsgsLoading: false,
   chatSessionsReqSeq: 0,
   chatMsgsReqSeq: 0,
   chatAutoRefresh: true,
@@ -8263,7 +8264,11 @@ function scrollChatStreamToBottom(smooth = true) {
 }
 
 function canScheduleChatPoll() {
+  const authModalOpen = Boolean(
+    els.authModal && !els.authModal.classList.contains("hidden")
+  );
   return (
+    !authModalOpen &&
     state.activePage === "chats" &&
     state.chatAutoRefresh === true &&
     document.visibilityState === "visible"
@@ -8298,16 +8303,23 @@ function startChatPolling({ immediate = false } = {}) {
 
 async function refreshChatSessionsSilent() {
   const sessionsReqSeq = state.chatSessionsReqSeq;
+  const typeSnapshot = state.chatTypeFilter || "all";
+  const querySnapshot = state.chatSessionQuery;
   const params = new URLSearchParams();
-  params.set("chat_type", state.chatTypeFilter || "all");
-  if (state.chatSessionQuery) params.set("q", state.chatSessionQuery);
+  params.set("chat_type", typeSnapshot);
+  if (querySnapshot) params.set("q", querySnapshot);
   params.set("limit", "100");
   try {
     const res = await apiFetch(`/api/chats?${params.toString()}`);
     if (res.status === 401) {
       return { unauthorized: true };
     }
-    if (!res.ok || sessionsReqSeq !== state.chatSessionsReqSeq) {
+    if (
+      !res.ok ||
+      sessionsReqSeq !== state.chatSessionsReqSeq ||
+      querySnapshot !== state.chatSessionQuery ||
+      typeSnapshot !== (state.chatTypeFilter || "all")
+    ) {
       return { unauthorized: false };
     }
     const nextSessions = Array.isArray(res.data?.sessions)
@@ -8352,8 +8364,9 @@ async function pollChatIncremental() {
   try {
     const sessionSnapshot = state.chatActiveSessionKey;
     const reqSeqSnapshot = state.chatMsgsReqSeq;
+    const querySnapshot = state.chatMsgQuery;
 
-    if (sessionSnapshot) {
+    if (sessionSnapshot && !state.chatMsgsLoading) {
       const hasExisting = state.chatMessages.length > 0;
       const params = new URLSearchParams();
       if (hasExisting) {
@@ -8370,7 +8383,7 @@ async function pollChatIncremental() {
       } else {
         params.set("limit", "50");
       }
-      if (state.chatMsgQuery) params.set("q", state.chatMsgQuery);
+      if (querySnapshot) params.set("q", querySnapshot);
 
       const res = await apiFetch(
         `/api/chats/${encodeURIComponent(sessionSnapshot)}/messages?${params.toString()}`
@@ -8385,7 +8398,8 @@ async function pollChatIncremental() {
         res.ok &&
         res.data &&
         sessionSnapshot === state.chatActiveSessionKey &&
-        reqSeqSnapshot === state.chatMsgsReqSeq
+        reqSeqSnapshot === state.chatMsgsReqSeq &&
+        querySnapshot === state.chatMsgQuery
       ) {
         const data = res.data;
         const incomingMsgs = Array.isArray(data.messages) ? data.messages : [];
@@ -8403,6 +8417,9 @@ async function pollChatIncremental() {
           state.chatHasMore = Boolean(data.has_more);
         }
 
+        const prevVisibleIds = new Set(
+          getFilteredChatMessages().map((m) => m.id)
+        );
         const existingIds = new Set(state.chatMessages.map((m) => m.id));
         const newMsgs = incomingMsgs.filter((m) => !existingIds.has(m.id));
         const addedCount = newMsgs.length;
@@ -8452,7 +8469,15 @@ async function pollChatIncremental() {
           }
         }
 
-        if (addedCount > 0 || tracesChanged || episodesChanged) {
+        const nextVisibleMsgs = getFilteredChatMessages();
+        let visibleAddedCount = 0;
+        for (const m of nextVisibleMsgs) {
+          if (!prevVisibleIds.has(m.id)) {
+            visibleAddedCount += 1;
+          }
+        }
+
+        if (visibleAddedCount > 0 || tracesChanged || episodesChanged) {
           const scrollEl = els.chatStreamScroll;
           const prevScrollTop = scrollEl ? scrollEl.scrollTop : 0;
           const nearBottom = scrollEl
@@ -8463,19 +8488,21 @@ async function pollChatIncremental() {
           renderChatStream();
 
           if (scrollEl) {
-            if (addedCount > 0) {
+            if (visibleAddedCount > 0) {
               if (nearBottom) {
                 scrollChatStreamToBottom(true);
                 clearChatUnreadNewPill();
               } else {
                 scrollEl.scrollTop = prevScrollTop;
-                state.chatUnreadNewCount += addedCount;
+                state.chatUnreadNewCount += visibleAddedCount;
                 updateChatNewMsgPill();
               }
             } else {
               scrollEl.scrollTop = prevScrollTop;
             }
           }
+        } else if (addedCount > 0 && els.chatStreamStatus) {
+          els.chatStreamStatus.textContent = `显示 ${nextVisibleMsgs.length} / ${state.chatMessages.length} 条 · Trace ${state.chatTracesById.size} 条`;
         }
       }
     }
@@ -8508,6 +8535,7 @@ function selectChatSession(sessionKey) {
   state.chatOldestId = null;
   state.chatHasMore = false;
   state.chatLoadingMore = false;
+  state.chatMsgsLoading = false;
   state.chatTracesById = new Map();
   state.chatTracesByMsgId = new Map();
   clearChatUnreadNewPill();
@@ -8573,6 +8601,7 @@ async function loadChatMessages({ reset = true } = {}) {
     return;
   }
   const reqSeq = ++state.chatMsgsReqSeq;
+  state.chatMsgsLoading = true;
   if (!reset) {
     state.chatLoadingMore = true;
     if (els.btnChatLoadMore) {
@@ -8671,6 +8700,7 @@ async function loadChatMessages({ reset = true } = {}) {
     );
   } finally {
     if (reqSeq === state.chatMsgsReqSeq) {
+      state.chatMsgsLoading = false;
       state.chatLoadingMore = false;
       if (els.btnChatLoadMore) {
         els.btnChatLoadMore.disabled = false;
@@ -8695,15 +8725,8 @@ function getLinkedMsgIdSet(traceId) {
   return set;
 }
 
-function renderChatStream() {
-  if (!els.chatMessagesStream) return;
-  els.chatMessagesStream.textContent = "";
-  if (els.btnChatLoadMore) {
-    els.btnChatLoadMore.classList.toggle("hidden", !state.chatHasMore);
-  }
-
-  const allMsgs = state.chatMessages;
-  const filtered = allMsgs.filter((msg) => {
+function getFilteredChatMessages() {
+  return state.chatMessages.filter((msg) => {
     const tids = state.chatTracesByMsgId.get(String(msg.id)) || [];
     const traces = tids
       .map((id) => state.chatTracesById.get(id))
@@ -8716,6 +8739,17 @@ function renderChatStream() {
     }
     return true;
   });
+}
+
+function renderChatStream() {
+  if (!els.chatMessagesStream) return;
+  els.chatMessagesStream.textContent = "";
+  if (els.btnChatLoadMore) {
+    els.btnChatLoadMore.classList.toggle("hidden", !state.chatHasMore);
+  }
+
+  const allMsgs = state.chatMessages;
+  const filtered = getFilteredChatMessages();
 
   if (els.chatStreamStatus) {
     els.chatStreamStatus.textContent = `显示 ${filtered.length} / ${allMsgs.length} 条 · Trace ${state.chatTracesById.size} 条`;
@@ -9910,6 +9944,7 @@ function bindEvents() {
             void selectChatTrace(prevSelectedTrace);
           }
         }
+        closeAuthModal();
         startChatPolling();
       } else if (state.activePage === "personas") {
         await loadPersonas();

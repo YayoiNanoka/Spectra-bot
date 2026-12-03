@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 
@@ -250,6 +251,28 @@ async def test_api_chat_messages_incremental_messages_post_traces_and_episodes(
             created_at=2002,
         )
 
+        # JSONL-only post-arriving trace (not stored in trace_payloads table)
+        jsonl_trace = {
+            "timestamp": "2026-01-01T00:00:00Z",
+            "source": "group",
+            "session_key": "group:200",
+            "group_id": "200",
+            "user_id": "1001",
+            "batch_size": 1,
+            "batch_mentioned": False,
+            "should_reply": False,
+            "reason": "jsonl_only_skip",
+            "shadow": False,
+            "effort": "low",
+            "decision_latency_ms": 8,
+            "trace_id": "tr-jsonl-m1",
+            "batch_db_ids": [m1],
+            "reply_db_id": None,
+        }
+        (tmp_path / "trace.jsonl").write_text(
+            json.dumps(jsonl_trace, ensure_ascii=False) + "\n", encoding="utf-8"
+        )
+
         app = create_webui_app(
             cfg.webui,
             config_path=cfg_path,
@@ -274,7 +297,8 @@ async def test_api_chat_messages_incremental_messages_post_traces_and_episodes(
             assert [m["id"] for m in body["messages"]] == [m3]
 
             trace_ids = {t["trace_id"] for t in body["traces"]}
-            assert {"tr-post-m2", "tr-reply-m3"}.issubset(trace_ids)
+            assert {"tr-jsonl-m1", "tr-post-m2", "tr-reply-m3"}.issubset(trace_ids)
+            assert "tr-jsonl-m1" in body["traces_by_msg_id"][str(m1)]
             assert "tr-post-m2" in body["traces_by_msg_id"][str(m2)]
             assert "tr-reply-m3" in body["traces_by_msg_id"][str(m3)]
 
@@ -332,6 +356,24 @@ def test_frontend_pr46_static_contracts() -> None:
     match = re.search(r"function stopAllPolling\(\)\s*\{([^}]*)\}", js)
     assert match is not None
     assert "stopChatPolling()" in match.group(1)
+
+    # Filter-aware unread pill & delayed trace visibility contract
+    assert "function getFilteredChatMessages()" in js
+    assert "visibleAddedCount" in js
+    assert "state.chatUnreadNewCount += visibleAddedCount" in js
+
+    # Auth modal open guard in canScheduleChatPoll + closeAuthModal before restart
+    can_poll_match = re.search(r"function canScheduleChatPoll\(\)\s*\{([^}]*)\}", js)
+    assert can_poll_match is not None
+    assert "els.authModal" in can_poll_match.group(1)
+    assert "closeAuthModal();\n        startChatPolling();" in js
+
+    # Search debounce & initial load concurrency guards
+    assert "state.chatMsgsLoading" in js
+    assert "sessionSnapshot && !state.chatMsgsLoading" in js
+    assert "querySnapshot === state.chatMsgQuery" in js
+    assert "querySnapshot !== state.chatSessionQuery" in js
+    assert 'typeSnapshot !== (state.chatTypeFilter || "all")' in js
 
     # Frontend hygiene: zero innerHTML and zero res.json()
     assert "innerHTML" not in js
