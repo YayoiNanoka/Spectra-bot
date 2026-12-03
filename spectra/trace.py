@@ -144,6 +144,7 @@ class TraceEntry:
     persona_id: str | None = None
     has_payload: bool = False
     source: str = "gate"
+    skip_reason: str | None = None
 
     @classmethod
     def from_decision(
@@ -173,6 +174,7 @@ class TraceEntry:
         persona_id: str | None = None,
         has_payload: bool = False,
         source: str = "gate",
+        skip_reason: str | None = None,
     ) -> TraceEntry:
         """Build a :class:`TraceEntry` from a :class:`GateDecision` and LLM stats."""
         jev = decision.jev
@@ -231,12 +233,19 @@ class TraceEntry:
             persona_id=persona_id,
             has_payload=has_payload,
             source=source,
+            skip_reason=skip_reason,
         )
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize this trace entry into a JSON-compatible dictionary."""
         data = asdict(self)
-        for key in ("trace_id", "reply_db_id", "reply_to_msg_id", "persona_id"):
+        for key in (
+            "trace_id",
+            "reply_db_id",
+            "reply_to_msg_id",
+            "persona_id",
+            "skip_reason",
+        ):
             if data[key] in (None, ""):
                 data.pop(key, None)
         return data

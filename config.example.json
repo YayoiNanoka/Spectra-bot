@@ -122,7 +122,14 @@
       "rerank_instructions": "判断候选记忆 `candidates[{index}]` 对回答或理解当前对话 `query` 是否有直接、准确的参考价值？",
       "rerank_true_criteria": "该条记忆直接涉及当前对话所讨论的对象、事实、偏好、经历或约定，引入它能让回复更准确贴合。",
       "rerank_false_criteria": "该条记忆说的是其他人、无关话题，或者对当前对话没有实质参考意义。"
-    }
+    },
+    "still_fits_enabled": true,
+    "still_fits_skip_direct": true,
+    "still_fits_min_new_messages": 1,
+    "still_fits_threshold": 0.5,
+    "still_fits_instructions": "机器人 `bot_name` 原本准备针对 `original_batch` 发送草稿回复 `draft_reply`，但在生成期间群里又发来了新消息 `new_messages`。结合 `recent_messages` 与新增消息，判断现在把这条 `draft_reply` 发出去是否依然贴合当前语境、自然不突兀？",
+    "still_fits_true": "群里仍在聊同一话题或只是简短补充、玩梗接茬，现在发出 `draft_reply` 依然自然顺畅、相关且不显得慢半拍。",
+    "still_fits_false": "群里话题已经明显翻篇、已有他人说完相同意思或问题已解决，或者新消息改变了语境，此时再发出 `draft_reply` 会显得过时、突兀或多余。"
   },
   "gate": {
     "proactive_mode": "on",
