@@ -2971,6 +2971,22 @@ def create_webui_app(
             before_id = int(before_raw) if before_raw else None
         except ValueError:
             return _json_err(400, "Bad Request", "before_id 必须为整数。")
+        after_raw = request.args.get("after_id", "").strip()
+        try:
+            after_id = int(after_raw) if after_raw else None
+        except ValueError:
+            return _json_err(400, "Bad Request", "after_id 必须为非负整数。")
+        if after_id is not None and after_id < 0:
+            return _json_err(400, "Bad Request", "after_id 必须为非负整数。")
+        if before_id is not None and after_id is not None:
+            return _json_err(400, "Bad Request", "after_id 与 before_id 不能同时提供。")
+        since_raw = request.args.get("since_msg_id", "").strip()
+        try:
+            since_msg_id = int(since_raw) if since_raw else None
+        except ValueError:
+            return _json_err(400, "Bad Request", "since_msg_id 必须为非负整数。")
+        if since_msg_id is not None and since_msg_id < 0:
+            return _json_err(400, "Bad Request", "since_msg_id 必须为非负整数。")
         try:
             limit = max(1, min(100, int(request.args.get("limit", "50"))))
         except ValueError:
@@ -2978,17 +2994,78 @@ def create_webui_app(
         q = request.args.get("q", "").strip()
 
         cfg = await asyncio.to_thread(_load_standalone_app_config, resolved_config_path)
-        page = await (await _get_message_store()).get_chat_messages_page(
-            group_id=gid, user_id=uid, before_id=before_id, limit=limit, q=q
-        )
-        msg_ids = [int(m["id"]) for m in page["messages"]]
-        msg_id_set, sk = set(msg_ids), session_key.strip()
+        sk = session_key.strip()
+        msg_store = await _get_message_store()
+        if after_id is not None:
+            records = await msg_store.get_chat_messages_after(
+                sk, after_id, limit=limit, q=q
+            )
+            inc_messages = [
+                {
+                    "id": rec.id,
+                    "group_id": rec.group_id,
+                    "user_id": rec.user_id,
+                    "sender_name": rec.sender_name,
+                    "role": rec.role,
+                    "content": rec.content,
+                    "created_at": rec.created_at,
+                    "platform_message_id": rec.platform_message_id,
+                    "reply_to_message_id": rec.reply_to_message_id,
+                    "media": list(rec.media),
+                }
+                for rec in records
+            ]
+            latest_id = inc_messages[-1]["id"] if inc_messages else after_id
+            page: dict[str, Any] = {
+                "messages": inc_messages,
+                "has_more": False,
+                "oldest_id": inc_messages[0]["id"] if inc_messages else None,
+                "newest_id": inc_messages[-1]["id"] if inc_messages else None,
+                "latest_id": latest_id,
+                "incremental": True,
+            }
+            range_max = max(after_id, latest_id)
+            if range_max > 0:
+                if since_msg_id is not None:
+                    range_min = min(since_msg_id, range_max)
+                elif after_id > 0:
+                    range_min = after_id
+                else:
+                    range_min = inc_messages[0]["id"] if inc_messages else range_max
+            else:
+                range_min = 0
+            msg_id_set: set[int] = set()
+        else:
+            page = await msg_store.get_chat_messages_page(
+                group_id=gid, user_id=uid, before_id=before_id, limit=limit, q=q
+            )
+            msg_ids = [int(m["id"]) for m in page["messages"]]
+            msg_id_set = set(msg_ids)
+            range_min = min(msg_ids) if msg_ids else 0
+            range_max = max(msg_ids) if msg_ids else 0
+
+        def _matches_msg(mid: Any) -> bool:
+            if not isinstance(mid, int):
+                return False
+            if after_id is not None:
+                return range_max > 0 and range_min <= mid <= range_max
+            return mid in msg_id_set
+
         traces: list[dict[str, Any]] = []
         seen_tids: set[str] = set()
-        if msg_ids:
-            for summary in await (
-                await _get_trace_payload_store()
-            ).list_summaries_for_session_msgs(sk, msg_ids):
+        has_scope = range_max > 0 if after_id is not None else bool(msg_id_set)
+        if has_scope:
+            tp_store = await _get_trace_payload_store()
+            summaries = (
+                await tp_store.list_summaries_for_session_range(
+                    sk, range_min, range_max
+                )
+                if after_id is not None
+                else await tp_store.list_summaries_for_session_msgs(
+                    sk, list(msg_id_set)
+                )
+            )
+            for summary in summaries:
                 tid = str(summary.get("trace_id") or "").strip()
                 if tid and tid not in seen_tids:
                     seen_tids.add(tid)
@@ -3007,12 +3084,10 @@ def create_webui_app(
                     rec.get("batch_db_ids") or [],
                 )
                 if not (
-                    (isinstance(reply_id, int) and reply_id in msg_id_set)
+                    _matches_msg(reply_id)
                     or (
                         isinstance(batch_ids, list)
-                        and any(
-                            isinstance(m, int) and m in msg_id_set for m in batch_ids
-                        )
+                        and any(_matches_msg(m) for m in batch_ids)
                     )
                 ):
                     continue
@@ -3038,7 +3113,7 @@ def create_webui_app(
                 for mid in (
                     [tr.get("reply_db_id")] + list(tr.get("batch_db_ids") or [])
                 )
-                if isinstance(mid, int) and mid in msg_id_set
+                if _matches_msg(mid)
             ]
             for mid in dict.fromkeys(linked):
                 bucket = traces_by_msg_id.setdefault(str(mid), [])
@@ -3046,11 +3121,11 @@ def create_webui_app(
                     bucket.append(tid)
 
         episodes: list[dict[str, Any]] = []
-        if msg_ids:
+        if has_scope:
             episodes = await (await _get_session_store()).list_episodes_for_range(
                 sk,
-                min(msg_ids),
-                max(msg_ids),
+                range_min,
+                range_max,
             )
 
         return (

@@ -714,6 +714,56 @@ class MessageStore:
             "newest_id": messages[-1]["id"] if messages else None,
         }
 
+    async def get_chat_messages_after(
+        self,
+        session_key: str,
+        after_id: int,
+        *,
+        limit: int = 100,
+        q: str = "",
+    ) -> list[MessageRecord]:
+        """Return messages after ``after_id`` for ``session_key`` in ``id ASC``."""
+        sk = session_key.strip()
+        if sk.startswith("group:"):
+            target_id = sk[len("group:") :].strip()
+            if not target_id:
+                return []
+            clauses = ["group_id = ?", "id > ?"]
+            params: list[Any] = [target_id, int(after_id)]
+        elif sk.startswith("private:"):
+            target_id = sk[len("private:") :].strip()
+            if not target_id:
+                return []
+            clauses = ["group_id IS NULL", "user_id = ?", "id > ?"]
+            params = [target_id, int(after_id)]
+        else:
+            return []
+
+        cap = max(1, min(100, int(limit)))
+        needle = q.strip()
+        if needle:
+            escaped = (
+                needle.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            )
+            like = f"%{escaped}%"
+            clauses.append(
+                "(content LIKE ? ESCAPE '\\' OR sender_name LIKE ? ESCAPE '\\')"
+            )
+            params.extend([like, like])
+
+        where_sql = " AND ".join(clauses)
+        rows = await self._db.fetchall(
+            f"""
+            SELECT {_SELECT_COLUMNS}
+            FROM messages
+            WHERE {where_sql}
+            ORDER BY id ASC
+            LIMIT ?
+            """,
+            (*params, cap),
+        )
+        return [_row_to_record(r) for r in rows]
+
     async def cleanup_expired_messages(
         self,
         before_created_at: int,
