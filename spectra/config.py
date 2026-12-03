@@ -107,6 +107,20 @@ DEFAULT_JEV_RERANK_TRUE_CRITERIA = (
 DEFAULT_JEV_RERANK_FALSE_CRITERIA = (
     "该条记忆说的是其他人、无关话题，或者对当前对话没有实质参考意义。"
 )
+DEFAULT_JEV_STILL_FITS_INSTRUCTIONS = (
+    "机器人 `bot_name` 原本准备针对 `original_batch` 发送草稿回复 `draft_reply`，"
+    "但在生成期间群里又发来了新消息 `new_messages`。"
+    "结合 `recent_messages` 与新增消息，"
+    "判断现在把这条 `draft_reply` 发出去是否依然贴合当前语境、自然不突兀？"
+)
+DEFAULT_JEV_STILL_FITS_TRUE = (
+    "群里仍在聊同一话题或只是简短补充、玩梗接茬，现在发出 `draft_reply` "
+    "依然自然顺畅、相关且不显得慢半拍。"
+)
+DEFAULT_JEV_STILL_FITS_FALSE = (
+    "群里话题已经明显翻篇、已有他人说完相同意思或问题已解决，或者新消息改变了语境，"
+    "此时再发出 `draft_reply` 会显得过时、突兀或多余。"
+)
 
 DEFAULT_GROUP_MEMORY_EXTRACT_PROMPT = (
     "你是 Spectra-bot 的后台长期记忆与群黑话提取器（群聊模式）。\n"
@@ -1182,6 +1196,59 @@ class JevConfig(BaseModel):
         title="高级决策提示词与判据",
         description="折叠高级项：微调 Jev 四组决策的指令与判据文本。",
         json_schema_extra={"x_collapsed": True},
+    )
+    still_fits_enabled: bool = Field(
+        default=True,
+        title="启用发送前过时复核",
+        description=(
+            "主模型生成草稿期间若群里新增外部消息，"
+            "则在发送前调用 Jev 复核回复是否仍然贴合语境"
+            "（需 Jev 已启用才实际生效）。"
+        ),
+    )
+    still_fits_skip_direct: bool = Field(
+        default=True,
+        title="发送前复核跳过直接触发",
+        description=(
+            "开启后，私聊与群聊直接 @机器人/引用机器人回复不执行发送前过时复核。"
+        ),
+    )
+    still_fits_min_new_messages: int = Field(
+        default=1,
+        ge=1,
+        title="触发复核最少新增消息数",
+        description="生成草稿期间同群至少新增这么多条外部用户消息时才触发发送前复核。",
+    )
+    still_fits_threshold: float = Field(
+        default=0.50,
+        ge=0.0,
+        le=1.0,
+        allow_inf_nan=False,
+        title="发送前复核放行阈值",
+        description=(
+            "发送前复核返回的 still_fits 概率低于该阈值（0~1）时判定为过时并取消发送。"
+        ),
+    )
+    still_fits_instructions: str = Field(
+        default=DEFAULT_JEV_STILL_FITS_INSTRUCTIONS,
+        title="发送前过时复核指令",
+        description=(
+            "用于判断草稿回复 `draft_reply` 在新增群消息 `new_messages` 后"
+            "是否仍适合发送的指令。"
+        ),
+        json_schema_extra={"x_widget": "textarea", "x_rows": 3},
+    )
+    still_fits_true: str = Field(
+        default=DEFAULT_JEV_STILL_FITS_TRUE,
+        title="发送前复核正向判据（仍适合发送）",
+        description="描述哪些情况下判定草稿仍贴合语境、可以正常发出（still_fits=true）。",
+        json_schema_extra={"x_widget": "textarea", "x_rows": 3},
+    )
+    still_fits_false: str = Field(
+        default=DEFAULT_JEV_STILL_FITS_FALSE,
+        title="发送前复核负向判据（过时取消）",
+        description="描述哪些情况下判定草稿已过时或突兀、应取消发送（still_fits=false）。",
+        json_schema_extra={"x_widget": "textarea", "x_rows": 3},
     )
 
     @property
@@ -2906,11 +2973,23 @@ HOT_RELOAD_AFFINITY_FIELDS: frozenset[str] = frozenset(
     {"enabled", "estranged_avoid_direct_prob"}
 )
 HOT_RELOAD_SESSION_FIELDS: frozenset[str] = frozenset({"default_persona_id"})
+HOT_RELOAD_JEV_FIELDS: frozenset[str] = frozenset(
+    {
+        "still_fits_enabled",
+        "still_fits_skip_direct",
+        "still_fits_min_new_messages",
+        "still_fits_threshold",
+        "still_fits_instructions",
+        "still_fits_true",
+        "still_fits_false",
+    }
+)
 HOT_RELOAD_FIELDS_BY_SECTION: dict[str, frozenset[str]] = {
     "napcat": HOT_RELOAD_NAPCAT_FIELDS,
     "access": HOT_RELOAD_ACCESS_FIELDS,
     "affinity": HOT_RELOAD_AFFINITY_FIELDS,
     "session": HOT_RELOAD_SESSION_FIELDS,
+    "jev": HOT_RELOAD_JEV_FIELDS,
 }
 
 

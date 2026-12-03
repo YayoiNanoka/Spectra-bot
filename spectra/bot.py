@@ -16,6 +16,7 @@ from spectra.affinity import AffinitySnapshot, resolve_user_affinity
 from spectra.config import (
     DEFAULT_STICKER_USAGE_PROMPT,
     HOT_RELOAD_AFFINITY_FIELDS,
+    HOT_RELOAD_JEV_FIELDS,
     HOT_RELOAD_NAPCAT_FIELDS,
     HOT_RELOAD_SESSION_FIELDS,
     AppConfig,
@@ -493,6 +494,12 @@ class SpectraBot:
                 self._config.session,
                 field_name,
                 getattr(new_config.session, field_name),
+            )
+        for field_name in HOT_RELOAD_JEV_FIELDS:
+            setattr(
+                self._config.jev,
+                field_name,
+                getattr(new_config.jev, field_name),
             )
 
         new_webui_url = self._config.napcat.webui_url.strip().rstrip("/")
@@ -1531,6 +1538,8 @@ class SpectraBot:
         resolved_stickers: list[StickerRecord] = []
         poke_sent_targets: list[str] = []
         reply_db_id: int | None = None
+        skip_reason: str | None = None
+        stale_check_payload: dict[str, Any] | None = None
         cancelled = False
 
         try:
@@ -1861,6 +1870,124 @@ class SpectraBot:
             reply_text = sanitize_outbound_reply_text(reply_text)
             final_reply_text = reply_text
 
+            draft_for_check = reply_text or " ".join(
+                f"[表情意图:{q}]" for q in sticker_queries
+            )
+            if (
+                draft_for_check
+                and decision.group_id is not None
+                and not (
+                    decision.batch_mentioned and self._config.jev.still_fits_skip_direct
+                )
+                and self._config.jev.still_fits_enabled
+                and self._jev_client is not None
+                and self._jev_client.is_configured
+                and self._message_store is not None
+            ):
+                later_rows = await self._message_store.get_group_messages(
+                    decision.group_id,
+                    limit=20,
+                    after_id=up_to_id,
+                )
+                self_id_norm = str(decision.self_id).strip()
+                new_user_msgs = [
+                    m
+                    for m in later_rows
+                    if m.role == "user" and str(m.user_id).strip() != self_id_norm
+                ]
+                if len(new_user_msgs) >= self._config.jev.still_fits_min_new_messages:
+                    threshold = self._config.jev.still_fits_threshold
+                    bot_name = self._config.napcat.bot_name
+                    original_batch = [
+                        f"[{m.sender_name or m.user_id}]: {m.content}"
+                        for m in decision.messages
+                    ]
+                    formatted_new_msgs = [
+                        f"[{m.sender_name or m.user_id}]: {m.content}"
+                        for m in new_user_msgs
+                    ]
+                    recent_for_check: list[str] = []
+                    for ctx_msg in context_messages[prefix_len:-1][-6:]:
+                        ctx_content = str(ctx_msg.get("content") or "").strip()
+                        if not ctx_content:
+                            continue
+                        if ctx_msg.get("role") == "assistant":
+                            recent_for_check.append(f"[{bot_name}(Bot)]: {ctx_content}")
+                        else:
+                            recent_for_check.append(ctx_content)
+                    try:
+                        sf_res = await self._jev_client.evaluate_still_fits(
+                            bot_name=bot_name,
+                            original_batch=original_batch,
+                            draft_reply=draft_for_check,
+                            new_messages=formatted_new_msgs,
+                            recent_messages=recent_for_check or None,
+                            threshold=threshold,
+                        )
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        logger.warning(
+                            "Pre-send still_fits check failed (%s: %s); failing open "
+                            "(session=%s, group=%s).",
+                            type(exc).__name__,
+                            exc,
+                            decision.session_key,
+                            decision.group_id,
+                        )
+                        stale_check_payload = {
+                            "triggered": True,
+                            "new_message_count": len(new_user_msgs),
+                            "new_message_ids": [m.id for m in new_user_msgs],
+                            "probability": None,
+                            "threshold": threshold,
+                            "cancelled": False,
+                            "degraded": True,
+                            "error": f"{type(exc).__name__}: {exc}",
+                            "draft_preview": draft_for_check[:200],
+                        }
+                    else:
+                        stale_check_payload = {
+                            "triggered": True,
+                            "new_message_count": len(new_user_msgs),
+                            "new_message_ids": [m.id for m in new_user_msgs],
+                            "probability": sf_res.probability,
+                            "threshold": threshold,
+                            "cancelled": not sf_res.still_fits,
+                            "degraded": sf_res.degraded,
+                            "error": sf_res.error,
+                            "draft_preview": draft_for_check[:200],
+                        }
+                        if not sf_res.still_fits:
+                            skip_reason = "cancelled_stale"
+                            reply_chars = len(reply_text)
+                            if poke_sent_targets:
+                                stale_check_payload["poke_already_sent"] = True
+                                logger.warning(
+                                    "Pre-send still_fits cancelled stale reply after "
+                                    "send_poke already executed (session=%s, group=%s, "
+                                    "prob=%s, threshold=%.2f, new_msgs=%d, "
+                                    "poke_sent_targets=%s).",
+                                    decision.session_key,
+                                    decision.group_id,
+                                    sf_res.probability,
+                                    threshold,
+                                    len(new_user_msgs),
+                                    poke_sent_targets,
+                                )
+                            else:
+                                logger.info(
+                                    "Pre-send still_fits cancelled stale reply "
+                                    "(session=%s, group=%s, prob=%s, threshold=%.2f, "
+                                    "new_msgs=%d).",
+                                    decision.session_key,
+                                    decision.group_id,
+                                    sf_res.probability,
+                                    threshold,
+                                    len(new_user_msgs),
+                                )
+                            return False
+
             outbound_stickers: list[OutboundSticker] = []
             if (
                 sticker_queries
@@ -2063,6 +2190,7 @@ class SpectraBot:
                     persona_id=persona.persona_id if persona is not None else None,
                     has_payload=capture,
                     source="gate",
+                    skip_reason=skip_reason,
                 )
                 await self._trace_logger.write(entry)
                 if capture and self._trace_payload_store is not None:
@@ -2103,6 +2231,8 @@ class SpectraBot:
                         "delivery": {
                             "dry_run": dry_run,
                             "reply_db_id": reply_db_id,
+                            "skip_reason": skip_reason,
+                            "stale_check": stale_check_payload,
                             "sticker_queries": sticker_queries,
                             "sticker_debug": sticker_debug,
                             "stickers_sent": [

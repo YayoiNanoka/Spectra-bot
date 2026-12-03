@@ -37,6 +37,9 @@ from spectra.config import (
     DEFAULT_JEV_RERANK_FALSE_CRITERIA,
     DEFAULT_JEV_RERANK_INSTRUCTIONS,
     DEFAULT_JEV_RERANK_TRUE_CRITERIA,
+    DEFAULT_JEV_STILL_FITS_FALSE,
+    DEFAULT_JEV_STILL_FITS_INSTRUCTIONS,
+    DEFAULT_JEV_STILL_FITS_TRUE,
     DEFAULT_STICKER_JEV_NONE_CRITERIA,
     DEFAULT_STICKER_JEV_SELECT_INSTRUCTIONS,
     JevConfig,
@@ -718,6 +721,20 @@ class JevStickerSelectResult:
     model: str = ""
     input_tokens: int = 0
     degraded: bool = False
+
+
+@dataclass(slots=True, frozen=True)
+class StillFitsResult:
+    """Normalized outcome of a pre-send ``still_fits`` stale-reply check."""
+
+    still_fits: bool
+    probability: float | None = None
+    model: str = ""
+    input_tokens: int = 0
+    degraded: bool = False
+    input_payload: dict[str, Any] | None = None
+    raw_response: dict[str, Any] | None = None
+    error: str | None = None
 
 
 class JevClient:
@@ -1611,3 +1628,149 @@ class JevClient:
             return "default", None
 
         return ("high" if choice == "high" else "default"), None
+
+    async def evaluate_still_fits(
+        self,
+        *,
+        bot_name: str,
+        original_batch: Sequence[str],
+        draft_reply: str,
+        new_messages: Sequence[str],
+        recent_messages: Sequence[str] | None = None,
+        threshold: float | None = None,
+    ) -> StillFitsResult:
+        """Check whether ``draft_reply`` still fits after ``new_messages`` arrived.
+
+        Uses Fail-Open degradation (``still_fits=True``) on any network,
+        timeout, or schema error so transient decision outages never drop valid
+        replies.
+        """
+        raw_threshold = (
+            self._config.still_fits_threshold if threshold is None else threshold
+        )
+        if (
+            isinstance(raw_threshold, bool)
+            or not isinstance(raw_threshold, int | float)
+            or not math.isfinite(float(raw_threshold))
+            or not (0.0 <= float(raw_threshold) <= 1.0)
+        ):
+            raise ValueError(
+                "threshold must be a finite float in [0.0, 1.0], "
+                f"got {raw_threshold!r}."
+            )
+        threshold_val = float(raw_threshold)
+
+        state: dict[str, Any] = {
+            "bot_name": bot_name.strip(),
+            "original_batch": [str(m) for m in original_batch if str(m).strip()],
+            "draft_reply": draft_reply.strip(),
+            "new_messages": [str(m) for m in new_messages if str(m).strip()],
+        }
+        if recent_messages:
+            cleaned_recent = [str(m) for m in recent_messages if str(m).strip()]
+            if cleaned_recent:
+                state["recent_messages"] = cleaned_recent
+
+        questions: dict[str, dict[str, Any]] = {
+            "still_fits": {
+                "type": "noul",
+                "instructions": _prompt_or_default(
+                    self._config.still_fits_instructions,
+                    DEFAULT_JEV_STILL_FITS_INSTRUCTIONS,
+                ),
+                "criteria": {
+                    "true": _prompt_or_default(
+                        self._config.still_fits_true,
+                        DEFAULT_JEV_STILL_FITS_TRUE,
+                    ),
+                    "false": _prompt_or_default(
+                        self._config.still_fits_false,
+                        DEFAULT_JEV_STILL_FITS_FALSE,
+                    ),
+                },
+            }
+        }
+
+        debug_out: dict[str, Any] = {}
+        try:
+            normalized = await self._post_decision(
+                state=state,
+                questions=questions,
+                operation="still_fits",
+                debug_out=debug_out,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning(
+                "Jev still_fits raised %s (%s); failing open.",
+                type(exc).__name__,
+                exc,
+            )
+            return StillFitsResult(
+                still_fits=True,
+                probability=None,
+                degraded=True,
+                input_payload=debug_out.get("input_payload"),
+                raw_response=debug_out.get("raw_response"),
+                error=f"{type(exc).__name__}: {exc}",
+            )
+
+        if normalized is None:
+            logger.warning("Jev still_fits returned no response; failing open.")
+            return StillFitsResult(
+                still_fits=True,
+                probability=None,
+                degraded=True,
+                input_payload=debug_out.get("input_payload"),
+                raw_response=debug_out.get("raw_response"),
+                error="jev_request_failed",
+            )
+
+        if "still_fits" not in normalized.answers:
+            logger.warning(
+                "Jev still_fits response missing 'still_fits' answer; failing open."
+            )
+            return StillFitsResult(
+                still_fits=True,
+                probability=None,
+                model=normalized.model,
+                input_tokens=normalized.input_tokens,
+                degraded=True,
+                input_payload=normalized.input_payload,
+                raw_response=normalized.raw_response,
+                error="missing_still_fits_answer",
+            )
+
+        raw_answer = normalized.answers["still_fits"]
+        prob = _parse_predicate_answer(
+            raw_answer,
+            protocol=self._profile.protocol,
+        )
+        if prob is None:
+            logger.warning(
+                "Jev still_fits response has invalid 'still_fits' value %r; "
+                "failing open.",
+                raw_answer,
+            )
+            return StillFitsResult(
+                still_fits=True,
+                probability=None,
+                model=normalized.model,
+                input_tokens=normalized.input_tokens,
+                degraded=True,
+                input_payload=normalized.input_payload,
+                raw_response=normalized.raw_response,
+                error="invalid_still_fits_answer",
+            )
+
+        return StillFitsResult(
+            still_fits=prob >= threshold_val,
+            probability=prob,
+            model=normalized.model,
+            input_tokens=normalized.input_tokens,
+            degraded=False,
+            input_payload=normalized.input_payload,
+            raw_response=normalized.raw_response,
+            error=None,
+        )
