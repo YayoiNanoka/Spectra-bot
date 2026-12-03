@@ -548,3 +548,47 @@ class TracePayloadStore:
             if isinstance(summary, dict):
                 matched.append(summary)
         return matched
+
+    async def list_summaries_for_session_range(
+        self,
+        session_key: str,
+        min_msg_id: int,
+        max_msg_id: int,
+    ) -> list[dict[str, Any]]:
+        """Return summary dicts linked to messages in ``[min_msg_id, max_msg_id]``."""
+        lo = int(min_msg_id)
+        hi = int(max_msg_id)
+        sk = session_key.strip()
+        if hi < lo or not sk:
+            return []
+        rows = await self._db.fetchall(
+            """
+            SELECT reply_db_id, batch_db_ids_json, summary_json
+            FROM trace_payloads
+            WHERE session_key = ?
+            ORDER BY created_at ASC, rowid ASC
+            """,
+            (sk,),
+        )
+        matched: list[dict[str, Any]] = []
+        for row in rows:
+            reply_raw = row["reply_db_id"]
+            hit = reply_raw is not None and lo <= int(reply_raw) <= hi
+            if not hit:
+                try:
+                    batch_ids = json.loads(str(row["batch_db_ids_json"]))
+                except ValueError:
+                    batch_ids = []
+                if isinstance(batch_ids, list) and any(
+                    isinstance(mid, int) and lo <= mid <= hi for mid in batch_ids
+                ):
+                    hit = True
+            if not hit:
+                continue
+            try:
+                summary = json.loads(str(row["summary_json"]))
+            except ValueError:
+                continue
+            if isinstance(summary, dict):
+                matched.append(summary)
+        return matched

@@ -906,8 +906,14 @@ const state = {
   chatTracePayloadCache: new Map(),
   chatDrawerLoading: false,
   chatLoadingMore: false,
+  chatMsgsLoading: false,
   chatSessionsReqSeq: 0,
   chatMsgsReqSeq: 0,
+  chatAutoRefresh: true,
+  chatPollTimer: null,
+  chatPollInFlight: false,
+  chatUnreadNewCount: 0,
+  chatSessionsSignature: "",
   rawErrors: [],
   saving: false,
   restartRequired: false,
@@ -993,12 +999,14 @@ function initElements() {
     chatActiveTitle: document.getElementById("chat-active-title"),
     chatActiveBadges: document.getElementById("chat-active-badges"),
     chatActiveKey: document.getElementById("chat-active-key"),
+    chatAutoRefreshToggle: document.getElementById("chat-auto-refresh-toggle"),
     btnChatMsgsRefresh: document.getElementById("btn-chat-msgs-refresh"),
     chatMsgSearch: document.getElementById("chat-msg-search"),
     chatFilterBotOnly: document.getElementById("chat-filter-bot-only"),
     chatFilterErrorsOnly: document.getElementById("chat-filter-errors-only"),
     chatStreamStatus: document.getElementById("chat-stream-status"),
     chatStreamScroll: document.getElementById("chat-stream-scroll"),
+    chatNewMsgPill: document.getElementById("chat-new-msg-pill"),
     btnChatLoadMore: document.getElementById("btn-chat-load-more"),
     chatMessagesStream: document.getElementById("chat-messages-stream"),
     chatWorkspace: document.querySelector(".chat-workspace"),
@@ -1198,6 +1206,7 @@ function stopAllPolling() {
   stopLogsPolling();
   stopNapcatPolling();
   stopStickerPolling();
+  stopChatPolling();
 }
 
 function openAuthModal(errorMessage = "") {
@@ -3067,6 +3076,9 @@ function switchPage(targetPage) {
   if (prevPage === "overview" && targetPage !== "overview") {
     stopNapcatPolling();
   }
+  if (prevPage === "chats" && targetPage !== "chats") {
+    stopChatPolling();
+  }
   if (prevPage === "stickers" && targetPage !== "stickers") {
     stopStickerPolling();
   }
@@ -3101,6 +3113,7 @@ function switchPage(targetPage) {
   } else if (targetPage === "chats") {
     reclampChatColumns();
     void loadChatSessions();
+    startChatPolling();
   } else if (targetPage === "personas") {
     void loadPersonas();
   } else if (targetPage === "stickers") {
@@ -8168,6 +8181,348 @@ function renderActiveChatHeader() {
   }
 }
 
+const CHAT_AUTO_REFRESH_STORAGE_KEY = "spectra.chatAutoRefresh";
+const CHAT_POLL_INTERVAL_MS = 3000;
+
+function loadChatAutoRefreshPref() {
+  try {
+    const raw = window.localStorage.getItem(CHAT_AUTO_REFRESH_STORAGE_KEY);
+    if (raw === "false" || raw === "0") return false;
+    if (raw === "true" || raw === "1") return true;
+  } catch {
+    // ignore storage access errors
+  }
+  return true;
+}
+
+function saveChatAutoRefreshPref(enabled) {
+  try {
+    window.localStorage.setItem(
+      CHAT_AUTO_REFRESH_STORAGE_KEY,
+      enabled ? "true" : "false"
+    );
+  } catch {
+    // ignore storage access errors
+  }
+}
+
+function syncChatAutoRefreshButton() {
+  const btn = els.chatAutoRefreshToggle;
+  if (!btn) return;
+  const active = Boolean(state.chatAutoRefresh);
+  btn.classList.toggle("is-active", active);
+  btn.setAttribute("aria-pressed", String(active));
+  const label = btn.querySelector(".auto-refresh-label");
+  if (label) {
+    label.textContent = active ? "自动刷新：开" : "自动刷新：关";
+  } else {
+    btn.textContent = active ? "自动刷新：开" : "自动刷新：关";
+  }
+}
+
+function buildChatSessionsSignature(sessions) {
+  return (Array.isArray(sessions) ? sessions : [])
+    .map((s) =>
+      [
+        s.session_key || "",
+        s.last_message_id ?? "",
+        s.message_count ?? "",
+        s.display_name || "",
+        s.last_sender_name || "",
+        s.last_content || "",
+        s.is_muted ? "1" : "0",
+        s.is_dry_run ? "1" : "0",
+      ].join("|")
+    )
+    .join("\n");
+}
+
+function updateChatNewMsgPill() {
+  const pill = els.chatNewMsgPill;
+  if (!pill) return;
+  if (state.chatUnreadNewCount > 0) {
+    pill.textContent = `↓ 有 ${state.chatUnreadNewCount} 条新消息`;
+    pill.classList.remove("hidden");
+  } else {
+    pill.classList.add("hidden");
+  }
+}
+
+function clearChatUnreadNewPill() {
+  state.chatUnreadNewCount = 0;
+  updateChatNewMsgPill();
+}
+
+function scrollChatStreamToBottom(smooth = true) {
+  const scrollEl = els.chatStreamScroll;
+  if (!scrollEl) return;
+  if (smooth && typeof scrollEl.scrollTo === "function") {
+    scrollEl.scrollTo({ top: scrollEl.scrollHeight, behavior: "smooth" });
+  } else {
+    scrollEl.scrollTop = scrollEl.scrollHeight;
+  }
+}
+
+function canScheduleChatPoll() {
+  const authModalOpen = Boolean(
+    els.authModal && !els.authModal.classList.contains("hidden")
+  );
+  return (
+    !authModalOpen &&
+    state.activePage === "chats" &&
+    state.chatAutoRefresh === true &&
+    document.visibilityState === "visible"
+  );
+}
+
+function stopChatPolling() {
+  if (state.chatPollTimer !== null) {
+    window.clearTimeout(state.chatPollTimer);
+    state.chatPollTimer = null;
+  }
+}
+
+function scheduleNextChatPoll() {
+  stopChatPolling();
+  if (!canScheduleChatPoll()) return;
+  state.chatPollTimer = window.setTimeout(() => {
+    state.chatPollTimer = null;
+    void pollChatIncremental();
+  }, CHAT_POLL_INTERVAL_MS);
+}
+
+function startChatPolling({ immediate = false } = {}) {
+  stopChatPolling();
+  if (!canScheduleChatPoll()) return;
+  if (immediate) {
+    void pollChatIncremental();
+  } else {
+    scheduleNextChatPoll();
+  }
+}
+
+async function refreshChatSessionsSilent() {
+  const sessionsReqSeq = state.chatSessionsReqSeq;
+  const typeSnapshot = state.chatTypeFilter || "all";
+  const querySnapshot = state.chatSessionQuery;
+  const params = new URLSearchParams();
+  params.set("chat_type", typeSnapshot);
+  if (querySnapshot) params.set("q", querySnapshot);
+  params.set("limit", "100");
+  try {
+    const res = await apiFetch(`/api/chats?${params.toString()}`);
+    if (res.status === 401) {
+      return { unauthorized: true };
+    }
+    if (
+      !res.ok ||
+      sessionsReqSeq !== state.chatSessionsReqSeq ||
+      querySnapshot !== state.chatSessionQuery ||
+      typeSnapshot !== (state.chatTypeFilter || "all")
+    ) {
+      return { unauthorized: false };
+    }
+    const nextSessions = Array.isArray(res.data?.sessions)
+      ? res.data.sessions
+      : [];
+    const nextSig = buildChatSessionsSignature(nextSessions);
+    if (nextSig === state.chatSessionsSignature) {
+      return { unauthorized: false };
+    }
+    const prevScrollTop = els.chatSessionList ? els.chatSessionList.scrollTop : 0;
+    state.chatSessions = nextSessions;
+    state.chatSessionsSignature = nextSig;
+    if (state.chatActiveSessionKey) {
+      const updatedActive = nextSessions.find(
+        (s) => s.session_key === state.chatActiveSessionKey
+      );
+      if (updatedActive) {
+        state.chatActiveSession = updatedActive;
+      }
+    }
+    renderChatSessionList();
+    renderActiveChatHeader();
+    if (els.chatSessionList) {
+      els.chatSessionList.scrollTop = prevScrollTop;
+    }
+  } catch {
+    // silent background poll: ignore transient network errors
+  }
+  return { unauthorized: false };
+}
+
+async function pollChatIncremental() {
+  if (state.chatPollInFlight) return;
+  if (!canScheduleChatPoll()) {
+    stopChatPolling();
+    return;
+  }
+  state.chatPollInFlight = true;
+  stopChatPolling();
+  let hitUnauthorized = false;
+
+  try {
+    const sessionSnapshot = state.chatActiveSessionKey;
+    const reqSeqSnapshot = state.chatMsgsReqSeq;
+    const querySnapshot = state.chatMsgQuery;
+
+    if (sessionSnapshot && !state.chatMsgsLoading) {
+      const hasExisting = state.chatMessages.length > 0;
+      const params = new URLSearchParams();
+      if (hasExisting) {
+        const maxId = state.chatMessages.reduce(
+          (acc, m) => Math.max(acc, Number(m.id) || 0),
+          0
+        );
+        const oldestId = state.chatOldestId ?? state.chatMessages[0].id;
+        params.set("after_id", String(maxId));
+        if (oldestId != null) {
+          params.set("since_msg_id", String(oldestId));
+        }
+        params.set("limit", "100");
+      } else {
+        params.set("limit", "50");
+      }
+      if (querySnapshot) params.set("q", querySnapshot);
+
+      const res = await apiFetch(
+        `/api/chats/${encodeURIComponent(sessionSnapshot)}/messages?${params.toString()}`
+      );
+      if (res.status === 401) {
+        hitUnauthorized = true;
+        stopAllPolling();
+        openAuthModal("访问令牌无效或已过期，请重新验证。");
+        return;
+      }
+      if (
+        res.ok &&
+        res.data &&
+        sessionSnapshot === state.chatActiveSessionKey &&
+        reqSeqSnapshot === state.chatMsgsReqSeq &&
+        querySnapshot === state.chatMsgQuery
+      ) {
+        const data = res.data;
+        const incomingMsgs = Array.isArray(data.messages) ? data.messages : [];
+        const incomingTraces = Array.isArray(data.traces) ? data.traces : [];
+        const incomingEpisodes = Array.isArray(data.episodes)
+          ? data.episodes
+          : [];
+        const incomingMap = data.traces_by_msg_id || {};
+
+        if (data.bot_name) state.chatBotName = data.bot_name;
+        if (data.bot_self_id !== undefined) {
+          state.chatBotSelfId = data.bot_self_id || null;
+        }
+        if (!hasExisting) {
+          state.chatHasMore = Boolean(data.has_more);
+        }
+
+        const prevVisibleIds = new Set(
+          getFilteredChatMessages().map((m) => m.id)
+        );
+        const existingIds = new Set(state.chatMessages.map((m) => m.id));
+        const newMsgs = incomingMsgs.filter((m) => !existingIds.has(m.id));
+        const addedCount = newMsgs.length;
+        if (addedCount > 0) {
+          state.chatMessages = [...state.chatMessages, ...newMsgs];
+          if (state.chatOldestId == null && state.chatMessages.length > 0) {
+            state.chatOldestId = state.chatMessages[0].id;
+          }
+        }
+
+        let tracesChanged = false;
+        for (const tr of incomingTraces) {
+          if (!tr || !tr.trace_id) continue;
+          const prev = state.chatTracesById.get(tr.trace_id);
+          if (!prev || JSON.stringify(prev) !== JSON.stringify(tr)) {
+            state.chatTracesById.set(tr.trace_id, tr);
+            tracesChanged = true;
+          }
+        }
+        for (const [mid, tids] of Object.entries(incomingMap)) {
+          const prev = state.chatTracesByMsgId.get(mid) || [];
+          const nextList = Array.isArray(tids) ? tids : [];
+          const merged = Array.from(new Set([...prev, ...nextList]));
+          if (merged.length !== prev.length) {
+            state.chatTracesByMsgId.set(mid, merged);
+            tracesChanged = true;
+          }
+        }
+
+        let episodesChanged = false;
+        if (incomingEpisodes.length > 0 || state.chatEpisodes.length > 0) {
+          const epById = new Map();
+          for (const ep of state.chatEpisodes) {
+            if (ep && ep.episode_id != null) epById.set(ep.episode_id, ep);
+          }
+          for (const ep of incomingEpisodes) {
+            if (ep && ep.episode_id != null) epById.set(ep.episode_id, ep);
+          }
+          const nextEpisodes = Array.from(epById.values()).sort(
+            (a, b) => (a.start_msg_id ?? 0) - (b.start_msg_id ?? 0)
+          );
+          if (
+            JSON.stringify(state.chatEpisodes) !== JSON.stringify(nextEpisodes)
+          ) {
+            state.chatEpisodes = nextEpisodes;
+            episodesChanged = true;
+          }
+        }
+
+        const nextVisibleMsgs = getFilteredChatMessages();
+        let visibleAddedCount = 0;
+        for (const m of nextVisibleMsgs) {
+          if (!prevVisibleIds.has(m.id)) {
+            visibleAddedCount += 1;
+          }
+        }
+
+        if (visibleAddedCount > 0 || tracesChanged || episodesChanged) {
+          const scrollEl = els.chatStreamScroll;
+          const prevScrollTop = scrollEl ? scrollEl.scrollTop : 0;
+          const nearBottom = scrollEl
+            ? scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight <
+              80
+            : true;
+
+          renderChatStream();
+
+          if (scrollEl) {
+            if (visibleAddedCount > 0) {
+              if (nearBottom) {
+                scrollChatStreamToBottom(true);
+                clearChatUnreadNewPill();
+              } else {
+                scrollEl.scrollTop = prevScrollTop;
+                state.chatUnreadNewCount += visibleAddedCount;
+                updateChatNewMsgPill();
+              }
+            } else {
+              scrollEl.scrollTop = prevScrollTop;
+            }
+          }
+        } else if (addedCount > 0 && els.chatStreamStatus) {
+          els.chatStreamStatus.textContent = `显示 ${nextVisibleMsgs.length} / ${state.chatMessages.length} 条 · Trace ${state.chatTracesById.size} 条`;
+        }
+      }
+    }
+
+    const listResult = await refreshChatSessionsSilent();
+    if (listResult.unauthorized) {
+      hitUnauthorized = true;
+      stopAllPolling();
+      openAuthModal("访问令牌无效或已过期，请重新验证。");
+    }
+  } catch {
+    // silent background poll: ignore transient network errors
+  } finally {
+    state.chatPollInFlight = false;
+    if (!hitUnauthorized && canScheduleChatPoll()) {
+      scheduleNextChatPoll();
+    }
+  }
+}
+
 function selectChatSession(sessionKey) {
   if (!sessionKey) return;
   const found =
@@ -8180,8 +8535,10 @@ function selectChatSession(sessionKey) {
   state.chatOldestId = null;
   state.chatHasMore = false;
   state.chatLoadingMore = false;
+  state.chatMsgsLoading = false;
   state.chatTracesById = new Map();
   state.chatTracesByMsgId = new Map();
+  clearChatUnreadNewPill();
   closeChatTraceDrawer();
   renderChatSessionList();
   renderActiveChatHeader();
@@ -8199,6 +8556,7 @@ async function loadChatSessions({ keepSelection = true } = {}) {
     const res = await apiFetch(`/api/chats?${params.toString()}`);
     if (reqSeq !== state.chatSessionsReqSeq) return;
     if (res.status === 401) {
+      stopAllPolling();
       openAuthModal("访问令牌无效或已过期，请重新验证。");
       return;
     }
@@ -8208,6 +8566,7 @@ async function loadChatSessions({ keepSelection = true } = {}) {
     }
     const data = res.data || {};
     state.chatSessions = Array.isArray(data.sessions) ? data.sessions : [];
+    state.chatSessionsSignature = buildChatSessionsSignature(state.chatSessions);
     const activeStillExists =
       keepSelection &&
       state.chatActiveSessionKey &&
@@ -8242,6 +8601,7 @@ async function loadChatMessages({ reset = true } = {}) {
     return;
   }
   const reqSeq = ++state.chatMsgsReqSeq;
+  state.chatMsgsLoading = true;
   if (!reset) {
     state.chatLoadingMore = true;
     if (els.btnChatLoadMore) {
@@ -8274,6 +8634,7 @@ async function loadChatMessages({ reset = true } = {}) {
     );
     if (reqSeq !== state.chatMsgsReqSeq) return;
     if (res.status === 401) {
+      stopAllPolling();
       openAuthModal("访问令牌无效或已过期，请重新验证。");
       return;
     }
@@ -8297,6 +8658,7 @@ async function loadChatMessages({ reset = true } = {}) {
       state.chatOldestId = data.oldest_id ?? null;
       state.chatTracesById = new Map();
       state.chatTracesByMsgId = new Map();
+      clearChatUnreadNewPill();
     } else {
       const existingIds = new Set(state.chatMessages.map((m) => m.id));
       const older = pageMsgs.filter((m) => !existingIds.has(m.id));
@@ -8338,6 +8700,7 @@ async function loadChatMessages({ reset = true } = {}) {
     );
   } finally {
     if (reqSeq === state.chatMsgsReqSeq) {
+      state.chatMsgsLoading = false;
       state.chatLoadingMore = false;
       if (els.btnChatLoadMore) {
         els.btnChatLoadMore.disabled = false;
@@ -8362,15 +8725,8 @@ function getLinkedMsgIdSet(traceId) {
   return set;
 }
 
-function renderChatStream() {
-  if (!els.chatMessagesStream) return;
-  els.chatMessagesStream.textContent = "";
-  if (els.btnChatLoadMore) {
-    els.btnChatLoadMore.classList.toggle("hidden", !state.chatHasMore);
-  }
-
-  const allMsgs = state.chatMessages;
-  const filtered = allMsgs.filter((msg) => {
+function getFilteredChatMessages() {
+  return state.chatMessages.filter((msg) => {
     const tids = state.chatTracesByMsgId.get(String(msg.id)) || [];
     const traces = tids
       .map((id) => state.chatTracesById.get(id))
@@ -8383,6 +8739,17 @@ function renderChatStream() {
     }
     return true;
   });
+}
+
+function renderChatStream() {
+  if (!els.chatMessagesStream) return;
+  els.chatMessagesStream.textContent = "";
+  if (els.btnChatLoadMore) {
+    els.btnChatLoadMore.classList.toggle("hidden", !state.chatHasMore);
+  }
+
+  const allMsgs = state.chatMessages;
+  const filtered = getFilteredChatMessages();
 
   if (els.chatStreamStatus) {
     els.chatStreamStatus.textContent = `显示 ${filtered.length} / ${allMsgs.length} 条 · Trace ${state.chatTracesById.size} 条`;
@@ -9207,6 +9574,45 @@ function bindEvents() {
       if (sk) selectChatSession(sk);
     });
   }
+  if (els.chatAutoRefreshToggle) {
+    els.chatAutoRefreshToggle.addEventListener("click", () => {
+      state.chatAutoRefresh = !state.chatAutoRefresh;
+      saveChatAutoRefreshPref(state.chatAutoRefresh);
+      syncChatAutoRefreshButton();
+      if (state.chatAutoRefresh) {
+        startChatPolling({ immediate: true });
+      } else {
+        stopChatPolling();
+      }
+    });
+  }
+  if (els.chatNewMsgPill) {
+    els.chatNewMsgPill.addEventListener("click", () => {
+      scrollChatStreamToBottom(true);
+      clearChatUnreadNewPill();
+    });
+  }
+  if (els.chatStreamScroll) {
+    els.chatStreamScroll.addEventListener("scroll", () => {
+      if (state.chatUnreadNewCount <= 0) return;
+      const distToBottom =
+        els.chatStreamScroll.scrollHeight -
+        els.chatStreamScroll.scrollTop -
+        els.chatStreamScroll.clientHeight;
+      if (distToBottom < 40) {
+        clearChatUnreadNewPill();
+      }
+    });
+  }
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") {
+      if (state.activePage === "chats" && state.chatAutoRefresh) {
+        startChatPolling({ immediate: true });
+      }
+    } else {
+      stopChatPolling();
+    }
+  });
   if (els.btnChatMsgsRefresh) {
     els.btnChatMsgsRefresh.addEventListener("click", () => {
       void loadChatMessages({ reset: true });
@@ -9538,6 +9944,8 @@ function bindEvents() {
             void selectChatTrace(prevSelectedTrace);
           }
         }
+        closeAuthModal();
+        startChatPolling();
       } else if (state.activePage === "personas") {
         await loadPersonas();
       } else if (state.activePage === "stickers") {
@@ -9679,6 +10087,8 @@ function observeSettingsTopbarHeight() {
 
 async function bootstrap() {
   initElements();
+  state.chatAutoRefresh = loadChatAutoRefreshPref();
+  syncChatAutoRefreshButton();
   applyPageDom();
   observeSettingsTopbarHeight();
   initTheme();

@@ -2563,6 +2563,7 @@ body.is-chat-resizing {
 
 /* Column 2: QQ-Style Chat Stream */
 .chat-stream-pane {
+  position: relative;
   flex: 1 1 auto; min-width: 0; min-height: 0;
   display: flex; flex-direction: column; background: var(--bg);
 }
@@ -2577,7 +2578,40 @@ body.is-chat-resizing {
 .chat-active-title { font-size: 14.5px; font-weight: 600; }
 .chat-active-key { font-size: 11.5px; color: var(--text-subtle); }
 .chat-badges-inline { display: inline-flex; align-items: center; gap: 4px; flex-wrap: wrap; }
-.chat-stream-actions { display: flex; align-items: center; gap: 6px; flex: 0 0 auto; }
+.chat-stream-actions { display: flex; align-items: center; gap: 6px; flex: 0 0 auto; flex-wrap: wrap; }
+
+.chat-auto-refresh-toggle {
+  display: inline-flex; align-items: center; gap: 7px; border-radius: 999px;
+  border: 1px solid var(--border); background: var(--bg-input); color: var(--text-muted);
+  font-weight: 600; transition: border-color 0.16s ease, background 0.16s ease, color 0.16s ease;
+}
+.chat-auto-refresh-toggle:hover:not(:disabled) {
+  border-color: var(--accent); color: var(--text);
+}
+.chat-auto-refresh-toggle .auto-refresh-dot {
+  width: 8px; height: 8px; border-radius: 50%; background: var(--text-subtle); flex-shrink: 0;
+}
+.chat-auto-refresh-toggle.is-active {
+  border-color: rgba(16, 185, 129, 0.55); background: rgba(16, 185, 129, 0.12); color: #059669;
+}
+[data-theme="dark"] .chat-auto-refresh-toggle.is-active { color: #34d399; }
+.chat-auto-refresh-toggle.is-active .auto-refresh-dot { background: #10b981; }
+
+.chat-new-msg-pill {
+  position: absolute; left: 50%; bottom: 18px; transform: translateX(-50%); z-index: 12;
+  display: inline-flex; align-items: center; gap: 6px; padding: 7px 14px; border-radius: 999px;
+  border: 1px solid var(--accent); background: var(--accent); color: #ffffff;
+  font-size: 12.5px; font-weight: 600; cursor: pointer;
+  box-shadow: 0 6px 18px rgba(15, 23, 42, 0.22);
+  transition: transform 0.16s ease, box-shadow 0.16s ease, opacity 0.16s ease;
+}
+.chat-new-msg-pill:hover {
+  transform: translateX(-50%) translateY(-1px);
+  box-shadow: 0 8px 22px rgba(15, 23, 42, 0.28);
+}
+[data-theme="dark"] .chat-new-msg-pill {
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
+}
 
 .chat-stream-filters {
   padding: 8px 14px; border-bottom: 1px solid var(--border); background: var(--bg-elevated);

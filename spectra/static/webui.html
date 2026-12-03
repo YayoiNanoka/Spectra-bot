@@ -198,6 +198,16 @@
                   <span class="dry-run-dot" aria-hidden="true"></span>
                   <span class="dry-run-label">静默测试（Dry-Run）：关闭</span>
                 </button>
+                <button
+                  id="chat-auto-refresh-toggle"
+                  type="button"
+                  class="btn btn-sm chat-auto-refresh-toggle is-active"
+                  aria-pressed="true"
+                  title="每 3 秒自动增量拉取新消息与 Trace"
+                >
+                  <span class="auto-refresh-dot" aria-hidden="true"></span>
+                  <span class="auto-refresh-label">自动刷新：开</span>
+                </button>
                 <button type="button" class="btn btn-secondary btn-sm" data-jump-settings="trace">策略设置</button>
                 <button id="btn-chat-msgs-refresh" class="btn btn-secondary btn-sm" type="button">刷新对话</button>
               </div>
@@ -231,6 +241,14 @@
                 <div class="loading-state">请选择左侧会话查看 QQ 聊天室回放与全链路 Trace。</div>
               </div>
             </div>
+            <button
+              id="chat-new-msg-pill"
+              type="button"
+              class="chat-new-msg-pill hidden"
+              aria-live="polite"
+            >
+              ↓ 有 0 条新消息
+            </button>
           </div>
 
           <div
