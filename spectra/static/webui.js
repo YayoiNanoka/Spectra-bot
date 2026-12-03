@@ -25,6 +25,7 @@ const ENUM_LABELS = {
   never: "永不发送 (never)",
   system_one: "System One 决策协议 (system_one)",
   openai_decision: "OpenAI 决策协议 (openai_decision)",
+  openai_chat: "通用 OpenAI 兼容 LLM（如 DeepSeek）(openai_chat)",
   random: "随机区间 (random)",
   log: "对数延迟 (log)",
   regex: "正则表达式 (regex)",

@@ -26,7 +26,7 @@ OPENROUTER_REFERER = "https://github.com/YayoiNanoka/Spectra-bot"
 OPENROUTER_TITLE = "Spectra-bot"
 OPENCODE_SESSION_HEADER = "x-opencode-session"
 
-DecisionProtocol = Literal["system_one", "openai_decision"]
+DecisionProtocol = Literal["system_one", "openai_decision", "openai_chat"]
 EmbeddingDimensionsMode = Literal["auto", "always", "never"]
 
 _OPENROUTER_JEV_ZERO_PATCH_RE = re.compile(r"^(typesafe/jev-\d+\.\d+)\.0$")
@@ -226,7 +226,7 @@ class DecisionEndpointProfile:
 
 def _resolve_decision_protocol(
     parsed: httpx.URL | None,
-    requested_protocol: Literal["auto", "system_one", "openai_decision"],
+    requested_protocol: Literal["auto", "system_one", "openai_decision", "openai_chat"],
 ) -> DecisionProtocol:
     if requested_protocol != "auto":
         return requested_protocol
@@ -243,17 +243,62 @@ def _resolve_decision_protocol(
     return "system_one"
 
 
+def _resolve_openai_chat_endpoint(raw: str, parsed: httpx.URL | None) -> str:
+    """Resolve an OpenAI-compatible ``/chat/completions`` POST endpoint URL.
+
+    Idempotently handles bare hosts (``https://api.deepseek.com``), versioned
+    base URLs (``.../v1``, ``.../v4``), and full ``.../chat/completions`` URLs
+    without ever producing duplicated ``/v1/v1`` or
+    ``/chat/completions/chat/completions`` segments.
+    """
+    if (
+        parsed is None
+        or parsed.scheme.lower() not in ("http", "https")
+        or not parsed.host
+    ):
+        stripped = raw.rstrip("/")
+        if stripped.endswith("/chat/completions"):
+            return stripped
+        segments = [seg for seg in stripped.split("/") if seg]
+        if any(_EMBEDDING_VERSION_SEGMENT_RE.match(seg) for seg in segments):
+            return f"{stripped}/chat/completions"
+        return f"{stripped}/v1/chat/completions"
+
+    host = parsed.host
+    path = parsed.path.rstrip("/")
+    if path.endswith("/chat/completions"):
+        return str(parsed.copy_with(path=path))
+
+    if _host_matches(host, "opencode.ai") and (
+        path.endswith("/zen/go/v1") or path.endswith("/zen/go")
+    ):
+        return str(parsed.copy_with(path="/inference/go/openai/v1/chat/completions"))
+
+    if _host_matches(host, "openrouter.ai") and path == "":
+        return str(parsed.copy_with(path="/api/v1/chat/completions"))
+
+    segments = [seg for seg in path.split("/") if seg]
+    if any(_EMBEDDING_VERSION_SEGMENT_RE.match(seg) for seg in segments):
+        new_path = f"{path}/chat/completions"
+    else:
+        new_path = f"{path}/v1/chat/completions"
+    return str(parsed.copy_with(path=new_path))
+
+
 def resolve_decision_endpoint(
     base_url: str,
     *,
-    protocol: Literal["auto", "system_one", "openai_decision"] = "auto",
+    protocol: Literal["auto", "system_one", "openai_decision", "openai_chat"] = "auto",
 ) -> str:
-    """Resolve the full POST endpoint URL for System One or OpenAI Decisions."""
+    """Resolve the full POST endpoint URL for decision APIs."""
     raw = base_url.strip()
     if not raw:
         return ""
     parsed = _parse_url(raw)
     effective_protocol = _resolve_decision_protocol(parsed, protocol)
+
+    if effective_protocol == "openai_chat":
+        return _resolve_openai_chat_endpoint(raw, parsed)
 
     if parsed is None or not parsed.scheme or not parsed.host:
         stripped = raw.rstrip("/")
@@ -291,7 +336,7 @@ def _normalize_decision_model(
     protocol: DecisionProtocol,
 ) -> str:
     normalized = model.strip()
-    if not normalized or not host:
+    if not normalized or not host or protocol == "openai_chat":
         return normalized
 
     if _host_matches(host, "openrouter.ai") and protocol == "system_one":
