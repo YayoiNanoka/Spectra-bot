@@ -122,12 +122,27 @@ async def test_meta_is_public_and_never_leaks_secrets(tmp_path: Path) -> None:
 
     data = await resp.get_json()
     assert data == {
-        "version": data["version"],
+        "auth_required": True,
+        "authenticated": False,
+    }
+
+    authed_resp = await client.get(
+        "/api/meta",
+        headers={"Authorization": "Bearer tok-super-secret"},
+    )
+    assert authed_resp.status_code == 200
+    authed_text = await authed_resp.get_data(as_text=True)
+    assert "sk-super-secret-llm" not in authed_text
+    assert "tok-super-secret" not in authed_text
+    authed_data = await authed_resp.get_json()
+    assert authed_data == {
+        "version": authed_data["version"],
         "config_path": str(cfg_path),
         "auth_required": True,
+        "authenticated": True,
         "bot_running": True,
     }
-    assert isinstance(data["version"], str) and data["version"]
+    assert isinstance(authed_data["version"], str) and authed_data["version"]
 
 
 async def test_auth_token_enforced_across_all_config_endpoints(tmp_path: Path) -> None:
@@ -456,13 +471,20 @@ async def test_webui_server_ephemeral_port_lifecycle_and_http_requests(
 
             meta_resp = await client.get("/api/meta")
             assert meta_resp.status_code == 200
-            assert meta_resp.json()["auth_required"] is True
-            assert meta_resp.json()["bot_running"] is False
+            assert meta_resp.json() == {
+                "auth_required": True,
+                "authenticated": False,
+            }
 
             unauth_resp = await client.get("/api/config")
             assert unauth_resp.status_code == 401
 
             headers = {"Authorization": "Bearer live-token"}
+            auth_meta_resp = await client.get("/api/meta", headers=headers)
+            assert auth_meta_resp.status_code == 200
+            assert auth_meta_resp.json()["auth_required"] is True
+            assert auth_meta_resp.json()["authenticated"] is True
+            assert auth_meta_resp.json()["bot_running"] is False
             cfg_resp = await client.get("/api/config", headers=headers)
             assert cfg_resp.status_code == 200
             payload = cfg_resp.json()["config"]

@@ -87,6 +87,18 @@ _SAFE_RASTER_IMAGE_MIMES: frozenset[str] = frozenset(
 _AVATAR_MAX_BYTES = 512 * 1024  # 512 KiB
 _AVATAR_MAX_REDIRECTS = 3
 _SANDBOX_MEDIA_CSP = "default-src 'none'; sandbox"
+_INDEX_HTML_CSP = (
+    "default-src 'self'; "
+    "script-src 'self'; "
+    "style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' blob: data:; "
+    "connect-src 'self'; "
+    "font-src 'self' data:; "
+    "object-src 'none'; "
+    "frame-ancestors 'none'; "
+    "base-uri 'self'"
+)
+_FORBIDDEN_HOST_CHARS = frozenset("/\\@?#")
 _LOOPBACK_HOSTNAMES: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
 _SENSITIVE_HEADER_NAMES: frozenset[str] = frozenset(
     {
@@ -863,6 +875,66 @@ def _serialize_session_diary(rec: SessionDiaryRecord) -> dict[str, Any]:
     }
 
 
+def _parse_forwarded_host(raw: str) -> str | None:
+    """Parse and validate the first ``X-Forwarded-Host`` entry as ``host[:port]``."""
+    first = raw.split(",", 1)[0].strip()
+    if not first or any(ch.isspace() or ch in _FORBIDDEN_HOST_CHARS for ch in first):
+        return None
+    try:
+        parsed = urlsplit(f"http://{first}")
+        _ = parsed.port
+    except ValueError:
+        return None
+    if (
+        not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.path
+        or parsed.query
+        or parsed.fragment
+        or parsed.netloc.lower() != first.lower()
+    ):
+        return None
+    return first.lower()
+
+
+def _effective_request_scheme_and_host(
+    req: Any,
+    *,
+    trust_proxy_headers: bool = False,
+) -> tuple[str, str]:
+    """Return effective ``(scheme, host)`` for same-origin CSRF verification.
+
+    When ``trust_proxy_headers`` is ``False``, forwarded proxy headers are
+    ignored completely. When ``True``, ``X-Forwarded-Proto`` (strictly ``http``
+    or ``https``) and ``X-Forwarded-Host`` (validated single ``host[:port]``)
+    override ``req.scheme`` / ``req.host``, falling back safely on malformed
+    values.
+    """
+    req_scheme = (getattr(req, "scheme", None) or "http").strip().lower()
+    req_host = (getattr(req, "host", None) or "").strip().lower()
+    if not trust_proxy_headers:
+        return req_scheme, req_host
+
+    headers = getattr(req, "headers", None)
+    if headers is None:
+        return req_scheme, req_host
+
+    raw_proto = headers.get("X-Forwarded-Proto", "")
+    if raw_proto:
+        first_proto = raw_proto.split(",", 1)[0].strip().lower()
+        if first_proto in {"http", "https"}:
+            req_scheme = first_proto
+
+    raw_host = headers.get("X-Forwarded-Host", "")
+    if raw_host:
+        parsed_host = _parse_forwarded_host(raw_host)
+        if parsed_host is not None:
+            req_host = parsed_host
+
+    return req_scheme, req_host
+
+
 def create_webui_app(
     webui_config: WebUIConfig,
     *,
@@ -909,6 +981,7 @@ def create_webui_app(
     effective_bind_host = webui_config.host if bind_host is None else bind_host
     expected_token = webui_config.auth_token.strip()
     auth_required = bool(expected_token)
+    trust_proxy_headers = bool(webui_config.trust_proxy_headers)
     extra_import_roots = [Path(p) for p in (allowed_import_roots or ())]
     try:
         runtime_baseline_cfg: AppConfig | None = load_config(resolved_config_path)
@@ -1319,14 +1392,20 @@ def create_webui_app(
         resp.headers["WWW-Authenticate"] = "Bearer"
         return resp, 401
 
-    def _check_auth() -> tuple[Response, int] | None:
+    def _is_authenticated() -> bool:
         if not auth_required:
-            return None
+            return True
         provided = _extract_request_token()
-        if not provided or not hmac.compare_digest(
-            provided.encode("utf-8"),
-            expected_token.encode("utf-8"),
-        ):
+        return bool(
+            provided
+            and hmac.compare_digest(
+                provided.encode("utf-8"),
+                expected_token.encode("utf-8"),
+            )
+        )
+
+    def _check_auth() -> tuple[Response, int] | None:
+        if not _is_authenticated():
             return _unauthorized_response()
         return None
 
@@ -1371,10 +1450,12 @@ def create_webui_app(
 
     def _check_same_origin() -> tuple[Response, int] | None:
         sec_fetch_site = request.headers.get("Sec-Fetch-Site", "").strip().lower()
-        if sec_fetch_site == "cross-site":
+        if sec_fetch_site and sec_fetch_site not in {"same-origin", "none"}:
             return _forbidden_cross_origin()
-        req_scheme = (request.scheme or "http").lower()
-        req_host = (request.host or "").lower()
+        req_scheme, req_host = _effective_request_scheme_and_host(
+            request,
+            trust_proxy_headers=trust_proxy_headers,
+        )
         origin = request.headers.get("Origin", "").strip()
         if origin:
             parsed = urlsplit(origin)
@@ -1508,7 +1589,12 @@ def create_webui_app(
         loaded = _load_static_asset("webui.html")
         assert loaded is not None
         data, content_type = loaded
-        return Response(data, status=200, mimetype=content_type)
+        return Response(
+            data,
+            status=200,
+            mimetype=content_type,
+            headers={"Content-Security-Policy": _INDEX_HTML_CSP},
+        )
 
     @app.get("/static/<path:filename>")
     async def _serve_static(filename: str) -> Response | tuple[Response, int]:
@@ -1520,11 +1606,19 @@ def create_webui_app(
 
     @app.get("/api/meta")
     async def _get_meta() -> Response:
+        if auth_required and not _is_authenticated():
+            return jsonify(
+                {
+                    "auth_required": True,
+                    "authenticated": False,
+                }
+            )
         return jsonify(
             {
                 "version": version,
                 "config_path": str(resolved_config_path),
                 "auth_required": auth_required,
+                "authenticated": True,
                 "bot_running": bot_running,
             }
         )

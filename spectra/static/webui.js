@@ -4293,12 +4293,17 @@ async function loadMeta() {
     throw new Error("无法加载服务元信息。");
   }
   state.meta = res.data;
-  els.metaVersion.textContent = `v${res.data.version}`;
-  els.metaConfigPath.textContent = res.data.config_path;
-  els.metaConfigPath.title = res.data.config_path;
+  const isUnauthenticated = res.data.authenticated === false;
+  els.metaVersion.textContent = res.data.version ? `v${res.data.version}` : "v--";
+  const cfgPath = typeof res.data.config_path === "string" ? res.data.config_path : "";
+  els.metaConfigPath.textContent = cfgPath || (isUnauthenticated ? "需登录查看" : "config.json");
+  els.metaConfigPath.title = cfgPath || "配置文件路径";
 
   els.metaStatus.classList.remove("running", "standalone");
-  if (res.data.bot_running) {
+  if (isUnauthenticated) {
+    els.metaStatus.classList.add("standalone");
+    els.metaStatusText.textContent = "等待验证";
+  } else if (res.data.bot_running) {
     els.metaStatus.classList.add("running");
     els.metaStatusText.textContent = "随 Bot 运行";
   } else {
@@ -10090,6 +10095,11 @@ function bindEvents() {
     els.authError.classList.add("hidden");
     const ok = await loadSchemaAndConfig();
     if (ok) {
+      try {
+        await loadMeta();
+      } catch (_) {
+        // Keep previously loaded meta if refresh fails transiently.
+      }
       if (state.activePage === "overview") {
         await loadOverview();
       } else if (state.activePage === "chats") {
@@ -10254,8 +10264,11 @@ async function bootstrap() {
   bindEvents();
   try {
     await loadMeta();
-    if (state.meta.auth_required && !getAuthToken()) {
-      openAuthModal();
+    if (
+      state.meta.auth_required &&
+      (!getAuthToken() || state.meta.authenticated === false)
+    ) {
+      openAuthModal(getAuthToken() ? "令牌无效或已过期，请重试。" : "");
       return;
     }
     const loaded = await loadSchemaAndConfig();

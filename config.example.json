@@ -249,7 +249,8 @@
     "enabled": true,
     "host": "127.0.0.1",
     "port": 6200,
-    "auth_token": ""
+    "auth_token": "",
+    "trust_proxy_headers": false
   },
   "stickers": {
     "enabled": true,

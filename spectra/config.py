@@ -2055,6 +2055,15 @@ class WebUIConfig(BaseModel):
             "监听非本地地址时强烈建议设置。"
         ),
     )
+    trust_proxy_headers: bool = Field(
+        default=False,
+        title="信任反向代理请求头",
+        description=(
+            "默认关闭以防止客户端伪造请求头；仅当 WebUI 监听本机或内网并运行在"
+            "受信任的 HTTPS 反向代理（如 Cloudflare Tunnel / Nginx）后方时开启，"
+            "用于识别 X-Forwarded-Proto 与 X-Forwarded-Host 避免跨协议 CSRF 误拦。"
+        ),
+    )
 
 
 class StickerPromptsConfig(BaseModel):
