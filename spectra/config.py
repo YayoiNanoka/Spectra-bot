@@ -3165,20 +3165,35 @@ class DirectorConfig(BaseModel):
         jev: JevConfig | None = None,
         llm: LLMConfig | None = None,
     ) -> tuple[str, str, str, dict[str, str]]:
-        """Resolve ``(base_url, api_key, model, custom_headers)`` with fallback."""
+        """Resolve ``(base_url, api_key, model, headers)`` from a single source."""
+        if self.base_url.strip():
+            return (
+                self.base_url.strip(),
+                self.api_key.strip(),
+                self.model.strip(),
+                dict(self.custom_headers),
+            )
         jev_ok = (
             jev is not None
             and jev.protocol == "openai_chat"
             and bool(jev.base_url.strip())
         )
-        sources = [s for s in (self, jev if jev_ok else None, llm) if s is not None]
-        base_url = next((s.base_url.strip() for s in sources if s.base_url.strip()), "")
-        api_key = next((s.api_key.strip() for s in sources if s.api_key.strip()), "")
-        model = next((s.model.strip() for s in sources if s.model.strip()), "")
-        headers = next(
-            (dict(s.custom_headers) for s in sources if s.custom_headers), {}
+        src: JevConfig | LLMConfig | None = jev if jev_ok else llm
+        if src is None:
+            return (
+                "",
+                self.api_key.strip(),
+                self.model.strip(),
+                dict(self.custom_headers),
+            )
+        return (
+            src.base_url.strip(),
+            self.api_key.strip() or src.api_key.strip(),
+            self.model.strip() or src.model.strip(),
+            dict(self.custom_headers)
+            if self.custom_headers
+            else dict(src.custom_headers),
         )
-        return base_url, api_key, model, headers
 
 
 class AppConfig(BaseModel):

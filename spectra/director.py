@@ -128,6 +128,12 @@ def _as_str(v: Any) -> str | None:
     return None if v is None else (str(v).strip() or None)
 
 
+def _as_bool(v: Any) -> bool:
+    if isinstance(v, bool):
+        return v
+    return isinstance(v, str) and v.strip().lower() == "true"
+
+
 def _parse_int_list(raw: Any) -> tuple[int, ...]:
     if not isinstance(raw, Sequence) or isinstance(raw, str | bytes):
         return ()
@@ -219,7 +225,9 @@ def parse_director_response(
     decision = DirectorDecision(
         action=action,
         target_msg_id=_as_int(raw_dec.get("target_msg_id")) if is_reply else None,
-        should_quote=bool(raw_dec.get("should_quote", False)) if is_reply else False,
+        should_quote=_as_bool(raw_dec.get("should_quote", False))
+        if is_reply
+        else False,
         reply_aspects=aspects if is_reply else (),
         effort=eff,
         reason=str(raw_dec.get("reason") or "").strip(),

@@ -22,6 +22,7 @@ from spectra.director import (
     DirectorClient,
     DirectorMessageUpdate,
     build_director_system_prompt,
+    parse_director_response,
 )
 from spectra.log_system import redact_secrets
 from spectra.messages import MessageStore
@@ -105,6 +106,28 @@ def test_director_config_connection_fallback() -> None:
     )
     res = DirectorConfig(model="deepseek-v3").resolve_connection(jev=j2, llm=llm)
     assert res[:3] == ("https://api.deepseek.com/v1", "sk-ds", "deepseek-v3")
+
+    # Explicit director.base_url with empty api_key never leaks jev/llm secrets.
+    local_dir = DirectorConfig(base_url="http://127.0.0.1:11434/v1", model="qwen3:8b")
+    assert local_dir.resolve_connection(jev=j2, llm=llm) == (
+        "http://127.0.0.1:11434/v1",
+        "",
+        "qwen3:8b",
+        {},
+    )
+    # Keyless jev(openai_chat) must never cross-borrow llm.api_key.
+    j_nokey = JevConfig(
+        base_url="http://127.0.0.1:8000/v1",
+        api_key="",
+        model="local-jev",
+        protocol="openai_chat",
+    )
+    assert DirectorConfig().resolve_connection(jev=j_nokey, llm=llm) == (
+        "http://127.0.0.1:8000/v1",
+        "",
+        "local-jev",
+        {},
+    )
 
 
 @pytest.mark.asyncio
@@ -232,6 +255,16 @@ async def test_topic_store_crud_vision_cross_group_and_expiration() -> None:
             and ov[0].id == topics[0].id
             and ov[0].end_reason == "pool_overflow"
         )
+        # Reassigning a message owned by another active or archived topic is rejected.
+        t_active_msgs = await ts.get_topic_messages("100", topics[1].id)
+        assert await ts.assign_message("group:100", m1, 1, topics[2].id) is None
+        assert (
+            await ts.assign_message("group:100", t_active_msgs[0].id, 6, topics[2].id)
+            is None
+        )
+        m1_rec = await ms.get_message(m1)
+        assert m1_rec is not None and m1_rec.topic_id == t1.id
+
         nightly = await ts.archive_all_active_topics(
             "group:100", reason="nightly_reset", now=4000
         )
@@ -420,3 +453,17 @@ async def test_director_client_fail_closed_on_errors(resp_fn: Any) -> None:
         async with DirectorClient(cfg, http_client=hc) as client:
             res = await client.evaluate(pending_messages=[{"id": 1, "content": "hi"}])
     assert res.degraded and res.decision.action == "ignore" and not res.message_updates
+
+
+def test_parse_director_response_strict_should_quote_bool() -> None:
+    p_false = parse_director_response(
+        {
+            "message_updates": [],
+            "decision": {"action": "reply", "should_quote": "false"},
+        }
+    )
+    p_true = parse_director_response(
+        {"message_updates": [], "decision": {"action": "reply", "should_quote": "TRUE"}}
+    )
+    assert p_false is not None and p_false[1].should_quote is False
+    assert p_true is not None and p_true[1].should_quote is True

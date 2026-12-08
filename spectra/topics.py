@@ -294,6 +294,9 @@ class TopicStore:
             )
             if mrow is None or str(mrow["group_id"] or "") != gid:
                 return None
+            existing_tid = mrow["topic_id"]
+            if existing_tid is not None and int(existing_tid) != topic.id:
+                return None
             mseq = (
                 int(mrow["group_seq"])
                 if mrow["group_seq"] is not None
@@ -302,7 +305,7 @@ class TopicStore:
             seq = int(group_seq) if group_seq is not None else mseq
             sender = sender_name.strip() or str(mrow["sender_name"] or "").strip()
             bot = bool(is_bot) or str(mrow["role"]) == "assistant"
-            same = mrow["topic_id"] is not None and int(mrow["topic_id"]) == topic.id
+            same = existing_tid is not None and int(existing_tid) == topic.id
             if not same:
                 await tx.execute(
                     "UPDATE messages SET topic_id = ? WHERE id = ? AND group_id = ?",
