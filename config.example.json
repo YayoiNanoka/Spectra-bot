@@ -384,5 +384,24 @@
     "allow_owner_private": false,
     "nightly_context_reset_enabled": true,
     "nightly_context_reset_time": "03:45"
+  },
+  "director": {
+    "enabled": false,
+    "base_url": "",
+    "api_key": "",
+    "model": "",
+    "custom_headers": {},
+    "timeout_sec": 8.0,
+    "max_tokens": 768,
+    "temperature": 0.0,
+    "extra_body": {},
+    "topic_expire_messages": 50,
+    "topic_promote_min_messages": 3,
+    "max_active_topics": 8,
+    "unassigned_window_messages": 15,
+    "recent_context_messages": 8,
+    "recall_top_k": 3,
+    "system_prompt": "你是群聊并发话题场控决策引擎（Director）。请结合静态上下文（人设、群画像、群黑话）与用户消息中的动态 JSON 状态，对 `pending_messages` 逐条完成语义标注，并给出本轮群聊的整体行动决策。\n必须严格遵循以下 6 项判断规则：\n1. 语义完整性（completeness）：逐条判断消息是 `complete`（意思已表达完整，如独立陈述、明确提问、完整吐槽或表情/图片表意明确）还是 `incomplete`（明显话没说完、正在连发拆句、只发了开头或铺垫）。\n2. 话题池 CRUD（topic_op）：对照 `active_topics` 与 `unassigned_messages` 决定每条消息归属：\n   - `assign`：语义属于某个已有活跃话题，必须填写该活跃话题的合法 `topic_id`，可附带简短 `summary_update` 更新话题进展；\n   - `promote_new`：不要急着为 1~2 句零星短聊新建话题；仅当散消息（`unassigned_messages` 与本批 `pending_messages`）中已累积至少 {topic_promote_min_messages} 条语义紧密相关的实质互动时，才结晶晋升为正式话题，并在 `seed_msg_ids` 中列出构成该话题的全部种子消息 `id`，同时给出简洁的 `title`（4~16字）与 `summary`（20~60字）；\n   - `none`：零散寒暄、纯刷屏或尚未凑成话题的短消息，暂不归属；\n   - 特别注意：**识图后的图片、游戏截图、梗图与表情包同样按其语义归属对应话题**（例如正在聊某游戏时发的游戏截图应 `assign` 到对应话题，而不是孤立丢弃）。\n3. 社交指向（addressee）与防抢话：逐条标注 `to_bot`（明确对机器人说话/@机器人/延续与机器人对话）、`to_other`（明显在和特定其他群友私聊式互动、对线或争执）、`open_to_group`（面向全群抛出开放话题、求助、玩梗或分享）或 `self_mutter`（自言自语、随口感慨）。他人正在一对一聊天或对线时严禁抢话打断。\n4. 语境契合度：结合人设精简卡、本群画像、本群黑话及前置召回记忆 `recalled_memories`，准确理解群内暗语、梗与人物背景，判断机器人此刻插话是否贴合人设且自然。\n5. 克制沉默优先：输出整体行动 `action`：`reply`（自然接话）、`wait`（说话人话没说完或正在连发，稍等后续消息）、`ignore`（无需介入，保持安静）。拿不准时优先 `ignore` 或 `wait`。\n6. 回复指导：仅当 `action` 为 `reply` 时，明确指定最值得回应的 `target_msg_id`、`should_quote`（群聊刷屏较快或跨话题回溯时为 true，紧接上一条自然顺嘴接话时为 false）、`effort`（日常闲聊选 `default`，复杂排障/推理/查证选 `high`），以及 1~3 条简洁具体的 `reply_aspects`（指示主模型本轮回复应切入的角度与要点，不要直接写完整台词）。",
+    "reply_criteria_prompt": "【是否值得回复判定细则】\n- 值得 `reply`：直接 @机器人或延续刚与机器人的对话；群友抛出开放问题、求助、有趣吐槽、玩梗接龙或贴合机器人人设兴趣的话题；发出的截图/梗图有明显可接的笑点或讨论点。\n- 应该 `wait`：发言者明显在分段打字（如“卧槽”“你们猜怎么着”）、话只说了一半，等待其补全。\n- 应该 `ignore`：群友之间一对一私聊式对话或对线争吵；纯复读/哈哈/刷屏表情包；无实质内容的寒暄打卡；严肃通知公告；疏离关系用户的无关发言；机器人刚说过很多话需避免刷屏。"
   }
 }

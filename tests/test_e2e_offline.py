@@ -363,7 +363,7 @@ async def test_e2e_group_rich_message_gif_vision_cache_llm_tool_loop_segmented_r
         )
         assert [(str(r["module"]), int(r["version"])) for r in migration_rows] == [
             ("image_cache", 2),
-            ("messages", 2),
+            ("messages", 3),
         ]
 
         llm_client = LLMClient(

@@ -18,6 +18,7 @@ from spectra.affinity import AffinitySnapshot, resolve_user_affinity
 from spectra.config import (
     DEFAULT_STICKER_USAGE_PROMPT,
     HOT_RELOAD_AFFINITY_FIELDS,
+    HOT_RELOAD_DIRECTOR_FIELDS,
     HOT_RELOAD_JEV_FIELDS,
     HOT_RELOAD_NAPCAT_FIELDS,
     HOT_RELOAD_SESSION_FIELDS,
@@ -531,6 +532,12 @@ class SpectraBot:
                 self._config.sleep,
                 field_name,
                 getattr(new_config.sleep, field_name),
+            )
+        for field_name in HOT_RELOAD_DIRECTOR_FIELDS:
+            setattr(
+                self._config.director,
+                field_name,
+                getattr(new_config.director, field_name),
             )
 
         if (

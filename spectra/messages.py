@@ -60,11 +60,23 @@ _MIGRATIONS: tuple[str, ...] = (
     """
     ALTER TABLE messages ADD COLUMN media_json TEXT NOT NULL DEFAULT '[]';
     """,
+    """
+    ALTER TABLE messages ADD COLUMN group_seq INTEGER;
+    ALTER TABLE messages ADD COLUMN topic_id INTEGER;
+    CREATE INDEX IF NOT EXISTS idx_messages_group_seq
+        ON messages (group_id, group_seq);
+    CREATE INDEX IF NOT EXISTS idx_messages_group_topic
+        ON messages (group_id, topic_id);
+    CREATE TABLE IF NOT EXISTS group_seq_counters (
+        group_id TEXT PRIMARY KEY,
+        last_seq INTEGER NOT NULL DEFAULT 0
+    );
+    """,
 )
 
 _SELECT_COLUMNS = (
     "id, group_id, user_id, sender_name, role, content, created_at, "
-    "platform_message_id, reply_to_message_id, media_json"
+    "platform_message_id, reply_to_message_id, media_json, group_seq, topic_id"
 )
 _MEDIA_TAG_RE = re.compile(
     r"\[(?:表情包|图片|梗图|擦边/色图|表情)(?:\s*[:：][^\]]*)?\]"
@@ -111,6 +123,8 @@ class MessageRecord:
     platform_message_id: str | None = None
     reply_to_message_id: str | None = None
     media: list[dict[str, Any]] = field(default_factory=list)
+    group_seq: int | None = None
+    topic_id: int | None = None
 
 
 def _normalize_optional_id(value: str | None) -> str | None:
@@ -142,7 +156,10 @@ def _serialize_media_json(media: Sequence[Mapping[str, Any]] | None) -> str:
 
 
 def _row_to_record(row: aiosqlite.Row) -> MessageRecord:
-    raw_media = row["media_json"] if "media_json" in row.keys() else "[]"
+    keys = row.keys()
+    raw_media = row["media_json"] if "media_json" in keys else "[]"
+    raw_group_seq = row["group_seq"] if "group_seq" in keys else None
+    raw_topic_id = row["topic_id"] if "topic_id" in keys else None
     return MessageRecord(
         id=int(row["id"]),
         group_id=row["group_id"],
@@ -154,6 +171,8 @@ def _row_to_record(row: aiosqlite.Row) -> MessageRecord:
         platform_message_id=row["platform_message_id"],
         reply_to_message_id=row["reply_to_message_id"],
         media=_parse_media_json(raw_media),
+        group_seq=int(raw_group_seq) if raw_group_seq is not None else None,
+        topic_id=int(raw_topic_id) if raw_topic_id is not None else None,
     )
 
 
@@ -171,7 +190,7 @@ class MessageStore:
         """Apply schema migrations for the ``messages`` module."""
         await self._db.migrate("messages", _MIGRATIONS)
 
-    async def append_message(
+    async def append_message_with_seq(
         self,
         *,
         group_id: str | None,
@@ -184,28 +203,13 @@ class MessageStore:
         reply_to_message_id: str | None = None,
         extra_platform_ids: Sequence[str] = (),
         media: Sequence[Mapping[str, Any]] | None = None,
-    ) -> int:
-        """Insert a single chat message row and return its generated ID.
+    ) -> tuple[int, int | None]:
+        """Insert a chat message row and return ``(id, group_seq)``.
 
-        Args:
-            group_id: Group QQ ID for group chat, or ``None`` for private chat.
-            user_id: Speaker QQ ID in group chat, or the peer user's QQ ID in
-                private chat (even for ``role='assistant'``).
-            sender_name: Snapshot of the sender's display name.
-            role: Either ``'user'`` or ``'assistant'``.
-            content: Flattened message text.
-            created_at: Optional Unix timestamp in seconds; defaults to now.
-            platform_message_id: Optional primary platform message ID.
-            reply_to_message_id: Optional quoted platform message ID.
-            extra_platform_ids: Optional additional platform message IDs (e.g.
-                all bubble IDs from a segmented outbound reply).
-
-        Returns:
-            Auto-incremented ``messages.id`` for the inserted row.
-
-        Raises:
-            ValueError: If ``role`` is not ``'user'`` or ``'assistant'``.
-            TypeError: If ``extra_platform_ids`` is a raw string/bytes value.
+        For group messages (``group_id is not None``), atomically allocates a
+        monotonically increasing per-group ``group_seq`` within the same
+        SQLite transaction. For private messages (``group_id is None``),
+        ``group_seq`` remains ``None``.
         """
         if role not in ("user", "assistant"):
             raise ValueError(f"Invalid message role: {role!r}")
@@ -234,19 +238,41 @@ class MessageStore:
         primary_platform_id = platform_ids[0] if platform_ids else None
         media_json = _serialize_media_json(media)
 
-        if platform_ids:
+        if group_id is not None or platform_ids:
             async with self._db.transaction() as tx:
-                result = await tx.execute(
-                    """
-                    INSERT INTO messages (
-                        group_id, user_id, sender_name, role, content,
-                        created_at, platform_message_id, reply_to_message_id,
-                        media_json
+                group_seq: int | None = None
+                gid: str | None = str(group_id) if group_id is not None else None
+                if gid is not None:
+                    ctr = await tx.fetchone(
+                        "SELECT last_seq FROM group_seq_counters WHERE group_id = ?",
+                        (gid,),
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
+                    if ctr is not None:
+                        group_seq = int(ctr["last_seq"]) + 1
+                        await tx.execute(
+                            "UPDATE group_seq_counters SET last_seq = ? "
+                            "WHERE group_id = ?",
+                            (group_seq, gid),
+                        )
+                    else:
+                        max_row = await tx.fetchone(
+                            "SELECT COALESCE(MAX(group_seq), 0) AS max_seq "
+                            "FROM messages WHERE group_id = ?",
+                            (gid,),
+                        )
+                        base = int(max_row["max_seq"]) if max_row is not None else 0
+                        group_seq = base + 1
+                        await tx.execute(
+                            "INSERT INTO group_seq_counters (group_id, last_seq) "
+                            "VALUES (?, ?)",
+                            (gid, group_seq),
+                        )
+                result = await tx.execute(
+                    "INSERT INTO messages (group_id, user_id, sender_name, role, "
+                    "content, created_at, platform_message_id, reply_to_message_id, "
+                    "media_json, group_seq) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
-                        group_id,
+                        gid,
                         str(user_id),
                         sender_name,
                         role,
@@ -255,32 +281,23 @@ class MessageStore:
                         primary_platform_id,
                         norm_reply_to,
                         media_json,
+                        group_seq,
                     ),
                 )
                 msg_id = result.lastrowid
                 for pid in platform_ids:
                     await tx.execute(
-                        """
-                        INSERT OR IGNORE INTO message_platform_ids (
-                            message_id, platform_message_id
-                        )
-                        VALUES (?, ?)
-                        """,
+                        "INSERT OR IGNORE INTO message_platform_ids "
+                        "(message_id, platform_message_id) VALUES (?, ?)",
                         (msg_id, pid),
                     )
-            return msg_id
+            return msg_id, group_seq
 
         result = await self._db.execute(
-            """
-            INSERT INTO messages (
-                group_id, user_id, sender_name, role, content,
-                created_at, platform_message_id, reply_to_message_id,
-                media_json
-            )
-            VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?)
-            """,
+            "INSERT INTO messages (group_id, user_id, sender_name, role, content, "
+            "created_at, platform_message_id, reply_to_message_id, media_json) "
+            "VALUES (NULL, ?, ?, ?, ?, ?, NULL, ?, ?)",
             (
-                group_id,
                 str(user_id),
                 sender_name,
                 role,
@@ -290,7 +307,20 @@ class MessageStore:
                 media_json,
             ),
         )
-        return result.lastrowid
+        return result.lastrowid, None
+
+    async def append_message(self, **kwargs: Any) -> int:
+        """Insert a single chat message row and return its generated ID."""
+        msg_id, _ = await self.append_message_with_seq(**kwargs)
+        return msg_id
+
+    async def get_message(self, msg_id: int) -> MessageRecord | None:
+        """Fetch a single message row by primary key ``id``."""
+        row = await self._db.fetchone(
+            f"SELECT {_SELECT_COLUMNS} FROM messages WHERE id = ?",
+            (int(msg_id),),
+        )
+        return _row_to_record(row) if row is not None else None
 
     async def resolve_platform_message_id(
         self,
