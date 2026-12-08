@@ -897,6 +897,9 @@ const state = {
   chatBotSelfId: null,
   chatMessages: [],
   chatEpisodes: [],
+  chatTopicsMap: new Map(),
+  chatTopicFilter: null,
+  chatTopicsSignature: "",
   chatHasMore: false,
   chatOldestId: null,
   chatTracesById: new Map(),
@@ -1010,6 +1013,7 @@ function initElements() {
     chatFilterBotOnly: document.getElementById("chat-filter-bot-only"),
     chatFilterErrorsOnly: document.getElementById("chat-filter-errors-only"),
     chatStreamStatus: document.getElementById("chat-stream-status"),
+    chatTopicBar: document.getElementById("chat-topic-bar"),
     chatStreamScroll: document.getElementById("chat-stream-scroll"),
     chatNewMsgPill: document.getElementById("chat-new-msg-pill"),
     btnChatLoadMore: document.getElementById("btn-chat-load-more"),
@@ -5192,6 +5196,8 @@ const OVERVIEW_FEATURE_ITEMS = [
   { key: "diary_enabled", label: "每日日记", section: "diary" },
   { key: "signature_enabled", label: "个性签名", section: "signature" },
   { key: "web_search_enabled", label: "联网搜索", section: "web_search" },
+  { key: "sleep_enabled", label: "拟人化睡眠", section: "sleep" },
+  { key: "director_enabled", label: "群聊场控", section: "director" },
 ];
 
 export const USAGE_SCENE_LABELS = {
@@ -5213,6 +5219,8 @@ export const USAGE_SCENE_LABELS = {
   jev_rerank: "Jev 记忆重排",
   jev_sticker: "Jev 表情包选图",
   jev_diary: "Jev 日记筛选",
+  jev_still_fits: "Jev 发送前过时复核",
+  director: "群聊场控 (Director)",
 };
 
 const USAGE_KIND_META = {
@@ -5471,11 +5479,35 @@ function renderOverview() {
     head.appendChild(titleWrap);
 
     const uptimeSec = d.uptime_sec ?? d.status?.uptime_sec ?? null;
+    const statusPills = document.createElement("div");
+    statusPills.className = "overview-status-pills";
+    const sleepEnabled = Boolean(d.sleep_enabled);
+    const inSleep = Boolean(d.in_sleep_window);
+    const sleepWin = `${d.sleep_start || "03:45"}-${d.sleep_end || "08:00"}`;
+    const sleepLabel = !sleepEnabled
+      ? "睡眠：关"
+      : inSleep
+        ? `睡眠中（${sleepWin}）`
+        : `睡眠：${sleepWin}`;
+    const sleepBadge = makeDiaryBadge(
+      sleepLabel,
+      inSleep
+        ? "persona-badge persona-badge-warning"
+        : sleepEnabled
+          ? "pill mono"
+          : "pill"
+    );
+    const directorEnabled = Boolean(d.director_enabled);
+    const directorBadge = makeDiaryBadge(
+      directorEnabled ? "场控：开" : "场控：关",
+      directorEnabled ? "persona-badge badge-success" : "pill"
+    );
     const uptimePill = makeDiaryBadge(
       `运行时长：${formatUptimeDuration(uptimeSec)}`,
       "pill mono"
     );
-    head.appendChild(uptimePill);
+    statusPills.append(sleepBadge, directorBadge, uptimePill);
+    head.appendChild(statusPills);
     els.overviewMutedGroups.appendChild(head);
 
     if (mutedGroups.length > 0) {
@@ -8298,10 +8330,20 @@ function getTracePillMeta(tr) {
     typeof tr.jev_reply_probability === "number"
       ? `Jev ${tr.jev_reply_probability.toFixed(2)}`
       : "";
+  const skipReason = String(tr.skip_reason || "").trim();
+  const reason = String(tr.reason || "").trim();
   if (tr.error) {
-    const parts = ["异常", tr.reason || "error"];
+    const parts = ["异常", reason || "error"];
     if (lat) parts.push(lat);
     return { label: parts.join(" · "), cls: "is-error" };
+  }
+  if (skipReason === "filtered_sleep" || reason === "filtered_sleep") {
+    return { label: "睡眠静默", cls: "is-sleep" };
+  }
+  if (skipReason === "cancelled_stale" || reason === "cancelled_stale") {
+    const parts = ["过时取消"];
+    if (lat) parts.push(lat);
+    return { label: parts.join(" · "), cls: "is-stale" };
   }
   if (tr.dry_run) {
     const parts = ["DRY-RUN"];
@@ -8315,7 +8357,15 @@ function getTracePillMeta(tr) {
     if (lat) parts.push(lat);
     return { label: parts.join(" · "), cls: "is-replied" };
   }
-  const parts = ["已过滤", tr.reason || "skip"];
+  const reasonMap = {
+    director_mentioned: "直接唤醒/场控回复",
+    director_degraded: "场控降级忽略",
+    director_wait: "场控等待",
+    director_ignore: "场控忽略",
+    filtered_group_muted: "群禁言跳过",
+  };
+  const labelReason = reasonMap[skipReason] || reasonMap[reason] || reason || "skip";
+  const parts = ["已过滤", labelReason];
   if (prob) parts.push(prob);
   return { label: parts.join(" · "), cls: "is-filtered" };
 }
@@ -8631,6 +8681,135 @@ async function refreshChatSessionsSilent() {
   return { unauthorized: false };
 }
 
+function getTopicColorIndex(topicId) {
+  const n = Math.abs(Number(topicId) || 0);
+  return n % 8;
+}
+
+function getSortedChatTopics() {
+  return Array.from(state.chatTopicsMap.values()).sort((a, b) => {
+    const aAct = a.status === "active" ? 0 : 1;
+    const bAct = b.status === "active" ? 0 : 1;
+    if (aAct !== bAct) return aAct - bAct;
+    const diff = (Number(b.last_active_at) || 0) - (Number(a.last_active_at) || 0);
+    if (diff !== 0) return diff;
+    return (Number(b.id) || 0) - (Number(a.id) || 0);
+  });
+}
+
+function buildChatTopicsSignature(topicsMap) {
+  const list = Array.from(topicsMap.values()).sort(
+    (a, b) => (Number(a.id) || 0) - (Number(b.id) || 0)
+  );
+  return JSON.stringify(
+    list.map((t) => [
+      t.id,
+      t.title,
+      t.summary,
+      t.status,
+      t.msg_count,
+      t.bot_reply_count,
+      t.end_reason,
+      t.last_active_at,
+    ])
+  );
+}
+
+function mergeChatTopics(incomingTopics, { reset = false } = {}) {
+  const nextMap = reset ? new Map() : new Map(state.chatTopicsMap);
+  if (Array.isArray(incomingTopics)) {
+    for (const t of incomingTopics) {
+      if (t && typeof t.id === "number") {
+        nextMap.set(t.id, t);
+      }
+    }
+  }
+  const nextSig = buildChatTopicsSignature(nextMap);
+  const changed = reset || nextSig !== state.chatTopicsSignature;
+  state.chatTopicsMap = nextMap;
+  state.chatTopicsSignature = nextSig;
+  if (
+    state.chatTopicFilter != null &&
+    !state.chatTopicsMap.has(state.chatTopicFilter)
+  ) {
+    state.chatTopicFilter = null;
+  }
+  return changed;
+}
+
+function formatTopicTooltip(topic, topicId, { clickable = false } = {}) {
+  if (!topic) {
+    return clickable
+      ? `话题 #${topicId}\n点击按此话题筛选`
+      : `话题 #${topicId}`;
+  }
+  const statusLabel = topic.status === "active" ? "活跃" : "已归档";
+  const count = Number(topic.msg_count) || 0;
+  const lines = [`#${topic.id} ${topic.title}（${statusLabel} · ${count} 条消息）`];
+  if (topic.summary) lines.push(topic.summary);
+  if (topic.end_reason) lines.push(`归档原因：${topic.end_reason}`);
+  if (clickable) lines.push("点击按此话题筛选（再点一次取消）");
+  return lines.join("\n");
+}
+
+function toggleChatTopicFilter(topicId) {
+  const next = state.chatTopicFilter === topicId ? null : topicId;
+  state.chatTopicFilter = next;
+  renderChatTopicBar();
+  renderChatStream();
+}
+
+function renderChatTopicBar() {
+  const bar = els.chatTopicBar;
+  if (!bar) return;
+  const isGroup = String(state.chatActiveSessionKey || "").startsWith("group:");
+  const topics = isGroup ? getSortedChatTopics() : [];
+  if (!isGroup || topics.length === 0) {
+    bar.textContent = "";
+    bar.classList.add("hidden");
+    return;
+  }
+  bar.classList.remove("hidden");
+  bar.textContent = "";
+  const frag = document.createDocumentFragment();
+
+  const allBtn = document.createElement("button");
+  allBtn.type = "button";
+  allBtn.className = "chat-topic-pill is-all";
+  if (state.chatTopicFilter == null) allBtn.classList.add("is-selected");
+  allBtn.textContent = "全部话题";
+  allBtn.title = "显示全群所有消息";
+  allBtn.addEventListener("click", () => {
+    if (state.chatTopicFilter != null) {
+      state.chatTopicFilter = null;
+      renderChatTopicBar();
+      renderChatStream();
+    }
+  });
+  frag.appendChild(allBtn);
+
+  for (const t of topics) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = `chat-topic-pill topic-color-${getTopicColorIndex(t.id)}`;
+    if (t.status !== "active") btn.classList.add("is-archived");
+    if (state.chatTopicFilter === t.id) btn.classList.add("is-selected");
+    if (t.status === "active") {
+      const dot = document.createElement("span");
+      dot.className = "chat-topic-dot";
+      dot.setAttribute("aria-hidden", "true");
+      btn.appendChild(dot);
+    }
+    const label = document.createElement("span");
+    label.textContent = `#${t.id} ${t.title || "未命名话题"}`;
+    btn.appendChild(label);
+    btn.title = formatTopicTooltip(t, t.id, { clickable: true });
+    btn.addEventListener("click", () => toggleChatTopicFilter(t.id));
+    frag.appendChild(btn);
+  }
+  bar.appendChild(frag);
+}
+
 async function pollChatIncremental() {
   if (state.chatPollInFlight) return;
   if (!canScheduleChatPoll()) {
@@ -8687,6 +8866,11 @@ async function pollChatIncremental() {
         const incomingEpisodes = Array.isArray(data.episodes)
           ? data.episodes
           : [];
+        const incomingTopics = Array.isArray(data.topics) ? data.topics : [];
+        const incomingTopicByMsg =
+          data.topic_by_msg_id && typeof data.topic_by_msg_id === "object"
+            ? data.topic_by_msg_id
+            : null;
         const incomingMap = data.traces_by_msg_id || {};
 
         if (data.bot_name) state.chatBotName = data.bot_name;
@@ -8702,6 +8886,7 @@ async function pollChatIncremental() {
         );
         const existingIds = new Set(state.chatMessages.map((m) => m.id));
         const newMsgs = incomingMsgs.filter((m) => !existingIds.has(m.id));
+        const newMsgIds = new Set(newMsgs.map((m) => m.id));
         const addedCount = newMsgs.length;
         if (addedCount > 0) {
           state.chatMessages = [...state.chatMessages, ...newMsgs];
@@ -8749,15 +8934,43 @@ async function pollChatIncremental() {
           }
         }
 
+        let msgTopicsChanged = false;
+        if (incomingTopicByMsg) {
+          for (const m of state.chatMessages) {
+            const key = String(m.id);
+            if (Object.prototype.hasOwnProperty.call(incomingTopicByMsg, key)) {
+              const nextTid = incomingTopicByMsg[key];
+              if (typeof nextTid === "number" && m.topic_id !== nextTid) {
+                m.topic_id = nextTid;
+                msgTopicsChanged = true;
+              }
+            }
+          }
+        }
+
+        const topicsChanged =
+          incomingTopics.length > 0
+            ? mergeChatTopics(incomingTopics, { reset: false })
+            : false;
+        if (topicsChanged) {
+          renderChatTopicBar();
+        }
+
         const nextVisibleMsgs = getFilteredChatMessages();
         let visibleAddedCount = 0;
         for (const m of nextVisibleMsgs) {
-          if (!prevVisibleIds.has(m.id)) {
+          if (newMsgIds.has(m.id) && !prevVisibleIds.has(m.id)) {
             visibleAddedCount += 1;
           }
         }
 
-        if (visibleAddedCount > 0 || tracesChanged || episodesChanged) {
+        if (
+          visibleAddedCount > 0 ||
+          tracesChanged ||
+          episodesChanged ||
+          topicsChanged ||
+          msgTopicsChanged
+        ) {
           const scrollEl = els.chatStreamScroll;
           const prevScrollTop = scrollEl ? scrollEl.scrollTop : 0;
           const nearBottom = scrollEl
@@ -8812,6 +9025,9 @@ function selectChatSession(sessionKey) {
   state.chatSelectedTraceId = "";
   state.chatMessages = [];
   state.chatEpisodes = [];
+  state.chatTopicFilter = null;
+  state.chatTopicsMap = new Map();
+  state.chatTopicsSignature = "";
   state.chatOldestId = null;
   state.chatHasMore = false;
   state.chatLoadingMore = false;
@@ -8820,6 +9036,7 @@ function selectChatSession(sessionKey) {
   state.chatTracesByMsgId = new Map();
   clearChatUnreadNewPill();
   closeChatTraceDrawer();
+  renderChatTopicBar();
   renderChatSessionList();
   renderActiveChatHeader();
   void loadChatMessages({ reset: true });
@@ -8926,6 +9143,7 @@ async function loadChatMessages({ reset = true } = {}) {
     const pageMsgs = Array.isArray(data.messages) ? data.messages : [];
     const pageTraces = Array.isArray(data.traces) ? data.traces : [];
     const pageEpisodes = Array.isArray(data.episodes) ? data.episodes : [];
+    const pageTopics = Array.isArray(data.topics) ? data.topics : [];
     const pageMap = data.traces_by_msg_id || {};
 
     state.chatBotName = data.bot_name || state.chatBotName || "Spectra";
@@ -8935,6 +9153,7 @@ async function loadChatMessages({ reset = true } = {}) {
     if (reset) {
       state.chatMessages = pageMsgs;
       state.chatEpisodes = pageEpisodes;
+      mergeChatTopics(pageTopics, { reset: true });
       state.chatOldestId = data.oldest_id ?? null;
       state.chatTracesById = new Map();
       state.chatTracesByMsgId = new Map();
@@ -8950,6 +9169,7 @@ async function loadChatMessages({ reset = true } = {}) {
       state.chatEpisodes = Array.from(epById.values()).sort(
         (a, b) => (a.start_msg_id ?? 0) - (b.start_msg_id ?? 0)
       );
+      mergeChatTopics(pageTopics, { reset: false });
       if (data.oldest_id != null) state.chatOldestId = data.oldest_id;
     }
 
@@ -8962,6 +9182,7 @@ async function loadChatMessages({ reset = true } = {}) {
       state.chatTracesByMsgId.set(mid, merged);
     }
 
+    renderChatTopicBar();
     renderChatStream();
 
     if (els.chatStreamScroll) {
@@ -9007,6 +9228,12 @@ function getLinkedMsgIdSet(traceId) {
 
 function getFilteredChatMessages() {
   return state.chatMessages.filter((msg) => {
+    if (
+      state.chatTopicFilter != null &&
+      msg.topic_id !== state.chatTopicFilter
+    ) {
+      return false;
+    }
     const tids = state.chatTracesByMsgId.get(String(msg.id)) || [];
     const traces = tids
       .map((id) => state.chatTracesById.get(id))
@@ -9095,6 +9322,32 @@ function renderChatStream() {
     const time = document.createElement("span");
     time.textContent = formatChatTime(msg.created_at, false);
     meta.append(sender, time);
+
+    if (typeof msg.topic_id === "number") {
+      const topic = state.chatTopicsMap.get(msg.topic_id) || null;
+      const topicBtn = document.createElement("button");
+      topicBtn.type = "button";
+      topicBtn.className = `chat-topic-pill is-inline topic-color-${getTopicColorIndex(
+        msg.topic_id
+      )}`;
+      if (topic && topic.status !== "active") {
+        topicBtn.classList.add("is-archived");
+      }
+      if (state.chatTopicFilter === msg.topic_id) {
+        topicBtn.classList.add("is-selected");
+      }
+      topicBtn.textContent = topic?.title
+        ? `#${msg.topic_id} ${topic.title}`
+        : `#${msg.topic_id}`;
+      topicBtn.title = formatTopicTooltip(topic, msg.topic_id, {
+        clickable: true,
+      });
+      topicBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        toggleChatTopicFilter(msg.topic_id);
+      });
+      meta.appendChild(topicBtn);
+    }
 
     if (isBot && primaryTrace) {
       if (primaryTrace.dry_run) {
@@ -9335,6 +9588,180 @@ function formatMessageContentText(content) {
   }
 }
 
+const DIRECTOR_ACTION_LABELS = {
+  reply: { label: "回复 (reply)", cls: "is-reply" },
+  wait: { label: "等待 (wait)", cls: "is-wait" },
+  ignore: { label: "忽略 (ignore)", cls: "is-ignore" },
+};
+
+const DIRECTOR_ADDRESSEE_LABELS = {
+  to_bot: "对 Bot (to_bot)",
+  to_other: "对他人 (to_other)",
+  open_to_group: "面向全群 (open_to_group)",
+  self_mutter: "自言自语 (self_mutter)",
+};
+
+const DIRECTOR_TOPIC_OP_LABELS = {
+  assign: "归入话题 (assign)",
+  promote_new: "晋升新话题 (promote_new)",
+  none: "散消息 (none)",
+};
+
+const TRACE_REASON_ZH = {
+  filtered_sleep: "睡眠时段静默拦截 (filtered_sleep)",
+  cancelled_stale: "发送前过时取消 (cancelled_stale)",
+  director_mentioned: "直接唤醒/场控回复 (director_mentioned)",
+  director_degraded: "场控降级忽略 (director_degraded)",
+  director_reply: "场控决定回复 (director_reply)",
+  director_wait: "场控决定等待 (director_wait)",
+  director_ignore: "场控决定忽略 (director_ignore)",
+  filtered_group_muted: "群禁言跳过 (filtered_group_muted)",
+};
+
+function formatTraceReasonZh(reason) {
+  const key = String(reason || "").trim();
+  return TRACE_REASON_ZH[key] || key || "";
+}
+
+function renderDirectorTraceBlock(dir) {
+  const box = document.createElement("div");
+  box.className = "trace-director-box";
+  const dec = dir.decision && typeof dir.decision === "object" ? dir.decision : {};
+  const actionKey = String(dec.action || "ignore").trim().toLowerCase();
+  const actMeta = DIRECTOR_ACTION_LABELS[actionKey] || {
+    label: actionKey || "unknown",
+    cls: "is-ignore",
+  };
+
+  const head = document.createElement("div");
+  head.className = "trace-director-head";
+  const actBadge = document.createElement("span");
+  actBadge.className = `trace-action-badge ${actMeta.cls}`;
+  actBadge.textContent = `场控动作：${actMeta.label}`;
+  head.appendChild(actBadge);
+
+  const quoteBadge = makeChatBadge(
+    dec.should_quote ? "引用回复 (should_quote: 是)" : "直接发送 (should_quote: 否)",
+    dec.should_quote ? "is-source" : ""
+  );
+  head.appendChild(quoteBadge);
+  if (dec.effort) {
+    head.appendChild(makeChatBadge(`effort: ${dec.effort}`));
+  }
+  if (dir.degraded) {
+    head.appendChild(makeChatBadge("降级 Fail-Closed", "is-dryrun"));
+  }
+  box.appendChild(head);
+
+  const updates = Array.isArray(dir.message_updates) ? dir.message_updates : [];
+  const primaryUpdate =
+    updates.find(
+      (u) => dec.target_msg_id != null && u?.msg_id === dec.target_msg_id
+    ) ||
+    updates[0] ||
+    null;
+  const addresseeVal = primaryUpdate?.addressee
+    ? DIRECTOR_ADDRESSEE_LABELS[primaryUpdate.addressee] ||
+      String(primaryUpdate.addressee)
+    : "—";
+  const completenessVal = primaryUpdate?.completeness
+    ? primaryUpdate.completeness === "complete"
+      ? "完整 (complete)"
+      : "未说完 (incomplete)"
+    : "—";
+
+  const kvItems = [
+    ["场控模型", dir.model || "—"],
+    ["场控耗时", formatLatencyShort(dir.latency_ms)],
+    ["社交指向 (addressee)", addresseeVal],
+    ["语意完整度", completenessVal],
+    ["目标消息 (target_msg_id)", dec.target_msg_id ?? "—"],
+    ["引用回复 (should_quote)", dec.should_quote ? "是" : "否"],
+  ];
+  const personaFit = dec.persona_fit ?? dir.persona_fit;
+  const knowledgeFit = dec.knowledge_fit ?? dir.knowledge_fit;
+  if (personaFit !== undefined && personaFit !== null) {
+    kvItems.push(["人设契合 (persona_fit)", String(personaFit)]);
+  }
+  if (knowledgeFit !== undefined && knowledgeFit !== null) {
+    kvItems.push(["知识契合 (knowledge_fit)", String(knowledgeFit)]);
+  }
+  kvItems.push(["决策理由 (reason)", dec.reason || "—"]);
+  box.appendChild(createTraceKvGrid(kvItems));
+
+  const aspects = Array.isArray(dec.reply_aspects) ? dec.reply_aspects : [];
+  if (aspects.length > 0) {
+    const sub = document.createElement("div");
+    sub.className = "trace-sub-label";
+    sub.textContent = `应该回复哪些方面（reply_aspects · ${aspects.length}）`;
+    const ul = document.createElement("ul");
+    ul.className = "trace-aspects-list";
+    for (const asp of aspects) {
+      const li = document.createElement("li");
+      li.textContent = String(asp);
+      ul.appendChild(li);
+    }
+    box.append(sub, ul);
+  }
+
+  const crud = dir.topic_crud && typeof dir.topic_crud === "object" ? dir.topic_crud : null;
+  if (updates.length > 0 || crud) {
+    const sub = document.createElement("div");
+    sub.className = "trace-sub-label";
+    sub.textContent = "话题 CRUD 动作";
+    const ul = document.createElement("ul");
+    ul.className = "trace-crud-list";
+    for (const u of updates) {
+      if (!u || typeof u !== "object") continue;
+      const opLabel = DIRECTOR_TOPIC_OP_LABELS[u.topic_op] || String(u.topic_op || "none");
+      const parts = [`msg #${u.msg_id ?? "?"}`, opLabel];
+      if (u.topic_id != null) parts.push(`topic #${u.topic_id}`);
+      if (u.title) parts.push(`「${u.title}」`);
+      if (u.addressee) {
+        parts.push(DIRECTOR_ADDRESSEE_LABELS[u.addressee] || u.addressee);
+      }
+      const li = document.createElement("li");
+      li.textContent = parts.join(" · ");
+      ul.appendChild(li);
+    }
+    if (crud) {
+      const promoted = Array.isArray(crud.promoted_topic_ids)
+        ? crud.promoted_topic_ids
+        : [];
+      const archived = Array.isArray(crud.archived_topic_ids)
+        ? crud.archived_topic_ids
+        : [];
+      const assigned = Array.isArray(crud.assigned_msg_ids)
+        ? crud.assigned_msg_ids
+        : [];
+      const summaryParts = [`已归属消息 ${assigned.length} 条`];
+      if (promoted.length > 0) {
+        summaryParts.push(`新建话题 #${promoted.join(", #")}`);
+      }
+      if (archived.length > 0) {
+        summaryParts.push(`自动归档话题 #${archived.join(", #")}`);
+      }
+      if (crud.ignored_updates > 0) {
+        summaryParts.push(`忽略无效指令 ${crud.ignored_updates} 条`);
+      }
+      const li = document.createElement("li");
+      li.textContent = `执行结果：${summaryParts.join(" · ")}`;
+      ul.appendChild(li);
+    }
+    box.append(sub, ul);
+  }
+
+  if (dir.error) {
+    const errBox = document.createElement("div");
+    errBox.className = "trace-error-box";
+    errBox.textContent = `场控错误：${dir.error}`;
+    box.appendChild(errBox);
+  }
+
+  box.appendChild(createTraceJsonViewer("director（完整场控载荷）", dir));
+  return box;
+}
+
 function renderChatTraceDrawer(summary, payloadRecord, loading = false) {
   if (!els.chatDrawerBody || !els.chatDrawerMeta) return;
   const sum = summary || {};
@@ -9343,7 +9770,8 @@ function renderChatTraceDrawer(summary, payloadRecord, loading = false) {
   els.chatDrawerMeta.textContent = "";
   if (sum.trace_id) els.chatDrawerMeta.appendChild(makeChatBadge(`ID: ${sum.trace_id}`));
   if (sum.source) els.chatDrawerMeta.appendChild(makeChatBadge(`来源: ${sum.source}`, "is-source"));
-  if (sum.reason) els.chatDrawerMeta.appendChild(makeChatBadge(sum.reason));
+  const metaReason = sum.skip_reason || sum.reason;
+  if (metaReason) els.chatDrawerMeta.appendChild(makeChatBadge(formatTraceReasonZh(metaReason)));
   const totalLat = formatLatencyShort(sum.total_latency_ms ?? sum.decision_latency_ms);
   if (totalLat) els.chatDrawerMeta.appendChild(makeChatBadge(`总耗时 ${totalLat}`));
 
@@ -9373,17 +9801,34 @@ function renderChatTraceDrawer(summary, payloadRecord, loading = false) {
   }
 
   const gate = payload?.gate || {};
+  const dir = payload?.director && typeof payload.director === "object" ? payload.director : null;
   const ctx = payload?.context || {};
   const llm = payload?.llm || {};
   const deliv = payload?.delivery || {};
 
-  // Stage 1: Gate & Jev
+  // Stage 1: Gate & Director
+  const stage1Reason = gate.skip_reason || gate.reason || sum.skip_reason || sum.reason || "";
   els.chatDrawerBody.appendChild(
     createTraceStage(
-      "① 入站与门控判定（Gate & Jev）",
-      gate.reason || sum.reason || "",
+      "① 入站与门控判定（Gate & Director）",
+      formatTraceReasonZh(stage1Reason),
       true,
       (body) => {
+        const isSleep =
+          stage1Reason === "filtered_sleep" || sum.source === "sleep";
+        if (isSleep) {
+          const sleepBox = document.createElement("div");
+          sleepBox.className = "trace-sleep-box";
+          sleepBox.textContent = gate.sleep_window
+            ? `睡眠时段静默拦截（0 Token 零模型调用）· 睡眠窗口：${gate.sleep_window}`
+            : "睡眠时段静默拦截（0 Token 零模型调用）";
+          body.appendChild(sleepBox);
+        }
+
+        if (dir) {
+          body.appendChild(renderDirectorTraceBlock(dir));
+        }
+
         const batchIds = gate.batch_db_ids ?? sum.batch_db_ids;
         const replyProb = gate.reply_probability ?? sum.jev_reply_probability;
         const highProb =
@@ -9391,7 +9836,7 @@ function renderChatTraceDrawer(summary, payloadRecord, loading = false) {
         body.appendChild(
           createTraceKvGrid([
             ["batch_db_ids", Array.isArray(batchIds) ? batchIds.join(", ") : "—"],
-            ["reason", gate.reason ?? sum.reason],
+            ["reason", formatTraceReasonZh(gate.reason ?? sum.reason)],
             ["effort", gate.effort ?? sum.effort],
             ["effective_threshold", gate.effective_threshold],
             [
@@ -9444,12 +9889,20 @@ function renderChatTraceDrawer(summary, payloadRecord, loading = false) {
               !Array.isArray(ctx.newcomer_profiles_injected)
             ? String(ctx.newcomer_profiles_injected)
             : "无";
-        body.appendChild(
-          createTraceKvGrid([
-            ["persona_id", ctx.persona_id ?? sum.persona_id],
-            ["newcomer_profiles_injected", newcomerSummary],
-          ])
-        );
+        const ctxKv = [
+          ["persona_id", ctx.persona_id ?? sum.persona_id],
+          ["newcomer_profiles_injected", newcomerSummary],
+        ];
+        if (ctx.target_topic_id != null) {
+          ctxKv.push(["target_topic_id", `#${ctx.target_topic_id}`]);
+        }
+        if (ctx.reset_reason) {
+          ctxKv.push(["reset_reason", ctx.reset_reason]);
+        }
+        if (ctx.compacted !== undefined && ctx.compacted !== null) {
+          ctxKv.push(["compacted", ctx.compacted ? "是" : "否"]);
+        }
+        body.appendChild(createTraceKvGrid(ctxKv));
 
         if (newcomers.length > 0) {
           const sub = document.createElement("div");
@@ -9634,30 +10087,80 @@ function renderChatTraceDrawer(summary, payloadRecord, loading = false) {
 
   // Stage 4: Sticker & Delivery
   const finalErr = deliv.error ?? sum.error;
-  const hasDeliv = Boolean(payload?.delivery) || Boolean(finalErr);
+  const delivSkipReason = deliv.skip_reason ?? sum.skip_reason ?? "";
+  const isStaleCancelled = delivSkipReason === "cancelled_stale";
+  const hasDeliv = Boolean(payload?.delivery) || Boolean(finalErr) || isStaleCancelled;
+  const stage4Badge = finalErr
+    ? "异常"
+    : isStaleCancelled
+      ? "过时取消"
+      : deliv.dry_run || sum.dry_run
+        ? "DRY-RUN"
+        : "";
   els.chatDrawerBody.appendChild(
     createTraceStage(
       "④ 表情包与出站结果（Sticker & Delivery）",
-      finalErr ? "异常" : deliv.dry_run || sum.dry_run ? "DRY-RUN" : "",
+      stage4Badge,
       hasDeliv,
       (body) => {
         const isDry = deliv.dry_run ?? sum.dry_run;
         const pokeTargets = Array.isArray(deliv.poke_sent_targets)
           ? deliv.poke_sent_targets
           : [];
-        body.appendChild(
-          createTraceKvGrid([
-            ["dry_run", isDry ? "是（未实际发往 QQ）" : "否"],
-            ["reply_db_id", deliv.reply_db_id ?? sum.reply_db_id],
-            [
-              "sticker_queries",
-              Array.isArray(deliv.sticker_queries)
-                ? deliv.sticker_queries.join(", ") || "无"
-                : "—",
-            ],
-            ["poke_sent_targets", pokeTargets.length ? pokeTargets.join(", ") : "无"],
-          ])
+        const delivKv = [
+          ["dry_run", isDry ? "是（未实际发往 QQ）" : "否"],
+          ["reply_db_id", deliv.reply_db_id ?? sum.reply_db_id],
+        ];
+        if (deliv.should_quote !== undefined) {
+          delivKv.push(["should_quote", deliv.should_quote ? "是" : "否"]);
+        }
+        if (delivSkipReason) {
+          delivKv.push(["skip_reason", formatTraceReasonZh(delivSkipReason)]);
+        }
+        delivKv.push(
+          [
+            "sticker_queries",
+            Array.isArray(deliv.sticker_queries)
+              ? deliv.sticker_queries.join(", ") || "无"
+              : "—",
+          ],
+          ["poke_sent_targets", pokeTargets.length ? pokeTargets.join(", ") : "无"]
         );
+        body.appendChild(createTraceKvGrid(delivKv));
+
+        if (deliv.stale_check && typeof deliv.stale_check === "object") {
+          const sc = deliv.stale_check;
+          const staleBox = document.createElement("div");
+          staleBox.className = "trace-stale-box";
+          const stTitle = document.createElement("div");
+          stTitle.className = "trace-sub-label";
+          stTitle.textContent = sc.cancelled
+            ? "发送前过时检查（stale_check）· 已取消发送 (cancelled_stale)"
+            : "发送前过时检查（stale_check）· 校验通过";
+          staleBox.appendChild(stTitle);
+          const scKv = [
+            ["是否取消", sc.cancelled ? "是（cancelled_stale）" : "否"],
+            [
+              "适配概率 / 阈值",
+              `${typeof sc.probability === "number" ? sc.probability.toFixed(4) : "—"} / ${
+                typeof sc.threshold === "number" ? sc.threshold.toFixed(2) : "—"
+              }`,
+            ],
+            ["期间新消息数", sc.new_message_count ?? "—"],
+            ["是否降级", sc.degraded ? "是（Fail-Open）" : "否"],
+          ];
+          if (sc.poke_already_sent) {
+            scKv.push(["拍一拍状态", "已先执行 send_poke"]);
+          }
+          if (sc.error) {
+            scKv.push(["检查错误", sc.error]);
+          }
+          if (sc.draft_preview) {
+            scKv.push(["草稿预览", sc.draft_preview]);
+          }
+          staleBox.appendChild(createTraceKvGrid(scKv));
+          body.appendChild(staleBox);
+        }
 
         if (Array.isArray(deliv.stickers_sent) && deliv.stickers_sent.length > 0) {
           const sub = document.createElement("div");
