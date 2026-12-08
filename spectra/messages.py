@@ -734,6 +734,10 @@ class MessageStore:
                 "platform_message_id": r["platform_message_id"],
                 "reply_to_message_id": r["reply_to_message_id"],
                 "media": _parse_media_json(r["media_json"]),
+                "group_seq": (
+                    int(r["group_seq"]) if r["group_seq"] is not None else None
+                ),
+                "topic_id": (int(r["topic_id"]) if r["topic_id"] is not None else None),
             }
             for r in page_rows
         ]

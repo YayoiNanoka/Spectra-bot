@@ -12,6 +12,7 @@ import json
 import logging
 import re
 import socket
+import sqlite3
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Sequence
 from datetime import date, datetime
@@ -152,6 +153,72 @@ def _parse_chat_session_key(
         uid = raw[8:].strip()
         return ("private", None, uid) if uid else None
     return None
+
+
+def _parse_topic_participants(raw: Any) -> list[str]:
+    if not isinstance(raw, str) or not raw.strip():
+        return []
+    try:
+        parsed = json.loads(raw)
+    except Exception:
+        return []
+    if not isinstance(parsed, list):
+        return []
+    return list(dict.fromkeys(s for item in parsed if (s := str(item).strip())))
+
+
+async def _query_chat_topics(
+    msg_store: MessageStore,
+    session_key: str,
+    topic_ids: Sequence[int],
+) -> list[dict[str, Any]]:
+    """Return active and message-referenced topics for a group session."""
+    sk = session_key.strip()
+    if not sk.startswith("group:"):
+        return []
+    db = getattr(msg_store, "_db", None)
+    if db is None:
+        return []
+    unique_ids = sorted({int(tid) for tid in topic_ids if isinstance(tid, int)})
+    if unique_ids:
+        placeholders = ",".join("?" for _ in unique_ids)
+        sql = (
+            "SELECT id, title, summary, status, msg_count, bot_reply_count, "
+            "participants_json, end_reason, last_active_at "
+            "FROM topics WHERE session_key = ? "
+            f"AND (status = 'active' OR id IN ({placeholders})) "
+            "ORDER BY CASE WHEN status = 'active' THEN 0 ELSE 1 END, "
+            "last_active_at DESC, id DESC"
+        )
+        params: tuple[Any, ...] = (sk, *unique_ids)
+    else:
+        sql = (
+            "SELECT id, title, summary, status, msg_count, bot_reply_count, "
+            "participants_json, end_reason, last_active_at "
+            "FROM topics WHERE session_key = ? AND status = 'active' "
+            "ORDER BY last_active_at DESC, id DESC"
+        )
+        params = (sk,)
+    try:
+        rows = await db.fetchall(sql, params)
+    except sqlite3.OperationalError:
+        return []
+    return [
+        {
+            "id": int(r["id"]),
+            "title": str(r["title"]),
+            "summary": str(r["summary"]),
+            "status": str(r["status"]),
+            "msg_count": int(r["msg_count"]),
+            "bot_reply_count": int(r["bot_reply_count"]),
+            "participants": _parse_topic_participants(r["participants_json"]),
+            "end_reason": (
+                str(r["end_reason"]) if r["end_reason"] is not None else None
+            ),
+            "last_active_at": int(r["last_active_at"]),
+        }
+        for r in rows
+    ]
 
 
 def _build_fallback_avatar_svg(kind: str, target_id: str) -> bytes:
@@ -2770,6 +2837,13 @@ def create_webui_app(
                 tz_name=cfg.session.timezone,
             )
         )["totals"]
+        try:
+            now_local = datetime.now(ZoneInfo(cfg.session.timezone))
+        except Exception:
+            now_local = datetime.now()
+        sleep_enabled = bool(cfg.sleep.enabled)
+        in_sleep_window = bool(cfg.sleep.is_in_sleep_window(now_local))
+        director_enabled = bool(cfg.director.enabled)
 
         return (
             jsonify(
@@ -2790,6 +2864,11 @@ def create_webui_app(
                     "napcat_connection": _get_adapter_connection_status(cfg),
                     "dry_run": bool(cfg.napcat.dry_run),
                     "dry_run_groups": list(cfg.napcat.dry_run_groups),
+                    "sleep_enabled": sleep_enabled,
+                    "in_sleep_window": in_sleep_window,
+                    "sleep_start": cfg.sleep.start_time,
+                    "sleep_end": cfg.sleep.end_time,
+                    "director_enabled": director_enabled,
                     "bot": {
                         "name": cfg.napcat.bot_name.strip() or "Spectra",
                         "napcat_ws": f"ws://{cfg.napcat.host}:{cfg.napcat.port}",
@@ -2829,6 +2908,8 @@ def create_webui_app(
                         "diary_enabled": cfg.diary.enabled,
                         "signature_enabled": cfg.signature.enabled,
                         "web_search_enabled": cfg.web_search.enabled,
+                        "sleep_enabled": sleep_enabled,
+                        "director_enabled": director_enabled,
                     },
                 }
             ),
@@ -3110,6 +3191,8 @@ def create_webui_app(
                     "platform_message_id": rec.platform_message_id,
                     "reply_to_message_id": rec.reply_to_message_id,
                     "media": list(rec.media),
+                    "group_seq": rec.group_seq,
+                    "topic_id": rec.topic_id,
                 }
                 for rec in records
             ]
@@ -3226,6 +3309,17 @@ def create_webui_app(
                 range_max,
             )
 
+        msg_topic_ids = [
+            int(m["topic_id"])
+            for m in page["messages"]
+            if isinstance(m.get("topic_id"), int)
+        ]
+        topics = (
+            await _query_chat_topics(msg_store, sk, msg_topic_ids)
+            if gid is not None
+            else []
+        )
+
         return (
             jsonify(
                 {
@@ -3238,6 +3332,7 @@ def create_webui_app(
                     "traces": traces,
                     "traces_by_msg_id": traces_by_msg_id,
                     "episodes": episodes,
+                    "topics": topics,
                 }
             ),
             200,
