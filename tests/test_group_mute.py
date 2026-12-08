@@ -553,6 +553,7 @@ async def test_bot_e2e_mute_silence_custom_error_block_and_unmute_anchor(
             inbound_cooldown_sec=0.0,
         ),
     )
+    cfg.sleep.enabled = False
 
     bot = SpectraBot(
         cfg,
@@ -789,6 +790,7 @@ async def test_dry_run_bypasses_group_mute_short_circuit(tmp_path: Path) -> None
         session=SessionConfig(prompts_dir=str(prompts_dir)),
         trace=TraceConfig(enabled=False),
     )
+    cfg.sleep.enabled = False
 
     bot = SpectraBot(
         cfg,

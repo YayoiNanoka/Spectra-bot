@@ -447,6 +447,7 @@ async def test_proactive_scheduler_owner_uses_owner_channel_no_double_write(
     tmp_path: Path,
 ) -> None:
     cfg = _base_config(tmp_path, owner_qq="10001")
+    cfg.sleep.enabled = False
     cfg.proactive = ProactiveConfig(
         enabled=True,
         include_owner=True,

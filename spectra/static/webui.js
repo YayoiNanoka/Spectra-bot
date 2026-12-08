@@ -520,7 +520,7 @@ export const SETTINGS_CATEGORY_GROUPS = [
   {
     id: "companion",
     label: "陪伴与主动行为",
-    keys: ["stickers", "poke", "proactive", "diary", "signature", "affinity"],
+    keys: ["stickers", "poke", "proactive", "diary", "signature", "affinity", "sleep"],
   },
   { id: "storage", label: "存储与可观测性", keys: ["db", "logging", "trace"] },
 ];

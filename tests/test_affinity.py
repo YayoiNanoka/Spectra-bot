@@ -499,6 +499,7 @@ async def test_poke_and_proactive_affinity_integration(tmp_path: Path) -> None:
                 "max_interval_minutes": 100,
             },
             "affinity": {"enabled": True, "proactive_auto_include_min_tier": "close"},
+            "sleep": {"enabled": False},
         }
     )
     async with Database(cfg.db.path) as db:

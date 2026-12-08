@@ -435,6 +435,8 @@ class ProactiveChatScheduler:
             self._config.proactive.quiet_hours_end,
         ):
             return []
+        if self._config.sleep.is_in_sleep_window(local_dt):
+            return []
 
         triggered_users: list[str] = []
         min_idle_sec = self._config.proactive.idle_before_trigger_minutes * 60

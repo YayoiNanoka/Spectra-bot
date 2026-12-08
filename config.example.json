@@ -375,5 +375,14 @@
       "trusted": 0.55
     },
     "proactive_auto_include_min_tier": ""
+  },
+  "sleep": {
+    "enabled": true,
+    "start_time": "03:45",
+    "end_time": "08:00",
+    "block_private": true,
+    "allow_owner_private": false,
+    "nightly_context_reset_enabled": true,
+    "nightly_context_reset_time": "03:45"
   }
 }

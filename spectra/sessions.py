@@ -9,6 +9,7 @@ block-rollover cursor advancement, and strict alternating ``user`` /
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import json
 import sqlite3
@@ -59,6 +60,16 @@ _MIGRATIONS: tuple[str, ...] = (
     );
     CREATE INDEX idx_episodes_session_range
         ON episodes (session_key, start_msg_id, end_msg_id);
+    """,
+    """
+    ALTER TABLE episodes
+        ADD COLUMN end_reason TEXT NOT NULL DEFAULT '';
+    CREATE TABLE IF NOT EXISTS nightly_cleanup_log (
+        cleanup_date TEXT PRIMARY KEY,
+        executed_at INTEGER NOT NULL,
+        groups_reset INTEGER NOT NULL DEFAULT 0,
+        episodes_closed INTEGER NOT NULL DEFAULT 0
+    );
     """,
 )
 
@@ -402,7 +413,8 @@ class SessionStore:
         rows = await self._db.fetchall(
             """
             SELECT episode_id, session_key, start_msg_id, end_msg_id,
-                   started_at, ended_at, open_reason, continuity_probability
+                   started_at, ended_at, open_reason, end_reason,
+                   continuity_probability
             FROM episodes
             WHERE session_key = ?
               AND end_msg_id >= ?
@@ -420,6 +432,7 @@ class SessionStore:
                 "started_at": float(r["started_at"]),
                 "ended_at": float(r["ended_at"]),
                 "open_reason": str(r["open_reason"]),
+                "end_reason": str(r["end_reason"]),
                 "continuity_probability": (
                     float(r["continuity_probability"])
                     if r["continuity_probability"] is not None
@@ -1740,3 +1753,190 @@ class SessionStore:
                 messages[idx]["content"] = f"{messages[idx]['content']}\n{reminder}"
 
         return messages
+
+    async def has_nightly_cleanup_run(self, cleanup_date: str) -> bool:
+        """Return whether nightly group cleanup already ran on ``cleanup_date``."""
+        row = await self._db.fetchone(
+            "SELECT 1 FROM nightly_cleanup_log WHERE cleanup_date = ?",
+            (cleanup_date,),
+        )
+        return row is not None
+
+    async def record_nightly_cleanup_run(
+        self,
+        cleanup_date: str,
+        *,
+        executed_at: int,
+        groups_reset: int,
+        episodes_closed: int,
+    ) -> bool:
+        """Persist idempotent nightly cleanup execution log for ``cleanup_date``."""
+        res = await self._db.execute(
+            """
+            INSERT OR IGNORE INTO nightly_cleanup_log (
+                cleanup_date, executed_at, groups_reset, episodes_closed
+            )
+            VALUES (?, ?, ?, ?)
+            """,
+            (cleanup_date, int(executed_at), int(groups_reset), int(episodes_closed)),
+        )
+        return res.rowcount > 0
+
+    async def reset_group_contexts_for_nightly_cleanup(
+        self,
+        *,
+        now: int | None = None,
+        session_lock_getter: Callable[[str], asyncio.Lock] | None = None,
+        advance_extracted_on_close: bool = False,
+        on_group_reset: (
+            Callable[[str, ClosedEpisode | None, int], Awaitable[None] | None] | None
+        ) = None,
+        stats_out: dict[str, int] | None = None,
+    ) -> list[ClosedEpisode]:
+        """Reset active working contexts for all ``group:*`` sessions only.
+
+        Private sessions (``private:*``) and persisted ``messages`` history rows
+        are never modified or deleted. Active group episodes are closed with
+        ``end_reason='nightly_reset'`` and returned for memory consolidation;
+        each group's context cursor is advanced past the latest message and its
+        frozen profile snapshot is cleared so the next daytime turn starts fresh.
+        """
+        ts = int(time.time()) if now is None else int(now)
+        key_rows = await self._db.fetchall(
+            """
+            SELECT session_key
+            FROM sessions
+            WHERE session_key LIKE 'group:%'
+            ORDER BY session_key ASC
+            """
+        )
+        closed_episodes: list[ClosedEpisode] = []
+        groups_reset = 0
+
+        async def _reset_one(session_key: str) -> None:
+            nonlocal groups_reset
+            row = await self._db.fetchone(
+                f"SELECT {_SESSION_COLUMNS} FROM sessions WHERE session_key = ?",
+                (session_key,),
+            )
+            if row is None:
+                return
+            session = _row_to_session(row)
+            gid = session_key[6:]
+            max_row = await self._db.fetchone(
+                "SELECT MAX(id) AS max_id FROM messages WHERE group_id = ?",
+                (gid,),
+            )
+            max_msg_id = (
+                int(max_row["max_id"])
+                if max_row is not None and max_row["max_id"] is not None
+                else None
+            )
+            has_active_state = (
+                session.episode_start_id > 0
+                or session.last_message_at > 0
+                or bool(session.profile_snapshot.strip())
+                or bool(session.injected_speaker_ids)
+                or (max_msg_id is not None and session.window_start_id <= max_msg_id)
+            )
+            if not has_active_state:
+                return
+
+            closed_ep: ClosedEpisode | None = None
+            if (
+                session.episode_start_id > 0
+                and max_msg_id is not None
+                and max_msg_id >= session.episode_start_id
+            ):
+                bounds = await self._fetch_episode_bounds(
+                    group_id=gid,
+                    user_id="",
+                    start_id=session.episode_start_id,
+                    end_id=max_msg_id,
+                )
+                if bounds is not None:
+                    min_id, max_id = bounds
+                    await self._extend_episode(
+                        session_key=session_key,
+                        episode_id=session.episode_id,
+                        end_msg_id=max_id,
+                        ended_at=float(ts),
+                        fallback_start_msg_id=min_id,
+                    )
+                    await self._db.execute(
+                        """
+                        UPDATE episodes
+                        SET end_reason = 'nightly_reset',
+                            ended_at = MAX(ended_at, ?)
+                        WHERE session_key = ? AND episode_id = ?
+                        """,
+                        (float(ts), session_key, int(session.episode_id)),
+                    )
+                    if max_id > session.last_extracted_id:
+                        closed_ep = ClosedEpisode(
+                            session_key=session_key,
+                            group_id=gid,
+                            user_id="",
+                            episode_id=session.episode_id,
+                            start_msg_id=min_id,
+                            end_msg_id=max_id,
+                            closed_at=ts,
+                        )
+                        closed_episodes.append(closed_ep)
+
+            had_active_episode = session.episode_start_id > 0
+            next_episode_id = (
+                session.episode_id + 1
+                if had_active_episode
+                else max(1, session.episode_id)
+            )
+            next_window_start_id = (
+                max(session.window_start_id, max_msg_id + 1)
+                if max_msg_id is not None
+                else session.window_start_id
+            )
+            next_extracted = session.last_extracted_id
+            if closed_ep is not None and advance_extracted_on_close:
+                next_extracted = max(next_extracted, closed_ep.end_msg_id)
+            elif closed_ep is None and max_msg_id is not None:
+                next_extracted = max(next_extracted, max_msg_id)
+
+            await self._db.execute(
+                """
+                UPDATE sessions
+                SET episode_id = ?,
+                    episode_start_id = 0,
+                    window_start_id = ?,
+                    last_message_at = 0,
+                    last_extracted_id = ?,
+                    profile_snapshot = '',
+                    injected_speaker_ids_json = '[]',
+                    updated_at = MAX(updated_at, ?)
+                WHERE session_key = ?
+                """,
+                (
+                    next_episode_id,
+                    next_window_start_id,
+                    next_extracted,
+                    ts,
+                    session_key,
+                ),
+            )
+            groups_reset += 1
+            if on_group_reset is not None:
+                res = on_group_reset(session_key, closed_ep, ts)
+                if inspect.isawaitable(res):
+                    await res
+
+        for key_row in key_rows:
+            sk = str(key_row["session_key"])
+            if session_lock_getter is not None:
+                async with session_lock_getter(sk):
+                    await _reset_one(sk)
+            else:
+                await _reset_one(sk)
+
+        if stats_out is not None:
+            stats_out["groups_reset"] = groups_reset
+            stats_out["episodes_closed"] = len(closed_episodes)
+        return closed_episodes
