@@ -41,21 +41,16 @@ class _FakeLLM:
 
     async def complete(self, msgs: list[dict[str, Any]], **kw: Any) -> LLMResponse:
         self.complete_calls.append([dict(m) for m in msgs])
+        op = {
+            "action": "add",
+            "kind": "fact",
+            "content": "小明最近在玩空洞骑士丝之歌",
+            "owner_user_id": "u1",
+            "visibility": "group_only",
+            "confidence": 0.9,
+        }
         body: dict[str, Any] = (
-            {
-                "memory_ops": [
-                    {
-                        "action": "add",
-                        "kind": "fact",
-                        "content": "小明最近在玩空洞骑士丝之歌",
-                        "owner_user_id": "u1",
-                        "visibility": "group_only",
-                        "confidence": 0.9,
-                        "event_time": None,
-                    }
-                ],
-                "jargon_ops": [],
-            }
+            {"memory_ops": [op], "jargon_ops": []}
             if kw.get("scene") == "memory_extract"
             else {"group_note": None, "user_notes": []}
         )
@@ -88,18 +83,11 @@ class _FakeAdapter:
         self._ts = 1_700_000_000
 
     async def send_reply(
-        self,
-        text: str,
-        *,
-        group_id: str | None,
-        user_id: str,
-        reply_to_msg_id: str | None = None,
-        self_id: str = "bot1",
-        **_: Any,
+        self, text: str, *, group_id: str | None, user_id: str, **kw: Any
     ) -> int:
-        self.sent.append({"text": text, "reply_to_msg_id": reply_to_msg_id})
+        self.sent.append({"text": text, "reply_to_msg_id": kw.get("reply_to_msg_id")})
         self._ts += 1
-        uid = self_id if group_id is not None else user_id
+        uid = kw.get("self_id", "bot1") if group_id is not None else user_id
         return await self._ms.append_message(
             group_id=group_id,
             user_id=uid,
@@ -129,15 +117,10 @@ def _cfg(tmp: Path, **kw: Any) -> AppConfig:
     return AppConfig.model_validate(
         {
             "db": {"path": str(tmp / "bot.db")},
-            "napcat": {"bot_name": "Spectra"},
             "vision": {"enabled": False},
             "llm": {"api_key": "k", "model": "m"},
-            "jev": {"enabled": False, "api_key": "", "still_fits_enabled": False},
-            "gate": {
-                "private_debounce_sec": 0.0,
-                "group_debounce_sec": 0.0,
-                "max_batch_wait_sec": 0.05,
-            },
+            "jev": {"enabled": False, "still_fits_enabled": False},
+            "gate": {"private_debounce_sec": 0.0, "group_debounce_sec": 0.0},
             "session": {
                 "prompts_dir": str(pdir),
                 "group_context_max_messages": kw.get("max_msgs", 200),
@@ -145,22 +128,13 @@ def _cfg(tmp: Path, **kw: Any) -> AppConfig:
                 "group_idle_reset_no_active_hours": kw.get("no_active_h", 3.0),
                 "group_idle_reset_hard_hours": kw.get("hard_h", 6.0),
             },
-            "memory": {
-                "enabled": True,
-                "consolidation_enabled": True,
-                "profile_synthesis_enabled": False,
-            },
+            "memory": {"profile_synthesis_enabled": False},
             "stickers": {"enabled": False},
-            "trace": {
-                "enabled": True,
-                "path": str(tmp / "traces.jsonl"),
-                "capture_payloads": True,
-            },
-            "sleep": {"enabled": False, "nightly_context_reset_enabled": True},
+            "trace": {"path": str(tmp / "traces.jsonl")},
+            "sleep": {"enabled": False},
             "director": {
                 "enabled": kw.get("director_enabled", True),
                 "topic_expire_messages": kw.get("expire_msgs", 50),
-                "topic_promote_min_messages": 3,
                 "natural_batch_debounce_sec": 0.0,
                 "recall_top_k": 0,
             },
@@ -176,7 +150,7 @@ async def _add(
     bot: SpectraBot, gid: str | None, uid: str, name: str, txt: str, ts: int, mid: str
 ) -> int:
     assert bot.message_store
-    return await bot.message_store.append_message(
+    kw = dict(
         group_id=gid,
         user_id=uid,
         sender_name=name,
@@ -185,6 +159,7 @@ async def _add(
         created_at=ts,
         platform_message_id=mid,
     )
+    return await bot.message_store.append_message(**kw)
 
 
 async def _push(
@@ -219,12 +194,14 @@ def test_pr54_config_validation_and_hot_reload() -> None:
             group_idle_reset_no_active_hours=5.0, group_idle_reset_hard_hours=4.0
         )
     after = cfg.model_copy(deep=True)
-    after.session.group_context_max_messages = 150
-    after.session.group_context_keep_messages = 20
-    after.session.group_idle_reset_no_active_hours = 2.0
-    after.session.group_idle_reset_hard_hours = 5.0
-    after.director.enabled = True
-    after.director.natural_batch_debounce_sec = 0.0
+    for k, v in (
+        ("group_context_max_messages", 150),
+        ("group_context_keep_messages", 20),
+        ("group_idle_reset_no_active_hours", 2.0),
+        ("group_idle_reset_hard_hours", 5.0),
+    ):
+        setattr(after.session, k, v)
+    after.director.enabled, after.director.natural_batch_debounce_sec = True, 0.0
     assert config_change_requires_restart(cfg, after) is False
 
 
@@ -236,13 +213,13 @@ async def test_director_disabled_and_private_zero_regression(tmp_path: Path) -> 
         await _push(bot, None, "u1", "小明", "你好", 1_700_000_000, "p1", True)
         await _push(bot, "g1", "u1", "小明", "@Spectra 嗨", 1_700_000_010, "g1m1", True)
         await asyncio.sleep(0.05)
-        assert len(d.calls) == 0 and len(ad.sent) == 2
+        assert not d.calls and len(ad.sent) == 2
         hot = cfg.model_copy(deep=True)
         hot.director.enabled = True
         await bot.apply_hot_config(hot)
         await _push(bot, None, "u1", "小明", "再聊一句", 1_700_000_020, "p2", True)
         await asyncio.sleep(0.05)
-        assert len(d.calls) == 0 and len(ad.sent) == 3
+        assert not d.calls and len(ad.sent) == 3
 
 
 async def test_director_full_pipeline_batch_quote_trace_archive(tmp_path: Path) -> None:
@@ -251,9 +228,9 @@ async def test_director_full_pipeline_batch_quote_trace_archive(tmp_path: Path) 
 
     def _decide(kw: dict[str, Any]) -> DirectorResult:
         p, u, a = kw["pending_messages"], kw["unassigned_messages"], kw["active_topics"]
-        last = p[-1]
-        if "丝之歌" in last["content"] and not a:
-            seeds = tuple(m["id"] for m in u) + tuple(m["id"] for m in p)
+        last, txt = p[-1], p[-1]["content"]
+        if "丝之歌" in txt and not a:
+            seeds = tuple(m["id"] for m in (*u, *p))
             upd = DirectorMessageUpdate(
                 last["id"],
                 "complete",
@@ -262,19 +239,31 @@ async def test_director_full_pipeline_batch_quote_trace_archive(tmp_path: Path) 
                 summary="讨论丝之歌进度",
                 seed_msg_ids=seeds,
             )
-            dec = DirectorDecision("reply", last["id"], False, ("顺着聊丝之歌",))
-            return DirectorResult([upd], dec, model="fake-dir")
-        if "等等" in last["content"]:
-            upd = DirectorMessageUpdate(last["id"], "incomplete", "none")
-            return DirectorResult([upd], DirectorDecision("wait"), model="fake-dir")
-        if "引用我" in last["content"] and a:
+            return DirectorResult(
+                [upd],
+                DirectorDecision("reply", last["id"], False, ("顺着聊丝之歌",)),
+                model="fake-dir",
+            )
+        if "等等" in txt:
+            return DirectorResult(
+                [DirectorMessageUpdate(last["id"], "incomplete", "none")],
+                DirectorDecision("wait"),
+                model="fake-dir",
+            )
+        if "引用我" in txt and a:
             upd = DirectorMessageUpdate(
                 last["id"], "complete", "assign", topic_id=a[0]["id"]
             )
-            dec = DirectorDecision("reply", last["id"], True, ("回应BOSS难度",))
-            return DirectorResult([upd], dec, model="fake-dir")
-        upds = [DirectorMessageUpdate(m["id"], "complete", "none") for m in p]
-        return DirectorResult(upds, DirectorDecision("ignore"), model="fake-dir")
+            return DirectorResult(
+                [upd],
+                DirectorDecision("reply", last["id"], True, ("回应BOSS难度",)),
+                model="fake-dir",
+            )
+        return DirectorResult(
+            [DirectorMessageUpdate(m["id"], "complete", "none") for m in p],
+            DirectorDecision("ignore"),
+            model="fake-dir",
+        )
 
     d = _FakeDir(_decide)
     async with _bot(cfg, llm, d, ad) as bot:
@@ -299,6 +288,7 @@ async def test_director_full_pipeline_batch_quote_trace_archive(tmp_path: Path) 
         assert {m1.db_id, m2.db_id, m3.db_id} <= tids
         t1 = llm.calls[0]
         assert t1[0]["role"] == "system" and "★本次聚焦话题" in t1[-1]["content"]
+        assert "空洞骑士好玩" in t1[1]["content"] and "也在等续作" in t1[1]["content"]
         assert "顺着聊丝之歌" in t1[-1]["content"]
 
         await _push(bot, "g1", "u2", "小红", "等等我刚想说", 1_700_000_004, "m4")
@@ -348,7 +338,7 @@ async def test_silent_topic_archive_consolidates_hippocampus(tmp_path: Path) -> 
                 last["id"],
                 topic_op="promote_new",
                 title="静默话题",
-                summary="人类自聊",
+                summary="自聊",
                 seed_msg_ids=seeds,
             )
             return DirectorResult([upd], DirectorDecision("ignore"))
@@ -360,15 +350,19 @@ async def test_silent_topic_archive_consolidates_hippocampus(tmp_path: Path) -> 
         for i, txt in enumerate(("铺垫1", "铺垫2", "触发建话题"), 1):
             await _push(bot, "g2", "u1", "小明", txt, 1_700_000_000 + i, f"s{i}")
             await bot.wait_director_idle("g2")
-        topics = await bot.topic_store.list_active_topics("group:g2")
-        assert len(ad.sent) == 0 and len(topics) == 1 and topics[0].bot_reply_count == 0
+        tps = await bot.topic_store.list_active_topics("group:g2")
+        assert not ad.sent and len(tps) == 1 and tps[0].bot_reply_count == 0
         for i in range(5):
             await _push(bot, "g2", "u2", "小红", f"别聊{i}", 1_700_000_100 + i, f"o{i}")
             await bot.wait_director_idle("g2")
         await bot.consolidator.flush()
-        done_t = await bot.topic_store.get_topic(topics[0].id)
-        assert done_t and done_t.status == "archived" and done_t.consolidated
-        assert len(llm.complete_calls) >= 1
+        done_t = await bot.topic_store.get_topic(tps[0].id)
+        assert (
+            done_t
+            and done_t.status == "archived"
+            and done_t.consolidated
+            and llm.complete_calls
+        )
 
 
 async def test_block_compaction_and_two_tier_idle_reset(tmp_path: Path) -> None:
@@ -387,20 +381,19 @@ async def test_block_compaction_and_two_tier_idle_reset(tmp_path: Path) -> None:
         )
         assert tp is not None
         prep = bot.session_store.prepare_director_group_context
-        st0 = await prep(
-            session_key="group:g3",
-            group_id="g3",
-            batch_messages=[_Stub(ids[0], t0)],
-            active_topics=[tp],
-        )
+
+        async def _p(mid: int, ts: int, tps: list[Any]) -> Any:
+            return await prep(
+                session_key="group:g3",
+                group_id="g3",
+                batch_messages=[_Stub(mid, ts)],
+                active_topics=tps,
+            )
+
+        st0 = await _p(ids[0], t0, [tp])
         assert st0.reset_reason == "initial" and st0.session.window_start_id == ids[0]
 
-        st1 = await prep(
-            session_key="group:g3",
-            group_id="g3",
-            batch_messages=[_Stub(ids[-1], t0 + 10)],
-            active_topics=[tp],
-        )
+        st1 = await _p(ids[-1], t0 + 10, [tp])
         assert st1.reset_reason == "block_compact" and st1.compacted
         assert st1.session.window_start_id == ids[-3]
         assert "咖啡推荐" in st1.session.compacted_prefix_summary
@@ -411,19 +404,20 @@ async def test_block_compaction_and_two_tier_idle_reset(tmp_path: Path) -> None:
         )
         assert built[0]["role"] == "system" and "咖啡推荐" in built[1]["content"]
 
-        for label, hrs, topics_arg, expect in (
-            ("4h", 4, [tp], "continue"),
-            ("10h", 10, [tp], "idle_hard"),
-            ("13h", 13, [], "idle_no_active"),
+        # Bot silent >6h, but recent human chatter 60s ago -> must NOT idle_hard
+        ts_recent = t0 + 10 + 7 * 3600
+        await _add(bot, "g3", "u2", "小红", "一直在聊", ts_recent - 60, "act1")
+        m_act = await _add(bot, "g3", "u1", "小明", "叫你啦", ts_recent, "act2")
+        assert (await _p(m_act, ts_recent, [tp])).reset_reason == "continue"
+
+        for label, hrs, tps, expect in (
+            ("4h", 11, [tp], "continue"),
+            ("10h", 17, [tp], "idle_hard"),
+            ("13h", 20, [], "idle_no_active"),
         ):
             ts = t0 + 10 + hrs * 3600
             mid = await _add(bot, "g3", "u1", "小明", label, ts, label)
-            st = await prep(
-                session_key="group:g3",
-                group_id="g3",
-                batch_messages=[_Stub(mid, ts)],
-                active_topics=topics_arg,
-            )
+            st = await _p(mid, ts, tps)
             assert st.reset_reason == expect
             if expect == "idle_hard":
                 assert st.session.window_start_id == mid

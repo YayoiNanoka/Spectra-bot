@@ -2127,6 +2127,8 @@ class SpectraBot:
                         fallback_batch=decision.messages,
                     )
                 )
+                if active_session.compacted_prefix_summary.strip():
+                    prefix_len += 2
 
             llm_model = self._config.llm.model
             llm_input_messages = list(context_messages)
@@ -2650,6 +2652,16 @@ class SpectraBot:
         crud_res: Any = None,
         recalled_memories: Sequence[str] = (),
     ) -> dict[str, Any]:
+        crud = (
+            {
+                "assigned_msg_ids": list(crud_res.assigned_msg_ids),
+                "promoted_topic_ids": [t.id for t in crud_res.promoted_topics],
+                "archived_topic_ids": [t.id for t in crud_res.archived_topics],
+                "ignored_updates": crud_res.ignored_updates,
+            }
+            if crud_res is not None
+            else None
+        )
         return {
             "model": dir_res.model,
             "degraded": dir_res.degraded,
@@ -2660,16 +2672,7 @@ class SpectraBot:
             "output_tokens": dir_res.output_tokens,
             "message_updates": [asdict(u) for u in dir_res.message_updates],
             "decision": asdict(dir_res.decision),
-            "topic_crud": (
-                {
-                    "assigned_msg_ids": list(crud_res.assigned_msg_ids),
-                    "promoted_topic_ids": [t.id for t in crud_res.promoted_topics],
-                    "archived_topic_ids": [t.id for t in crud_res.archived_topics],
-                    "ignored_updates": crud_res.ignored_updates,
-                }
-                if crud_res is not None
-                else None
-            ),
+            "topic_crud": crud,
             "recalled_memories": list(recalled_memories),
         }
 
@@ -2683,23 +2686,20 @@ class SpectraBot:
     ) -> None:
         if self._trace_logger is None and self._trace_payload_store is None:
             return
-        capture = bool(
-            self._config.trace.capture_payloads
-            and self._trace_payload_store is not None
-        )
+        cap = bool(self._config.trace.capture_payloads and self._trace_payload_store)
         entry = TraceEntry.from_decision(
             decision,
             total_latency_ms=decision.decision_latency_ms,
             dry_run=self._is_dry_run(decision.group_id),
             trace_id=new_trace_id(),
             persona_id=persona_id,
-            has_payload=capture,
+            has_payload=cap,
             source="director",
             skip_reason=skip_reason,
         )
         if self._trace_logger is not None:
             await self._trace_logger.write(entry)
-        if capture and self._trace_payload_store is not None:
+        if cap and self._trace_payload_store is not None:
             try:
                 await self._trace_payload_store.save_payload(
                     entry,
@@ -2710,11 +2710,7 @@ class SpectraBot:
                     max_entries=self._config.trace.payload_max_entries,
                 )
             except Exception:
-                logger.warning(
-                    "Failed to save director trace payload (session=%s).",
-                    decision.session_key,
-                    exc_info=True,
-                )
+                logger.warning("Failed to save director trace payload.", exc_info=True)
 
     async def _submit_director_group_message(self, msg: InboundMessage) -> None:
         """Enqueue a persisted group message into its per-group Director queue."""
@@ -2760,12 +2756,15 @@ class SpectraBot:
                     return
                 batch = tuple(q)
                 q.clear()
-                async with self.get_session_lock(f"group:{group_id}"):
-                    await self._process_director_batch(group_id, batch)
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            logger.exception("Unhandled Director worker error (group=%s).", group_id)
+                try:
+                    async with self.get_session_lock(f"group:{group_id}"):
+                        await self._process_director_batch(group_id, batch)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.exception(
+                        "Unhandled Director batch error (group=%s).", group_id
+                    )
         finally:
             if self._director_workers.get(group_id) is asyncio.current_task():
                 self._director_workers.pop(group_id, None)
@@ -2798,35 +2797,30 @@ class SpectraBot:
 
         def _mk_dec(
             msg: InboundMessage,
-            *,
             should_reply: bool,
             reason: str,
             effort: Any = "default",
             latency_ms: float = 0.0,
         ) -> GateDecision:
             return GateDecision(
-                session_key=session_key,
-                group_id=group_id,
-                user_id=msg.user_id,
-                self_id=msg.self_id,
-                reply_to_msg_id=msg.message_id,
-                messages=batch,
-                batch_mentioned=batch_mentioned,
-                should_reply=should_reply,
-                shadow=False,
-                effort=effort,
-                reason=reason,
+                session_key,
+                group_id,
+                msg.user_id,
+                msg.self_id,
+                msg.message_id,
+                batch,
+                batch_mentioned,
+                should_reply,
+                False,
+                effort,
+                reason,
                 decision_latency_ms=latency_ms,
             )
 
         if self._is_group_muted(group_id):
+            lat = max(0.0, (self._clock_fn() - started) * 1000.0)
             await self._emit_director_trace(
-                decision=_mk_dec(
-                    target,
-                    should_reply=False,
-                    reason="filtered_group_muted",
-                    latency_ms=max(0.0, (self._clock_fn() - started) * 1000.0),
-                ),
+                decision=_mk_dec(target, False, "filtered_group_muted", latency_ms=lat),
                 director_payload=None,
                 skip_reason="filtered_group_muted",
             )
@@ -2847,20 +2841,16 @@ class SpectraBot:
             group_profile = await self._memory_store.render_group_profile(group_id)
             jargon = await self._memory_store.list_group_jargon(group_id, limit=30)
             jargon_entries = [{"term": j.term, "meaning": j.meaning} for j in jargon]
-            query_text = "\n".join(m.content for m in batch if m.content.strip())
-            if (
-                cfg.recall_top_k > 0
-                and self._config.embedding.is_configured
-                and query_text
-            ):
-                speakers = list(
+            q_txt = "\n".join(m.content for m in batch if m.content.strip())
+            if cfg.recall_top_k > 0 and self._config.embedding.is_configured and q_txt:
+                spk = list(
                     dict.fromkeys(u for m in batch if (u := str(m.user_id).strip()))
                 )
                 try:
                     hits = await self._memory_store.search_memories(
-                        query_text,
+                        q_txt,
                         group_id=group_id,
-                        active_speaker_ids=speakers,
+                        active_speaker_ids=spk,
                         limit=cfg.recall_top_k,
                         now=batch_ts,
                         skip_rerank=True,
@@ -2872,9 +2862,7 @@ class SpectraBot:
                     raise
                 except Exception:
                     logger.warning(
-                        "Director memory recall failed (group=%s).",
-                        group_id,
-                        exc_info=True,
+                        "Director recall failed (group=%s).", group_id, exc_info=True
                     )
 
         active_topics = await self._topic_store.list_active_topics(session_key)
@@ -2993,10 +2981,10 @@ class SpectraBot:
             await self._emit_director_trace(
                 decision=_mk_dec(
                     target_msg,
-                    should_reply=False,
-                    reason=guardrail_block,
-                    effort=dir_res.decision.effort,
-                    latency_ms=dec_latency_ms,
+                    False,
+                    guardrail_block,
+                    dir_res.decision.effort,
+                    dec_latency_ms,
                 ),
                 director_payload=director_payload,
                 skip_reason=guardrail_block,
@@ -3007,16 +2995,15 @@ class SpectraBot:
         if not batch_mentioned and (
             dir_res.degraded or dir_res.decision.action != "reply"
         ):
-            is_wait = not dir_res.degraded and dir_res.decision.action == "wait"
-            skip = "director_wait" if is_wait else "director_ignore"
+            skip = (
+                "director_wait"
+                if not dir_res.degraded and dir_res.decision.action == "wait"
+                else "director_ignore"
+            )
             reason = "director_degraded" if dir_res.degraded else skip
             await self._emit_director_trace(
                 decision=_mk_dec(
-                    target_msg,
-                    should_reply=False,
-                    reason=reason,
-                    effort=dir_res.decision.effort,
-                    latency_ms=dec_latency_ms,
+                    target_msg, False, reason, dir_res.decision.effort, dec_latency_ms
                 ),
                 director_payload=director_payload,
                 skip_reason=skip,
@@ -3031,10 +3018,10 @@ class SpectraBot:
         )
         reply_dec = _mk_dec(
             target_msg,
-            should_reply=True,
-            reason="director_mentioned" if batch_mentioned else "director_reply",
-            effort=dir_res.decision.effort,
-            latency_ms=dec_latency_ms,
+            True,
+            "director_mentioned" if batch_mentioned else "director_reply",
+            dir_res.decision.effort,
+            dec_latency_ms,
         )
         await self._handle_trigger_locked(
             reply_dec,
@@ -3297,11 +3284,11 @@ class SpectraBot:
             await asyncio.gather(task, return_exceptions=True)
 
         if self._director_workers:
-            workers = list(self._director_workers.values())
-            for worker in workers:
-                if not worker.done():
-                    worker.cancel()
-            await asyncio.gather(*workers, return_exceptions=True)
+            ws = list(self._director_workers.values())
+            for w in ws:
+                if not w.done():
+                    w.cancel()
+            await asyncio.gather(*ws, return_exceptions=True)
             self._director_workers.clear()
         self._director_queues.clear()
 

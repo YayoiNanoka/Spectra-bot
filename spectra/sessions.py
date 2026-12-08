@@ -231,8 +231,10 @@ def format_compacted_prefix_summary(
         ("近期已结束", list(recent_archived_topics)[:2]),
     ):
         for t in items:
-            title = str(getattr(t, "title", "") or "").strip()
-            summary = str(getattr(t, "summary", "") or "").strip()
+            title, summary = (
+                str(getattr(t, "title", "") or "").strip(),
+                str(getattr(t, "summary", "") or "").strip(),
+            )
             if title or summary:
                 lines.append(
                     f"- [{tag}·{title}] {summary}" if summary else f"- [{tag}·{title}]"
@@ -255,6 +257,7 @@ def format_director_dynamic_reminder(
     recalled_memories: Sequence[str] = (),
 ) -> str:
     """Assemble the Stage D dynamic ``<system-reminder>`` block for the last turn."""
+
     sections: list[str] = []
     if include_datetime and timestamp is not None and tz is not None:
         dt = datetime.fromtimestamp(int(timestamp), tz=tz)
@@ -263,9 +266,11 @@ def format_director_dynamic_reminder(
             f"Current datetime: {dt.strftime('%Y-%m-%d %H:%M')} ({tz_s}), "
             f"Weekday: {WEEKDAY_NAMES[dt.weekday()]}"
         )
-    for txt in (newcomer_profiles_text, jargon_text, unmute_text):
-        if txt.strip():
-            sections.append(txt.strip())
+    sections.extend(
+        s
+        for t in (newcomer_profiles_text, jargon_text, unmute_text)
+        if (s := t.strip())
+    )
     if active_topics:
         board = []
         for t in active_topics:
@@ -1862,10 +1867,7 @@ class SessionStore:
         ) = None,
         now: int | None = None,
     ) -> DirectorGroupContextState:
-        """Maintain 2-tier idle reset & zero-LLM block compaction for group Director.
-
-        Strictly for ``group:*`` sessions; private sessions are untouched.
-        """
+        """Maintain 2-tier idle reset & zero-LLM block compaction for group Director."""
         if not session_key.startswith("group:") or not str(group_id).strip():
             raise ValueError(
                 "prepare_director_group_context only supports group sessions."
@@ -1884,7 +1886,6 @@ class SessionStore:
         next_updated = max(session.updated_at, ts)
 
         async def _reset_and_persist(
-            *,
             win_id: int,
             ep_start: int,
             compacted_summary: str,
@@ -1927,30 +1928,97 @@ class SessionStore:
             )
             return DirectorGroupContextState(rec, reason, compacted_flag, reset_flag)
 
-        if session.last_message_at == 0:
-            return await _reset_and_persist(
-                win_id=first_new_msg_id,
-                ep_start=first_new_msg_id,
-                compacted_summary="",
-                reason="initial",
-                compacted_flag=False,
-                reset_flag=True,
+        def _pick_keep_start(rows: list[MessageRecord], *, trim_keep: bool) -> int:
+            if trim_keep:
+                keep_idx = max(0, len(rows) - self._config.group_context_keep_messages)
+                for idx, rec in enumerate(rows):
+                    if rec.id >= first_new_msg_id:
+                        keep_idx = min(keep_idx, idx)
+                        break
+                kept = rows[keep_idx:]
+            else:
+                kept = list(rows)
+            while kept and (kept[0].role == "assistant" or not kept[0].content.strip()):
+                kept = kept[1:]
+            if kept:
+                return min(kept[0].id, first_new_msg_id)
+            return next(
+                (
+                    r.id
+                    for r in reversed(rows)
+                    if r.role == "user" and r.content.strip()
+                ),
+                first_new_msg_id,
             )
 
-        idle_sec = max(0, batch_ts - session.last_message_at)
-        if idle_sec >= self._config.group_idle_reset_hard_hours * 3600.0:
+        hard_sec = self._config.group_idle_reset_hard_hours * 3600.0
+        if session.last_message_at == 0:
+            compacted_summary = ""
+            compacted_flag = False
+            if 0 < session.window_start_id <= first_new_msg_id:
+                cnt_row = await self._db.fetchone(
+                    "SELECT COUNT(*) AS cnt FROM messages "
+                    "WHERE group_id = ? AND id >= ? AND id <= ?",
+                    (gid, int(session.window_start_id), int(batch_max_id)),
+                )
+                over_max = (
+                    int(cnt_row["cnt"]) if cnt_row else 0
+                ) > self._config.group_context_max_messages
+                rows = await self._fetch_range_messages(
+                    group_id=gid,
+                    user_id="",
+                    start_id=session.window_start_id,
+                    up_to_id=batch_max_id,
+                )
+                win_id = _pick_keep_start(rows, trim_keep=over_max)
+                if over_max:
+                    compacted_summary = format_compacted_prefix_summary(
+                        active_topics, list(recent_archived_topics)[:2]
+                    )
+                    compacted_flag = True
+            else:
+                raw_rows = await self._db.fetchall(
+                    f"SELECT {_MESSAGE_COLUMNS} FROM messages WHERE group_id = ? "
+                    "AND id <= ? AND created_at >= ? ORDER BY id DESC LIMIT ?",
+                    (
+                        gid,
+                        int(batch_max_id),
+                        int(batch_ts - hard_sec),
+                        self._config.group_context_keep_messages,
+                    ),
+                )
+                raw_rows.reverse()
+                win_id = _pick_keep_start(
+                    [_row_to_message(r) for r in raw_rows], trim_keep=False
+                )
+            return await _reset_and_persist(
+                win_id, win_id, compacted_summary, "initial", compacted_flag, True
+            )
+
+        prev_row = await self._db.fetchone(
+            "SELECT MAX(created_at) AS prev_ts FROM messages "
+            "WHERE group_id = ? AND id < ?",
+            (gid, int(first_new_msg_id)),
+        )
+        prev_ts = (
+            int(prev_row["prev_ts"])
+            if prev_row is not None and prev_row["prev_ts"] is not None
+            else 0
+        )
+        idle_sec = max(0, batch_ts - max(session.last_message_at, prev_ts))
+        if idle_sec >= hard_sec:
             compacted = (
                 format_compacted_prefix_summary(active_topics, ())
                 if active_topics
                 else ""
             )
             return await _reset_and_persist(
-                win_id=first_new_msg_id,
-                ep_start=first_new_msg_id,
-                compacted_summary=compacted,
-                reason="idle_hard",
-                compacted_flag=bool(compacted),
-                reset_flag=True,
+                first_new_msg_id,
+                first_new_msg_id,
+                compacted,
+                "idle_hard",
+                bool(compacted),
+                True,
             )
 
         if (
@@ -1958,12 +2026,7 @@ class SessionStore:
             and idle_sec >= self._config.group_idle_reset_no_active_hours * 3600.0
         ):
             return await _reset_and_persist(
-                win_id=first_new_msg_id,
-                ep_start=first_new_msg_id,
-                compacted_summary="",
-                reason="idle_no_active",
-                compacted_flag=False,
-                reset_flag=True,
+                first_new_msg_id, first_new_msg_id, "", "idle_no_active", False, True
             )
 
         effective_start = session.window_start_id or first_new_msg_id
@@ -1981,40 +2044,20 @@ class SessionStore:
                 start_id=effective_start,
                 up_to_id=batch_max_id,
             )
-            keep_idx = max(0, len(active) - self._config.group_context_keep_messages)
-            for idx, rec in enumerate(active):
-                if rec.id >= first_new_msg_id:
-                    keep_idx = min(keep_idx, idx)
-                    break
-            kept = active[keep_idx:]
-            while kept and (kept[0].role == "assistant" or not kept[0].content.strip()):
-                kept = kept[1:]
-            new_start_id = (
-                kept[0].id
-                if kept
-                else next(
-                    (
-                        r.id
-                        for r in reversed(active)
-                        if r.role == "user" and r.content.strip()
-                    ),
-                    first_new_msg_id,
-                )
-            )
+            new_start_id = _pick_keep_start(active, trim_keep=True)
             return await _reset_and_persist(
-                win_id=new_start_id,
-                ep_start=session.episode_start_id or new_start_id,
-                compacted_summary=format_compacted_prefix_summary(
+                new_start_id,
+                session.episode_start_id or new_start_id,
+                format_compacted_prefix_summary(
                     active_topics, list(recent_archived_topics)[:2]
                 ),
-                reason="block_compact",
-                compacted_flag=True,
-                reset_flag=False,
+                "block_compact",
+                True,
+                False,
             )
 
         await self._db.execute(
-            "UPDATE sessions SET last_message_at = ?, updated_at = ? "
-            "WHERE session_key = ?",
+            "UPDATE sessions SET last_message_at=?, updated_at=? WHERE session_key=?",
             (next_last_msg, next_updated, session_key),
         )
         return DirectorGroupContextState(
@@ -2031,8 +2074,6 @@ class SessionStore:
                 session.compacted_prefix_summary,
             ),
             "continue",
-            False,
-            False,
         )
 
     async def build_director_group_messages(
@@ -2046,15 +2087,7 @@ class SessionStore:
         dynamic_reminder: str = "",
         fallback_batch: Sequence[Any] = (),
     ) -> list[dict[str, Any]]:
-        """Assemble the 4-stage append-only cache-friendly OpenAI messages array.
-
-        - Stage A: Frozen ``system`` prompt (persona + rules + frozen profile snapshot).
-        - Stage B: Frozen compacted prefix summary (only when non-empty; 0 mutation).
-        - Stage C: Append-only chronological raw transcript from ``window_start_id``
-          (no historical ``<system-reminder>`` injected).
-        - Stage D: Dynamic ``<system-reminder>`` appended strictly to the last ``user``
-          message.
-        """
+        """Assemble the 4-stage append-only cache-friendly OpenAI messages array."""
         validated_dialogs = validate_begin_dialogs(begin_dialogs)
         sys_parts: list[str] = []
         if base_prompt := system_prompt.strip():

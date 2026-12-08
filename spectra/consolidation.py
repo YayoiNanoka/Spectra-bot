@@ -602,9 +602,9 @@ class MemoryConsolidator:
         on_done: Callable[[int], Awaitable[Any]] | None = None,
     ) -> ConsolidationResult:
         """Consolidate one archived group topic using the shared dual-call pipeline."""
-        session_key = str(topic.session_key).strip()
-        group_id = session_key[6:] if session_key.startswith("group:") else session_key
-        topic_id = int(topic.id)
+        sk = str(topic.session_key).strip()
+        gid = sk[6:] if sk.startswith("group:") else sk
+        tid = int(topic.id)
         closed_at = (
             int(topic.ended_at)
             if getattr(topic, "ended_at", None) is not None
@@ -612,34 +612,23 @@ class MemoryConsolidator:
         )
         start_id = min((int(r.id) for r in records), default=0)
         end_id = max((int(r.id) for r in records), default=0)
-        synth_episode = ClosedEpisode(
-            session_key=session_key,
-            group_id=group_id,
-            user_id="",
-            episode_id=topic_id,
-            start_msg_id=start_id,
-            end_msg_id=end_id,
-            closed_at=closed_at,
-        )
+        synth = ClosedEpisode(sk, gid, "", tid, start_id, end_id, closed_at)
         topic_meta = {
-            "topic_id": topic_id,
+            "topic_id": tid,
             "topic_title": str(getattr(topic, "title", "") or "").strip(),
             "topic_summary": str(getattr(topic, "summary", "") or "").strip(),
             "end_reason": str(getattr(topic, "end_reason", "") or "").strip(),
         }
-        lock = self._acquire_session_lock_entry(session_key)
+        lock = self._acquire_session_lock_entry(sk)
         try:
             async with lock:
                 res = await self._consolidate_records_unlocked(
-                    synth_episode,
-                    list(records),
-                    advance_cursor=False,
-                    topic_meta=topic_meta,
+                    synth, list(records), advance_cursor=False, topic_meta=topic_meta
                 )
         finally:
-            self._release_session_lock_entry(session_key)
+            self._release_session_lock_entry(sk)
         if not res.degraded and on_done is not None:
-            await on_done(topic_id)
+            await on_done(tid)
         return res
 
     async def _consolidate_episode_unlocked(

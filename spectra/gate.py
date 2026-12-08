@@ -985,11 +985,7 @@ class EntryGate:
         target_user_id: str,
         affinity: AffinitySnapshot | None,
     ) -> str | None:
-        """Enforce physical hard guardrails for a group Director batch.
-
-        Returns a ``filtered_*`` reason string when reply must be suppressed,
-        or ``None`` when reply is permitted.
-        """
+        """Enforce physical hard guardrails for a group Director batch."""
         gate_cfg = self._config.gate
         now = self._clock()
         if batch_mentioned:
@@ -997,8 +993,8 @@ class EntryGate:
             if has_refusal and gate_cfg.refusal_cooldown_sec > 0.0:
                 self._refusal_until[group_id] = now + gate_cfg.refusal_cooldown_sec
             if self._is_estranged(target_user_id, affinity):
-                avoid_prob = self._config.affinity.estranged_avoid_direct_prob
-                if avoid_prob > 0.0 and self._rand() < avoid_prob:
+                p = self._config.affinity.estranged_avoid_direct_prob
+                if p > 0.0 and self._rand() < p:
                     return "filtered_affinity_avoid"
             if not has_refusal:
                 self._refusal_until.pop(group_id, None)
@@ -1006,18 +1002,18 @@ class EntryGate:
 
         if gate_cfg.proactive_mode == "off":
             return "filtered_proactive_off"
-        whitelist = gate_cfg.active_reply.whitelist
-        if whitelist and group_id not in whitelist:
+        if (
+            gate_cfg.active_reply.whitelist
+            and group_id not in gate_cfg.active_reply.whitelist
+        ):
             return "filtered_whitelist"
         last_bot = self._last_bot_reply_at.get(group_id)
-        in_hot_window = (
+        in_hot = (
             gate_cfg.hot_window_sec > 0.0
             and last_bot is not None
             and (now - last_bot) <= gate_cfg.hot_window_sec
         )
-        if in_hot_window and _contains_refusal_keyword(
-            batch, gate_cfg.refusal_keywords
-        ):
+        if in_hot and _contains_refusal_keyword(batch, gate_cfg.refusal_keywords):
             if gate_cfg.refusal_cooldown_sec > 0.0:
                 self._refusal_until[group_id] = now + gate_cfg.refusal_cooldown_sec
             return "filtered_refusal_cooldown"
@@ -1025,15 +1021,19 @@ class EntryGate:
             return "filtered_refusal_cooldown"
         if self._is_estranged(target_user_id, affinity):
             return "filtered_affinity_avoid"
-        d_factor, _ = self.density_factor(group_id, now)
-        if gate_cfg.density_limit_enabled and d_factor <= 0.0:
+        if (
+            gate_cfg.density_limit_enabled
+            and self.density_factor(group_id, now)[0] <= 0.0
+        ):
             return "filtered_density_cap"
-        timestamps = self._proactive_timestamps[group_id]
-        while timestamps and (now - timestamps[0]) >= _HOUR_SECONDS:
-            timestamps.popleft()
-        if len(timestamps) >= gate_cfg.proactive_max_per_hour:
-            return "filtered_hourly_cap"
-        return None
+        ts_dq = self._proactive_timestamps[group_id]
+        while ts_dq and (now - ts_dq[0]) >= _HOUR_SECONDS:
+            ts_dq.popleft()
+        return (
+            "filtered_hourly_cap"
+            if len(ts_dq) >= gate_cfg.proactive_max_per_hour
+            else None
+        )
 
     async def _run_trigger_locked(
         self,

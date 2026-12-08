@@ -1678,16 +1678,12 @@ class SessionConfig(BaseModel):
             )
         if self.group_context_keep_messages >= self.group_context_max_messages:
             raise ValueError(
-                "group_context_keep_messages must be strictly less than "
-                f"group_context_max_messages (got {self.group_context_keep_messages} "
-                f">= {self.group_context_max_messages})."
+                "group_context_keep_messages must be < group_context_max_messages."
             )
         if self.group_idle_reset_hard_hours < self.group_idle_reset_no_active_hours:
             raise ValueError(
-                "group_idle_reset_hard_hours must be greater than or equal to "
-                "group_idle_reset_no_active_hours "
-                f"(got {self.group_idle_reset_hard_hours} < "
-                f"{self.group_idle_reset_no_active_hours})."
+                "group_idle_reset_hard_hours must be >= "
+                "group_idle_reset_no_active_hours."
             )
         group_hard_minutes = self.group_hard_timeout_hours * 60
         if self.group_idle_timeout_minutes >= group_hard_minutes:
