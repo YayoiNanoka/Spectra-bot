@@ -2471,6 +2471,8 @@ class SpectraBot:
             minutes_since = (cur_min - target_min) % (24 * 60)
             if minutes_since >= _NIGHTLY_RESET_WINDOW_MINUTES:
                 return None
+            if cur_min < target_min:
+                cleanup_date = (local_dt - timedelta(days=1)).strftime("%Y-%m-%d")
 
         async with self._nightly_reset_lock:
             if not force and await self._session_store.has_nightly_cleanup_run(
@@ -2538,6 +2540,7 @@ class SpectraBot:
         """Background daily scheduler for nightly group context cleanup."""
         while not self._closed:
             try:
+                self._nightly_config_changed.clear()
                 if self._config.sleep.nightly_context_reset_enabled:
                     await self.run_nightly_context_reset_once()
                     delay = self._seconds_until_next_nightly_reset(
@@ -2545,7 +2548,6 @@ class SpectraBot:
                     )
                 else:
                     delay = 3600.0
-                self._nightly_config_changed.clear()
                 try:
                     await asyncio.wait_for(
                         self._nightly_config_changed.wait(),

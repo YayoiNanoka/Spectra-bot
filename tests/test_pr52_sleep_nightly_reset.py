@@ -635,3 +635,104 @@ async def test_nightly_group_reset_isolation_idempotency_and_fresh_morning_conte
         assert "昨晚群100聊了游戏" not in joined_body
     finally:
         await bot.close()
+
+
+@pytest.mark.asyncio
+async def test_nightly_group_reset_cross_midnight_idempotency(tmp_path: Path) -> None:
+    """23:45 reset -> 00:10 restart must not re-run; next 23:45 runs normally."""
+    t_day1_chat = _ts(2026, 12, 8, 22, 0)
+    t_day1_reset = _ts(2026, 12, 8, 23, 45)
+    t_day2_0010 = _ts(2026, 12, 9, 0, 10)
+    t_day2_chat = _ts(2026, 12, 9, 20, 0)
+    t_day2_reset = _ts(2026, 12, 9, 23, 45)
+
+    cfg = _make_config(
+        tmp_path,
+        start_time="23:45",
+        end_time="07:30",
+        nightly_context_reset_time="23:45",
+    )
+    closed_received: list[ClosedEpisode] = []
+
+    async def _on_closed(ep: ClosedEpisode) -> None:
+        closed_received.append(ep)
+
+    now_holder = [float(t_day1_chat)]
+    bot1 = SpectraBot(
+        cfg,
+        on_episode_closed=_on_closed,
+        wall_clock_fn=lambda: now_holder[0],
+    )
+    await bot1.start()
+    try:
+        assert bot1.message_store is not None
+        assert bot1.session_store is not None
+        m1 = await bot1.message_store.append_message(
+            group_id="100",
+            user_id="u1",
+            sender_name="Alice",
+            role="user",
+            content="第一天晚上的消息",
+            created_at=t_day1_chat,
+        )
+        await bot1.session_store.resolve_episode(
+            session_key="group:100",
+            group_id="100",
+            user_id="u1",
+            batch_messages=[
+                _StubMsg(m1, t_day1_chat, "第一天晚上的消息", "Alice", "u1")
+            ],
+        )
+
+        # Day 1 at 23:45 -> executes with cleanup_date="2026-12-08"
+        r1 = await bot1.run_nightly_context_reset_once(now_ts=t_day1_reset)
+        assert r1 is not None
+        assert r1.cleanup_date == "2026-12-08"
+        assert r1.groups_reset == 1
+        assert len(closed_received) == 1
+    finally:
+        await bot1.close()
+
+    # Simulate restart at 2026-12-09 00:10 (25 min after 23:45, still within 60m window)
+    now_holder[0] = float(t_day2_0010)
+    bot2 = SpectraBot(
+        cfg,
+        on_episode_closed=_on_closed,
+        wall_clock_fn=lambda: now_holder[0],
+    )
+    await bot2.start()
+    try:
+        assert bot2.message_store is not None
+        assert bot2.session_store is not None
+
+        # Must map back to "2026-12-08" and skip (already ran), NOT consume "2026-12-09"
+        r_restart = await bot2.run_nightly_context_reset_once(now_ts=t_day2_0010)
+        assert r_restart is None
+        assert len(closed_received) == 1
+        assert await bot2.session_store.has_nightly_cleanup_run("2026-12-08") is True
+        assert await bot2.session_store.has_nightly_cleanup_run("2026-12-09") is False
+
+        # Day 2 evening chat + Day 2 23:45 reset must run normally for "2026-12-09"
+        m2 = await bot2.message_store.append_message(
+            group_id="100",
+            user_id="u1",
+            sender_name="Alice",
+            role="user",
+            content="第二天晚上的消息",
+            created_at=t_day2_chat,
+        )
+        await bot2.session_store.resolve_episode(
+            session_key="group:100",
+            group_id="100",
+            user_id="u1",
+            batch_messages=[
+                _StubMsg(m2, t_day2_chat, "第二天晚上的消息", "Alice", "u1")
+            ],
+        )
+        r2 = await bot2.run_nightly_context_reset_once(now_ts=t_day2_reset)
+        assert r2 is not None
+        assert r2.cleanup_date == "2026-12-09"
+        assert r2.groups_reset == 1
+        assert len(closed_received) == 2
+    finally:
+        await bot2.close()
