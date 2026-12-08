@@ -864,6 +864,8 @@ const state = {
   napcatQrBlobUrl: null,
   napcatQrUrlKey: "",
   napcatQrReqSeq: 0,
+  napcatQrStuck: false,
+  napcatQrStuckMessage: "",
   napcatClearAutoLoginOnRestart: false,
   dryRun: false,
   dryRunGroups: [],
@@ -5850,6 +5852,8 @@ function renderNapcatCard() {
 
   if (login && login.isLogin && !login.isOffline) {
     revokeNapcatQrBlob();
+    state.napcatQrStuck = false;
+    state.napcatQrStuckMessage = "";
     const uin = String((info && info.uin) || conn.self_id || "").trim();
     const nick = String((info && info.nick) || "").trim() || (uin ? `QQ ${uin}` : "已登录账号");
     const sub = uin ? `QQ: ${uin}${status.auto_login_qq ? ` · 自动登录: ${status.auto_login_qq}` : ""}` : "当前账号在线";
@@ -5860,6 +5864,15 @@ function renderNapcatCard() {
     const loginGrid = mkNcEl("div", "napcat-login-grid");
     const qrBox = mkNcEl("div", "napcat-qr-box");
     const qrUrl = String((login && login.qrcodeurl) || "").trim();
+    const qrAgeSec =
+      typeof status.qr_age_sec === "number"
+        ? status.qr_age_sec
+        : login && typeof login.qr_age_sec === "number"
+          ? login.qr_age_sec
+          : null;
+    const qrPossiblyStale = Boolean(
+      status.qr_possibly_stale || (login && login.qr_possibly_stale)
+    );
     if (qrUrl) {
       const qrImg = mkNcEl("img", "napcat-qr-img");
       qrImg.alt = "QQ 扫码登录二维码";
@@ -5869,10 +5882,49 @@ function renderNapcatCard() {
     } else {
       qrBox.appendChild(mkNcEl("div", "napcat-qr-placeholder", "暂无二维码，请点击下方“刷新二维码”获取。"));
     }
+    if (qrUrl && qrAgeSec !== null) {
+      const qrAgeHint = mkNcEl(
+        "div",
+        qrPossiblyStale ? "napcat-qr-age-hint napcat-qr-age-stale" : "napcat-qr-age-hint"
+      );
+      qrAgeHint.id = "napcat-qr-age-hint";
+      if (qrPossiblyStale) {
+        const mins = Math.max(1, Math.floor(qrAgeSec / 60));
+        qrAgeHint.textContent = `当前二维码已停留 ${mins} 分钟，可能已过期；若刷新无变化请点击「切号 / 重启 NapCat」重置会话`;
+      } else {
+        qrAgeHint.textContent =
+          qrAgeSec < 60
+            ? "当前二维码为最新获取"
+            : `当前二维码已停留 ${Math.floor(qrAgeSec / 60)} 分钟`;
+      }
+      qrBox.appendChild(qrAgeHint);
+    }
     qrBox.append(
       mkNcEl("div", "napcat-account-sub", login && login.qrLoginAccepted ? "已扫码，请在手机 QQ 上点击确认登录（每 3 秒自动刷新）" : "请使用手机 QQ 扫描上方二维码登录（每 3 秒自动检测登录态）"),
       mkNcBtn("刷新二维码", "btn btn-primary btn-sm", state.napcatBusy, () => void handleNapcatRefreshQr())
     );
+    if (state.napcatQrStuck) {
+      const stuckBox = mkNcEl("div", "napcat-qr-stuck-box");
+      stuckBox.id = "napcat-qr-stuck-box";
+      stuckBox.append(
+        mkNcEl(
+          "div",
+          "napcat-qr-stuck-text",
+          state.napcatQrStuckMessage || "检测到 NapCat 登录通道未返回新二维码（可能已卡死）。"
+        ),
+        (() => {
+          const resetBtn = mkNcBtn(
+            "检测到登录通道卡死 — 一键重置 NapCat 会话",
+            "btn btn-sm napcat-qr-stuck-btn",
+            state.napcatBusy,
+            () => void handleNapcatResetStuckSession()
+          );
+          resetBtn.id = "napcat-qr-stuck-restart-btn";
+          return resetBtn;
+        })()
+      );
+      qrBox.appendChild(stuckBox);
+    }
     loginGrid.appendChild(qrBox);
 
     const quickWrap = mkNcEl("div", "napcat-quick-list");
@@ -5932,6 +5984,24 @@ async function loadNapcatStatus(options = {}) {
     if (forceQrReload) {
       revokeNapcatQrBlob();
     }
+    const prevQrUrl = String(
+      (state.napcatStatus &&
+        state.napcatStatus.login_status &&
+        state.napcatStatus.login_status.qrcodeurl) ||
+        ""
+    ).trim();
+    const nextQrUrl = String(
+      (data.login_status && data.login_status.qrcodeurl) || ""
+    ).trim();
+    if (
+      (nextQrUrl && nextQrUrl !== prevQrUrl) ||
+      (data.login_status &&
+        data.login_status.isLogin &&
+        !data.login_status.isOffline)
+    ) {
+      state.napcatQrStuck = false;
+      state.napcatQrStuckMessage = "";
+    }
     state.napcatStatus = data;
     if (typeof data.dry_run === "boolean") {
       syncDryRunState(
@@ -5979,10 +6049,59 @@ async function handleNapcatRefreshQr() {
       openAuthModal("访问令牌无效或已过期，请重新验证。");
       return;
     }
-    if (!res.ok) return showToast(data.detail || "刷新二维码失败。", "danger");
+    if (!res.ok || data.ok !== true) {
+      const errMsg =
+        data.error || data.detail || "刷新二维码失败，请稍后重试或重启 NapCat。";
+      if (
+        res.status === 409 ||
+        data.stale_unchanged === true ||
+        data.can_restart === true
+      ) {
+        state.napcatQrStuck = true;
+        state.napcatQrStuckMessage = errMsg;
+      }
+      showToast(
+        errMsg,
+        res.status === 409 || data.stale_unchanged ? "warning" : "danger"
+      );
+      return;
+    }
+    state.napcatQrStuck = false;
+    state.napcatQrStuckMessage = "";
     revokeNapcatQrBlob();
     showToast(
-      data.restarting ? "NapCat 正在重启生成新二维码，请稍候..." : "已刷新登录二维码。",
+      data.restarted
+        ? data.message || "NapCat 正在重启重置登录会话，请稍候..."
+        : data.restarting
+          ? "NapCat 正在重启生成新二维码，请稍候..."
+          : "已刷新登录二维码。",
+      "success"
+    );
+    await loadNapcatStatus({ forceQrReload: true });
+  });
+}
+
+async function handleNapcatResetStuckSession() {
+  await runNapcatAction(async () => {
+    const res = await apiFetch("/api/napcat/restart", {
+      method: "POST",
+      body: JSON.stringify({ clear_auto_login: false }),
+    });
+    const data = res.data || {};
+    if (res.status === 401) {
+      stopAllPolling();
+      openAuthModal("访问令牌无效或已过期，请重新验证。");
+      return;
+    }
+    if (!res.ok) {
+      showToast(data.error || data.detail || "重置 NapCat 会话失败。", "danger");
+      return;
+    }
+    state.napcatQrStuck = false;
+    state.napcatQrStuckMessage = "";
+    revokeNapcatQrBlob();
+    showToast(
+      "已触发 NapCat 重启以重置扫码会话（保留自动登录配置），请稍候数秒等待新二维码。",
       "success"
     );
     await loadNapcatStatus({ forceQrReload: true });
@@ -6046,6 +6165,8 @@ async function handleNapcatRestart() {
       return;
     }
     if (!res.ok) return showToast((res.data && res.data.detail) || "重启 NapCat 失败。", "danger");
+    state.napcatQrStuck = false;
+    state.napcatQrStuckMessage = "";
     revokeNapcatQrBlob();
     showToast("已发送重启 NapCat 指令，正在等待重新上线...", "success");
     await loadNapcatStatus({ forceQrReload: true });

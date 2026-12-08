@@ -50,7 +50,11 @@ from spectra.embedding import EmbeddingClient
 from spectra.log_system import RingBufferLogHandler, read_log_file_tail, redact_secrets
 from spectra.memory import MemoryStore
 from spectra.messages import MessageStore
-from spectra.napcat_webui import NapCatWebUIClient, NapCatWebUIError
+from spectra.napcat_webui import (
+    NapCatQRRefreshStuckError,
+    NapCatWebUIClient,
+    NapCatWebUIError,
+)
 from spectra.personas import (
     SYSTEM_DEFAULT_PERSONA_ID,
     PersonaExistsError,
@@ -3411,6 +3415,8 @@ def create_webui_app(
             "login_info": None,
             "quick_login_list": [],
             "auto_login_qq": "",
+            "qr_age_sec": None,
+            "qr_possibly_stale": False,
         }
         if not configured:
             return jsonify(result), 200
@@ -3422,6 +3428,8 @@ def create_webui_app(
 
         result["webui_reachable"] = True
         result["login_status"] = login_status
+        result["qr_age_sec"] = login_status.get("qr_age_sec")
+        result["qr_possibly_stale"] = bool(login_status.get("qr_possibly_stale", False))
         if login_status.get("isLogin") and not login_status.get("isOffline"):
             try:
                 result["login_info"] = await client.get_login_info()
@@ -3442,20 +3450,88 @@ def create_webui_app(
         for guard in (_check_same_origin(), _check_auth()):
             if guard is not None:
                 return guard
+        auto_restart_on_stuck = False
+        if request.is_json:
+            payload, err_resp, err_status = await _parse_json_object()
+            if err_resp is not None or payload is None:
+                assert err_resp is not None
+                return err_resp, err_status
+            auto_restart_on_stuck = bool(payload.get("auto_restart_on_stuck", False))
         client = await _get_napcat_webui_client()
         if not client.is_configured():
             return _napcat_unconfigured()
         try:
             res = await client.refresh_qrcode()
+        except NapCatQRRefreshStuckError as exc:
+            if auto_restart_on_stuck:
+                try:
+                    restart_res = await client.restart_napcat()
+                except NapCatWebUIError as restart_exc:
+                    err_text = (
+                        f"检测到 NapCat 登录通道卡死，自动重启失败：{restart_exc}"
+                    )
+                    return (
+                        jsonify(
+                            {
+                                "ok": False,
+                                "stale_unchanged": exc.stale_unchanged,
+                                "can_restart": True,
+                                "error": err_text,
+                                "detail": err_text,
+                            }
+                        ),
+                        502,
+                    )
+                return (
+                    jsonify(
+                        {
+                            "ok": True,
+                            "restarted": True,
+                            "result": restart_res,
+                            "message": (
+                                "检测到 NapCat 登录通道卡死，"
+                                "已自动触发重启以重置扫码会话，请稍候数秒等待新二维码。"
+                            ),
+                        }
+                    ),
+                    200,
+                )
+            http_status = 409 if (exc.stale_unchanged or exc.__cause__ is None) else 502
+            return (
+                jsonify(
+                    {
+                        "ok": False,
+                        "stale_unchanged": exc.stale_unchanged,
+                        "can_restart": True,
+                        "error": str(exc),
+                        "detail": str(exc),
+                    }
+                ),
+                http_status,
+            )
         except NapCatWebUIError as exc:
-            return jsonify({"error": "NapCat Error", "detail": str(exc)}), 502
+            return (
+                jsonify(
+                    {
+                        "ok": False,
+                        "stale_unchanged": False,
+                        "can_restart": True,
+                        "error": str(exc),
+                        "detail": str(exc),
+                    }
+                ),
+                502,
+            )
         qr = str(res.get("qrcodeurl") or "")
         return (
             jsonify(
                 {
+                    "ok": True,
                     "qrcodeurl": qr,
                     "restarting": bool(res.get("restarting", False)),
                     "has_qr": bool(qr),
+                    "qr_age_sec": res.get("qr_age_sec"),
+                    "qr_possibly_stale": bool(res.get("qr_possibly_stale", False)),
                 }
             ),
             200,
@@ -3600,6 +3676,11 @@ def create_webui_app(
                 )
             try:
                 await client.set_auto_login_qq(auto_uin)
+            except NapCatWebUIError as exc:
+                return jsonify({"error": "NapCat Error", "detail": str(exc)}), 502
+        elif payload.get("clear_auto_login") is True:
+            try:
+                await client.set_auto_login_qq("")
             except NapCatWebUIError as exc:
                 return jsonify({"error": "NapCat Error", "detail": str(exc)}), 502
         try:

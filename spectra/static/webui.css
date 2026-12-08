@@ -616,6 +616,28 @@ pre,
   display: flex; align-items: center; justify-content: center; padding: 12px;
   font-size: 12.5px; color: var(--text-muted);
 }
+.napcat-qr-age-hint {
+  font-size: 12px; line-height: 1.45; color: var(--text-muted);
+}
+.napcat-qr-age-hint.napcat-qr-age-stale {
+  width: 100%; padding: 8px 10px; border-radius: 8px;
+  border: 1px solid var(--warning); background: var(--warning-soft);
+  color: var(--warning); font-weight: 600; text-align: left;
+}
+.napcat-qr-stuck-box {
+  width: 100%; padding: 10px; border-radius: 8px;
+  border: 1px solid var(--warning); background: var(--warning-soft);
+  display: flex; flex-direction: column; gap: 8px; align-items: stretch;
+}
+.napcat-qr-stuck-text {
+  font-size: 12px; line-height: 1.45; color: var(--warning); text-align: left;
+}
+.napcat-qr-stuck-btn {
+  border-color: var(--warning); background: var(--warning); color: #111827; font-weight: 600;
+}
+.napcat-qr-stuck-btn:hover:not(:disabled) {
+  filter: brightness(0.95);
+}
 .napcat-quick-list { display: flex; flex-direction: column; gap: 8px; }
 .napcat-restart-row {
   display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
