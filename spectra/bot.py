@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import random
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from datetime import datetime
+from dataclasses import dataclass
+from datetime import datetime, timedelta
 from typing import Any, Self
 from zoneinfo import ZoneInfo
 
@@ -19,7 +21,9 @@ from spectra.config import (
     HOT_RELOAD_JEV_FIELDS,
     HOT_RELOAD_NAPCAT_FIELDS,
     HOT_RELOAD_SESSION_FIELDS,
+    HOT_RELOAD_SLEEP_FIELDS,
     AppConfig,
+    parse_hhmm,
 )
 from spectra.consolidation import MemoryConsolidator
 from spectra.db import Database
@@ -92,6 +96,18 @@ from spectra.vision import ImageCaptioner
 from spectra.web_search import WebSearchToolkit
 
 logger = logging.getLogger(__name__)
+
+_NIGHTLY_RESET_WINDOW_MINUTES = 60
+
+
+@dataclass(slots=True, frozen=True)
+class NightlyResetReport:
+    """Summary returned by :meth:`SpectraBot.run_nightly_context_reset_once`."""
+
+    cleanup_date: str
+    groups_reset: int
+    episodes_closed: int
+    closed_episodes: tuple[ClosedEpisode, ...] = ()
 
 
 def _format_mute_duration(duration_sec: int) -> str:
@@ -234,6 +250,9 @@ class SpectraBot:
         consolidator: MemoryConsolidator | None = None,
         profile_synthesizer: ProfileSynthesisManager | None = None,
         on_episode_closed: Callable[[ClosedEpisode], Awaitable[None]] | None = None,
+        on_nightly_group_reset: (
+            Callable[[str, ClosedEpisode | None, int], Awaitable[None] | None] | None
+        ) = None,
         tools: Sequence[ToolSpec] = (),
         sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
         clock_fn: Callable[[], float] = time.monotonic,
@@ -270,6 +289,10 @@ class SpectraBot:
         self._profile_synthesizer = profile_synthesizer
         self._owns_profile_synthesizer = profile_synthesizer is None
         self._on_episode_closed = on_episode_closed
+        self._on_nightly_group_reset = on_nightly_group_reset
+        self._nightly_reset_lock = asyncio.Lock()
+        self._nightly_reset_task: asyncio.Task[None] | None = None
+        self._nightly_config_changed = asyncio.Event()
         self._base_tools: tuple[ToolSpec, ...] = _merge_tools(tools, ())
         self._tools: tuple[ToolSpec, ...] = self._base_tools
         self._sleep_fn = sleep_fn
@@ -476,6 +499,8 @@ class SpectraBot:
         old_webui_url = self._config.napcat.webui_url.strip().rstrip("/")
         old_webui_token = self._config.napcat.webui_token
         old_webui_timeout = float(self._config.napcat.webui_timeout_sec)
+        old_nightly_enabled = self._config.sleep.nightly_context_reset_enabled
+        old_nightly_time = self._config.sleep.nightly_context_reset_time
 
         for field_name in HOT_RELOAD_NAPCAT_FIELDS:
             val = getattr(new_config.napcat, field_name)
@@ -501,6 +526,18 @@ class SpectraBot:
                 field_name,
                 getattr(new_config.jev, field_name),
             )
+        for field_name in HOT_RELOAD_SLEEP_FIELDS:
+            setattr(
+                self._config.sleep,
+                field_name,
+                getattr(new_config.sleep, field_name),
+            )
+
+        if (
+            self._config.sleep.nightly_context_reset_enabled != old_nightly_enabled
+            or self._config.sleep.nightly_context_reset_time != old_nightly_time
+        ):
+            self._nightly_config_changed.set()
 
         new_webui_url = self._config.napcat.webui_url.strip().rstrip("/")
         new_webui_token = self._config.napcat.webui_token
@@ -697,6 +734,7 @@ class SpectraBot:
                     affinity_config=self._config.affinity,
                     affinity_resolver=self._resolve_user_affinity,
                     is_owner_fn=self._config.access.is_owner,
+                    is_sleep_blocked=self._is_sleep_blocked,
                     clock_fn=self._clock_fn,
                     rand_fn=self._rand_fn,
                 )
@@ -823,6 +861,12 @@ class SpectraBot:
             if self._config.diary.enabled:
                 self._diary_manager.start()
 
+            self._nightly_config_changed.clear()
+            self._nightly_reset_task = asyncio.create_task(
+                self._nightly_reset_loop(),
+                name="spectra-nightly-group-reset",
+            )
+
             self._started = True
             self._started_at = float(self._wall_clock_fn())
         except BaseException:
@@ -844,8 +888,91 @@ class SpectraBot:
         if self._on_daily_diary_created is not None:
             await self._on_daily_diary_created(daily)
 
+    def _now_local_dt(self, now_ts: float | None = None) -> datetime:
+        ts = self._wall_clock_fn() if now_ts is None else now_ts
+        return datetime.fromtimestamp(ts, tz=ZoneInfo(self._config.session.timezone))
+
+    def _is_sleep_blocked(self, group_id: str | None, user_id: str) -> bool:
+        chat_type = "group" if group_id is not None else "private"
+        is_owner = self._config.access.is_owner(user_id)
+        return self._config.sleep.should_sleep_block(
+            chat_type,
+            is_owner,
+            now=self._now_local_dt(),
+        )
+
+    async def _record_sleep_trace(self, msg: InboundMessage) -> None:
+        """Write a lightweight filtered_sleep trace without calling any model."""
+        if self._trace_logger is None and self._trace_payload_store is None:
+            return
+        session_key = (
+            f"group:{msg.group_id}"
+            if msg.group_id is not None
+            else f"private:{msg.user_id}"
+        )
+        capture = bool(
+            self._config.trace.capture_payloads
+            and self._trace_payload_store is not None
+        )
+        dry_run = self._is_dry_run(msg.group_id)
+        entry = TraceEntry(
+            timestamp=datetime.fromtimestamp(
+                int(msg.timestamp), tz=ZoneInfo("UTC")
+            ).isoformat(timespec="milliseconds"),
+            session_key=session_key,
+            group_id=msg.group_id,
+            user_id=msg.user_id,
+            batch_size=1,
+            batch_db_ids=[msg.db_id],
+            batch_mentioned=msg.is_mentioned_bot,
+            should_reply=False,
+            shadow=False,
+            reason="filtered_sleep",
+            effort="default",
+            decision_latency_ms=0.0,
+            reply_sent=False,
+            total_latency_ms=0.0,
+            dry_run=dry_run,
+            trace_id=new_trace_id(),
+            has_payload=capture,
+            source="sleep",
+            skip_reason="filtered_sleep",
+        )
+        if self._trace_logger is not None:
+            await self._trace_logger.write(entry)
+        if capture and self._trace_payload_store is not None:
+            payload = {
+                "gate": {
+                    "batch_db_ids": [msg.db_id],
+                    "reason": "filtered_sleep",
+                    "skip_reason": "filtered_sleep",
+                    "source": "sleep",
+                    "sleep_window": (
+                        f"{self._config.sleep.start_time}-{self._config.sleep.end_time}"
+                    ),
+                }
+            }
+            try:
+                await self._trace_payload_store.save_payload(
+                    entry,
+                    payload,
+                    max_entries=self._config.trace.payload_max_entries,
+                    created_at=int(msg.timestamp),
+                )
+            except Exception:
+                logger.warning("Failed to save sleep trace payload.", exc_info=True)
+
     async def _handle_inbound_message(self, msg: InboundMessage) -> None:
         """Record private user activity for proactive scheduling then submit to gate."""
+        if self._is_sleep_blocked(msg.group_id, msg.user_id):
+            logger.debug(
+                "Sleep window blocked inbound message (group=%s, user=%s, db_id=%d)",
+                msg.group_id,
+                msg.user_id,
+                msg.db_id,
+            )
+            await self._record_sleep_trace(msg)
+            return
         if msg.group_id is None and self._proactive_scheduler is not None:
             await self._proactive_scheduler.record_user_activity(
                 msg.user_id,
@@ -1304,6 +1431,13 @@ class SpectraBot:
             or self._adapter is None
             or self._message_store is None
         ):
+            return
+        if self._is_sleep_blocked(event.group_id, event.user_id):
+            logger.debug(
+                "Skipping inbound poke during sleep window (group=%s, user=%s)",
+                event.group_id,
+                event.user_id,
+            )
             return
         if event.group_id is not None and self._is_group_muted(event.group_id):
             logger.debug(
@@ -2297,6 +2431,136 @@ class SpectraBot:
                     _add(rec.user_id)
         return tuple(speakers)
 
+    def _seconds_until_next_nightly_reset(self, now_ts: float) -> float:
+        """Compute seconds until the next configured nightly context reset time."""
+        local_dt = self._now_local_dt(now_ts)
+        hour, minute = parse_hhmm(self._config.sleep.nightly_context_reset_time)
+        target = local_dt.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        if target.timestamp() <= now_ts:
+            target += timedelta(days=1)
+        return max(1.0, target.timestamp() - now_ts)
+
+    async def run_nightly_context_reset_once(
+        self,
+        *,
+        now_ts: int | None = None,
+        force: bool = False,
+    ) -> NightlyResetReport | None:
+        """Run idempotent daily nightly reset for all ``group:*`` contexts.
+
+        When ``force`` is ``False``, only runs if ``nightly_context_reset_enabled``
+        is ``True``, local time is within the configured cleanup window
+        (``[nightly_context_reset_time, +60m)``), and today's date has not been
+        recorded in ``nightly_cleanup_log`` yet.
+        """
+        if self._session_store is None:
+            return None
+        if not force and not self._config.sleep.nightly_context_reset_enabled:
+            return None
+
+        ts = int(self._wall_clock_fn()) if now_ts is None else int(now_ts)
+        local_dt = self._now_local_dt(ts)
+        cleanup_date = local_dt.strftime("%Y-%m-%d")
+
+        if not force:
+            target_h, target_m = parse_hhmm(
+                self._config.sleep.nightly_context_reset_time
+            )
+            cur_min = local_dt.hour * 60 + local_dt.minute
+            target_min = target_h * 60 + target_m
+            minutes_since = (cur_min - target_min) % (24 * 60)
+            if minutes_since >= _NIGHTLY_RESET_WINDOW_MINUTES:
+                return None
+            if cur_min < target_min:
+                cleanup_date = (local_dt - timedelta(days=1)).strftime("%Y-%m-%d")
+
+        async with self._nightly_reset_lock:
+            if not force and await self._session_store.has_nightly_cleanup_run(
+                cleanup_date
+            ):
+                return None
+
+            episode_enqueue = (
+                self._on_episode_closed
+                if self._on_episode_closed is not None
+                else (
+                    self._consolidator.enqueue
+                    if self._consolidator is not None
+                    else None
+                )
+            )
+            stats: dict[str, int] = {}
+            closed_episodes = (
+                await self._session_store.reset_group_contexts_for_nightly_cleanup(
+                    now=ts,
+                    session_lock_getter=self.get_session_lock,
+                    advance_extracted_on_close=(episode_enqueue is None),
+                    on_group_reset=self._on_nightly_group_reset,
+                    stats_out=stats,
+                )
+            )
+            groups_reset = stats.get("groups_reset", 0)
+            await self._session_store.record_nightly_cleanup_run(
+                cleanup_date,
+                executed_at=ts,
+                groups_reset=groups_reset,
+                episodes_closed=len(closed_episodes),
+            )
+            if episode_enqueue is not None:
+                for ep in closed_episodes:
+                    try:
+                        res = episode_enqueue(ep)
+                        if inspect.isawaitable(res):
+                            await res
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        logger.exception(
+                            "Failed to enqueue nightly closed episode "
+                            "(session=%s, episode_id=%d).",
+                            ep.session_key,
+                            ep.episode_id,
+                        )
+            logger.info(
+                "Nightly group context reset completed "
+                "(date=%s, reset_time=%s, groups_reset=%d, episodes_closed=%d)",
+                cleanup_date,
+                self._config.sleep.nightly_context_reset_time,
+                groups_reset,
+                len(closed_episodes),
+            )
+            return NightlyResetReport(
+                cleanup_date=cleanup_date,
+                groups_reset=groups_reset,
+                episodes_closed=len(closed_episodes),
+                closed_episodes=tuple(closed_episodes),
+            )
+
+    async def _nightly_reset_loop(self) -> None:
+        """Background daily scheduler for nightly group context cleanup."""
+        while not self._closed:
+            try:
+                self._nightly_config_changed.clear()
+                if self._config.sleep.nightly_context_reset_enabled:
+                    await self.run_nightly_context_reset_once()
+                    delay = self._seconds_until_next_nightly_reset(
+                        self._wall_clock_fn()
+                    )
+                else:
+                    delay = 3600.0
+                try:
+                    await asyncio.wait_for(
+                        self._nightly_config_changed.wait(),
+                        timeout=delay,
+                    )
+                except TimeoutError:
+                    pass
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("Unhandled error in nightly group reset scheduler.")
+                await asyncio.sleep(60.0)
+
     def request_shutdown(self) -> None:
         """Signal the bot to stop gracefully (safe to call from signal handlers)."""
         self._shutdown_requested = True
@@ -2352,6 +2616,12 @@ class SpectraBot:
         self._started_at = None
         self._shutdown_requested = True
         self._shutdown_event.set()
+
+        if self._nightly_reset_task is not None:
+            task, self._nightly_reset_task = self._nightly_reset_task, None
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
         if self._bg_tasks:
             for task in list(self._bg_tasks):

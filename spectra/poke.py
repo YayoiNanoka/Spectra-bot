@@ -52,6 +52,7 @@ class PokeManager:
             Callable[[str], Awaitable[AffinitySnapshot] | AffinitySnapshot] | None
         ) = None,
         is_owner_fn: Callable[[str], bool] | None = None,
+        is_sleep_blocked: Callable[[str | None, str], bool] | None = None,
         clock_fn: Callable[[], float] = time.monotonic,
         rand_fn: Callable[[], float] = random.random,
     ) -> None:
@@ -60,6 +61,7 @@ class PokeManager:
         self._affinity_config = affinity_config
         self._affinity_resolver = affinity_resolver
         self._is_owner_fn = is_owner_fn
+        self._is_sleep_blocked = is_sleep_blocked
         self._clock = clock_fn
         self._rand = rand_fn
         self._outbound_trace: dict[tuple[str, str], deque[float]] = defaultdict(deque)
@@ -126,6 +128,10 @@ class PokeManager:
             return "disabled"
         if event.target_id != event.self_id or event.user_id == event.self_id:
             return "not_bot"
+        if self._is_sleep_blocked is not None and self._is_sleep_blocked(
+            event.group_id, event.user_id
+        ):
+            return "filtered_sleep"
 
         now = self._clock()
         key = (_chat_key(event.group_id, event.user_id), event.user_id)

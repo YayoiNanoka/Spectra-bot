@@ -14,7 +14,9 @@ import time
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from typing import TYPE_CHECKING, Any, Literal
+from zoneinfo import ZoneInfo
 
 from aiocqhttp import CQHttp
 
@@ -842,6 +844,15 @@ class NapCatAdapter:
         reply_to_message_id: str | None = None
         tokens: list[tuple[bool, str]] = []
         media_items: list[dict[str, Any]] = []
+        now_dt = datetime.fromtimestamp(
+            self._wall_clock(),
+            tz=ZoneInfo(self._config.session.timezone),
+        )
+        sleep_blocked = self._config.sleep.should_sleep_block(
+            "group" if group_id is not None else "private",
+            self._config.access.is_owner(user_id),
+            now=now_dt,
+        )
 
         for seg in raw_segments:
             if not isinstance(seg, Mapping):
@@ -935,7 +946,7 @@ class NapCatAdapter:
                     caption: str | None = None
                     media_sha = ""
                     media_mime = ""
-                    if source and self._captioner is not None:
+                    if source and self._captioner is not None and not sleep_blocked:
                         cap_with_media = getattr(
                             self._captioner, "caption_with_media", None
                         )
@@ -966,7 +977,7 @@ class NapCatAdapter:
                     media_mime = ""
                     media_category = "other"
                     media_caption = ""
-                    if source and self._captioner is not None:
+                    if source and self._captioner is not None and not sleep_blocked:
                         analyze_with_media = getattr(
                             self._captioner, "analyze_inbound_image_with_media", None
                         )
@@ -1043,7 +1054,7 @@ class NapCatAdapter:
                 caption = None
                 media_sha = ""
                 media_mime = ""
-                if source and self._captioner is not None:
+                if source and self._captioner is not None and not sleep_blocked:
                     cap_with_media = getattr(
                         self._captioner, "caption_with_media", None
                     )

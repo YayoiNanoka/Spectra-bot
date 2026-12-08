@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import tempfile
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlsplit
@@ -2853,6 +2855,140 @@ class AffinityConfig(BaseModel):
         return self
 
 
+_HHMM_RE = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+
+
+def parse_hhmm(value: str) -> tuple[int, int]:
+    """Validate and parse a strict 24-hour ``HH:MM`` string (``00:00``–``23:59``)."""
+    if not isinstance(value, str):
+        raise ValueError("时间字段必须为 HH:MM 格式的字符串。")
+    cleaned = value.strip()
+    if not _HHMM_RE.match(cleaned):
+        raise ValueError(
+            f"无效时间格式 {value!r}：必须为 24 小时制 HH:MM（00:00–23:59）。"
+        )
+    hour_str, minute_str = cleaned.split(":", 1)
+    return int(hour_str), int(minute_str)
+
+
+def is_time_in_window(
+    now: datetime | None,
+    start_time: str,
+    end_time: str,
+) -> bool:
+    """Return whether ``now`` falls within ``[start_time, end_time)``.
+
+    Uses local wall-clock ``datetime.now()`` when ``now`` is ``None``.
+    Supports both same-day windows (e.g. ``03:45``–``08:00``) and overnight
+    windows crossing midnight (e.g. ``23:30``–``07:30``). When
+    ``start_time == end_time``, returns ``False``.
+    """
+    start_h, start_m = parse_hhmm(start_time)
+    end_h, end_m = parse_hhmm(end_time)
+    start_min = start_h * 60 + start_m
+    end_min = end_h * 60 + end_m
+    if start_min == end_min:
+        return False
+    dt = datetime.now() if now is None else now
+    cur_min = dt.hour * 60 + dt.minute
+    if start_min < end_min:
+        return start_min <= cur_min < end_min
+    return cur_min >= start_min or cur_min < end_min
+
+
+class SleepConfig(BaseModel):
+    """Human-like sleep quiet window and nightly group context reset settings."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+        title="拟人化睡眠与深夜清盘",
+        json_schema_extra={
+            "description": (
+                "配置机器人的拟人化睡眠静默时段（0 Token 零模型调用，消息照常留档）"
+                "以及每日深夜固定清理所有群聊工作上下文的时间。"
+            )
+        },
+    )
+
+    enabled: bool = Field(
+        default=True,
+        title="启用拟人化睡眠时段",
+        description="开启后在睡眠时段内暂停响应与模型调用（入站消息仍会静默写入数据库留档）。",
+    )
+    start_time: str = Field(
+        default="03:45",
+        title="入睡时间（HH:MM）",
+        description=(
+            "每日进入睡眠静默时段的本地时间（24 小时制 00:00–23:59，支持跨午夜）。"
+        ),
+    )
+    end_time: str = Field(
+        default="08:00",
+        title="醒来时间（HH:MM）",
+        description=(
+            "每日结束睡眠静默时段的本地时间（24 小时制 00:00–23:59，"
+            "严格左闭右开 [start, end)；若与入睡时间相同则视为不拦截）。"
+        ),
+    )
+    block_private: bool = Field(
+        default=True,
+        title="睡眠期间同步暂停私聊",
+        description="开启后睡眠时段内同样静默拦截私聊消息（默认开启，实现全静默睡眠）。",
+    )
+    allow_owner_private: bool = Field(
+        default=False,
+        title="睡眠期间放行主人私聊",
+        description=(
+            "当「睡眠期间同步暂停私聊」开启时，是否豁免主人 QQ 的私聊消息（默认关闭）。"
+        ),
+    )
+    nightly_context_reset_enabled: bool = Field(
+        default=True,
+        title="启用每日深夜群聊清盘",
+        description=(
+            "开启后每日在指定深夜时间固定结案并清空所有群聊的工作上下文"
+            "（不影响私聊，也不删除历史消息），便于次日以全新上下文和最新画像开盘。"
+        ),
+    )
+    nightly_context_reset_time: str = Field(
+        default="03:45",
+        title="深夜群聊清盘时间（HH:MM）",
+        description=(
+            "每日固定清理所有群聊上下文并触发最后一次记忆沉淀的时间"
+            "（默认 03:45，早于 04:00 每日画像合成）。"
+        ),
+    )
+
+    @field_validator("start_time", "end_time", "nightly_context_reset_time")
+    @classmethod
+    def _validate_hhmm(cls, value: str) -> str:
+        hour, minute = parse_hhmm(value)
+        return f"{hour:02d}:{minute:02d}"
+
+    def is_in_sleep_window(self, now: datetime | None = None) -> bool:
+        """Return whether ``now`` (local time if omitted) is inside the sleep window."""
+        if not self.enabled:
+            return False
+        return is_time_in_window(now, self.start_time, self.end_time)
+
+    def should_sleep_block(
+        self,
+        chat_type: str,
+        is_owner: bool = False,
+        now: datetime | None = None,
+    ) -> bool:
+        """Return whether an inbound message/poke should be sleep-blocked."""
+        if not self.is_in_sleep_window(now):
+            return False
+        if chat_type == "private":
+            if not self.block_private:
+                return False
+            if is_owner and self.allow_owner_private:
+                return False
+            return True
+        return True
+
+
 class AppConfig(BaseModel):
     """Root application configuration for Spectra-bot."""
 
@@ -2962,6 +3098,13 @@ class AppConfig(BaseModel):
         title="好感度系统",
         description="纯行为层好感度分值档位、每日结算与回复/拍一拍/主动私聊行为参数配置。",
     )
+    sleep: SleepConfig = Field(
+        default_factory=SleepConfig,
+        title="睡眠与深夜清盘",
+        description=(
+            "拟人化睡眠静默时段（0 Token 零调用）与每日深夜固定清理群聊上下文配置。"
+        ),
+    )
 
 
 HOT_RELOAD_NAPCAT_FIELDS: frozenset[str] = frozenset(
@@ -2993,12 +3136,24 @@ HOT_RELOAD_JEV_FIELDS: frozenset[str] = frozenset(
         "still_fits_false",
     }
 )
+HOT_RELOAD_SLEEP_FIELDS: frozenset[str] = frozenset(
+    {
+        "enabled",
+        "start_time",
+        "end_time",
+        "block_private",
+        "allow_owner_private",
+        "nightly_context_reset_enabled",
+        "nightly_context_reset_time",
+    }
+)
 HOT_RELOAD_FIELDS_BY_SECTION: dict[str, frozenset[str]] = {
     "napcat": HOT_RELOAD_NAPCAT_FIELDS,
     "access": HOT_RELOAD_ACCESS_FIELDS,
     "affinity": HOT_RELOAD_AFFINITY_FIELDS,
     "session": HOT_RELOAD_SESSION_FIELDS,
     "jev": HOT_RELOAD_JEV_FIELDS,
+    "sleep": HOT_RELOAD_SLEEP_FIELDS,
 }
 
 
