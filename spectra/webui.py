@@ -221,6 +221,27 @@ async def _query_chat_topics(
     ]
 
 
+async def _query_topic_by_msg_id(
+    msg_store: MessageStore,
+    group_id: str,
+    range_min: int,
+    range_max: int,
+) -> dict[str, int]:
+    """Return ``{str(msg_id): topic_id}`` for group messages in ``[min, max]``."""
+    db = getattr(msg_store, "_db", None)
+    if db is None or range_max <= 0 or range_min > range_max:
+        return {}
+    try:
+        rows = await db.fetchall(
+            "SELECT id, topic_id FROM messages "
+            "WHERE group_id = ? AND id >= ? AND id <= ? AND topic_id IS NOT NULL",
+            (group_id, int(range_min), int(range_max)),
+        )
+    except sqlite3.OperationalError:
+        return {}
+    return {str(int(r["id"])): int(r["topic_id"]) for r in rows}
+
+
 def _build_fallback_avatar_svg(kind: str, target_id: str) -> bytes:
     """Generate a lightweight deterministic SVG initials avatar."""
     digest = hashlib.sha256(f"{kind}:{target_id}".encode()).digest()
@@ -3309,11 +3330,18 @@ def create_webui_app(
                 range_max,
             )
 
+        topic_by_msg_id: dict[str, int] = (
+            await _query_topic_by_msg_id(msg_store, gid, range_min, range_max)
+            if gid is not None and after_id is not None and has_scope
+            else {}
+        )
         msg_topic_ids = [
             int(m["topic_id"])
             for m in page["messages"]
             if isinstance(m.get("topic_id"), int)
         ]
+        if topic_by_msg_id:
+            msg_topic_ids.extend(topic_by_msg_id.values())
         topics = (
             await _query_chat_topics(msg_store, sk, msg_topic_ids)
             if gid is not None
@@ -3333,6 +3361,7 @@ def create_webui_app(
                     "traces_by_msg_id": traces_by_msg_id,
                     "episodes": episodes,
                     "topics": topics,
+                    "topic_by_msg_id": topic_by_msg_id,
                 }
             ),
             200,

@@ -5219,6 +5219,8 @@ export const USAGE_SCENE_LABELS = {
   jev_rerank: "Jev 记忆重排",
   jev_sticker: "Jev 表情包选图",
   jev_diary: "Jev 日记筛选",
+  jev_still_fits: "Jev 发送前过时复核",
+  director: "群聊场控 (Director)",
 };
 
 const USAGE_KIND_META = {
@@ -8356,6 +8358,8 @@ function getTracePillMeta(tr) {
     return { label: parts.join(" · "), cls: "is-replied" };
   }
   const reasonMap = {
+    director_mentioned: "直接唤醒/场控回复",
+    director_degraded: "场控降级忽略",
     director_wait: "场控等待",
     director_ignore: "场控忽略",
     filtered_group_muted: "群禁言跳过",
@@ -8863,6 +8867,10 @@ async function pollChatIncremental() {
           ? data.episodes
           : [];
         const incomingTopics = Array.isArray(data.topics) ? data.topics : [];
+        const incomingTopicByMsg =
+          data.topic_by_msg_id && typeof data.topic_by_msg_id === "object"
+            ? data.topic_by_msg_id
+            : null;
         const incomingMap = data.traces_by_msg_id || {};
 
         if (data.bot_name) state.chatBotName = data.bot_name;
@@ -8878,6 +8886,7 @@ async function pollChatIncremental() {
         );
         const existingIds = new Set(state.chatMessages.map((m) => m.id));
         const newMsgs = incomingMsgs.filter((m) => !existingIds.has(m.id));
+        const newMsgIds = new Set(newMsgs.map((m) => m.id));
         const addedCount = newMsgs.length;
         if (addedCount > 0) {
           state.chatMessages = [...state.chatMessages, ...newMsgs];
@@ -8925,6 +8934,20 @@ async function pollChatIncremental() {
           }
         }
 
+        let msgTopicsChanged = false;
+        if (incomingTopicByMsg) {
+          for (const m of state.chatMessages) {
+            const key = String(m.id);
+            if (Object.prototype.hasOwnProperty.call(incomingTopicByMsg, key)) {
+              const nextTid = incomingTopicByMsg[key];
+              if (typeof nextTid === "number" && m.topic_id !== nextTid) {
+                m.topic_id = nextTid;
+                msgTopicsChanged = true;
+              }
+            }
+          }
+        }
+
         const topicsChanged =
           incomingTopics.length > 0
             ? mergeChatTopics(incomingTopics, { reset: false })
@@ -8936,7 +8959,7 @@ async function pollChatIncremental() {
         const nextVisibleMsgs = getFilteredChatMessages();
         let visibleAddedCount = 0;
         for (const m of nextVisibleMsgs) {
-          if (!prevVisibleIds.has(m.id)) {
+          if (newMsgIds.has(m.id) && !prevVisibleIds.has(m.id)) {
             visibleAddedCount += 1;
           }
         }
@@ -8945,7 +8968,8 @@ async function pollChatIncremental() {
           visibleAddedCount > 0 ||
           tracesChanged ||
           episodesChanged ||
-          topicsChanged
+          topicsChanged ||
+          msgTopicsChanged
         ) {
           const scrollEl = els.chatStreamScroll;
           const prevScrollTop = scrollEl ? scrollEl.scrollTop : 0;
@@ -9586,6 +9610,8 @@ const DIRECTOR_TOPIC_OP_LABELS = {
 const TRACE_REASON_ZH = {
   filtered_sleep: "睡眠时段静默拦截 (filtered_sleep)",
   cancelled_stale: "发送前过时取消 (cancelled_stale)",
+  director_mentioned: "直接唤醒/场控回复 (director_mentioned)",
+  director_degraded: "场控降级忽略 (director_degraded)",
   director_reply: "场控决定回复 (director_reply)",
   director_wait: "场控决定等待 (director_wait)",
   director_ignore: "场控决定忽略 (director_ignore)",

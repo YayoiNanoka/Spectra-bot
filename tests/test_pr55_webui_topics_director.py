@@ -156,6 +156,97 @@ async def test_chat_messages_full_and_incremental_return_topics_and_seq(
         assert inc_msgs[m4]["group_seq"] == seq4
         inc_topic_ids = {t["id"] for t in inc_data["topics"]}
         assert t2.id in inc_topic_ids
+        assert inc_data["topic_by_msg_id"][str(m3)] == t2.id
+    finally:
+        await db.close()
+
+
+async def test_incremental_poll_backfills_topic_id_and_archived_status(
+    tmp_path: Path,
+) -> None:
+    cfg = AppConfig()
+    cfg.db.path = tmp_path / "inc_backfill.db"
+    cfg.trace.path = tmp_path / "traces.jsonl"
+    cfg_path = tmp_path / "config.json"
+    save_config(cfg, cfg_path)
+
+    db = Database(cfg.db.path)
+    await db.connect()
+    try:
+        msg_store = MessageStore(db)
+        await msg_store.init()
+        sess_store = SessionStore(db, msg_store, cfg.session)
+        await sess_store.init()
+        topic_store = TopicStore(db)
+        await topic_store.init()
+        tp_store = TracePayloadStore(db)
+        await tp_store.init()
+
+        m1, _ = await msg_store.append_message_with_seq(
+            group_id="3003",
+            user_id="u1",
+            sender_name="Alice",
+            role="user",
+            content="先发一条未归属消息",
+            created_at=3000,
+        )
+        m2, seq2 = await msg_store.append_message_with_seq(
+            group_id="3003",
+            user_id="u2",
+            sender_name="Bob",
+            role="user",
+            content="再发一条未归属消息",
+            created_at=3005,
+        )
+
+        app = create_webui_app(
+            WebUIConfig(auth_token=""),
+            config_path=cfg_path,
+            message_store=msg_store,
+            session_store=sess_store,
+            trace_payload_store=tp_store,
+        )
+        client = app.test_client()
+
+        # Before Director runs: incremental poll with no new messages
+        resp0 = await client.get(
+            f"/api/chats/group:3003/messages?after_id={m2}&since_msg_id={m1}&limit=50"
+        )
+        assert resp0.status_code == 200
+        d0 = await resp0.get_json()
+        assert d0["messages"] == []
+        assert d0["topic_by_msg_id"] == {}
+        assert d0["topics"] == []
+
+        # Director later promotes m1 & m2 into a topic, then archives it
+        t1 = await topic_store.promote_topic(
+            "group:3003",
+            title="延迟归属话题",
+            summary="后补 topic_id 与归档状态测试",
+            seed_msg_ids=[m1, m2],
+            current_seq=seq2 or 2,
+            now=3010,
+        )
+        assert t1 is not None
+        await db.execute(
+            "UPDATE topics SET status = 'archived', ended_at = ?, "
+            "end_reason = ? WHERE id = ?",
+            (3020, "idle_expired", t1.id),
+        )
+
+        # Next 3s incremental poll (still 0 new messages) must return backfilled map
+        # and the updated archived topic metadata
+        resp1 = await client.get(
+            f"/api/chats/group:3003/messages?after_id={m2}&since_msg_id={m1}&limit=50"
+        )
+        assert resp1.status_code == 200
+        d1 = await resp1.get_json()
+        assert d1["messages"] == []
+        assert d1["topic_by_msg_id"] == {str(m1): t1.id, str(m2): t1.id}
+        topics_by_id = {t["id"]: t for t in d1["topics"]}
+        assert t1.id in topics_by_id
+        assert topics_by_id[t1.id]["status"] == "archived"
+        assert topics_by_id[t1.id]["end_reason"] == "idle_expired"
     finally:
         await db.close()
 
@@ -322,6 +413,11 @@ def test_frontend_static_contracts_pr55() -> None:
     assert "stale_check" in js
     assert "in_sleep_window" in js
     assert "director_enabled" in js
+    assert "topic_by_msg_id" in js
+    assert "director_mentioned" in js
+    assert "director_degraded" in js
+    assert "jev_still_fits" in js
+    assert 'director: "群聊场控 (Director)"' in js
 
     # 8-color palette in CSS
     for idx in range(8):
