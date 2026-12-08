@@ -15,7 +15,7 @@ import logging
 import math
 import re
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Self
@@ -328,6 +328,64 @@ class MemoryConsolidator:
 
         task.add_done_callback(_cleanup_task)
 
+    def enqueue_topic(self, topic: Any, *, topic_store: Any) -> None:
+        """Schedule archived-topic consolidation in the background without blocking."""
+        if (
+            self._closed
+            or not self._config.memory.enabled
+            or not self._config.memory.consolidation_enabled
+        ):
+            return
+        sk = str(getattr(topic, "session_key", "") or "").strip()
+        tid = int(getattr(topic, "id", 0))
+        if not sk or tid <= 0:
+            return
+        prev = self._session_tails.get(sk)
+        task: asyncio.Task[ConsolidationResult | None] = asyncio.create_task(
+            self._run_enqueued_topic(topic, topic_store, prev),
+            name=f"spectra-consolidate-{sk}-topic{tid}",
+        )
+        self._tasks.add(task)
+        self._session_tails[sk] = task
+
+        def _cleanup(done: asyncio.Task[ConsolidationResult | None]) -> None:
+            self._tasks.discard(done)
+            if self._session_tails.get(sk) is done:
+                self._session_tails.pop(sk, None)
+
+        task.add_done_callback(_cleanup)
+
+    async def _run_enqueued_topic(
+        self,
+        topic: Any,
+        topic_store: Any,
+        prev_task: asyncio.Task[ConsolidationResult | None] | None,
+    ) -> ConsolidationResult | None:
+        if prev_task is not None and not prev_task.done():
+            ev = asyncio.Event()
+            prev_task.add_done_callback(lambda _: ev.set())
+            await ev.wait()
+        try:
+            sk = str(topic.session_key).strip()
+            gid = sk[6:] if sk.startswith("group:") else sk
+            recs = await topic_store.get_topic_messages(
+                gid,
+                int(topic.id),
+                limit=max(200, self._config.memory.consolidation_max_messages),
+            )
+            return await self.consolidate_topic(
+                topic, recs, on_done=topic_store.mark_consolidated
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception(
+                "Background topic consolidation failed (session=%s, topic_id=%s).",
+                getattr(topic, "session_key", ""),
+                getattr(topic, "id", 0),
+            )
+            return None
+
     async def handle_episode_closed(self, episode: ClosedEpisode) -> None:
         """Async callback adapter forwarding ``episode`` to :meth:`enqueue`."""
         self.enqueue(episode)
@@ -410,6 +468,7 @@ class MemoryConsolidator:
         is_group: bool,
         transcript: str,
         human_speaker_ids: list[str],
+        topic_meta: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         meta: dict[str, Any] = {
             "chat_type": "group" if is_group else "private",
@@ -425,6 +484,8 @@ class MemoryConsolidator:
                 else {"user_id": episode.user_id}
             ),
         }
+        if topic_meta:
+            meta.update(topic_meta)
         mj = json.dumps(meta, ensure_ascii=False, indent=2)
         c = (
             f"以下是已结束的对话片段（上下文 A）：\n## 对话元信息（JSON）\n{mj}"
@@ -533,28 +594,81 @@ class MemoryConsolidator:
         finally:
             self._release_session_lock_entry(episode.session_key)
 
+    async def consolidate_topic(
+        self,
+        topic: Any,
+        records: Sequence[MessageRecord],
+        *,
+        on_done: Callable[[int], Awaitable[Any]] | None = None,
+    ) -> ConsolidationResult:
+        """Consolidate one archived group topic using the shared dual-call pipeline."""
+        sk = str(topic.session_key).strip()
+        gid = sk[6:] if sk.startswith("group:") else sk
+        tid = int(topic.id)
+        closed_at = (
+            int(topic.ended_at)
+            if getattr(topic, "ended_at", None) is not None
+            else int(self._time_fn())
+        )
+        start_id = min((int(r.id) for r in records), default=0)
+        end_id = max((int(r.id) for r in records), default=0)
+        synth = ClosedEpisode(sk, gid, "", tid, start_id, end_id, closed_at)
+        topic_meta = {
+            "topic_id": tid,
+            "topic_title": str(getattr(topic, "title", "") or "").strip(),
+            "topic_summary": str(getattr(topic, "summary", "") or "").strip(),
+            "end_reason": str(getattr(topic, "end_reason", "") or "").strip(),
+        }
+        lock = self._acquire_session_lock_entry(sk)
+        try:
+            async with lock:
+                res = await self._consolidate_records_unlocked(
+                    synth, list(records), advance_cursor=False, topic_meta=topic_meta
+                )
+        finally:
+            self._release_session_lock_entry(sk)
+        if not res.degraded and on_done is not None:
+            await on_done(tid)
+        return res
+
     async def _consolidate_episode_unlocked(
         self,
         episode: ClosedEpisode,
     ) -> ConsolidationResult:
-        is_group = episode.group_id is not None
-
-        # 1. Fetch messages in the episode span and identify human speakers.
         records = await self._message_store.get_messages_in_range(
             group_id=episode.group_id,
             user_id=episode.user_id,
             start_id=episode.start_msg_id,
             end_id=episode.end_msg_id,
         )
+        return await self._consolidate_records_unlocked(
+            episode,
+            records,
+            advance_cursor=True,
+            topic_meta=None,
+        )
+
+    async def _consolidate_records_unlocked(
+        self,
+        episode: ClosedEpisode,
+        records: list[MessageRecord],
+        *,
+        advance_cursor: bool,
+        topic_meta: Mapping[str, Any] | None,
+    ) -> ConsolidationResult:
+        is_group = episode.group_id is not None
+
+        # 1. Identify human speakers in the provided records.
         non_empty_records = [rec for rec in records if rec.content.strip()]
         human_records = [rec for rec in non_empty_records if rec.role == "user"]
 
         if not human_records:
-            await self._session_store.advance_extracted_cursor(
-                episode.session_key,
-                episode.end_msg_id,
-                now=episode.closed_at,
-            )
+            if advance_cursor:
+                await self._session_store.advance_extracted_cursor(
+                    episode.session_key,
+                    episode.end_msg_id,
+                    now=episode.closed_at,
+                )
             await self.maybe_cleanup_expired_messages()
             return _zero_result(episode, degraded=False)
 
@@ -615,6 +729,7 @@ class MemoryConsolidator:
             is_group=is_group,
             transcript=transcript,
             human_speaker_ids=human_speaker_ids,
+            topic_meta=topic_meta,
         )
         call1_messages = self._build_memory_extract_messages(
             shared_prefix_msg=shared_prefix_msg,
@@ -865,12 +980,13 @@ class MemoryConsolidator:
             human_speaker_aliases=human_speaker_aliases,
         )
 
-        # 6. Advance extracted cursor and run throttled retention cleanup.
-        await self._session_store.advance_extracted_cursor(
-            episode.session_key,
-            episode.end_msg_id,
-            now=episode.closed_at,
-        )
+        # 6. Advance extracted cursor (episode mode) and run throttled cleanup.
+        if advance_cursor:
+            await self._session_store.advance_extracted_cursor(
+                episode.session_key,
+                episode.end_msg_id,
+                now=episode.closed_at,
+            )
         await self.maybe_cleanup_expired_messages()
 
         return ConsolidationResult(

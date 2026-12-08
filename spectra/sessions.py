@@ -71,12 +71,16 @@ _MIGRATIONS: tuple[str, ...] = (
         episodes_closed INTEGER NOT NULL DEFAULT 0
     );
     """,
+    """
+    ALTER TABLE sessions
+        ADD COLUMN compacted_prefix_summary TEXT NOT NULL DEFAULT '';
+    """,
 )
 
 _SESSION_COLUMNS = (
     "session_key, episode_id, episode_start_id, window_start_id, "
     "last_message_at, last_extracted_id, profile_snapshot, "
-    "injected_speaker_ids_json, updated_at"
+    "injected_speaker_ids_json, compacted_prefix_summary, updated_at"
 )
 _MESSAGE_COLUMNS = (
     "id, group_id, user_id, sender_name, role, content, created_at, "
@@ -130,6 +134,17 @@ class SessionRecord:
     profile_snapshot: str
     updated_at: int
     injected_speaker_ids: tuple[str, ...] = ()
+    compacted_prefix_summary: str = ""
+
+
+@dataclass(slots=True, frozen=True)
+class DirectorGroupContextState:
+    """Outcome of :meth:`SessionStore.prepare_director_group_context`."""
+
+    session: SessionRecord
+    reset_reason: str
+    compacted: bool = False
+    reset_triggered: bool = False
 
 
 @dataclass(slots=True, frozen=True)
@@ -183,6 +198,12 @@ def _parse_injected_speaker_ids_json(raw: Any) -> tuple[str, ...]:
 
 
 def _row_to_session(row: aiosqlite.Row) -> SessionRecord:
+    keys = row.keys()
+    compacted = (
+        str(row["compacted_prefix_summary"] or "")
+        if "compacted_prefix_summary" in keys
+        else ""
+    )
     return SessionRecord(
         session_key=str(row["session_key"]),
         episode_id=int(row["episode_id"]),
@@ -195,6 +216,82 @@ def _row_to_session(row: aiosqlite.Row) -> SessionRecord:
         injected_speaker_ids=_parse_injected_speaker_ids_json(
             row["injected_speaker_ids_json"]
         ),
+        compacted_prefix_summary=compacted,
+    )
+
+
+def format_compacted_prefix_summary(
+    active_topics: Sequence[Any],
+    recent_archived_topics: Sequence[Any] = (),
+) -> str:
+    """Build a deterministic, zero-LLM-cost Stage B prefix card from topics."""
+    lines: list[str] = []
+    for tag, items in (
+        ("活跃", active_topics),
+        ("近期已结束", list(recent_archived_topics)[:2]),
+    ):
+        for t in items:
+            title, summary = (
+                str(getattr(t, "title", "") or "").strip(),
+                str(getattr(t, "summary", "") or "").strip(),
+            )
+            if title or summary:
+                lines.append(
+                    f"- [{tag}·{title}] {summary}" if summary else f"- [{tag}·{title}]"
+                )
+    return ("【前情提要（冻结摘要）】\n" + "\n".join(lines)) if lines else ""
+
+
+def format_director_dynamic_reminder(
+    *,
+    timestamp: int | None = None,
+    tz: ZoneInfo | None = None,
+    tz_name: str = "Asia/Shanghai",
+    include_datetime: bool = True,
+    newcomer_profiles_text: str = "",
+    jargon_text: str = "",
+    unmute_text: str = "",
+    active_topics: Sequence[Any] = (),
+    target_topic_id: int | None = None,
+    reply_aspects: Sequence[str] = (),
+    recalled_memories: Sequence[str] = (),
+) -> str:
+    """Assemble the Stage D dynamic ``<system-reminder>`` block for the last turn."""
+
+    sections: list[str] = []
+    if include_datetime and timestamp is not None and tz is not None:
+        dt = datetime.fromtimestamp(int(timestamp), tz=tz)
+        tz_s = dt.strftime("%Z") or tz_name
+        sections.append(
+            f"Current datetime: {dt.strftime('%Y-%m-%d %H:%M')} ({tz_s}), "
+            f"Weekday: {WEEKDAY_NAMES[dt.weekday()]}"
+        )
+    sections.extend(
+        s
+        for t in (newcomer_profiles_text, jargon_text, unmute_text)
+        if (s := t.strip())
+    )
+    if active_topics:
+        board = []
+        for t in active_topics:
+            tid = int(getattr(t, "id", 0))
+            title = str(getattr(t, "title", "") or "").strip() or f"话题#{tid}"
+            summary = str(getattr(t, "summary", "") or "").strip()
+            mark = " ★本次聚焦话题" if target_topic_id == tid else ""
+            board.append(
+                f"- #{tid} {title}{mark}：{summary}"
+                if summary
+                else f"- #{tid} {title}{mark}"
+            )
+        sections.append("【当前活跃话题看板】\n" + "\n".join(board))
+    if aspects := [str(a).strip() for a in reply_aspects if str(a).strip()]:
+        sections.append("【场控回复方向指导】\n" + "\n".join(f"- {a}" for a in aspects))
+    if mems := [str(m).strip() for m in recalled_memories if str(m).strip()]:
+        sections.append("【本轮召回记忆片段】\n" + "\n".join(f"- {m}" for m in mems))
+    return (
+        "<system-reminder>\n" + "\n\n".join(sections) + "\n</system-reminder>"
+        if sections
+        else ""
     )
 
 
@@ -1754,6 +1851,300 @@ class SessionStore:
 
         return messages
 
+    async def prepare_director_group_context(
+        self,
+        *,
+        session_key: str,
+        group_id: str,
+        batch_messages: Sequence[Any],
+        active_topics: Sequence[Any] = (),
+        recent_archived_topics: Sequence[Any] = (),
+        profile_loader: (
+            Callable[[], Awaitable[str | tuple[str, Sequence[str]]]] | None
+        ) = None,
+        initial_injected_speakers_loader: (
+            Callable[[], Awaitable[Sequence[str]]] | None
+        ) = None,
+        now: int | None = None,
+    ) -> DirectorGroupContextState:
+        """Maintain 2-tier idle reset & zero-LLM block compaction for group Director."""
+        if not session_key.startswith("group:") or not str(group_id).strip():
+            raise ValueError(
+                "prepare_director_group_context only supports group sessions."
+            )
+        if not batch_messages:
+            raise ValueError("batch_messages must not be empty.")
+
+        gid = str(group_id).strip()
+        batch_ts = max(int(m.timestamp) for m in batch_messages)
+        ts = batch_ts if now is None else int(now)
+        first_new_msg_id = min(int(m.db_id) for m in batch_messages)
+        batch_max_id = max(int(m.db_id) for m in batch_messages)
+
+        session = await self.get_or_create(session_key, now=ts)
+        next_last_msg = max(session.last_message_at, batch_ts)
+        next_updated = max(session.updated_at, ts)
+
+        async def _reset_and_persist(
+            win_id: int,
+            ep_start: int,
+            compacted_summary: str,
+            reason: str,
+            compacted_flag: bool,
+            reset_flag: bool,
+        ) -> DirectorGroupContextState:
+            snap, inj = await self._load_initial_profile_and_speakers(
+                profile_loader, initial_injected_speakers_loader
+            )
+            next_ext = max(session.last_extracted_id, max(0, win_id - 1))
+            await self._db.execute(
+                "UPDATE sessions SET episode_start_id=?, window_start_id=?, "
+                "last_message_at=?, last_extracted_id=?, profile_snapshot=?, "
+                "injected_speaker_ids_json=?, compacted_prefix_summary=?, "
+                "updated_at=? WHERE session_key=?",
+                (
+                    int(ep_start),
+                    int(win_id),
+                    next_last_msg,
+                    next_ext,
+                    snap,
+                    json.dumps(list(inj), ensure_ascii=False),
+                    compacted_summary,
+                    next_updated,
+                    session_key,
+                ),
+            )
+            rec = SessionRecord(
+                session_key,
+                session.episode_id,
+                int(ep_start),
+                int(win_id),
+                next_last_msg,
+                next_ext,
+                snap,
+                next_updated,
+                inj,
+                compacted_summary,
+            )
+            return DirectorGroupContextState(rec, reason, compacted_flag, reset_flag)
+
+        def _pick_keep_start(rows: list[MessageRecord], *, trim_keep: bool) -> int:
+            if trim_keep:
+                keep_idx = max(0, len(rows) - self._config.group_context_keep_messages)
+                for idx, rec in enumerate(rows):
+                    if rec.id >= first_new_msg_id:
+                        keep_idx = min(keep_idx, idx)
+                        break
+                kept = rows[keep_idx:]
+            else:
+                kept = list(rows)
+            while kept and (kept[0].role == "assistant" or not kept[0].content.strip()):
+                kept = kept[1:]
+            if kept:
+                return min(kept[0].id, first_new_msg_id)
+            return next(
+                (
+                    r.id
+                    for r in reversed(rows)
+                    if r.role == "user" and r.content.strip()
+                ),
+                first_new_msg_id,
+            )
+
+        hard_sec = self._config.group_idle_reset_hard_hours * 3600.0
+        if session.last_message_at == 0:
+            compacted_summary = ""
+            compacted_flag = False
+            if 0 < session.window_start_id <= first_new_msg_id:
+                cnt_row = await self._db.fetchone(
+                    "SELECT COUNT(*) AS cnt FROM messages "
+                    "WHERE group_id = ? AND id >= ? AND id <= ?",
+                    (gid, int(session.window_start_id), int(batch_max_id)),
+                )
+                over_max = (
+                    int(cnt_row["cnt"]) if cnt_row else 0
+                ) > self._config.group_context_max_messages
+                rows = await self._fetch_range_messages(
+                    group_id=gid,
+                    user_id="",
+                    start_id=session.window_start_id,
+                    up_to_id=batch_max_id,
+                )
+                win_id = _pick_keep_start(rows, trim_keep=over_max)
+                if over_max:
+                    compacted_summary = format_compacted_prefix_summary(
+                        active_topics, list(recent_archived_topics)[:2]
+                    )
+                    compacted_flag = True
+            else:
+                raw_rows = await self._db.fetchall(
+                    f"SELECT {_MESSAGE_COLUMNS} FROM messages WHERE group_id = ? "
+                    "AND id <= ? AND created_at >= ? ORDER BY id DESC LIMIT ?",
+                    (
+                        gid,
+                        int(batch_max_id),
+                        int(batch_ts - hard_sec),
+                        self._config.group_context_keep_messages,
+                    ),
+                )
+                raw_rows.reverse()
+                win_id = _pick_keep_start(
+                    [_row_to_message(r) for r in raw_rows], trim_keep=False
+                )
+            return await _reset_and_persist(
+                win_id, win_id, compacted_summary, "initial", compacted_flag, True
+            )
+
+        prev_row = await self._db.fetchone(
+            "SELECT MAX(created_at) AS prev_ts FROM messages "
+            "WHERE group_id = ? AND id < ?",
+            (gid, int(first_new_msg_id)),
+        )
+        prev_ts = (
+            int(prev_row["prev_ts"])
+            if prev_row is not None and prev_row["prev_ts"] is not None
+            else 0
+        )
+        idle_sec = max(0, batch_ts - max(session.last_message_at, prev_ts))
+        if idle_sec >= hard_sec:
+            compacted = (
+                format_compacted_prefix_summary(active_topics, ())
+                if active_topics
+                else ""
+            )
+            return await _reset_and_persist(
+                first_new_msg_id,
+                first_new_msg_id,
+                compacted,
+                "idle_hard",
+                bool(compacted),
+                True,
+            )
+
+        if (
+            not active_topics
+            and idle_sec >= self._config.group_idle_reset_no_active_hours * 3600.0
+        ):
+            return await _reset_and_persist(
+                first_new_msg_id, first_new_msg_id, "", "idle_no_active", False, True
+            )
+
+        effective_start = session.window_start_id or first_new_msg_id
+        cnt_row = await self._db.fetchone(
+            "SELECT COUNT(*) AS cnt FROM messages "
+            "WHERE group_id = ? AND id >= ? AND id <= ?",
+            (gid, int(effective_start), int(batch_max_id)),
+        )
+        if (
+            int(cnt_row["cnt"]) if cnt_row else 0
+        ) > self._config.group_context_max_messages:
+            active = await self._fetch_range_messages(
+                group_id=gid,
+                user_id="",
+                start_id=effective_start,
+                up_to_id=batch_max_id,
+            )
+            new_start_id = _pick_keep_start(active, trim_keep=True)
+            return await _reset_and_persist(
+                new_start_id,
+                session.episode_start_id or new_start_id,
+                format_compacted_prefix_summary(
+                    active_topics, list(recent_archived_topics)[:2]
+                ),
+                "block_compact",
+                True,
+                False,
+            )
+
+        await self._db.execute(
+            "UPDATE sessions SET last_message_at=?, updated_at=? WHERE session_key=?",
+            (next_last_msg, next_updated, session_key),
+        )
+        return DirectorGroupContextState(
+            SessionRecord(
+                session.session_key,
+                session.episode_id,
+                session.episode_start_id,
+                session.window_start_id,
+                next_last_msg,
+                session.last_extracted_id,
+                session.profile_snapshot,
+                next_updated,
+                session.injected_speaker_ids,
+                session.compacted_prefix_summary,
+            ),
+            "continue",
+        )
+
+    async def build_director_group_messages(
+        self,
+        *,
+        session: SessionRecord,
+        group_id: str,
+        system_prompt: str,
+        begin_dialogs: Sequence[str] = (),
+        up_to_id: int | None = None,
+        dynamic_reminder: str = "",
+        fallback_batch: Sequence[Any] = (),
+    ) -> list[dict[str, Any]]:
+        """Assemble the 4-stage append-only cache-friendly OpenAI messages array."""
+        validated_dialogs = validate_begin_dialogs(begin_dialogs)
+        sys_parts: list[str] = []
+        if base_prompt := system_prompt.strip():
+            sys_parts.append(base_prompt)
+        if snapshot := session.profile_snapshot.strip():
+            sys_parts.append(snapshot)
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": "\n\n".join(sys_parts)}
+        ]
+        for idx in range(0, len(validated_dialogs), 2):
+            messages.append({"role": "user", "content": validated_dialogs[idx]})
+            messages.append(
+                {"role": "assistant", "content": validated_dialogs[idx + 1]}
+            )
+        if compacted := session.compacted_prefix_summary.strip():
+            messages.extend(
+                [
+                    {"role": "user", "content": compacted},
+                    {"role": "assistant", "content": "（已了解前情提要）"},
+                ]
+            )
+        prefix_len = len(messages)
+        for rec in await self._fetch_range_messages(
+            group_id=str(group_id).strip(),
+            user_id="",
+            start_id=session.window_start_id,
+            up_to_id=up_to_id,
+        ):
+            if rec.role == "assistant":
+                formatted = clean_assistant_text(rec.content)
+                if not formatted or len(messages) == prefix_len:
+                    continue
+            else:
+                if not rec.content.strip():
+                    continue
+                formatted = self._format_message(rec, is_group=True)
+            if len(messages) > prefix_len and messages[-1]["role"] == rec.role:
+                messages[-1]["content"] = f"{messages[-1]['content']}\n{formatted}"
+            else:
+                messages.append({"role": rec.role, "content": formatted})
+
+        if len(messages) == prefix_len and fallback_batch:
+            if fb := self.format_inbound_batch(
+                fallback_batch, is_group=True, include_datetime_reminder=False
+            ):
+                messages.append({"role": "user", "content": fb})
+        if reminder := dynamic_reminder.strip():
+            for idx in range(len(messages) - 1, prefix_len - 1, -1):
+                if messages[idx].get("role") == "user":
+                    base = str(messages[idx].get("content") or "")
+                    messages[idx] = {
+                        **messages[idx],
+                        "content": f"{base}\n\n{reminder}",
+                    }
+                    break
+        return messages
+
     async def has_nightly_cleanup_run(self, cleanup_date: str) -> bool:
         """Return whether nightly group cleanup already ran on ``cleanup_date``."""
         row = await self._db.fetchone(
@@ -1836,6 +2227,7 @@ class SessionStore:
                 session.episode_start_id > 0
                 or session.last_message_at > 0
                 or bool(session.profile_snapshot.strip())
+                or bool(session.compacted_prefix_summary.strip())
                 or bool(session.injected_speaker_ids)
                 or (max_msg_id is not None and session.window_start_id <= max_msg_id)
             )
@@ -1911,6 +2303,7 @@ class SessionStore:
                     last_extracted_id = ?,
                     profile_snapshot = '',
                     injected_speaker_ids_json = '[]',
+                    compacted_prefix_summary = '',
                     updated_at = MAX(updated_at, ?)
                 WHERE session_key = ?
                 """,

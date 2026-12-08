@@ -9,7 +9,7 @@ import logging
 import random
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
 from typing import Any, Self
 from zoneinfo import ZoneInfo
@@ -35,6 +35,7 @@ from spectra.diary import (
     build_read_diary_tool,
     diary_date_for_dt,
 )
+from spectra.director import DirectorClient, DirectorResult
 from spectra.embedding import EmbeddingClient
 from spectra.gate import EntryGate, GateDecision
 from spectra.jev import JevClient
@@ -75,7 +76,11 @@ from spectra.proactive import ProactiveChatScheduler
 from spectra.profile_synthesis import ProfileSynthesisManager
 from spectra.prompts import PromptLoader
 from spectra.sanitizer import clean_assistant_text
-from spectra.sessions import ClosedEpisode, SessionStore
+from spectra.sessions import (
+    ClosedEpisode,
+    SessionStore,
+    format_director_dynamic_reminder,
+)
 from spectra.signature import SignatureManager, build_set_signature_tool
 from spectra.stickers import (
     StickerRecord,
@@ -84,6 +89,7 @@ from spectra.stickers import (
     extract_sticker_queries,
     load_sticker_base64_uri,
 )
+from spectra.topics import ArchivedTopic, TopicStore
 from spectra.trace import (
     TraceEntry,
     TraceLogger,
@@ -254,6 +260,11 @@ class SpectraBot:
         on_nightly_group_reset: (
             Callable[[str, ClosedEpisode | None, int], Awaitable[None] | None] | None
         ) = None,
+        director_client: DirectorClient | None = None,
+        topic_store: TopicStore | None = None,
+        on_topic_archived: (
+            Callable[[ArchivedTopic], Awaitable[None] | None] | None
+        ) = None,
         tools: Sequence[ToolSpec] = (),
         sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
         clock_fn: Callable[[], float] = time.monotonic,
@@ -291,6 +302,12 @@ class SpectraBot:
         self._owns_profile_synthesizer = profile_synthesizer is None
         self._on_episode_closed = on_episode_closed
         self._on_nightly_group_reset = on_nightly_group_reset
+        self._director_client = director_client
+        self._owns_director_client = director_client is None
+        self._topic_store = topic_store
+        self._on_topic_archived = on_topic_archived
+        self._director_queues: dict[str, list[InboundMessage]] = {}
+        self._director_workers: dict[str, asyncio.Task[None]] = {}
         self._nightly_reset_lock = asyncio.Lock()
         self._nightly_reset_task: asyncio.Task[None] | None = None
         self._nightly_config_changed = asyncio.Event()
@@ -486,6 +503,16 @@ class SpectraBot:
         return self._profile_synthesizer
 
     @property
+    def topic_store(self) -> TopicStore | None:
+        """Return the active group :class:`TopicStore`, if initialized."""
+        return self._topic_store
+
+    @property
+    def director_client(self) -> DirectorClient | None:
+        """Return the active :class:`DirectorClient`, if initialized."""
+        return self._director_client
+
+    @property
     def tools(self) -> tuple[ToolSpec, ...]:
         """Return the deduplicated tuple of tools registered for the LLM loop."""
         return self._tools
@@ -612,6 +639,10 @@ class SpectraBot:
             )
             await self._session_store.init()
 
+            if self._topic_store is None:
+                self._topic_store = TopicStore(self._db)
+            await self._topic_store.init()
+
             if self._captioner is None and self._config.vision.enabled:
                 self._captioner = ImageCaptioner(
                     self._db,
@@ -658,6 +689,18 @@ class SpectraBot:
                 and getattr(self._llm_client, "_usage_callback", None) is None
             ):
                 self._llm_client.set_usage_callback(usage_cb)
+            if self._director_client is None:
+                self._director_client = DirectorClient(
+                    self._config.director,
+                    jev_config=self._config.jev,
+                    llm_config=self._config.llm,
+                    usage_callback=usage_cb,
+                )
+            elif (
+                hasattr(self._director_client, "set_usage_callback")
+                and getattr(self._director_client, "_usage_callback", None) is None
+            ):
+                self._director_client.set_usage_callback(usage_cb)
             if self._embedding_client is None:
                 self._embedding_client = EmbeddingClient(
                     self._config.embedding,
@@ -985,6 +1028,14 @@ class SpectraBot:
                 msg.user_id,
                 now_ts=int(msg.timestamp),
             )
+        if (
+            msg.group_id is not None
+            and self._config.director.enabled
+            and self._topic_store is not None
+            and self._director_client is not None
+        ):
+            await self._submit_director_group_message(msg)
+            return
         if self._gate is not None:
             await self._gate.submit(msg)
 
@@ -1643,7 +1694,12 @@ class SpectraBot:
         async with self.get_session_lock(decision.session_key):
             return await self._handle_trigger_locked(decision)
 
-    async def _handle_trigger_locked(self, decision: GateDecision) -> bool:
+    async def _handle_trigger_locked(
+        self,
+        decision: GateDecision,
+        *,
+        director_ctx: dict[str, Any] | None = None,
+    ) -> bool:
         """Execute context building, LLM tool loop, outbound send, and tracing."""
         assert self._persona_store is not None
         assert self._session_store is not None
@@ -1652,6 +1708,12 @@ class SpectraBot:
         assert self._trace_logger is not None
 
         trigger_started = self._clock_fn()
+        is_director = director_ctx is not None and decision.group_id is not None
+        should_quote_reply = (
+            bool(director_ctx["should_quote"])
+            if is_director and director_ctx is not None
+            else True
+        )
         persona: EffectivePersona | None = None
         llm_model: str | None = None
         steps: int | None = None
@@ -1681,6 +1743,10 @@ class SpectraBot:
         reply_db_id: int | None = None
         skip_reason: str | None = None
         stale_check_payload: dict[str, Any] | None = None
+        dir_active_topics: list[Any] = []
+        dir_target_topic_id: int | None = None
+        dir_reset_reason: str | None = None
+        dir_compacted = False
         cancelled = False
 
         try:
@@ -1715,38 +1781,79 @@ class SpectraBot:
                     (),
                 )
 
-            resolution = await self._session_store.resolve_episode(
-                session_key=decision.session_key,
-                group_id=decision.group_id,
-                user_id=decision.user_id,
-                batch_messages=decision.messages,
-                jev_client=self._jev_client,
-                profile_loader=_load_profile,
-                advance_extracted_on_close=(
-                    self._on_episode_closed is None and self._consolidator is None
-                ),
-            )
-            episode_id = resolution.session.episode_id
-            new_episode = resolution.new_episode
-            continuity_reason = resolution.reason
-            continuity_probability = resolution.continuity_probability
-            continuity_debug = resolution.continuity_debug
+            min_keep_id = min(m.db_id for m in decision.messages)
+            up_to_id = max(m.db_id for m in decision.messages)
+            batch_ts = max(int(m.timestamp) for m in decision.messages)
+            if is_director:
+                assert director_ctx is not None
+                assert decision.group_id is not None
+                assert self._topic_store is not None
+                assert self._message_store is not None
+                dir_active_topics = await self._topic_store.list_active_topics(
+                    decision.session_key
+                )
+                recent_archived = await self._topic_store.list_recent_archived_topics(
+                    decision.session_key,
+                    limit=2,
+                )
+                t_msg = director_ctx["target_msg"]
+                trec = await self._message_store.get_message(t_msg.db_id)
+                if trec is not None and trec.topic_id is not None:
+                    dir_target_topic_id = trec.topic_id
+                else:
+                    for m in reversed(decision.messages):
+                        mrec = await self._message_store.get_message(m.db_id)
+                        if mrec is not None and mrec.topic_id is not None:
+                            dir_target_topic_id = mrec.topic_id
+                            break
+                ctx_state = await self._session_store.prepare_director_group_context(
+                    session_key=decision.session_key,
+                    group_id=decision.group_id,
+                    batch_messages=decision.messages,
+                    active_topics=dir_active_topics,
+                    recent_archived_topics=recent_archived,
+                    profile_loader=_load_profile,
+                    now=batch_ts,
+                )
+                active_session = ctx_state.session
+                dir_reset_reason = ctx_state.reset_reason
+                dir_compacted = ctx_state.compacted
+                episode_id = active_session.episode_id
+                continuity_reason = dir_reset_reason
+            else:
+                resolution = await self._session_store.resolve_episode(
+                    session_key=decision.session_key,
+                    group_id=decision.group_id,
+                    user_id=decision.user_id,
+                    batch_messages=decision.messages,
+                    jev_client=self._jev_client,
+                    profile_loader=_load_profile,
+                    advance_extracted_on_close=(
+                        self._on_episode_closed is None and self._consolidator is None
+                    ),
+                )
+                active_session = resolution.session
+                episode_id = active_session.episode_id
+                new_episode = resolution.new_episode
+                continuity_reason = resolution.reason
+                continuity_probability = resolution.continuity_probability
+                continuity_debug = resolution.continuity_debug
 
-            if resolution.closed_episode is not None:
-                if self._on_episode_closed is not None:
-                    try:
-                        await self._on_episode_closed(resolution.closed_episode)
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception:
-                        logger.exception(
-                            "Unhandled exception in on_episode_closed callback "
-                            "(session=%s, episode=%d)",
-                            resolution.closed_episode.session_key,
-                            resolution.closed_episode.episode_id,
-                        )
-                elif self._consolidator is not None:
-                    self._consolidator.enqueue(resolution.closed_episode)
+                if resolution.closed_episode is not None:
+                    if self._on_episode_closed is not None:
+                        try:
+                            await self._on_episode_closed(resolution.closed_episode)
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception:
+                            logger.exception(
+                                "Unhandled exception in on_episode_closed callback "
+                                "(session=%s, episode=%d)",
+                                resolution.closed_episode.session_key,
+                                resolution.closed_episode.episode_id,
+                            )
+                    elif self._consolidator is not None:
+                        self._consolidator.enqueue(resolution.closed_episode)
 
             persona = await self._persona_store.resolve_effective_persona(
                 group_id=decision.group_id,
@@ -1772,9 +1879,6 @@ class SpectraBot:
                     if effective_system_prompt
                     else usage_prompt
                 )
-            min_keep_id = min(m.db_id for m in decision.messages)
-            up_to_id = max(m.db_id for m in decision.messages)
-            batch_ts = max(int(m.timestamp) for m in decision.messages)
             is_owner = decision.group_id is None and self._config.access.is_owner(
                 decision.user_id
             )
@@ -1803,26 +1907,28 @@ class SpectraBot:
                         if effective_system_prompt
                         else impression
                     )
-            context_messages = await self._session_store.build_context(
-                session_key=decision.session_key,
-                group_id=decision.group_id,
-                user_id=decision.user_id,
-                system_prompt=effective_system_prompt,
-                begin_dialogs=persona.begin_dialogs,
-                up_to_id=up_to_id,
-                min_keep_id=min_keep_id,
-                now=batch_ts,
-            )
+            context_messages: list[dict[str, Any]] = []
             prefix_len = 1 + len(persona.begin_dialogs)
-            if len(context_messages) == prefix_len:
-                fallback_content = self._session_store.format_inbound_batch(
-                    decision.messages,
-                    is_group=decision.group_id is not None,
+            if not is_director:
+                context_messages = await self._session_store.build_context(
+                    session_key=decision.session_key,
+                    group_id=decision.group_id,
+                    user_id=decision.user_id,
+                    system_prompt=effective_system_prompt,
+                    begin_dialogs=persona.begin_dialogs,
+                    up_to_id=up_to_id,
+                    min_keep_id=min_keep_id,
+                    now=batch_ts,
                 )
-                if fallback_content:
-                    context_messages.append(
-                        {"role": "user", "content": fallback_content}
+                if len(context_messages) == prefix_len:
+                    fallback_content = self._session_store.format_inbound_batch(
+                        decision.messages,
+                        is_group=decision.group_id is not None,
                     )
+                    if fallback_content:
+                        context_messages.append(
+                            {"role": "user", "content": fallback_content}
+                        )
 
             turn_tools = self._tools
             pending_injected_ids: list[str] = []
@@ -1875,7 +1981,7 @@ class SpectraBot:
             if self._config.memory.enabled and self._memory_store is not None:
                 active_speaker_ids = await self._collect_active_speaker_ids(
                     decision=decision,
-                    window_start_id=resolution.session.window_start_id,
+                    window_start_id=active_session.window_start_id,
                     up_to_id=up_to_id,
                 )
                 recall_tool = build_recall_memory_tool(
@@ -1886,6 +1992,8 @@ class SpectraBot:
                 )
                 turn_tools = _merge_tools(turn_tools, (recall_tool,))
 
+                dir_jargon_text = ""
+                dir_newcomer_text = ""
                 if decision.group_id is not None:
                     batch_text = "\n".join(m.content for m in decision.messages)
                     matched_jargon = await self._memory_store.match_jargon_in_text(
@@ -1896,7 +2004,9 @@ class SpectraBot:
                         {"term": j.term, "meaning": j.meaning} for j in matched_jargon
                     ]
                     reminder = format_jargon_reminder(matched_jargon)
-                    if reminder:
+                    if is_director:
+                        dir_jargon_text = reminder
+                    elif reminder:
                         for idx in range(len(context_messages) - 1, prefix_len - 1, -1):
                             if context_messages[idx].get("role") == "user":
                                 base_text = str(
@@ -1908,7 +2018,7 @@ class SpectraBot:
                                 }
                                 break
 
-                    already_injected = set(resolution.session.injected_speaker_ids)
+                    already_injected = set(active_session.injected_speaker_ids)
                     self_id = str(decision.self_id).strip()
                     newcomer_ids: list[str] = []
                     newcomer_names: dict[str, str] = {}
@@ -1938,18 +2048,25 @@ class SpectraBot:
                         newcomer_entries
                     )
                     if newcomer_reminder:
-                        injected_into_context = False
-                        for idx in range(len(context_messages) - 1, prefix_len - 1, -1):
-                            if context_messages[idx].get("role") == "user":
-                                base_text = str(
-                                    context_messages[idx].get("content") or ""
-                                )
-                                context_messages[idx] = {
-                                    **context_messages[idx],
-                                    "content": f"{base_text}\n\n{newcomer_reminder}",
-                                }
-                                injected_into_context = True
-                                break
+                        injected_into_context = is_director
+                        if is_director:
+                            dir_newcomer_text = newcomer_reminder
+                        else:
+                            for idx in range(
+                                len(context_messages) - 1, prefix_len - 1, -1
+                            ):
+                                if context_messages[idx].get("role") == "user":
+                                    base_text = str(
+                                        context_messages[idx].get("content") or ""
+                                    )
+                                    context_messages[idx] = {
+                                        **context_messages[idx],
+                                        "content": (
+                                            f"{base_text}\n\n{newcomer_reminder}"
+                                        ),
+                                    }
+                                    injected_into_context = True
+                                    break
                         if injected_into_context and newly_injected_ids:
                             pending_injected_ids = newly_injected_ids
                             newcomer_profiles_injected = [
@@ -1958,20 +2075,60 @@ class SpectraBot:
                                     newly_injected_ids, newcomer_entries, strict=False
                                 )
                             ]
+            else:
+                dir_jargon_text = ""
+                dir_newcomer_text = ""
 
+            dir_unmute_text = ""
             if decision.group_id is not None:
                 consume_fn = getattr(self._adapter, "consume_unmute_anchor", None)
                 anchor = consume_fn(decision.group_id) if callable(consume_fn) else None
                 if anchor is not None:
                     unmute_reminder = _format_unmute_reminder(anchor)
-                    for idx in range(len(context_messages) - 1, prefix_len - 1, -1):
-                        if context_messages[idx].get("role") == "user":
-                            base_text = str(context_messages[idx].get("content") or "")
-                            context_messages[idx] = {
-                                **context_messages[idx],
-                                "content": f"{base_text}\n\n{unmute_reminder}",
-                            }
-                            break
+                    if is_director:
+                        dir_unmute_text = unmute_reminder
+                    else:
+                        for idx in range(len(context_messages) - 1, prefix_len - 1, -1):
+                            if context_messages[idx].get("role") == "user":
+                                base_text = str(
+                                    context_messages[idx].get("content") or ""
+                                )
+                                context_messages[idx] = {
+                                    **context_messages[idx],
+                                    "content": f"{base_text}\n\n{unmute_reminder}",
+                                }
+                                break
+
+            if is_director:
+                assert director_ctx is not None
+                assert decision.group_id is not None
+                dir_res: DirectorResult = director_ctx["dir_res"]
+                dynamic_reminder = format_director_dynamic_reminder(
+                    timestamp=batch_ts,
+                    tz=ZoneInfo(self._config.session.timezone),
+                    tz_name=self._config.session.timezone,
+                    include_datetime=self._config.session.datetime_system_prompt,
+                    newcomer_profiles_text=dir_newcomer_text,
+                    jargon_text=dir_jargon_text,
+                    unmute_text=dir_unmute_text,
+                    active_topics=dir_active_topics,
+                    target_topic_id=dir_target_topic_id,
+                    reply_aspects=dir_res.decision.reply_aspects,
+                    recalled_memories=director_ctx["recalled_memories"],
+                )
+                context_messages = (
+                    await self._session_store.build_director_group_messages(
+                        session=active_session,
+                        group_id=decision.group_id,
+                        system_prompt=effective_system_prompt,
+                        begin_dialogs=persona.begin_dialogs,
+                        up_to_id=up_to_id,
+                        dynamic_reminder=dynamic_reminder,
+                        fallback_batch=decision.messages,
+                    )
+                )
+                if active_session.compacted_prefix_summary.strip():
+                    prefix_len += 2
 
             llm_model = self._config.llm.model
             llm_input_messages = list(context_messages)
@@ -2039,12 +2196,28 @@ class SpectraBot:
                 if len(new_user_msgs) >= self._config.jev.still_fits_min_new_messages:
                     threshold = self._config.jev.still_fits_threshold
                     bot_name = self._config.napcat.bot_name
+                    topic_titles = (
+                        {t.id: t.title for t in dir_active_topics}
+                        if is_director
+                        else {}
+                    )
+                    tid = dir_target_topic_id
+                    orig_prefix = (
+                        f"[话题:{topic_titles.get(tid, f'#{tid}')}] "
+                        if is_director and tid is not None
+                        else ""
+                    )
                     original_batch = [
-                        f"[{m.sender_name or m.user_id}]: {m.content}"
+                        f"{orig_prefix}[{m.sender_name or m.user_id}]: {m.content}"
                         for m in decision.messages
                     ]
                     formatted_new_msgs = [
-                        f"[{m.sender_name or m.user_id}]: {m.content}"
+                        (
+                            f"[话题:{topic_titles.get(m.topic_id, f'#{m.topic_id}')}] "
+                            if is_director and m.topic_id is not None
+                            else ""
+                        )
+                        + f"[{m.sender_name or m.user_id}]: {m.content}"
                         for m in new_user_msgs
                     ]
                     recent_for_check: list[str] = []
@@ -2198,7 +2371,9 @@ class SpectraBot:
                 return False
 
             reply_to = (
-                decision.reply_to_msg_id if decision.group_id is not None else None
+                decision.reply_to_msg_id
+                if decision.group_id is not None and should_quote_reply
+                else None
             )
             if is_owner:
                 delivery = await self._owner_channel.send_direct(
@@ -2242,6 +2417,26 @@ class SpectraBot:
                 message_at=batch_ts,
                 message_id=reply_db_id,
             )
+            if (
+                is_director
+                and reply_db_id is not None
+                and dir_target_topic_id is not None
+                and self._topic_store is not None
+            ):
+                await self._topic_store.assign_message(
+                    decision.session_key,
+                    reply_db_id,
+                    None,
+                    dir_target_topic_id,
+                    sender_name=self._config.napcat.bot_name,
+                    is_bot=True,
+                    now=batch_ts,
+                )
+            if is_director and decision.group_id is not None and self._gate is not None:
+                self._gate.record_group_reply(
+                    decision.group_id,
+                    is_proactive=not decision.batch_mentioned,
+                )
             if pending_injected_ids:
                 await self._session_store.record_injected_speakers(
                     decision.session_key,
@@ -2330,13 +2525,18 @@ class SpectraBot:
                     reply_db_id=reply_db_id,
                     persona_id=persona.persona_id if persona is not None else None,
                     has_payload=capture,
-                    source="gate",
+                    source="director" if is_director else "gate",
                     skip_reason=skip_reason,
                 )
                 await self._trace_logger.write(entry)
                 if capture and self._trace_payload_store is not None:
                     payload = {
                         "gate": self._build_gate_payload(decision),
+                        **(
+                            {"director": director_ctx["director_payload"]}
+                            if is_director and director_ctx is not None
+                            else {}
+                        ),
                         "context": {
                             "persona_id": (
                                 persona.persona_id if persona is not None else None
@@ -2346,6 +2546,15 @@ class SpectraBot:
                             "continuity_reason": continuity_reason,
                             "continuity_probability": continuity_probability,
                             "continuity_debug": continuity_debug,
+                            **(
+                                {
+                                    "reset_reason": dir_reset_reason,
+                                    "compacted": dir_compacted,
+                                    "target_topic_id": dir_target_topic_id,
+                                }
+                                if is_director
+                                else {}
+                            ),
                             "matched_jargon": matched_jargon_list,
                             "newcomer_profiles_injected": newcomer_profiles_injected,
                             "llm_input_messages": llm_input_messages,
@@ -2371,6 +2580,11 @@ class SpectraBot:
                         },
                         "delivery": {
                             "dry_run": dry_run,
+                            **(
+                                {"should_quote": should_quote_reply}
+                                if is_director
+                                else {}
+                            ),
                             "reply_db_id": reply_db_id,
                             "skip_reason": skip_reason,
                             "stale_check": stale_check_payload,
@@ -2400,6 +2614,425 @@ class SpectraBot:
                             decision.session_key,
                             exc_info=True,
                         )
+
+    def _dispatch_topic_consolidation(self, topic: ArchivedTopic) -> None:
+        """Asynchronously dispatch an archived unconsolidated topic to hippocampus."""
+        if topic.consolidated:
+            return
+        if self._on_topic_archived is not None:
+            res = self._on_topic_archived(topic)
+            if inspect.isawaitable(res):
+                task = asyncio.create_task(
+                    res,
+                    name=f"spectra-topic-archived-hook-{topic.id}",
+                )
+                self._bg_tasks.add(task)
+                task.add_done_callback(self._bg_tasks.discard)
+            return
+        if self._consolidator is not None and self._topic_store is not None:
+            self._consolidator.enqueue_topic(topic, topic_store=self._topic_store)
+
+    async def wait_director_idle(self, group_id: str | None = None) -> None:
+        """Await completion of active group Director worker tasks."""
+        while True:
+            workers = (
+                [self._director_workers[group_id]]
+                if group_id is not None and group_id in self._director_workers
+                else list(self._director_workers.values())
+            )
+            active = [w for w in workers if not w.done()]
+            if not active:
+                return
+            await asyncio.gather(*active, return_exceptions=True)
+
+    @staticmethod
+    def _serialize_director_payload(
+        dir_res: DirectorResult,
+        *,
+        crud_res: Any = None,
+        recalled_memories: Sequence[str] = (),
+    ) -> dict[str, Any]:
+        crud = (
+            {
+                "assigned_msg_ids": list(crud_res.assigned_msg_ids),
+                "promoted_topic_ids": [t.id for t in crud_res.promoted_topics],
+                "archived_topic_ids": [t.id for t in crud_res.archived_topics],
+                "ignored_updates": crud_res.ignored_updates,
+            }
+            if crud_res is not None
+            else None
+        )
+        return {
+            "model": dir_res.model,
+            "degraded": dir_res.degraded,
+            "error": dir_res.error,
+            "latency_ms": round(dir_res.latency_ms, 3),
+            "input_tokens": dir_res.input_tokens,
+            "cached_tokens": dir_res.cached_tokens,
+            "output_tokens": dir_res.output_tokens,
+            "message_updates": [asdict(u) for u in dir_res.message_updates],
+            "decision": asdict(dir_res.decision),
+            "topic_crud": crud,
+            "recalled_memories": list(recalled_memories),
+        }
+
+    async def _emit_director_trace(
+        self,
+        *,
+        decision: GateDecision,
+        director_payload: dict[str, Any] | None,
+        skip_reason: str | None = None,
+        persona_id: str | None = None,
+    ) -> None:
+        if self._trace_logger is None and self._trace_payload_store is None:
+            return
+        cap = bool(self._config.trace.capture_payloads and self._trace_payload_store)
+        entry = TraceEntry.from_decision(
+            decision,
+            total_latency_ms=decision.decision_latency_ms,
+            dry_run=self._is_dry_run(decision.group_id),
+            trace_id=new_trace_id(),
+            persona_id=persona_id,
+            has_payload=cap,
+            source="director",
+            skip_reason=skip_reason,
+        )
+        if self._trace_logger is not None:
+            await self._trace_logger.write(entry)
+        if cap and self._trace_payload_store is not None:
+            try:
+                await self._trace_payload_store.save_payload(
+                    entry,
+                    {
+                        "gate": self._build_gate_payload(decision),
+                        "director": director_payload,
+                    },
+                    max_entries=self._config.trace.payload_max_entries,
+                )
+            except Exception:
+                logger.warning("Failed to save director trace payload.", exc_info=True)
+
+    async def _submit_director_group_message(self, msg: InboundMessage) -> None:
+        """Enqueue a persisted group message into its per-group Director queue."""
+        assert msg.group_id is not None
+        gid = msg.group_id
+        if self._is_group_muted(gid):
+            muted_dec = GateDecision(
+                f"group:{gid}",
+                gid,
+                msg.user_id,
+                msg.self_id,
+                msg.message_id,
+                (msg,),
+                msg.is_mentioned_bot,
+                False,
+                False,
+                "default",
+                "filtered_group_muted",
+            )
+            await self._emit_director_trace(
+                decision=muted_dec,
+                director_payload=None,
+                skip_reason="filtered_group_muted",
+            )
+            return
+        self._director_queues.setdefault(gid, []).append(msg)
+        w = self._director_workers.get(gid)
+        if w is None or w.done():
+            self._director_workers[gid] = asyncio.create_task(
+                self._director_group_worker(gid), name=f"director-group:{gid}"
+            )
+
+    async def _director_group_worker(self, group_id: str) -> None:
+        """Per-group serial loop draining natural batches into Director + Speaker."""
+        try:
+            while not self._closed:
+                q = self._director_queues.get(group_id)
+                if not q:
+                    return
+                if (debounce := self._config.director.natural_batch_debounce_sec) > 0.0:
+                    await self._sleep_fn(debounce)
+                if self._closed or not (q := self._director_queues.get(group_id)):
+                    return
+                batch = tuple(q)
+                q.clear()
+                try:
+                    async with self.get_session_lock(f"group:{group_id}"):
+                        await self._process_director_batch(group_id, batch)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.exception(
+                        "Unhandled Director batch error (group=%s).", group_id
+                    )
+        finally:
+            if self._director_workers.get(group_id) is asyncio.current_task():
+                self._director_workers.pop(group_id, None)
+            if not self._director_queues.get(group_id):
+                self._director_queues.pop(group_id, None)
+
+    async def _process_director_batch(
+        self,
+        group_id: str,
+        batch: tuple[InboundMessage, ...],
+    ) -> None:
+        """Run Director evaluation, topic CRUD, hippocampus dispatch, and Speaker."""
+        assert self._topic_store is not None
+        assert self._director_client is not None
+        assert self._message_store is not None
+        assert self._session_store is not None
+        assert self._persona_store is not None
+        assert self._gate is not None
+
+        started = self._clock_fn()
+        session_key = f"group:{group_id}"
+        batch_mentioned = any(m.is_mentioned_bot for m in batch)
+        batch_ts = max(int(m.timestamp) for m in batch)
+        batch_min_id = min(int(m.db_id) for m in batch)
+        batch_id_set = {int(m.db_id) for m in batch}
+
+        target, affinity = await self._gate._select_target_and_affinity(
+            group_id, batch, batch_mentioned
+        )
+
+        def _mk_dec(
+            msg: InboundMessage,
+            should_reply: bool,
+            reason: str,
+            effort: Any = "default",
+            latency_ms: float = 0.0,
+        ) -> GateDecision:
+            return GateDecision(
+                session_key,
+                group_id,
+                msg.user_id,
+                msg.self_id,
+                msg.message_id,
+                batch,
+                batch_mentioned,
+                should_reply,
+                False,
+                effort,
+                reason,
+                decision_latency_ms=latency_ms,
+            )
+
+        if self._is_group_muted(group_id):
+            lat = max(0.0, (self._clock_fn() - started) * 1000.0)
+            await self._emit_director_trace(
+                decision=_mk_dec(target, False, "filtered_group_muted", latency_ms=lat),
+                director_payload=None,
+                skip_reason="filtered_group_muted",
+            )
+            return
+
+        cfg = self._config.director
+        persona = await self._persona_store.resolve_effective_persona(
+            group_id=group_id,
+            user_id=target.user_id,
+            default_persona_id=self._config.session.default_persona_id,
+        )
+        persona_card = persona.system_prompt.strip()[:600]
+        group_profile = ""
+        jargon_entries: list[dict[str, str]] = []
+        recalled_memories: list[str] = []
+
+        if self._config.memory.enabled and self._memory_store is not None:
+            group_profile = await self._memory_store.render_group_profile(group_id)
+            jargon = await self._memory_store.list_group_jargon(group_id, limit=30)
+            jargon_entries = [{"term": j.term, "meaning": j.meaning} for j in jargon]
+            q_txt = "\n".join(m.content for m in batch if m.content.strip())
+            if cfg.recall_top_k > 0 and self._config.embedding.is_configured and q_txt:
+                spk = list(
+                    dict.fromkeys(u for m in batch if (u := str(m.user_id).strip()))
+                )
+                try:
+                    hits = await self._memory_store.search_memories(
+                        q_txt,
+                        group_id=group_id,
+                        active_speaker_ids=spk,
+                        limit=cfg.recall_top_k,
+                        now=batch_ts,
+                        skip_rerank=True,
+                    )
+                    recalled_memories = [
+                        f"[{h.item.kind}] {h.item.content}" for h in hits
+                    ]
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.warning(
+                        "Director recall failed (group=%s).", group_id, exc_info=True
+                    )
+
+        active_topics = await self._topic_store.list_active_topics(session_key)
+        unassigned_rows = await self._topic_store.list_unassigned_messages(
+            group_id,
+            limit=cfg.unassigned_window_messages + len(batch),
+        )
+        unassigned_prior = [r for r in unassigned_rows if r.id not in batch_id_set][
+            -cfg.unassigned_window_messages :
+        ]
+        recent_rows = await self._message_store.get_group_messages(
+            group_id,
+            limit=cfg.recent_context_messages + len(batch),
+        )
+        recent_prior = [r for r in recent_rows if r.id < batch_min_id][
+            -cfg.recent_context_messages :
+        ]
+
+        # Fetch group_seq for pending batch messages from DB.
+        msg_meta: dict[int, dict[str, Any]] = {}
+        pending_payload: list[dict[str, Any]] = []
+        for m in batch:
+            rec = await self._message_store.get_message(m.db_id)
+            gseq = rec.group_seq if rec is not None else None
+            msg_meta[m.db_id] = {
+                "group_seq": gseq,
+                "sender_name": m.sender_name,
+                "is_bot": False,
+            }
+            pending_payload.append(
+                {
+                    "id": m.db_id,
+                    "group_seq": gseq,
+                    "user_id": m.user_id,
+                    "sender_name": m.sender_name,
+                    "content": m.content,
+                    "is_mentioned_bot": m.is_mentioned_bot,
+                    "reply_to_message_id": m.reply_to_message_id,
+                }
+            )
+
+        dir_res = await self._director_client.evaluate(
+            persona_card=persona_card,
+            group_profile=group_profile,
+            jargon_entries=jargon_entries,
+            active_topics=[
+                {
+                    "id": t.id,
+                    "title": t.title,
+                    "summary": t.summary,
+                    "participants": list(t.participants),
+                    "msg_count": t.msg_count,
+                    "last_msg_seq": t.last_msg_seq,
+                }
+                for t in active_topics
+            ],
+            unassigned_messages=[
+                {
+                    "id": r.id,
+                    "group_seq": r.group_seq,
+                    "sender_name": r.sender_name,
+                    "content": r.content,
+                }
+                for r in unassigned_prior
+            ],
+            recent_messages=[
+                {
+                    "id": r.id,
+                    "role": r.role,
+                    "sender_name": r.sender_name,
+                    "content": r.content,
+                    "topic_id": r.topic_id,
+                }
+                for r in recent_prior
+            ],
+            recalled_memories=recalled_memories,
+            pending_messages=pending_payload,
+        )
+
+        crud_res = await self._topic_store.apply_director_updates(
+            session_key,
+            dir_res.message_updates,
+            current_seq=await self._topic_store.get_current_group_seq(group_id),
+            msg_meta=msg_meta,
+            expire_after=cfg.topic_expire_messages,
+            max_active=cfg.max_active_topics,
+            promote_min_messages=cfg.topic_promote_min_messages,
+            now=batch_ts,
+        )
+        for archived in crud_res.archived_topics:
+            if not archived.consolidated:
+                self._dispatch_topic_consolidation(archived)
+
+        director_payload = self._serialize_director_payload(
+            dir_res, crud_res=crud_res, recalled_memories=recalled_memories
+        )
+        dec_latency_ms = max(0.0, (self._clock_fn() - started) * 1000.0)
+        target_msg = next(
+            (m for m in batch if m.db_id == dir_res.decision.target_msg_id),
+            target,
+        )
+        target_aff = (
+            affinity
+            if target_msg.user_id == target.user_id
+            else await self._resolve_user_affinity(target_msg.user_id)
+        )
+        if (
+            guardrail_block := self._gate.check_director_guardrails(
+                group_id,
+                batch,
+                batch_mentioned=batch_mentioned,
+                target_user_id=target_msg.user_id,
+                affinity=target_aff,
+            )
+        ) is not None:
+            await self._emit_director_trace(
+                decision=_mk_dec(
+                    target_msg,
+                    False,
+                    guardrail_block,
+                    dir_res.decision.effort,
+                    dec_latency_ms,
+                ),
+                director_payload=director_payload,
+                skip_reason=guardrail_block,
+                persona_id=persona.persona_id,
+            )
+            return
+
+        if not batch_mentioned and (
+            dir_res.degraded or dir_res.decision.action != "reply"
+        ):
+            skip = (
+                "director_wait"
+                if not dir_res.degraded and dir_res.decision.action == "wait"
+                else "director_ignore"
+            )
+            reason = "director_degraded" if dir_res.degraded else skip
+            await self._emit_director_trace(
+                decision=_mk_dec(
+                    target_msg, False, reason, dir_res.decision.effort, dec_latency_ms
+                ),
+                director_payload=director_payload,
+                skip_reason=skip,
+                persona_id=persona.persona_id,
+            )
+            return
+
+        should_quote = (
+            dir_res.decision.should_quote
+            if (not dir_res.degraded and dir_res.decision.action == "reply")
+            else True
+        )
+        reply_dec = _mk_dec(
+            target_msg,
+            True,
+            "director_mentioned" if batch_mentioned else "director_reply",
+            dir_res.decision.effort,
+            dec_latency_ms,
+        )
+        await self._handle_trigger_locked(
+            reply_dec,
+            director_ctx={
+                "target_msg": target_msg,
+                "dir_res": dir_res,
+                "director_payload": director_payload,
+                "recalled_memories": recalled_memories,
+                "should_quote": should_quote,
+            },
+        )
 
     async def _collect_active_speaker_ids(
         self,
@@ -2496,13 +3129,33 @@ class SpectraBot:
                     else None
                 )
             )
+
+            async def _on_group_reset(
+                session_key: str,
+                closed_ep: ClosedEpisode | None,
+                reset_ts: int,
+            ) -> None:
+                if self._topic_store is not None:
+                    archived = await self._topic_store.archive_all_active_topics(
+                        session_key,
+                        reason="nightly_reset",
+                        now=reset_ts,
+                    )
+                    for topic in archived:
+                        if not topic.consolidated:
+                            self._dispatch_topic_consolidation(topic)
+                if self._on_nightly_group_reset is not None:
+                    res = self._on_nightly_group_reset(session_key, closed_ep, reset_ts)
+                    if inspect.isawaitable(res):
+                        await res
+
             stats: dict[str, int] = {}
             closed_episodes = (
                 await self._session_store.reset_group_contexts_for_nightly_cleanup(
                     now=ts,
                     session_lock_getter=self.get_session_lock,
                     advance_extracted_on_close=(episode_enqueue is None),
-                    on_group_reset=self._on_nightly_group_reset,
+                    on_group_reset=_on_group_reset,
                     stats_out=stats,
                 )
             )
@@ -2630,6 +3283,15 @@ class SpectraBot:
                 task.cancel()
             await asyncio.gather(task, return_exceptions=True)
 
+        if self._director_workers:
+            ws = list(self._director_workers.values())
+            for w in ws:
+                if not w.done():
+                    w.cancel()
+            await asyncio.gather(*ws, return_exceptions=True)
+            self._director_workers.clear()
+        self._director_queues.clear()
+
         if self._bg_tasks:
             for task in list(self._bg_tasks):
                 if not task.done():
@@ -2660,6 +3322,8 @@ class SpectraBot:
             steps.append(("captioner", self._captioner.close))
         if self._owns_jev_client and self._jev_client is not None:
             steps.append(("jev_client", self._jev_client.close))
+        if self._owns_director_client and self._director_client is not None:
+            steps.append(("director_client", self._director_client.close))
         if self._owns_llm_client and self._llm_client is not None:
             steps.append(("llm_client", self._llm_client.close))
         if self._owns_db and self._db is not None:

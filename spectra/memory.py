@@ -1848,6 +1848,7 @@ class MemoryStore:
         active_speaker_ids: Sequence[str] = (),
         limit: int | None = None,
         now: int | None = None,
+        skip_rerank: bool = False,
     ) -> list[MemorySearchHit]:
         """Search visible active memories using vector/lexical recall + Jev rerank.
 
@@ -1968,7 +1969,7 @@ class MemoryStore:
 
         # Stage 2: Single-shot Jev relevance rerank (outside any DB tx).
         hits: list[MemorySearchHit]
-        if self._jev_client is not None:
+        if self._jev_client is not None and not skip_rerank:
             rerank = await self._jev_client.rerank_memories(
                 query=cleaned_query,
                 candidates=[c.item.content for c in stage1],

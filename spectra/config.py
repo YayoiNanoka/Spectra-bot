@@ -1619,6 +1619,45 @@ class SessionConfig(BaseModel):
         title="前导语境最大回溯条数",
         description="开启新片段时最多向前吸附的连续用户铺垫消息条数（至少 1 条）。",
     )
+    group_context_max_messages: int = Field(
+        default=200,
+        ge=10,
+        title="群聊场控上下文块压缩阈值",
+        description=(
+            "仅群聊场控（Director）模式生效：段 C 原文消息数超过该阈值时触发一次块压缩"
+            "（至少 10 条，不影响私聊）。"
+        ),
+    )
+    group_context_keep_messages: int = Field(
+        default=25,
+        ge=1,
+        title="群聊场控块压缩保留条数",
+        description=(
+            "仅群聊场控（Director）模式生效：每次块压缩后保留的最近原文条数"
+            "（须 >= 1 且严格小于 group_context_max_messages，不影响私聊）。"
+        ),
+    )
+    group_idle_reset_no_active_hours: float = Field(
+        default=3.0,
+        gt=0.0,
+        allow_inf_nan=False,
+        title="群聊场控无活跃话题冷场清盘（小时）",
+        description=(
+            "仅群聊场控（Director）模式生效：第 1 档冷场清盘，群内无任何 active 话题"
+            "且距上次互动达到该小时数即开干净新盘（不影响私聊）。"
+        ),
+    )
+    group_idle_reset_hard_hours: float = Field(
+        default=6.0,
+        gt=0.0,
+        allow_inf_nan=False,
+        title="群聊场控硬超时冷场清盘（小时）",
+        description=(
+            "仅群聊场控（Director）模式生效：第 2 档硬超时清盘，无论有无活跃话题，"
+            "距上次互动达到该小时数即强制开新盘"
+            "（须 >= group_idle_reset_no_active_hours）。"
+        ),
+    )
 
     @field_validator("timezone")
     @classmethod
@@ -1636,6 +1675,15 @@ class SessionConfig(BaseModel):
                 "window_keep_messages must be strictly less than "
                 f"window_max_messages (got {self.window_keep_messages} >= "
                 f"{self.window_max_messages})."
+            )
+        if self.group_context_keep_messages >= self.group_context_max_messages:
+            raise ValueError(
+                "group_context_keep_messages must be < group_context_max_messages."
+            )
+        if self.group_idle_reset_hard_hours < self.group_idle_reset_no_active_hours:
+            raise ValueError(
+                "group_idle_reset_hard_hours must be >= "
+                "group_idle_reset_no_active_hours."
             )
         group_hard_minutes = self.group_hard_timeout_hours * 60
         if self.group_idle_timeout_minutes >= group_hard_minutes:
@@ -3146,6 +3194,16 @@ class DirectorConfig(BaseModel):
         title="前置记忆召回条数",
         description="前置轻量向量召回喂给场控的记忆条数（0 表示关闭）。",
     )
+    natural_batch_debounce_sec: float = Field(
+        default=0.3,
+        ge=0.0,
+        le=5.0,
+        allow_inf_nan=False,
+        title="自然队列合批防抖（秒）",
+        description=(
+            "群内串行队列空闲时等待极短同秒网络抖动的时长（秒）；设为 0.0 即零等待。"
+        ),
+    )
     system_prompt: str = Field(
         default=DEFAULT_DIRECTOR_SYSTEM_PROMPT,
         title="场控系统规则提示词",
@@ -3339,7 +3397,15 @@ HOT_RELOAD_ACCESS_FIELDS: frozenset[str] = frozenset({"owner_qq"})
 HOT_RELOAD_AFFINITY_FIELDS: frozenset[str] = frozenset(
     {"enabled", "estranged_avoid_direct_prob"}
 )
-HOT_RELOAD_SESSION_FIELDS: frozenset[str] = frozenset({"default_persona_id"})
+HOT_RELOAD_SESSION_FIELDS: frozenset[str] = frozenset(
+    {
+        "default_persona_id",
+        "group_context_max_messages",
+        "group_context_keep_messages",
+        "group_idle_reset_no_active_hours",
+        "group_idle_reset_hard_hours",
+    }
+)
 HOT_RELOAD_JEV_FIELDS: frozenset[str] = frozenset(
     {
         "still_fits_enabled",
@@ -3371,6 +3437,7 @@ HOT_RELOAD_DIRECTOR_FIELDS: frozenset[str] = frozenset(
         "unassigned_window_messages",
         "recent_context_messages",
         "recall_top_k",
+        "natural_batch_debounce_sec",
         "system_prompt",
         "reply_criteria_prompt",
     }
