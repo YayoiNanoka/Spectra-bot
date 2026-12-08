@@ -514,7 +514,7 @@ export const SETTINGS_CATEGORY_GROUPS = [
   {
     id: "models",
     label: "模型与服务",
-    keys: ["llm", "vision", "embedding", "jev", "web_search"],
+    keys: ["llm", "vision", "embedding", "jev", "director", "web_search"],
   },
   { id: "conversation", label: "对话与记忆", keys: ["gate", "session", "memory"] },
   {

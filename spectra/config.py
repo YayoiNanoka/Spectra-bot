@@ -124,6 +124,57 @@ DEFAULT_JEV_STILL_FITS_FALSE = (
     "此时再发出 `draft_reply` 会显得过时、突兀或多余。"
 )
 
+DEFAULT_DIRECTOR_SYSTEM_PROMPT = (
+    "你是群聊并发话题场控决策引擎（Director）。"
+    "请结合静态上下文（人设、群画像、群黑话）与用户消息中的动态 JSON 状态，"
+    "对 `pending_messages` 逐条完成语义标注，并给出本轮群聊的整体行动决策。\n"
+    "必须严格遵循以下 6 项判断规则：\n"
+    "1. 语义完整性（completeness）：逐条判断消息是 `complete`"
+    "（意思已表达完整，如独立陈述、明确提问、完整吐槽或表情/图片表意明确）"
+    "还是 `incomplete`（明显话没说完、正在连发拆句、只发了开头或铺垫）。\n"
+    "2. 话题池 CRUD（topic_op）：对照 `active_topics` 与 `unassigned_messages` "
+    "决定每条消息归属：\n"
+    "   - `assign`：语义属于某个已有活跃话题，必须填写该活跃话题的合法 `topic_id`，"
+    "可附带简短 `summary_update` 更新话题进展；\n"
+    "   - `promote_new`：不要急着为 1~2 句零星短聊新建话题；"
+    "仅当散消息（`unassigned_messages` 与本批 `pending_messages`）中"
+    "已累积至少 {topic_promote_min_messages} 条语义紧密相关的实质互动时，"
+    "才结晶晋升为正式话题，并在 `seed_msg_ids` 中列出构成该话题的全部种子消息 `id`，"
+    "同时给出简洁的 `title`（4~16字）与 `summary`（20~60字）；\n"
+    "   - `none`：零散寒暄、纯刷屏或尚未凑成话题的短消息，暂不归属；\n"
+    "   - 特别注意：**识图后的图片、游戏截图、梗图与表情包同样按其语义归属对应话题**"
+    "（例如正在聊某游戏时发的游戏截图应 `assign` 到对应话题，而不是孤立丢弃）。\n"
+    "3. 社交指向（addressee）与防抢话：逐条标注 `to_bot`"
+    "（明确对机器人说话/@机器人/延续与机器人对话）、"
+    "`to_other`（明显在和特定其他群友私聊式互动、对线或争执）、"
+    "`open_to_group`（面向全群抛出开放话题、求助、玩梗或分享）"
+    "或 `self_mutter`（自言自语、随口感慨）。"
+    "他人正在一对一聊天或对线时严禁抢话打断。\n"
+    "4. 语境契合度：结合人设精简卡、本群画像、本群黑话及前置召回记忆 "
+    "`recalled_memories`，准确理解群内暗语、梗与人物背景，"
+    "判断机器人此刻插话是否贴合人设且自然。\n"
+    "5. 克制沉默优先：输出整体行动 `action`：`reply`（自然接话）、"
+    "`wait`（说话人话没说完或正在连发，稍等后续消息）、"
+    "`ignore`（无需介入，保持安静）。拿不准时优先 `ignore` 或 `wait`。\n"
+    "6. 回复指导：仅当 `action` 为 `reply` 时，明确指定最值得回应的 "
+    "`target_msg_id`、`should_quote`（群聊刷屏较快或跨话题回溯时为 true，"
+    "紧接上一条自然顺嘴接话时为 false）、`effort`"
+    "（日常闲聊选 `default`，复杂排障/推理/查证选 `high`），以及 1~3 条简洁具体的 "
+    "`reply_aspects`（指示主模型本轮回复应切入的角度与要点，不要直接写完整台词）。"
+)
+
+DEFAULT_DIRECTOR_REPLY_CRITERIA_PROMPT = (
+    "【是否值得回复判定细则】\n"
+    "- 值得 `reply`：直接 @机器人或延续刚与机器人的对话；"
+    "群友抛出开放问题、求助、有趣吐槽、玩梗接龙或贴合机器人人设兴趣的话题；"
+    "发出的截图/梗图有明显可接的笑点或讨论点。\n"
+    "- 应该 `wait`：发言者明显在分段打字（如“卧槽”“你们猜怎么着”）、"
+    "话只说了一半，等待其补全。\n"
+    "- 应该 `ignore`：群友之间一对一私聊式对话或对线争吵；"
+    "纯复读/哈哈/刷屏表情包；无实质内容的寒暄打卡；严肃通知公告；"
+    "疏离关系用户的无关发言；机器人刚说过很多话需避免刷屏。"
+)
+
 DEFAULT_GROUP_MEMORY_EXTRACT_PROMPT = (
     "你是 Spectra-bot 的后台长期记忆与群黑话提取器（群聊模式）。\n"
     "请阅读上下文 A 中已结束的群聊对话片段，对照已有活跃记忆与群黑话，仅提取值得长期沉淀的记忆与黑话（不提取画像）。\n"  # noqa: E501
@@ -2989,6 +3040,147 @@ class SleepConfig(BaseModel):
         return True
 
 
+class DirectorConfig(BaseModel):
+    """Group-chat concurrent topic pool & single-shot Director engine config."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+        title="群聊场控配置",
+        json_schema_extra={
+            "description": "群聊并发话题池与单次结构化场控决策引擎配置（不影响私聊）。"
+        },
+    )
+
+    enabled: bool = Field(
+        default=False,
+        title="启用群聊场控引擎",
+        description="关闭时保持原有 legacy_jev 行为；开启后群聊启用话题池与场控。",
+    )
+    base_url: str = Field(
+        default="",
+        title="场控接口地址",
+        description="OpenAI 兼容接口地址；留空回退复用 jev（openai_chat）或 llm。",
+    )
+    api_key: str = Field(
+        default="",
+        title="场控 API 密钥",
+        description="鉴权密钥；留空回退复用 jev（openai_chat）或 llm 密钥。",
+        json_schema_extra={"x_secret": True},
+    )
+    model: str = Field(
+        default="",
+        title="场控模型名称",
+        description="模型标识符；留空回退复用 jev（openai_chat）或 llm 模型。",
+    )
+    custom_headers: dict[str, str] = Field(
+        default_factory=dict,
+        title="场控自定义请求头",
+        description="额外 HTTP 请求头（留空时随回退源继承）。",
+    )
+    timeout_sec: float = Field(
+        default=8.0,
+        gt=0.0,
+        allow_inf_nan=False,
+        title="场控请求超时（秒）",
+        description="单次场控 HTTP 硬超时（秒），超时严格 Fail-Closed 降级。",
+    )
+    max_tokens: int = Field(
+        default=768,
+        ge=64,
+        le=4096,
+        title="场控最大输出 Token",
+        description="单次结构化 JSON 决策最大输出 Token（64~4096）。",
+    )
+    temperature: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=2.0,
+        allow_inf_nan=False,
+        title="场控采样温度",
+        description="默认 0.0 以保证话题标注与 JSON 决策稳定。",
+    )
+    extra_body: dict[str, Any] = Field(
+        default_factory=dict,
+        title="场控附加请求体参数",
+        description="附加到 /chat/completions 的额外 JSON 参数。",
+    )
+    topic_expire_messages: int = Field(
+        default=50,
+        ge=5,
+        le=500,
+        title="话题无更新自动归档条数",
+        description="某话题连续 N 条群消息无更新即自动归档（默认 50）。",
+    )
+    topic_promote_min_messages: int = Field(
+        default=3,
+        ge=2,
+        le=20,
+        title="散消息晋升最少条数",
+        description="散消息结晶晋升正式话题的最少语义相关条数（默认 3）。",
+    )
+    max_active_topics: int = Field(
+        default=8,
+        ge=1,
+        le=50,
+        title="单群活跃话题上限",
+        description="每群活跃话题池软上限，超出时归档最久未更新话题。",
+    )
+    unassigned_window_messages: int = Field(
+        default=15,
+        ge=1,
+        le=100,
+        title="未归属散消息窗口",
+        description="送给场控的近期未归属散消息条数（默认 15）。",
+    )
+    recent_context_messages: int = Field(
+        default=8,
+        ge=1,
+        le=50,
+        title="近期群聊微窗口",
+        description="送给场控的近期群聊微窗口条数（默认 8）。",
+    )
+    recall_top_k: int = Field(
+        default=3,
+        ge=0,
+        le=20,
+        title="前置记忆召回条数",
+        description="前置轻量向量召回喂给场控的记忆条数（0 表示关闭）。",
+    )
+    system_prompt: str = Field(
+        default=DEFAULT_DIRECTOR_SYSTEM_PROMPT,
+        title="场控系统规则提示词",
+        description="定义 6 项逐消息语义标注与行动决策规则（留空回退内置默认）。",
+        json_schema_extra={"x_widget": "textarea", "x_rows": 8},
+    )
+    reply_criteria_prompt: str = Field(
+        default=DEFAULT_DIRECTOR_REPLY_CRITERIA_PROMPT,
+        title="是否值得回复判定细则",
+        description="独立可定制的回复价值判定细则（留空回退内置默认）。",
+        json_schema_extra={"x_widget": "textarea", "x_rows": 5},
+    )
+
+    def resolve_connection(
+        self,
+        *,
+        jev: JevConfig | None = None,
+        llm: LLMConfig | None = None,
+    ) -> tuple[str, str, str, dict[str, str]]:
+        """Resolve ``(base_url, api_key, model, custom_headers)`` with fallback."""
+        jev_ok = (
+            jev is not None
+            and jev.protocol == "openai_chat"
+            and bool(jev.base_url.strip())
+        )
+        sources = [s for s in (self, jev if jev_ok else None, llm) if s is not None]
+        base_url = next((s.base_url.strip() for s in sources if s.base_url.strip()), "")
+        api_key = next((s.api_key.strip() for s in sources if s.api_key.strip()), "")
+        model = next((s.model.strip() for s in sources if s.model.strip()), "")
+        headers = next(
+            (dict(s.custom_headers) for s in sources if s.custom_headers), {}
+        )
+        return base_url, api_key, model, headers
+
+
 class AppConfig(BaseModel):
     """Root application configuration for Spectra-bot."""
 
@@ -3105,6 +3297,14 @@ class AppConfig(BaseModel):
             "拟人化睡眠静默时段（0 Token 零调用）与每日深夜固定清理群聊上下文配置。"
         ),
     )
+    director: DirectorConfig = Field(
+        default_factory=DirectorConfig,
+        title="群聊场控引擎",
+        description=(
+            "群聊并发话题池与单次结构化场控（Director）决策引擎配置"
+            "（关闭时保持原有 legacy_jev 行为，不影响私聊）。"
+        ),
+    )
 
 
 HOT_RELOAD_NAPCAT_FIELDS: frozenset[str] = frozenset(
@@ -3147,6 +3347,19 @@ HOT_RELOAD_SLEEP_FIELDS: frozenset[str] = frozenset(
         "nightly_context_reset_time",
     }
 )
+HOT_RELOAD_DIRECTOR_FIELDS: frozenset[str] = frozenset(
+    {
+        "enabled",
+        "topic_expire_messages",
+        "topic_promote_min_messages",
+        "max_active_topics",
+        "unassigned_window_messages",
+        "recent_context_messages",
+        "recall_top_k",
+        "system_prompt",
+        "reply_criteria_prompt",
+    }
+)
 HOT_RELOAD_FIELDS_BY_SECTION: dict[str, frozenset[str]] = {
     "napcat": HOT_RELOAD_NAPCAT_FIELDS,
     "access": HOT_RELOAD_ACCESS_FIELDS,
@@ -3154,6 +3367,7 @@ HOT_RELOAD_FIELDS_BY_SECTION: dict[str, frozenset[str]] = {
     "session": HOT_RELOAD_SESSION_FIELDS,
     "jev": HOT_RELOAD_JEV_FIELDS,
     "sleep": HOT_RELOAD_SLEEP_FIELDS,
+    "director": HOT_RELOAD_DIRECTOR_FIELDS,
 }
 
 
