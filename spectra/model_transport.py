@@ -388,30 +388,40 @@ def _extract_url_parts(url: str) -> tuple[str, str]:
         return "", ""
 
 
-def serialize_sdk_object(obj: Any) -> Any:
+def serialize_sdk_object(obj: Any, *, max_depth: int = 24) -> Any:
     """Convert an OpenAI SDK / Pydantic / mock response to JSON-safe data."""
-    if obj is None or isinstance(obj, bool | int | float | str):
-        return obj
-    if isinstance(obj, Mapping):
-        return {str(k): serialize_sdk_object(v) for k, v in obj.items()}
-    if isinstance(obj, list | tuple):
-        return [serialize_sdk_object(v) for v in obj]
-    dump = getattr(obj, "model_dump", None)
-    if callable(dump):
-        try:
-            return dump(mode="json", exclude_none=False)
-        except Exception:
+
+    def _walk(val: Any, depth: int, seen: frozenset[int]) -> Any:
+        if val is None or isinstance(val, bool | int | float | str):
+            return val
+        obj_id = id(val)
+        if obj_id in seen:
+            return "<circular reference>"
+        if depth >= max_depth:
+            return "<truncated: max depth exceeded>"
+        next_seen = seen | {obj_id}
+        if isinstance(val, Mapping):
+            return {str(k): _walk(v, depth + 1, next_seen) for k, v in val.items()}
+        if isinstance(val, list | tuple):
+            return [_walk(v, depth + 1, next_seen) for v in val]
+        dump = getattr(val, "model_dump", None)
+        if callable(dump):
             try:
-                return dump()
+                return dump(mode="json", exclude_none=False)
             except Exception:
-                pass
-    if hasattr(obj, "__dict__"):
-        return {
-            str(k): serialize_sdk_object(v)
-            for k, v in vars(obj).items()
-            if not str(k).startswith("_")
-        }
-    return str(obj)
+                try:
+                    return dump()
+                except Exception:
+                    pass
+        if hasattr(val, "__dict__"):
+            return {
+                str(k): _walk(v, depth + 1, next_seen)
+                for k, v in vars(val).items()
+                if not str(k).startswith("_")
+            }
+        return str(val)
+
+    return _walk(obj, 0, frozenset())
 
 
 def classify_sdk_exception(

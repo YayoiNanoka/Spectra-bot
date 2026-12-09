@@ -1059,12 +1059,17 @@ class ImageCaptioner:
         )
         if req_headers:
             kwargs["extra_headers"] = req_headers
+        extra_body: dict[str, Any] = (
+            copy.deepcopy(self._compat.extra_body) if self._compat.extra_body else {}
+        )
         reasoning_effort = self._config.reasoning_effort.strip()
         if reasoning_effort:
-            kwargs["reasoning_effort"] = reasoning_effort
-            req_payload["reasoning_effort"] = reasoning_effort
-        if self._compat.extra_body:
-            extra_body = copy.deepcopy(self._compat.extra_body)
+            if self._compat.reasoning_key == "reasoning":
+                extra_body.setdefault("reasoning", {"effort": reasoning_effort})
+            else:
+                kwargs["reasoning_effort"] = reasoning_effort
+                req_payload["reasoning_effort"] = reasoning_effort
+        if extra_body:
             kwargs["extra_body"] = extra_body
             for k, v in extra_body.items():
                 if k not in ("model", "messages"):

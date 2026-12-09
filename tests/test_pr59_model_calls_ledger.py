@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import dataclasses
 import io
@@ -22,12 +23,13 @@ from spectra.db import Database
 from spectra.director import DirectorClient
 from spectra.llm import LLMClient, ToolSpec
 from spectra.messages import MessageStore
-from spectra.model_calls import ModelCallStore
+from spectra.model_calls import ModelCallStore, capture_model_call_ids
 from spectra.model_transport import (
     ModelCallEvent,
     TokenUsage,
     get_global_model_call_observer,
     model_call_scope,
+    serialize_sdk_object,
 )
 from spectra.napcat import NapCatAdapter
 from spectra.trace import TraceEntry, TracePayloadStore
@@ -484,6 +486,14 @@ async def test_webui_model_calls_and_trace_endpoints(tmp_path: Path) -> None:
             0
         ]
         assert [b["id"] for b in m_inc["call_badges"]] == [c1, c2]
+        d_noop = await _j(
+            f"/api/chats/group:100/messages?after_id={rid}&since_msg_id={uid}"
+        )
+        assert d_noop["messages"] == []
+        assert [b["id"] for b in d_noop["call_badges_by_trace_id"]["tr-web-1"]] == [
+            c1,
+            c2,
+        ]
         d_tr = await _j("/api/traces/tr-web-1")
         assert [c["id"] for c in d_tr["model_calls"]] == [c1, c2]
         assert d_tr["model_calls"][0]["request"] is not None
@@ -497,3 +507,79 @@ async def test_webui_model_calls_and_trace_endpoints(tmp_path: Path) -> None:
     finally:
         mc.close()
         await db.close()
+
+
+async def test_review_edge_cases_openrouter_chunking_isolation_and_cycle_guard(
+    tmp_path: Path,
+) -> None:
+    # 1. Vision on OpenRouter sends extra_body["reasoning"] without reasoning_effort.
+    bodies, events = [], []
+
+    def _or_handler(req: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(req.content))
+        return httpx.Response(200, json=_cmpl("openrouter猫", model="openai/gpt-4o"))
+
+    db = Database(":memory:")
+    await db.connect()
+    hc, sdk = _mk_sdk(
+        _or_handler, api_key="sk-or", base_url="https://openrouter.ai/api/v1"
+    )
+    try:
+        cap = ImageCaptioner(
+            db,
+            VisionConfig(
+                enabled=True,
+                base_url="https://openrouter.ai/api/v1",
+                api_key="sk-or",
+                model="openai/gpt-4o",
+            ),
+            openai_client=sdk,
+            retry_wait=wait_none(),
+        )
+        await cap.init()
+        src = "base64://" + base64.b64encode(_jpeg()).decode("ascii")
+        with model_call_scope(session_key="group:1", sink=events):
+            assert await cap.caption(src) == "openrouter猫"
+        assert "reasoning_effort" not in bodies[0]
+        assert bodies[0]["reasoning"] == {"effort": "low"}
+        assert "reasoning_effort" not in events[0].request_payload
+        assert events[0].request_payload["reasoning"] == {"effort": "low"}
+        await cap.close()
+    finally:
+        await hc.aclose()
+        await db.close()
+
+    # 2. >1000 trace_ids chunking, bool guard, and concurrent capture isolation.
+    store = ModelCallStore(tmp_path / "chunk.db")
+    c_first = store.record(_ev(trace_id="tid-0000"))
+    c_last = store.record(_ev(trace_id="tid-1199"))
+    assert c_first and c_last
+    assert store.attach_trace_id([True], "tid-bool") == 0  # type: ignore[list-item]
+    tids = [f"tid-{i:04d}" for i in range(1200)]
+    badges = store.get_badges_by_trace_ids(tids)
+    assert len(badges) == 1200
+    assert [b["id"] for b in badges["tid-0000"]] == [c_first]
+    assert [b["id"] for b in badges["tid-1199"]] == [c_last]
+
+    async def _worker(tag: str) -> list[int]:
+        bucket: list[int] = []
+        with capture_model_call_ids(bucket):
+            store.record(_ev(scene=f"vis-{tag}", trace_id=None))
+            await asyncio.sleep(0)
+            store.record(_ev(scene=f"vis-{tag}-2", trace_id=None))
+        return bucket
+
+    b1, b2 = await asyncio.gather(_worker("a"), _worker("b"))
+    assert len(b1) == 2 and len(b2) == 2 and set(b1).isdisjoint(b2)
+    store.close()
+
+    # 3. serialize_sdk_object handles cycles and deep nesting safely.
+    cyc: dict[str, Any] = {}
+    cyc["self"] = cyc
+    assert serialize_sdk_object(cyc) == {"self": "<circular reference>"}
+    deep: Any = "leaf"
+    for _ in range(30):
+        deep = [deep]
+    assert "<truncated: max depth exceeded>" in json.dumps(
+        serialize_sdk_object(deep, max_depth=8)
+    )

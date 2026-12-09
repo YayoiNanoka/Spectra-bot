@@ -251,26 +251,35 @@ class ModelCallStore:
         session_key: str | None = None,
     ) -> int:
         tid = (trace_id or "").strip()
-        ids = [int(c) for c in dict.fromkeys(call_ids) if isinstance(c, int) and c > 0]
+        ids = [
+            int(c)
+            for c in dict.fromkeys(call_ids)
+            if isinstance(c, int) and not isinstance(c, bool) and c > 0
+        ]
         if not tid or not ids:
             return 0
-        ph, sk = ",".join("?" for _ in ids), (session_key or "").strip() or None
+        sk = (session_key or "").strip() or None
+        updated = 0
         try:
             with self._lock, self._connection() as conn:
-                if sk is not None:
-                    cur = conn.execute(
-                        "UPDATE model_calls SET trace_id = ?, "
-                        "session_key = COALESCE(NULLIF(session_key, ''), ?) "
-                        f"WHERE id IN ({ph})",
-                        [tid, sk, *ids],
-                    )
-                else:
-                    cur = conn.execute(
-                        f"UPDATE model_calls SET trace_id = ? WHERE id IN ({ph})",
-                        [tid, *ids],
-                    )
+                for i in range(0, len(ids), 500):
+                    chunk = ids[i : i + 500]
+                    ph = ",".join("?" for _ in chunk)
+                    if sk is not None:
+                        cur = conn.execute(
+                            "UPDATE model_calls SET trace_id = ?, "
+                            "session_key = COALESCE(NULLIF(session_key, ''), ?) "
+                            f"WHERE id IN ({ph})",
+                            [tid, sk, *chunk],
+                        )
+                    else:
+                        cur = conn.execute(
+                            f"UPDATE model_calls SET trace_id = ? WHERE id IN ({ph})",
+                            [tid, *chunk],
+                        )
+                    updated += max(0, int(cur.rowcount))
                 conn.commit()
-                return max(0, int(cur.rowcount))
+                return updated
         except Exception:
             logger.warning("Failed to attach trace_id=%s.", tid, exc_info=True)
             return 0
@@ -307,17 +316,19 @@ class ModelCallStore:
         if not tids:
             return {}
         res: dict[str, list[dict[str, Any]]] = {t: [] for t in tids}
-        ph = ",".join("?" for _ in tids)
         try:
             with self._lock, self._connection() as conn:
-                rows = conn.execute(
-                    f"SELECT {_META_COLS} FROM model_calls "
-                    f"WHERE trace_id IN ({ph}) ORDER BY id ASC",
-                    tids,
-                ).fetchall()
-            for r in rows:
-                if (tid := str(r["trace_id"] or "")) in res:
-                    res[tid].append(_row_to_meta(r))
+                for i in range(0, len(tids), 500):
+                    chunk = tids[i : i + 500]
+                    ph = ",".join("?" for _ in chunk)
+                    rows = conn.execute(
+                        f"SELECT {_META_COLS} FROM model_calls "
+                        f"WHERE trace_id IN ({ph}) ORDER BY id ASC",
+                        chunk,
+                    ).fetchall()
+                    for r in rows:
+                        if (tid := str(r["trace_id"] or "")) in res:
+                            res[tid].append(_row_to_meta(r))
             return res
         except Exception:
             return res
