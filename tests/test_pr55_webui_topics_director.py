@@ -320,7 +320,7 @@ async def test_overview_returns_sleep_and_director_fields(tmp_path: Path) -> Non
     cfg.sleep.enabled = True
     cfg.sleep.start_time = "03:45"
     cfg.sleep.end_time = "08:00"
-    cfg.director.enabled = True
+    cfg.director.model = "director-mini"
     cfg_path = tmp_path / "config.json"
     save_config(cfg, cfg_path)
 
@@ -334,8 +334,10 @@ async def test_overview_returns_sleep_and_director_fields(tmp_path: Path) -> Non
         assert isinstance(data["in_sleep_window"], bool)
         assert data["sleep_start"] == "03:45"
         assert data["sleep_end"] == "08:00"
-        assert data["director_enabled"] is True
-        assert data["features"]["director_enabled"] is True
+        assert "director_enabled" not in data
+        assert "director_enabled" not in data["features"]
+        assert data["director_model"] == "director-mini"
+        assert data["features"]["director_model"] == "director-mini"
         assert data["features"]["sleep_enabled"] is True
 
 
@@ -344,6 +346,7 @@ def test_config_schema_director_prompts_and_sleep_session_chinese() -> None:
     defs = schema.get("$defs", {})
 
     dir_props = defs["DirectorConfig"]["properties"]
+    assert "enabled" not in dir_props
     for key in ("system_prompt", "reply_criteria_prompt"):
         prop = dir_props[key]
         assert prop.get("x_widget") == "textarea"
@@ -412,7 +415,8 @@ def test_frontend_static_contracts_pr55() -> None:
     assert "cancelled_stale" in js
     assert "stale_check" in js
     assert "in_sleep_window" in js
-    assert "director_enabled" in js
+    assert "director_model" in js
+    assert "director_enabled" not in js
     assert "topic_by_msg_id" in js
     assert "director_mentioned" in js
     assert "director_degraded" in js

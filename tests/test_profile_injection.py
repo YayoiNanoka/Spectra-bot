@@ -452,12 +452,13 @@ async def test_bot_two_tier_group_injection_and_episode_reset(tmp_path: Path) ->
         sess_ep1 = await bot.session_store.get_or_create("group:g1")
         assert sess_ep1.injected_speaker_ids == ("u1", "u2", "u3")
 
-        # Turn 4 (Ep 2 after hard timeout > 2h): resets injected_speaker_ids to Top-2
-        ep2_ts = base_ts + 3 * 3600
+        # Turn 4 (idle reset > 3h no active topics): resets injected_speaker_ids
+        ep2_ts = base_ts + 4 * 3600
         ctx4 = await _trigger_group_msg("u1", "阿哲", "新一轮讨论开始", ep2_ts)
         assert "【新加入对话成员印象】" not in ctx4[-1]["content"]
         sess_ep2 = await bot.session_store.get_or_create("group:g1")
-        assert sess_ep2.episode_id == 2
+        assert sess_ep2.episode_start_id == 0
+        assert sess_ep2.window_start_id > sess_ep1.window_start_id
         assert sess_ep2.injected_speaker_ids == ("u1", "u2")
 
         # Turn 5 (Ep 2 mid-episode): u3 speaks again -> freshly injected once in Ep 2!

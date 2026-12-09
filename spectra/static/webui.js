@@ -5197,7 +5197,7 @@ const OVERVIEW_FEATURE_ITEMS = [
   { key: "signature_enabled", label: "个性签名", section: "signature" },
   { key: "web_search_enabled", label: "联网搜索", section: "web_search" },
   { key: "sleep_enabled", label: "拟人化睡眠", section: "sleep" },
-  { key: "director_enabled", label: "群聊场控", section: "director" },
+  { key: "director_model", label: "群聊场控", section: "director", alwaysOn: true },
 ];
 
 export const USAGE_SCENE_LABELS = {
@@ -5497,10 +5497,12 @@ function renderOverview() {
           ? "pill mono"
           : "pill"
     );
-    const directorEnabled = Boolean(d.director_enabled);
+    const directorModel = String(
+      d.director_model || (d.features && d.features.director_model) || ""
+    ).trim();
     const directorBadge = makeDiaryBadge(
-      directorEnabled ? "场控：开" : "场控：关",
-      directorEnabled ? "persona-badge badge-success" : "pill"
+      directorModel ? `场控：${directorModel}` : "群聊场控：常驻",
+      "persona-badge badge-success"
     );
     const uptimePill = makeDiaryBadge(
       `运行时长：${formatUptimeDuration(uptimeSec)}`,
@@ -5640,6 +5642,10 @@ function renderOverview() {
     const models = [
       { label: "主对话模型", val: feat.llm_model || "--" },
       {
+        label: "群聊场控模型",
+        val: feat.director_model || d.director_model || "常驻",
+      },
+      {
         label: "视觉识图模型",
         val: feat.vision_enabled ? feat.vision_model || "已启用" : "已关闭",
       },
@@ -5662,7 +5668,7 @@ function renderOverview() {
     const pillGrid = document.createElement("div");
     pillGrid.className = "feature-pill-grid";
     for (const item of OVERVIEW_FEATURE_ITEMS) {
-      const enabled = Boolean(feat[item.key]);
+      const enabled = item.alwaysOn ? true : Boolean(feat[item.key]);
       const pill = document.createElement("button");
       pill.type = "button";
       pill.className = `feature-pill ${enabled ? "feature-pill-on" : "feature-pill-off"}`;
@@ -5672,7 +5678,7 @@ function renderOverview() {
       dot.className = "feature-pill-dot";
       dot.setAttribute("aria-hidden", "true");
       const text = document.createElement("span");
-      text.textContent = `${item.label} · ${enabled ? "开" : "关"}`;
+      text.textContent = `${item.label} · ${item.alwaysOn ? "常驻" : enabled ? "开" : "关"}`;
       pill.append(dot, text);
       pillGrid.appendChild(pill);
     }

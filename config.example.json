@@ -390,7 +390,6 @@
     "nightly_context_reset_time": "03:45"
   },
   "director": {
-    "enabled": false,
     "base_url": "",
     "api_key": "",
     "model": "",

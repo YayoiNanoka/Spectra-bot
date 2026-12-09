@@ -1183,6 +1183,8 @@ async def test_e2e_multi_episode_consolidation_jargon_and_recall_lifecycle(
     """
     import asyncio
 
+    from helpers_director import FakeDirectorClient
+
     from spectra.bot import SpectraBot
     from spectra.config import (
         EmbeddingConfig,
@@ -1244,6 +1246,9 @@ async def test_e2e_multi_episode_consolidation_jargon_and_recall_lifecycle(
         ),
         trace=TraceConfig(enabled=True, path=tmp_path / "traces.jsonl"),
     )
+    cfg.sleep.enabled = False
+    cfg.director.natural_batch_debounce_sec = 0.0
+    cfg.director.recall_top_k = 0
 
     def embed_handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content)
@@ -1434,12 +1439,15 @@ async def test_e2e_multi_episode_consolidation_jargon_and_recall_lifecycle(
     trace_count = 0
     trace_changed = asyncio.Event()
 
+    wall_clock = [1715000000.0]
     bot = SpectraBot(
         cfg,
         jev_client=jev_client,
         llm_client=llm_client,
+        director_client=FakeDirectorClient(),  # type: ignore[arg-type]
         embedding_client=embed_client,
         sleep_fn=zero_sleep,
+        wall_clock_fn=lambda: wall_clock[0],
     )
     try:
         async with bot:
@@ -1489,8 +1497,21 @@ async def test_e2e_multi_episode_consolidation_jargon_and_recall_lifecycle(
             )
             await wait_traces(1)
 
-            # Episode 2 (3h later > 2h hard timeout): closes Ep 1 & consolidates.
-            t1 = t0 + 3 * 3600
+            # Episode 2 (4h later): promote & archive Turn 1 topic via nightly reset
+            # so topic consolidation runs, then send Turn 2!
+            t1 = t0 + 4 * 3600
+            wall_clock[0] = float(t1)
+            assert bot.topic_store is not None
+            turn1_rows = await bot.message_store.get_group_messages("80001", limit=10)
+            await bot.topic_store.promote_topic(
+                "group:80001",
+                [r.id for r in turn1_rows],
+                title="摸鱼茶话会",
+                summary="讨论冰抹茶拿铁与下午摸鱼茶话会",
+                current_seq=len(turn1_rows),
+                now=t0,
+            )
+            await bot.run_nightly_context_reset_once(now_ts=t1, force=True)
             await bot.adapter.handle_event(
                 {
                     "post_type": "message",
@@ -1509,7 +1530,7 @@ async def test_e2e_multi_episode_consolidation_jargon_and_recall_lifecycle(
             )
             await wait_traces(2)
 
-            # Deterministically wait for Episode 1 background consolidation to complete.
+            # Deterministically wait for Topic 1 background consolidation to complete.
             await bot.consolidator.flush()
             assert len(consolidation_requests) == 2
             assert bot.memory_store is not None
@@ -1522,9 +1543,11 @@ async def test_e2e_multi_episode_consolidation_jargon_and_recall_lifecycle(
             sess_after_ep1 = await bot.session_store.get_or_create("group:80001")
             assert sess_after_ep1.last_extracted_id > 0
 
-            # Episode 3 (another 3h later): freezes updated profile snapshot, injects
-            # matched jargon footnote, and invokes recall_memory tool!
-            t2 = t1 + 3 * 3600
+            # Episode 3 (another 4h later > group_idle_reset_no_active_hours):
+            # freezes updated profile snapshot, injects matched jargon footnote,
+            # and invokes recall_memory tool!
+            t2 = t1 + 4 * 3600
+            wall_clock[0] = float(t2)
             await bot.adapter.handle_event(
                 {
                     "post_type": "message",
@@ -1548,16 +1571,16 @@ async def test_e2e_multi_episode_consolidation_jargon_and_recall_lifecycle(
             await bot.consolidator.flush()
 
             # Verify Episode 3 LLM request #1:
-            # 1) System prompt has updated group profile (no <system_reminder>).
+            # 1) System prompt has updated group profile (no <system-reminder>).
             ep3_req1 = chat_requests[2]
             ep3_sys = ep3_req1["messages"][0]["content"]
             assert "## 当前群聊画像" in ep3_sys
             assert "轻松吐槽、爱聊奶茶咖啡" in ep3_sys
-            assert "<system_reminder>" not in ep3_sys
+            assert "<system-reminder>" not in ep3_sys
 
             # 2) Last user turn contains ephemeral matched jargon footnote.
             ep3_user = ep3_req1["messages"][-1]["content"]
-            assert "<system_reminder>" in ep3_user
+            assert "<system-reminder>" in ep3_user
             assert "摸鱼茶话会：下午三点群里一起点奶茶聊天的固定节目" in ep3_user
 
             # 3) Episode 3 req #2 carries recall_memory output with Ep 1 memory.
@@ -1570,9 +1593,9 @@ async def test_e2e_multi_episode_consolidation_jargon_and_recall_lifecycle(
             # 4) Verify Jev rerank ran during recall_memory.
             assert any("m0" in call["questions"] for call in jev_calls)
 
-            # 5) Verify <system_reminder> was NEVER persisted into SQLite messages.
+            # 5) Verify <system-reminder> was NEVER persisted into SQLite messages.
             db_rows = await bot.message_store.get_group_messages("80001", limit=50)
-            assert all("<system_reminder>" not in r.content for r in db_rows)
+            assert all("<system-reminder>" not in r.content for r in db_rows)
     finally:
         await llm_client.close()
         await llm_sdk.close()

@@ -133,7 +133,6 @@ def _cfg(tmp: Path, **kw: Any) -> AppConfig:
             "trace": {"path": str(tmp / "traces.jsonl")},
             "sleep": {"enabled": False},
             "director": {
-                "enabled": kw.get("director_enabled", True),
                 "topic_expire_messages": kw.get("expire_msgs", 50),
                 "natural_batch_debounce_sec": 0.0,
                 "recall_top_k": 0,
@@ -201,29 +200,39 @@ def test_pr54_config_validation_and_hot_reload() -> None:
         ("group_idle_reset_hard_hours", 5.0),
     ):
         setattr(after.session, k, v)
-    after.director.enabled, after.director.natural_batch_debounce_sec = True, 0.0
+    after.director.natural_batch_debounce_sec = 0.0
     assert config_change_requires_restart(cfg, after) is False
 
 
-async def test_director_disabled_and_private_zero_regression(tmp_path: Path) -> None:
-    cfg, llm, ad = _cfg(tmp_path, director_enabled=False), _FakeLLM(), _FakeAdapter()
-    d = _FakeDir(lambda kw: DirectorResult([], DirectorDecision("ignore")))
+async def test_director_always_on_group_and_private_zero_regression(
+    tmp_path: Path,
+) -> None:
+    cfg, llm, ad = _cfg(tmp_path), _FakeLLM(), _FakeAdapter()
+    d = _FakeDir(
+        lambda kw: DirectorResult(
+            [],
+            DirectorDecision(
+                "reply",
+                target_msg_id=int(kw["pending_messages"][-1]["id"]),
+                should_quote=False,
+            ),
+        )
+    )
     async with _bot(cfg, llm, d, ad) as bot:
         ad._ms = bot.message_store
         await _push(bot, None, "u1", "小明", "你好", 1_700_000_000, "p1", True)
-        await _push(bot, "g1", "u1", "小明", "@Spectra 嗨", 1_700_000_010, "g1m1", True)
         await asyncio.sleep(0.05)
-        assert not d.calls and len(ad.sent) == 2
-        hot = cfg.model_copy(deep=True)
-        hot.director.enabled = True
-        await bot.apply_hot_config(hot)
+        assert not d.calls and len(ad.sent) == 1
+        await _push(bot, "g1", "u1", "小明", "@Spectra 嗨", 1_700_000_010, "g1m1", True)
+        await bot.wait_director_idle("g1")
+        assert len(d.calls) == 1 and len(ad.sent) == 2
         await _push(bot, None, "u1", "小明", "再聊一句", 1_700_000_020, "p2", True)
         await asyncio.sleep(0.05)
-        assert not d.calls and len(ad.sent) == 3
+        assert len(d.calls) == 1 and len(ad.sent) == 3
 
 
 async def test_director_full_pipeline_batch_quote_trace_archive(tmp_path: Path) -> None:
-    cfg = _cfg(tmp_path, director_enabled=True, expire_msgs=5)
+    cfg = _cfg(tmp_path, expire_msgs=5)
     llm, ad = _FakeLLM(["丝之歌太期待了！", "带引号回复你"]), _FakeAdapter()
 
     def _decide(kw: dict[str, Any]) -> DirectorResult:
@@ -428,10 +437,19 @@ async def test_block_compaction_and_two_tier_idle_reset(tmp_path: Path) -> None:
 
 
 async def test_nightly_reset_archives_topics_and_clears_stage_b(tmp_path: Path) -> None:
-    cfg, hook = _cfg(tmp_path), []
+    cfg, hook, closed_eps = _cfg(tmp_path), [], []
     noop = _FakeDir(lambda kw: DirectorResult([], DirectorDecision("ignore")))
+
+    async def _on_ep(ep: Any) -> None:
+        closed_eps.append(ep)
+
     async with _bot(
-        cfg, _FakeLLM(), noop, _FakeAdapter(), on_topic_archived=hook.append
+        cfg,
+        _FakeLLM(),
+        noop,
+        _FakeAdapter(),
+        on_topic_archived=hook.append,
+        on_episode_closed=_on_ep,
     ) as bot:
         assert bot.session_store and bot.topic_store and bot.db
         ids = [
@@ -442,12 +460,13 @@ async def test_nightly_reset_archives_topics_and_clears_stage_b(tmp_path: Path) 
             "group:g9", ids, title="深夜技术聊", summary="讨论缓存", current_seq=3
         )
         assert tp is not None
-        await bot.session_store.prepare_director_group_context(
+        ctx_st = await bot.session_store.prepare_director_group_context(
             session_key="group:g9",
             group_id="g9",
             batch_messages=[_Stub(ids[-1], 1_700_000_003)],
             active_topics=[tp],
         )
+        assert ctx_st.session.episode_start_id == 0
         await bot.db.execute(
             "UPDATE sessions SET compacted_prefix_summary='旧前情' "
             "WHERE session_key='group:g9'"
@@ -456,6 +475,7 @@ async def test_nightly_reset_archives_topics_and_clears_stage_b(tmp_path: Path) 
             now_ts=1_700_020_000, force=True
         )
         assert report and report.groups_reset == 1
+        assert report.episodes_closed == 0 and closed_eps == []
         assert len(hook) == 1 and hook[0].end_reason == "nightly_reset"
         assert await bot.topic_store.list_active_topics("group:g9") == []
         assert (

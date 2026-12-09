@@ -10,6 +10,7 @@ from typing import Any
 import httpx
 import pytest
 from aiocqhttp import ActionFailed
+from helpers_director import FakeDirectorClient
 from openai import AsyncOpenAI
 from pydantic import ValidationError
 from tenacity import wait_none
@@ -554,10 +555,12 @@ async def test_bot_e2e_mute_silence_custom_error_block_and_unmute_anchor(
         ),
     )
     cfg.sleep.enabled = False
+    cfg.director.natural_batch_debounce_sec = 0.0
 
     bot = SpectraBot(
         cfg,
         llm_client=llm_client,
+        director_client=FakeDirectorClient(),  # type: ignore[arg-type]
         sleep_fn=fast_sleep,
         wall_clock_fn=clock,
         rand_fn=lambda: 0.0,
@@ -791,10 +794,12 @@ async def test_dry_run_bypasses_group_mute_short_circuit(tmp_path: Path) -> None
         trace=TraceConfig(enabled=False),
     )
     cfg.sleep.enabled = False
+    cfg.director.natural_batch_debounce_sec = 0.0
 
     bot = SpectraBot(
         cfg,
         llm_client=llm_client,
+        director_client=FakeDirectorClient(),  # type: ignore[arg-type]
         sleep_fn=fast_sleep,
         wall_clock_fn=clock,
     )

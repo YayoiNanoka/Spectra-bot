@@ -1967,6 +1967,7 @@ class NapCatAdapter:
                 sender_name=napcat_cfg.bot_name,
                 role="assistant",
                 content=persisted_content,
+                created_at=int(self._wall_clock()),
                 platform_message_id=collected_ids[0] if collected_ids else None,
                 extra_platform_ids=collected_ids,
                 media=outbound_media or None,
