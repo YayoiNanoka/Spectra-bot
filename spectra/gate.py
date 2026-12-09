@@ -13,6 +13,7 @@ import inspect
 import logging
 import random
 import time
+import uuid
 from collections import defaultdict, deque
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
@@ -22,6 +23,7 @@ from spectra.affinity import AffinitySnapshot
 from spectra.config import AppConfig
 from spectra.jev import EffortLevel, JevClient, JevDecision
 from spectra.messages import MessageRecord, MessageStore
+from spectra.model_transport import model_call_scope
 from spectra.napcat import InboundMessage
 
 logger = logging.getLogger(__name__)
@@ -79,6 +81,7 @@ class GateDecision:
     jev: JevDecision | None = None
     decision_latency_ms: float = 0.0
     effective_threshold: float | None = None
+    trace_id: str = ""
 
 
 @dataclass
@@ -469,6 +472,20 @@ class EntryGate:
         state: _SessionState,
         batch: tuple[InboundMessage, ...],
     ) -> None:
+        trace_id = uuid.uuid4().hex[:16]
+        with model_call_scope(trace_id=trace_id, session_key=session_key):
+            await self._evaluate_and_dispatch_body(
+                session_key, state, batch, trace_id=trace_id
+            )
+
+    async def _evaluate_and_dispatch_body(
+        self,
+        session_key: str,
+        state: _SessionState,
+        batch: tuple[InboundMessage, ...],
+        *,
+        trace_id: str,
+    ) -> None:
         started = self._clock()
         batch_mentioned = any(m.is_mentioned_bot for m in batch)
         target, affinity = await self._select_target_and_affinity(
@@ -497,6 +514,7 @@ class EntryGate:
                 reason=reason,
                 jev=jev,
                 decision_latency_ms=latency_ms,
+                trace_id=trace_id,
             )
 
         if self._is_estranged(target.user_id, affinity):

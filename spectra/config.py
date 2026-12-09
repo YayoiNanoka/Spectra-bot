@@ -838,10 +838,11 @@ class VisionConfig(BaseModel):
         description="静态图片与动图拼图预处理时允许的最大最长边像素值。",
     )
     reasoning_effort: str = Field(
-        default="",
+        default="low",
         title="识图推理强度",
         description=(
-            "可选，传给多模态推理模型的 reasoning_effort（如 low）；留空则不传该字段。"
+            "可选，传给多模态推理模型的 reasoning_effort（默认 low）；"
+            "留空则不传该字段。"
         ),
     )
     custom_headers: dict[str, str] = Field(

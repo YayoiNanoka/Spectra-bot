@@ -74,11 +74,23 @@ def _non_neg_int(v: Any) -> int | None:
 
 
 def _get(obj: Any, key: str) -> Any:
-    return obj.get(key) if isinstance(obj, Mapping) else getattr(obj, key, None)
+    if isinstance(obj, Mapping):
+        return obj.get(key)
+    val = getattr(obj, key, None)
+    if val is not None:
+        return val
+    extra = getattr(obj, "model_extra", None)
+    if isinstance(extra, Mapping) and key in extra:
+        return extra[key]
+    return None
 
 
 def _first_int(*vals: Any) -> int:
     return next((n for v in vals if (n := _non_neg_int(v)) is not None), 0)
+
+
+def _first_pos_int(*vals: Any) -> int:
+    return next((n for v in vals if (n := _non_neg_int(v)) is not None and n > 0), 0)
 
 
 @dataclass(slots=True, frozen=True)
@@ -102,7 +114,7 @@ def parse_token_usage(usage_obj: Any) -> TokenUsage:
     )
     ptd = _get(usage_obj, "prompt_tokens_details")
     itd = _get(usage_obj, "input_tokens_details")
-    cached = _first_int(
+    cached = _first_pos_int(
         _get(ptd, "cached_tokens") if ptd is not None else None,
         _get(itd, "cached_tokens") if itd is not None else None,
         _get(usage_obj, "prompt_cache_hit_tokens"),
@@ -111,7 +123,7 @@ def parse_token_usage(usage_obj: Any) -> TokenUsage:
     )
     ctd = _get(usage_obj, "completion_tokens_details")
     otd = _get(usage_obj, "output_tokens_details")
-    reasoning = _first_int(
+    reasoning = _first_pos_int(
         _get(ctd, "reasoning_tokens") if ctd is not None else None,
         _get(otd, "reasoning_tokens") if otd is not None else None,
         _get(usage_obj, "reasoning_tokens"),
@@ -265,6 +277,10 @@ class ModelCallEvent:
     error_body: str
     trace_id: str | None = None
     session_key: str | None = None
+    tool_calls: Any = None
+
+
+_UNSET: Any = object()
 
 
 ModelCallObserver = Callable[[ModelCallEvent], Awaitable[None] | None]
@@ -297,13 +313,17 @@ def get_global_model_call_observer() -> ModelCallObserver | None:
 @contextmanager
 def model_call_scope(
     *,
-    trace_id: str | None = None,
-    session_key: str | None = None,
+    trace_id: Any = _UNSET,
+    session_key: Any = _UNSET,
     sink: ModelCallSink | None = None,
 ) -> Iterator[None]:
-    """Attach trace context and an optional event sink across async boundaries."""
-    t_tok = _TRACE_ID_VAR.set(trace_id) if trace_id is not None else None
-    s_tok = _SESSION_KEY_VAR.set(session_key) if session_key is not None else None
+    """Attach trace context and an optional event sink across async boundaries.
+
+    Passing ``trace_id=None`` explicitly clears any inherited ``trace_id``
+    (e.g. for background tasks spawned from an inbound request).
+    """
+    t_tok = _TRACE_ID_VAR.set(trace_id) if trace_id is not _UNSET else None
+    s_tok = _SESSION_KEY_VAR.set(session_key) if session_key is not _UNSET else None
     k_tok = (
         _EVENT_SINKS_VAR.set((*_EVENT_SINKS_VAR.get(), sink))
         if sink is not None
@@ -366,6 +386,147 @@ def _extract_url_parts(url: str) -> tuple[str, str]:
         return (u.host or "").lower().rstrip("."), u.path or ""
     except httpx.InvalidURL:
         return "", ""
+
+
+def serialize_sdk_object(obj: Any, *, max_depth: int = 24) -> Any:
+    """Convert an OpenAI SDK / Pydantic / mock response to JSON-safe data."""
+
+    def _walk(val: Any, depth: int, seen: frozenset[int]) -> Any:
+        if val is None or isinstance(val, bool | int | float | str):
+            return val
+        obj_id = id(val)
+        if obj_id in seen:
+            return "<circular reference>"
+        if depth >= max_depth:
+            return "<truncated: max depth exceeded>"
+        next_seen = seen | {obj_id}
+        if isinstance(val, Mapping):
+            return {str(k): _walk(v, depth + 1, next_seen) for k, v in val.items()}
+        if isinstance(val, list | tuple):
+            return [_walk(v, depth + 1, next_seen) for v in val]
+        dump = getattr(val, "model_dump", None)
+        if callable(dump):
+            try:
+                return dump(mode="json", exclude_none=False)
+            except Exception:
+                try:
+                    return dump()
+                except Exception:
+                    pass
+        if hasattr(val, "__dict__"):
+            return {
+                str(k): _walk(v, depth + 1, next_seen)
+                for k, v in vars(val).items()
+                if not str(k).startswith("_")
+            }
+        return str(val)
+
+    return _walk(obj, 0, frozenset())
+
+
+def classify_sdk_exception(
+    exc: BaseException,
+    *,
+    secrets: Sequence[str] = (),
+) -> tuple[ModelCallStatus, int | None, str, str]:
+    """Classify an OpenAI SDK / httpx exception into ModelCallEvent error fields."""
+    resp = getattr(exc, "response", None)
+    http_status = next(
+        (
+            v
+            for v in (
+                getattr(exc, "status_code", None),
+                getattr(exc, "status", None),
+                getattr(resp, "status_code", None) if resp is not None else None,
+            )
+            if isinstance(v, int) and not isinstance(v, bool)
+        ),
+        None,
+    )
+    raw_body = ""
+    if resp is not None:
+        txt = getattr(resp, "text", None)
+        if isinstance(txt, str) and txt.strip():
+            raw_body = txt
+    if not raw_body and (body_attr := getattr(exc, "body", None)) is not None:
+        raw_body = (
+            body_attr
+            if isinstance(body_attr, str)
+            else json.dumps(body_attr, ensure_ascii=False, default=str)
+        )
+    err_body = sanitize_error_body(
+        raw_body or f"{type(exc).__name__}: {exc}", secrets=secrets
+    )
+    ename = type(exc).__name__
+    if (
+        isinstance(exc, httpx.TimeoutException | TimeoutError)
+        or ename == "APITimeoutError"
+    ):
+        return "timeout", http_status, f"timeout:{ename}", err_body
+    if http_status is not None:
+        return "http_error", http_status, f"http_{http_status}", err_body
+    return "request_error", None, f"request_error:{ename}", err_body
+
+
+async def emit_openai_sdk_call(
+    *,
+    scene: str,
+    role_label: str,
+    base_url: str,
+    model: str,
+    started_at: float,
+    latency_ms: float,
+    request_payload: Any,
+    secrets: Sequence[str] = (),
+    session_key: str | None = None,
+    usage: TokenUsage | None = None,
+    response_obj: Any = None,
+    reasoning_content: str = "",
+    output_text: str = "",
+    tool_calls: Any = None,
+    error: BaseException | None = None,
+) -> None:
+    """Emit a sanitized :class:`ModelCallEvent` for an OpenAI SDK completion."""
+    ep = resolve_decision_endpoint(base_url, protocol="openai_chat") if base_url else ""
+    host, path = _extract_url_parts(ep)
+    if error is None:
+        status, http_status, err_code, err_body = "ok", 200, "", ""
+        res_s = (
+            sanitize_payload_for_trace(
+                serialize_sdk_object(response_obj), secrets=secrets
+            )
+            if response_obj is not None
+            else None
+        )
+    else:
+        status, http_status, err_code, err_body = classify_sdk_exception(
+            error, secrets=secrets
+        )
+        res_s = None
+    eff_sk = None if _SESSION_KEY_VAR.get() is not None else session_key
+    await emit_model_call(
+        ModelCallEvent(
+            scene,
+            role_label or scene,
+            "openai_chat",
+            host,
+            path,
+            model,
+            status,  # type: ignore[arg-type]
+            http_status,
+            started_at,
+            latency_ms,
+            usage or TokenUsage(),
+            sanitize_payload_for_trace(request_payload, secrets=secrets),
+            res_s,
+            sanitize_text_for_trace(reasoning_content, secrets=secrets),
+            sanitize_text_for_trace(output_text, secrets=secrets),
+            err_code,
+            err_body,
+            session_key=eff_sk,
+            tool_calls=tool_calls,
+        )
+    )
 
 
 def _collect_secrets(

@@ -31,6 +31,8 @@ from tenacity import (
 from tenacity.wait import wait_base
 
 from spectra.config import LLMConfig
+from spectra.model_transport import TokenUsage as TransportTokenUsage
+from spectra.model_transport import emit_openai_sdk_call, parse_token_usage
 from spectra.providers import (
     OpenAICompatProfile,
     resolve_openai_compat,
@@ -362,63 +364,14 @@ def sanitize_messages(
     return final
 
 
-def _as_non_negative_int(value: Any) -> int:
-    if isinstance(value, int) and not isinstance(value, bool):
-        return max(0, value)
-    return 0
-
-
-def _get_field(obj: Any, name: str, default: Any = None) -> Any:
-    if obj is None:
-        return default
-    if isinstance(obj, Mapping):
-        return obj.get(name, default)
-    val = getattr(obj, name, None)
-    if val is not None:
-        return val
-    extra = getattr(obj, "model_extra", None)
-    if isinstance(extra, Mapping) and name in extra:
-        return extra[name]
-    return default
-
-
 def _extract_usage(usage: Any) -> TokenUsage:
-    """Extract :class:`TokenUsage` from an OpenAI usage object or mapping."""
-    if usage is None:
-        return TokenUsage()
-
-    raw_prompt = _get_field(usage, "prompt_tokens")
-    if raw_prompt is None:
-        raw_prompt = _get_field(usage, "input_tokens", 0)
-    raw_completion = _get_field(usage, "completion_tokens")
-    if raw_completion is None:
-        raw_completion = _get_field(usage, "output_tokens", 0)
-
-    ptd = _get_field(usage, "prompt_tokens_details")
-    itd = _get_field(usage, "input_tokens_details")
-    raw_cached = _get_field(ptd, "cached_tokens")
-    if not _as_non_negative_int(raw_cached):
-        raw_cached = _get_field(itd, "cached_tokens")
-    if not _as_non_negative_int(raw_cached):
-        raw_cached = _get_field(usage, "cache_read_input_tokens", 0)
-
-    ctd = _get_field(usage, "completion_tokens_details")
-    otd = _get_field(usage, "output_tokens_details")
-    raw_reasoning = _get_field(ctd, "reasoning_tokens")
-    if not _as_non_negative_int(raw_reasoning):
-        raw_reasoning = _get_field(otd, "reasoning_tokens")
-    if not _as_non_negative_int(raw_reasoning):
-        raw_reasoning = _get_field(usage, "reasoning_tokens", 0)
-
-    prompt_tokens = _as_non_negative_int(raw_prompt)
-    cached_tokens = _as_non_negative_int(raw_cached)
-    completion_tokens = _as_non_negative_int(raw_completion)
-    reasoning_tokens = _as_non_negative_int(raw_reasoning)
+    """Extract :class:`TokenUsage` via unified ``model_transport.parse_token_usage``."""
+    parsed = parse_token_usage(usage)
     return TokenUsage(
-        input_other=max(0, prompt_tokens - cached_tokens),
-        input_cached=cached_tokens,
-        output=completion_tokens,
-        reasoning=reasoning_tokens,
+        input_other=max(0, parsed.input_tokens - parsed.cached_tokens),
+        input_cached=parsed.cached_tokens,
+        output=parsed.output_tokens,
+        reasoning=parsed.reasoning_tokens,
     )
 
 
@@ -834,17 +787,26 @@ class LLMClient:
         tools: Sequence[ToolSpec],
         session_key: str | None = None,
         scene: str = "llm",
+        role_label: str = "",
     ) -> LLMResponse:
         kwargs: dict[str, Any] = {
             "model": model,
             "messages": sanitized_messages,
             "timeout": self._config.timeout_sec,
         }
+        req_payload: dict[str, Any] = {
+            "model": model,
+            "messages": sanitized_messages,
+        }
         if effort_value:
             kwargs["reasoning_effort"] = effort_value
+            req_payload["reasoning_effort"] = effort_value
         if tools:
-            kwargs["tools"] = [tool.to_openai_tool(model=model) for tool in tools]
+            openai_tools = [tool.to_openai_tool(model=model) for tool in tools]
+            kwargs["tools"] = openai_tools
             kwargs["tool_choice"] = "auto"
+            req_payload["tools"] = openai_tools
+            req_payload["tool_choice"] = "auto"
         req_headers = self._compat.build_request_headers(
             session_key,
             default_session="spectra:llm",
@@ -852,7 +814,15 @@ class LLMClient:
         if req_headers:
             kwargs["extra_headers"] = req_headers
         if self._compat.extra_body:
-            kwargs["extra_body"] = copy.deepcopy(self._compat.extra_body)
+            extra_body = copy.deepcopy(self._compat.extra_body)
+            kwargs["extra_body"] = extra_body
+            for k, v in extra_body.items():
+                if k not in ("model", "messages"):
+                    req_payload[k] = v
+
+        raw_base = self._compat.base_url or str(getattr(client, "base_url", "") or "")
+        secrets = (self._config.api_key,) if self._config.api_key.strip() else ()
+        eff_role = role_label or scene
 
         retrying = AsyncRetrying(
             retry=retry_if_exception(_is_retryable_error),
@@ -862,23 +832,22 @@ class LLMClient:
             reraise=True,
         )
 
-        started = time.monotonic()
+        started_wall, started = time.time(), time.monotonic()
         try:
             async for attempt in retrying:
                 with attempt:
                     completion = await client.chat.completions.create(**kwargs)
                     resp = _parse_completion(
-                        completion,
-                        model,
-                        reasoning_key=self._compat.reasoning_key,
+                        completion, model, reasoning_key=self._compat.reasoning_key
                     )
                     latency_ms = max(0.0, (time.monotonic() - started) * 1000.0)
+                    actual_model = resp.model or model
                     await emit_usage(
                         self._usage_callback,
                         UsageRecord(
                             kind="llm",
                             scene=scene,
-                            model=resp.model or model,
+                            model=actual_model,
                             ok=True,
                             input_tokens=resp.usage.total_input,
                             cached_tokens=resp.usage.input_cached,
@@ -887,10 +856,47 @@ class LLMClient:
                             latency_ms=latency_ms,
                         ),
                     )
+                    tc_list = (
+                        [
+                            {
+                                "id": tc.id,
+                                "type": "function",
+                                "function": {
+                                    "name": tc.name,
+                                    "arguments": tc.arguments,
+                                },
+                            }
+                            for tc in resp.tool_calls
+                        ]
+                        if resp.tool_calls
+                        else None
+                    )
+                    await emit_openai_sdk_call(
+                        scene=scene,
+                        role_label=eff_role,
+                        base_url=raw_base,
+                        model=actual_model,
+                        started_at=started_wall,
+                        latency_ms=latency_ms,
+                        request_payload=req_payload,
+                        secrets=secrets,
+                        session_key=session_key,
+                        usage=TransportTokenUsage(
+                            resp.usage.total_input,
+                            resp.usage.input_cached,
+                            resp.usage.output,
+                            resp.usage.reasoning,
+                            resp.usage.total,
+                        ),
+                        response_obj=completion,
+                        reasoning_content=resp.reasoning_content or "",
+                        output_text=resp.content or "",
+                        tool_calls=tc_list,
+                    )
                     return resp
         except asyncio.CancelledError:
             raise
-        except Exception:
+        except Exception as exc:
             latency_ms = max(0.0, (time.monotonic() - started) * 1000.0)
             await emit_usage(
                 self._usage_callback,
@@ -901,6 +907,18 @@ class LLMClient:
                     ok=False,
                     latency_ms=latency_ms,
                 ),
+            )
+            await emit_openai_sdk_call(
+                scene=scene,
+                role_label=eff_role,
+                base_url=raw_base,
+                model=model,
+                started_at=started_wall,
+                latency_ms=latency_ms,
+                request_payload=req_payload,
+                secrets=secrets,
+                session_key=session_key,
+                error=exc,
             )
             raise
 
@@ -914,6 +932,7 @@ class LLMClient:
         tools: Sequence[ToolSpec] = (),
         session_key: str | None = None,
         scene: str = "",
+        role_label: str = "",
     ) -> LLMResponse:
         """Send a chat completion request with sanitization, retries, and fallback.
 
@@ -924,6 +943,7 @@ class LLMClient:
             session_key: Optional conversation session key forwarded to gateways
                 requiring session affinity headers (e.g. OpenCode Go).
             scene: Optional business scene identifier for usage accounting.
+            role_label: Optional step/role label for unified model call ledger.
 
         Returns:
             Parsed :class:`LLMResponse`.
@@ -945,6 +965,7 @@ class LLMClient:
             reasoning_key=self._compat.reasoning_key,
         )
         resolved_scene = _infer_llm_scene(scene, session_key)
+        base_role = role_label or resolved_scene
 
         try:
             return await self._complete_with_model(
@@ -955,6 +976,7 @@ class LLMClient:
                 tools=tools,
                 session_key=session_key,
                 scene=resolved_scene,
+                role_label=base_role,
             )
         except openai.AuthenticationError:
             raise
@@ -976,6 +998,7 @@ class LLMClient:
                     tools=tools,
                     session_key=session_key,
                     scene=resolved_scene,
+                    role_label=f"{base_role}:fallback",
                 )
             raise
 
@@ -1027,13 +1050,15 @@ class LLMClient:
         total_usage = TokenUsage()
         last_model = ""
 
+        resolved_scene = _infer_llm_scene(scene, session_key)
         for step in range(1, effective_max_steps + 1):
             resp = await self.complete(
                 working_messages,
                 effort=effort,
                 tools=tools,
                 session_key=session_key,
-                scene=scene,
+                scene=resolved_scene,
+                role_label=f"{resolved_scene}:step{step}",
             )
             total_usage = total_usage + resp.usage
             if resp.model:

@@ -39,6 +39,7 @@ from spectra.memory import (
     MemoryVisibility,
 )
 from spectra.messages import MessageRecord, MessageStore
+from spectra.model_transport import model_call_scope
 from spectra.sessions import ClosedEpisode, SessionStore
 
 logger = logging.getLogger(__name__)
@@ -590,7 +591,8 @@ class MemoryConsolidator:
         lock = self._acquire_session_lock_entry(episode.session_key)
         try:
             async with lock:
-                return await self._consolidate_episode_unlocked(episode)
+                with model_call_scope(trace_id=None, session_key=episode.session_key):
+                    return await self._consolidate_episode_unlocked(episode)
         finally:
             self._release_session_lock_entry(episode.session_key)
 
@@ -622,9 +624,13 @@ class MemoryConsolidator:
         lock = self._acquire_session_lock_entry(sk)
         try:
             async with lock:
-                res = await self._consolidate_records_unlocked(
-                    synth, list(records), advance_cursor=False, topic_meta=topic_meta
-                )
+                with model_call_scope(trace_id=None, session_key=sk):
+                    res = await self._consolidate_records_unlocked(
+                        synth,
+                        list(records),
+                        advance_cursor=False,
+                        topic_meta=topic_meta,
+                    )
         finally:
             self._release_session_lock_entry(sk)
         if not res.degraded and on_done is not None:

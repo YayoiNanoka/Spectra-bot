@@ -49,7 +49,7 @@ from spectra.config import (
     VisionConfig,
 )
 from spectra.db import Database
-from spectra.llm import _extract_usage as _extract_openai_usage
+from spectra.model_transport import emit_openai_sdk_call, parse_token_usage
 from spectra.providers import OpenAICompatProfile, resolve_openai_compat
 from spectra.usage import UsageCallback, UsageRecord, emit_usage
 
@@ -1035,18 +1035,23 @@ class ImageCaptioner:
         scene: str = "vision_inbound",
     ) -> str:
         client = self._get_openai_client()
+        messages = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": prompt},
+                    {"type": "image_url", "image_url": {"url": data_url}},
+                ],
+            }
+        ]
         kwargs: dict[str, Any] = {
             "model": self._config.model,
-            "messages": [
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": prompt},
-                        {"type": "image_url", "image_url": {"url": data_url}},
-                    ],
-                }
-            ],
+            "messages": messages,
             "timeout": self._config.timeout_sec,
+        }
+        req_payload: dict[str, Any] = {
+            "model": self._config.model,
+            "messages": messages,
         }
         req_headers = self._compat.build_request_headers(
             None,
@@ -1054,13 +1059,25 @@ class ImageCaptioner:
         )
         if req_headers:
             kwargs["extra_headers"] = req_headers
+        extra_body: dict[str, Any] = (
+            copy.deepcopy(self._compat.extra_body) if self._compat.extra_body else {}
+        )
         reasoning_effort = self._config.reasoning_effort.strip()
         if reasoning_effort:
-            kwargs["reasoning_effort"] = reasoning_effort
-        if self._compat.extra_body:
-            kwargs["extra_body"] = copy.deepcopy(self._compat.extra_body)
+            if self._compat.reasoning_key == "reasoning":
+                extra_body.setdefault("reasoning", {"effort": reasoning_effort})
+            else:
+                kwargs["reasoning_effort"] = reasoning_effort
+                req_payload["reasoning_effort"] = reasoning_effort
+        if extra_body:
+            kwargs["extra_body"] = extra_body
+            for k, v in extra_body.items():
+                if k not in ("model", "messages"):
+                    req_payload[k] = v
 
-        started = time.monotonic()
+        raw_base = self._compat.base_url or str(getattr(client, "base_url", "") or "")
+        secrets = (self._config.api_key,) if self._config.api_key.strip() else ()
+        started_wall, started = time.time(), time.monotonic()
         try:
             async for attempt in AsyncRetrying(
                 retry=retry_if_exception_type(_TRANSIENT_OPENAI_ERRORS),
@@ -1071,7 +1088,7 @@ class ImageCaptioner:
                 with attempt:
                     response = await client.chat.completions.create(**kwargs)
                     latency_ms = max(0.0, (time.monotonic() - started) * 1000.0)
-                    usage = _extract_openai_usage(getattr(response, "usage", None))
+                    usage = parse_token_usage(getattr(response, "usage", None))
                     actual_model = str(
                         getattr(response, "model", None) or self._config.model
                     )
@@ -1082,19 +1099,53 @@ class ImageCaptioner:
                             scene=scene,
                             model=actual_model,
                             ok=True,
-                            input_tokens=usage.total_input,
-                            cached_tokens=usage.input_cached,
-                            output_tokens=usage.output,
-                            reasoning_tokens=usage.reasoning,
+                            input_tokens=usage.input_tokens,
+                            cached_tokens=usage.cached_tokens,
+                            output_tokens=usage.output_tokens,
+                            reasoning_tokens=usage.reasoning_tokens,
                             latency_ms=latency_ms,
                         ),
                     )
-                    if not response.choices:
-                        return ""
-                    return _extract_message_text(response.choices[0].message.content)
+                    output_text, reasoning_text = "", ""
+                    if response.choices:
+                        msg_obj = getattr(response.choices[0], "message", None)
+                        if msg_obj is not None:
+                            output_text = _extract_message_text(
+                                getattr(msg_obj, "content", None)
+                            )
+                            for rk in dict.fromkeys(
+                                (
+                                    self._compat.reasoning_key,
+                                    "reasoning_content",
+                                    "reasoning",
+                                )
+                            ):
+                                rval = getattr(msg_obj, rk, None)
+                                if rval is None and isinstance(
+                                    getattr(msg_obj, "model_extra", None), dict
+                                ):
+                                    rval = msg_obj.model_extra.get(rk)
+                                if isinstance(rval, str) and rval:
+                                    reasoning_text = rval
+                                    break
+                    await emit_openai_sdk_call(
+                        scene=scene,
+                        role_label="vision",
+                        base_url=raw_base,
+                        model=actual_model,
+                        started_at=started_wall,
+                        latency_ms=latency_ms,
+                        request_payload=req_payload,
+                        secrets=secrets,
+                        usage=usage,
+                        response_obj=response,
+                        reasoning_content=reasoning_text,
+                        output_text=output_text,
+                    )
+                    return output_text
         except asyncio.CancelledError:
             raise
-        except Exception:
+        except Exception as exc:
             latency_ms = max(0.0, (time.monotonic() - started) * 1000.0)
             await emit_usage(
                 self._usage_callback,
@@ -1105,6 +1156,17 @@ class ImageCaptioner:
                     ok=False,
                     latency_ms=latency_ms,
                 ),
+            )
+            await emit_openai_sdk_call(
+                scene=scene,
+                role_label="vision",
+                base_url=raw_base,
+                model=self._config.model,
+                started_at=started_wall,
+                latency_ms=latency_ms,
+                request_payload=req_payload,
+                secrets=secrets,
+                error=exc,
             )
             raise
         return ""
