@@ -2198,14 +2198,22 @@ class SessionStore:
             ORDER BY session_key ASC
             """
         )
+        candidate_keys: set[str] = {str(r["session_key"]) for r in key_rows}
+        has_topics_tbl = True
+        try:
+            topic_key_rows = await self._db.fetchall(
+                """
+                SELECT DISTINCT session_key
+                FROM topics
+                WHERE status = 'active' AND session_key LIKE 'group:%'
+                """
+            )
+            candidate_keys.update(str(r["session_key"]) for r in topic_key_rows)
+        except sqlite3.OperationalError:
+            has_topics_tbl = False
+
         closed_episodes: list[ClosedEpisode] = []
         groups_reset = 0
-        has_topics_tbl = (
-            await self._db.fetchone(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='topics'"
-            )
-            is not None
-        )
 
         async def _reset_one(session_key: str) -> None:
             nonlocal groups_reset
@@ -2213,7 +2221,28 @@ class SessionStore:
                 f"SELECT {_SESSION_COLUMNS} FROM sessions WHERE session_key = ?",
                 (session_key,),
             )
+            has_active_topics = False
+            if has_topics_tbl:
+                has_active_topics = (
+                    await self._db.fetchone(
+                        """
+                        SELECT 1
+                        FROM topics
+                        WHERE session_key = ? AND status = 'active'
+                        LIMIT 1
+                        """,
+                        (session_key,),
+                    )
+                    is not None
+                )
             if row is None:
+                if not has_active_topics:
+                    return
+                groups_reset += 1
+                if on_group_reset is not None:
+                    res = on_group_reset(session_key, None, ts)
+                    if inspect.isawaitable(res):
+                        await res
                 return
             session = _row_to_session(row)
             gid = session_key[6:]
@@ -2233,6 +2262,7 @@ class SessionStore:
                 or bool(session.compacted_prefix_summary.strip())
                 or bool(session.injected_speaker_ids)
                 or (max_msg_id is not None and session.window_start_id <= max_msg_id)
+                or has_active_topics
             )
             if not has_active_state:
                 return
@@ -2335,8 +2365,7 @@ class SessionStore:
                 if inspect.isawaitable(res):
                     await res
 
-        for key_row in key_rows:
-            sk = str(key_row["session_key"])
+        for sk in sorted(candidate_keys):
             if session_lock_getter is not None:
                 async with session_lock_getter(sk):
                     await _reset_one(sk)

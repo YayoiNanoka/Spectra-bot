@@ -116,6 +116,7 @@ class PokeManager:
         adapter: NapCatAdapter,
         message_store: MessageStore,
         gate: EntryGate | None,
+        submit_fn: Callable[[InboundMessage], Awaitable[None]] | None = None,
         details_out: dict[str, Any] | None = None,
     ) -> str:
         """Handle an inbound OneBot v11 poke notice.
@@ -204,7 +205,8 @@ class PokeManager:
                 )
             return "reversed"
 
-        if not self._config.llm_reply_on_poke or gate is None:
+        submit_target = submit_fn or (gate.submit if gate is not None else None)
+        if not self._config.llm_reply_on_poke or submit_target is None:
             return "ignored"
 
         db_id = await message_store.append_message(
@@ -227,7 +229,7 @@ class PokeManager:
             starts_with_at_other=False,
             timestamp=event.timestamp,
         )
-        await gate.submit(inbound)
+        await submit_target(inbound)
         return "dispatched_to_gate"
 
 

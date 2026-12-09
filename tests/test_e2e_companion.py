@@ -882,9 +882,8 @@ async def test_e2e_poke_closed_loop_and_group_read_the_air(tmp_path: Path) -> No
         director_client=FakeDirectorClient(_dir_handler),
         clock_fn=lambda: mono_clock[0],
         rand_fn=lambda: next(rand_queue, 0.8),
-    ) as (bot, rpc_stub, waiter):
+    ) as (bot, rpc_stub, _waiter):
         assert bot.adapter is not None and bot.message_store is not None
-        trace_count = 0
         t0 = _ts(2026, 5, 9, 15, 0)
 
         # --- Part A: Bidirectional Poke Closed-Loop ---
@@ -906,8 +905,7 @@ async def test_e2e_poke_closed_loop_and_group_read_the_air(tmp_path: Path) -> No
         await bot.adapter.handle_poke_event(
             _poke_notice_event(user_id=AZHE_UID, timestamp=t0 + 20)
         )
-        trace_count += 1
-        await waiter.wait_count(trace_count)
+        await bot.wait_director_idle()
 
         assert len(rpc_stub.calls_for("send_poke")) == 2
         assert len(rpc_stub.calls_for("send_group_msg")) == 0
@@ -1038,7 +1036,7 @@ async def test_e2e_poke_closed_loop_and_group_read_the_air(tmp_path: Path) -> No
         assert last_trace["reason"] == "director_mentioned"
         assert last_trace["reply_sent"] is True
 
-        # 5) Unmentioned chatter -> Director ignores.
+        # 5) Unmentioned chatter hits density cap -> blocked by guardrail.
         mono_clock[0] += 5.0
         await bot.adapter.handle_event(
             _group_event(

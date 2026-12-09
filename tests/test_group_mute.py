@@ -507,11 +507,30 @@ async def test_entry_gate_short_circuits_muted_group_zero_jev(
             starts_with_at_other=False,
             timestamp=1_700_000_000,
         )
+        # Director guardrail short-circuits muted group immediately with zero Jev.
+        assert (
+            gate.check_director_guardrails(
+                "10001",
+                (msg,),
+                batch_mentioned=True,
+                target_user_id="20002",
+                affinity=None,
+            )
+            == "filtered_group_muted"
+        )
+        assert (
+            gate.check_director_guardrails(
+                "10002",
+                (msg,),
+                batch_mentioned=True,
+                target_user_id="20002",
+                affinity=None,
+            )
+            is None
+        )
+        # EntryGate.submit ignores group messages (Director-only) with zero Jev/trigger.
         await gate.submit(msg)
-        # Immediate short-circuit with zero debounce, zero Jev, zero trigger
-        assert len(decisions) == 1
-        assert decisions[0].reason == "filtered_group_muted"
-        assert decisions[0].should_reply is False
+        assert decisions == []
         assert jev_calls == []
         assert triggers == []
     finally:

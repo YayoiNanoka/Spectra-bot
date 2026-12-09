@@ -736,3 +736,64 @@ async def test_nightly_group_reset_cross_midnight_idempotency(tmp_path: Path) ->
         assert len(closed_received) == 2
     finally:
         await bot2.close()
+
+
+async def test_nightly_cleanup_archives_active_topics_for_group_without_session_row(
+    tmp_path: Path,
+) -> None:
+    """A new group with active topics but zero replies (no sessions row) is archived."""
+    t_evening = _ts(2026, 5, 1, 22, 0)
+    t_reset = _ts(2026, 5, 2, 3, 45)
+    now_holder = [float(t_evening)]
+    cfg = _make_config(tmp_path)
+    hook_calls: list[str] = []
+    bot = SpectraBot(
+        cfg,
+        on_nightly_group_reset=lambda sk, _ep, _ts: hook_calls.append(sk),
+        wall_clock_fn=lambda: now_holder[0],
+    )
+    await bot.start()
+    try:
+        assert bot.db is not None
+        assert bot.message_store is not None
+        assert bot.topic_store is not None
+
+        # Create an active topic for group:9001 without ever creating a sessions row.
+        msg_id = await bot.message_store.append_message(
+            group_id="9001",
+            user_id="u1",
+            sender_name="Alice",
+            role="user",
+            content="新群第一次讨论新番",
+            created_at=t_evening,
+        )
+        topic = await bot.topic_store.promote_topic(
+            session_key="group:9001",
+            seed_msg_ids=[msg_id],
+            title="新番讨论",
+            summary="讨论新番剧情",
+            current_seq=1,
+            min_messages=1,
+            now=t_evening,
+        )
+        assert topic is not None
+        assert (
+            await bot.db.fetchone(
+                "SELECT 1 FROM sessions WHERE session_key = 'group:9001'"
+            )
+            is None
+        )
+
+        report = await bot.run_nightly_context_reset_once(now_ts=t_reset)
+        assert report is not None
+        assert report.groups_reset == 1
+        assert hook_calls == ["group:9001"]
+        assert await bot.topic_store.list_active_topics("group:9001") == []
+        archived = await bot.topic_store.list_recent_archived_topics(
+            "group:9001", limit=5
+        )
+        assert len(archived) == 1
+        assert archived[0].id == topic.id
+        assert archived[0].end_reason == "nightly_reset"
+    finally:
+        await bot.close()
