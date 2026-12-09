@@ -39,6 +39,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 import httpx
+from helpers_director import FakeDirectorClient
 from openai import AsyncOpenAI
 from PIL import Image
 from tenacity import wait_none
@@ -67,6 +68,7 @@ from spectra.config import (
     WebUIConfig,
 )
 from spectra.db import Database
+from spectra.director import DirectorDecision, DirectorResult
 from spectra.embedding import EmbeddingClient
 from spectra.jev import JevClient
 from spectra.llm import LLMClient
@@ -458,11 +460,14 @@ async def _wired_bot(
     jev_handler: Callable[[httpx.Request], httpx.Response],
     vision_handler: Callable[[httpx.Request], httpx.Response] | None = None,
     embed_handler: Callable[[httpx.Request], httpx.Response] | None = None,
+    director_client: Any = None,
     clock_fn: Callable[[], float],
     wall_clock_fn: Callable[[], float] | None = None,
     rand_fn: Callable[[], float] = lambda: 0.1,
 ) -> AsyncIterator[tuple[SpectraBot, _OneBotRpcStub, _TraceWaiter]]:
     """Start a real ``SpectraBot`` wired only at the HTTP and OneBot RPC edges."""
+    cfg.director.natural_batch_debounce_sec = 0.0
+    cfg.director.recall_top_k = 0
     v_handler = vision_handler or (
         lambda _: httpx.Response(200, json=_chat_completion_json(content="图"))
     )
@@ -504,6 +509,9 @@ async def _wired_bot(
         "captioner": captioner,
         "jev_client": jev_client,
         "llm_client": llm_client,
+        "director_client": (
+            director_client if director_client is not None else FakeDirectorClient()
+        ),
         "embedding_client": embedding_client,
         "sleep_fn": _fast_sleep,
         "clock_fn": clock_fn,
@@ -842,11 +850,36 @@ async def test_e2e_poke_closed_loop_and_group_read_the_air(tmp_path: Path) -> No
             200, json=_chat_completion_json(content="嗯嗯没事啦，我们聊点轻松的。")
         )
 
+    def _dir_handler(kw: dict[str, Any]) -> DirectorResult:
+        last = kw["pending_messages"][-1]
+        if last["is_mentioned_bot"]:
+            return DirectorResult(
+                [],
+                DirectorDecision(
+                    "reply",
+                    target_msg_id=int(last["id"]),
+                    should_quote=True,
+                    reason="mentioned",
+                ),
+            )
+        if "番剧太燃了" in str(last["content"]):
+            return DirectorResult(
+                [],
+                DirectorDecision(
+                    "reply",
+                    target_msg_id=int(last["id"]),
+                    should_quote=False,
+                    reason="director_proactive",
+                ),
+            )
+        return DirectorResult([], DirectorDecision("ignore", reason="director_ignore"))
+
     mono_clock = [1000.0]
     async with _wired_bot(
         cfg,
         llm_handler=llm_handler,
         jev_handler=jev_handler,
+        director_client=FakeDirectorClient(_dir_handler),
         clock_fn=lambda: mono_clock[0],
         rand_fn=lambda: next(rand_queue, 0.8),
     ) as (bot, rpc_stub, waiter):
@@ -902,7 +935,7 @@ async def test_e2e_poke_closed_loop_and_group_read_the_air(tmp_path: Path) -> No
         mono_clock[0] += 400.0
         jev_before_sticker = len(jev_requests)
 
-        # 1) Unmentioned pure sticker outside hot window -> filtered_sticker_spam.
+        # 1) Unmentioned pure sticker -> Director ignores (no LLM, no Jev).
         await bot.adapter.handle_event(
             _group_event(
                 msg_id=3001,
@@ -914,14 +947,11 @@ async def test_e2e_poke_closed_loop_and_group_read_the_air(tmp_path: Path) -> No
                 ],
             )
         )
-        trace_count += 1
-        await waiter.wait_count(trace_count)
+        await bot.wait_director_idle()
         assert len(jev_requests) == jev_before_sticker
-        assert (
-            _read_trace_entries(cfg.trace.path)[-1]["reason"] == "filtered_sticker_spam"
-        )
+        assert _read_trace_entries(cfg.trace.path)[-1]["reason"] == "director_ignore"
 
-        # 2) Negated refusal (@Bot 你别闭嘴，继续聊) -> replies & opens 120s window.
+        # 2) Negated refusal (@Bot 你别闭嘴，继续聊) -> replies.
         mono_clock[0] += 5.0
         await bot.adapter.handle_event(
             _group_event(
@@ -935,13 +965,12 @@ async def test_e2e_poke_closed_loop_and_group_read_the_air(tmp_path: Path) -> No
                 ],
             )
         )
-        trace_count += 1
-        await waiter.wait_count(trace_count)
+        await bot.wait_director_idle()
         last_trace = _read_trace_entries(cfg.trace.path)[-1]
-        assert last_trace["reason"] == "mentioned"
+        assert last_trace["reason"] == "director_mentioned"
         assert last_trace["reply_sent"] is True
 
-        # 3) 30s later, unmentioned message passes relaxed Jev threshold in hot window.
+        # 3) 30s later, unmentioned message triggers Director proactive reply.
         mono_clock[0] += 30.0
         await bot.adapter.handle_event(
             _group_event(
@@ -952,11 +981,9 @@ async def test_e2e_poke_closed_loop_and_group_read_the_air(tmp_path: Path) -> No
                 segments=[{"type": "text", "data": {"text": "刚才那个番剧太燃了"}}],
             )
         )
-        trace_count += 1
-        await waiter.wait_count(trace_count)
-        assert jev_requests[-1]["state"]["in_hot_window"] is True
+        await bot.wait_director_idle()
         last_trace = _read_trace_entries(cfg.trace.path)[-1]
-        assert last_trace["reason"] == "proactive_jev"
+        assert last_trace["reason"] == "director_reply"
         assert last_trace["reply_sent"] is True
 
         # 4) Refusal inside hot window -> filtered_refusal_cooldown until @Bot.
@@ -970,8 +997,7 @@ async def test_e2e_poke_closed_loop_and_group_read_the_air(tmp_path: Path) -> No
                 segments=[{"type": "text", "data": {"text": "行了闭嘴吧"}}],
             )
         )
-        trace_count += 1
-        await waiter.wait_count(trace_count)
+        await bot.wait_director_idle()
         assert (
             _read_trace_entries(cfg.trace.path)[-1]["reason"]
             == "filtered_refusal_cooldown"
@@ -987,8 +1013,7 @@ async def test_e2e_poke_closed_loop_and_group_read_the_air(tmp_path: Path) -> No
                 segments=[{"type": "text", "data": {"text": "大家还在聊吗"}}],
             )
         )
-        trace_count += 1
-        await waiter.wait_count(trace_count)
+        await bot.wait_director_idle()
         assert (
             _read_trace_entries(cfg.trace.path)[-1]["reason"]
             == "filtered_refusal_cooldown"
@@ -1008,13 +1033,12 @@ async def test_e2e_poke_closed_loop_and_group_read_the_air(tmp_path: Path) -> No
                 ],
             )
         )
-        trace_count += 1
-        await waiter.wait_count(trace_count)
+        await bot.wait_director_idle()
         last_trace = _read_trace_entries(cfg.trace.path)[-1]
-        assert last_trace["reason"] == "mentioned"
+        assert last_trace["reason"] == "director_mentioned"
         assert last_trace["reply_sent"] is True
 
-        # 5) 3 replies in density window == density_max_replies -> density cap.
+        # 5) Unmentioned chatter -> Director ignores.
         mono_clock[0] += 5.0
         await bot.adapter.handle_event(
             _group_event(
@@ -1025,8 +1049,7 @@ async def test_e2e_poke_closed_loop_and_group_read_the_air(tmp_path: Path) -> No
                 segments=[{"type": "text", "data": {"text": "晚上吃什么呀"}}],
             )
         )
-        trace_count += 1
-        await waiter.wait_count(trace_count)
+        await bot.wait_director_idle()
         assert (
             _read_trace_entries(cfg.trace.path)[-1]["reason"] == "filtered_density_cap"
         )
@@ -1249,8 +1272,7 @@ async def test_e2e_owner_exemption_signature_quota_and_proactive_scheduler(
                 ],
             )
         )
-        trace_count += 1
-        await waiter.wait_count(trace_count)
+        await bot.wait_director_idle()
         assert len(rpc_stub.calls_for("set_self_longnick")) == 2
         assert rpc_stub.calls_for("set_self_longnick")[1]["longNick"] == "摸鱼发呆中"
 
@@ -1267,8 +1289,7 @@ async def test_e2e_owner_exemption_signature_quota_and_proactive_scheduler(
                 ],
             )
         )
-        trace_count += 1
-        await waiter.wait_count(trace_count)
+        await bot.wait_director_idle()
         assert len(rpc_stub.calls_for("set_self_longnick")) == 2
         last_tool_res = json.loads(llm_requests[-1]["messages"][-1]["content"])
         assert last_tool_res["ok"] is False

@@ -1028,12 +1028,7 @@ class SpectraBot:
                 msg.user_id,
                 now_ts=int(msg.timestamp),
             )
-        if (
-            msg.group_id is not None
-            and self._config.director.enabled
-            and self._topic_store is not None
-            and self._director_client is not None
-        ):
+        if msg.group_id is not None:
             await self._submit_director_group_message(msg)
             return
         if self._gate is not None:
@@ -1708,7 +1703,7 @@ class SpectraBot:
         assert self._trace_logger is not None
 
         trigger_started = self._clock_fn()
-        is_director = director_ctx is not None and decision.group_id is not None
+        is_director = decision.group_id is not None
         should_quote_reply = (
             bool(director_ctx["should_quote"])
             if is_director and director_ctx is not None
@@ -1785,7 +1780,6 @@ class SpectraBot:
             up_to_id = max(m.db_id for m in decision.messages)
             batch_ts = max(int(m.timestamp) for m in decision.messages)
             if is_director:
-                assert director_ctx is not None
                 assert decision.group_id is not None
                 assert self._topic_store is not None
                 assert self._message_store is not None
@@ -1796,7 +1790,11 @@ class SpectraBot:
                     decision.session_key,
                     limit=2,
                 )
-                t_msg = director_ctx["target_msg"]
+                t_msg = (
+                    director_ctx["target_msg"]
+                    if director_ctx is not None
+                    else decision.messages[-1]
+                )
                 trec = await self._message_store.get_message(t_msg.db_id)
                 if trec is not None and trec.topic_id is not None:
                     dir_target_topic_id = trec.topic_id
@@ -2100,9 +2098,10 @@ class SpectraBot:
                                 break
 
             if is_director:
-                assert director_ctx is not None
                 assert decision.group_id is not None
-                dir_res: DirectorResult = director_ctx["dir_res"]
+                dir_res: DirectorResult | None = (
+                    director_ctx["dir_res"] if director_ctx is not None else None
+                )
                 dynamic_reminder = format_director_dynamic_reminder(
                     timestamp=batch_ts,
                     tz=ZoneInfo(self._config.session.timezone),
@@ -2113,8 +2112,14 @@ class SpectraBot:
                     unmute_text=dir_unmute_text,
                     active_topics=dir_active_topics,
                     target_topic_id=dir_target_topic_id,
-                    reply_aspects=dir_res.decision.reply_aspects,
-                    recalled_memories=director_ctx["recalled_memories"],
+                    reply_aspects=(
+                        dir_res.decision.reply_aspects if dir_res is not None else ()
+                    ),
+                    recalled_memories=(
+                        director_ctx["recalled_memories"]
+                        if director_ctx is not None
+                        else ()
+                    ),
                 )
                 context_messages = (
                     await self._session_store.build_director_group_messages(

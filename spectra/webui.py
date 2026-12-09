@@ -2864,7 +2864,9 @@ def create_webui_app(
             now_local = datetime.now()
         sleep_enabled = bool(cfg.sleep.enabled)
         in_sleep_window = bool(cfg.sleep.is_in_sleep_window(now_local))
-        director_enabled = bool(cfg.director.enabled)
+        _, _, director_model, _ = cfg.director.resolve_connection(
+            jev=cfg.jev, llm=cfg.llm
+        )
 
         return (
             jsonify(
@@ -2889,7 +2891,7 @@ def create_webui_app(
                     "in_sleep_window": in_sleep_window,
                     "sleep_start": cfg.sleep.start_time,
                     "sleep_end": cfg.sleep.end_time,
-                    "director_enabled": director_enabled,
+                    "director_model": director_model,
                     "bot": {
                         "name": cfg.napcat.bot_name.strip() or "Spectra",
                         "napcat_ws": f"ws://{cfg.napcat.host}:{cfg.napcat.port}",
@@ -2930,7 +2932,7 @@ def create_webui_app(
                         "signature_enabled": cfg.signature.enabled,
                         "web_search_enabled": cfg.web_search.enabled,
                         "sleep_enabled": sleep_enabled,
-                        "director_enabled": director_enabled,
+                        "director_model": director_model,
                     },
                 }
             ),

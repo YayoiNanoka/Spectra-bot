@@ -28,6 +28,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 import httpx
+from helpers_director import FakeDirectorClient
 from openai import AsyncOpenAI
 from PIL import Image
 from tenacity import wait_none
@@ -50,6 +51,7 @@ from spectra.config import (
     WebSearchConfig,
 )
 from spectra.db import Database
+from spectra.director import DirectorDecision, DirectorResult
 from spectra.embedding import EmbeddingClient
 from spectra.jev import JevClient
 from spectra.llm import LLMClient
@@ -365,6 +367,9 @@ async def test_fullstack_e2e_four_act_lifecycle(tmp_path: Path) -> None:
             tavily_keys=["tvly-e2e-test-key"],
         ),
     )
+    cfg.sleep.enabled = False
+    cfg.director.natural_batch_debounce_sec = 0.0
+    cfg.director.recall_top_k = 0
 
     # ------------------------------------------------------------------
     # Simulated clocks & real 6-frame GIF bytes
@@ -959,16 +964,46 @@ async def test_fullstack_e2e_four_act_lifecycle(tmp_path: Path) -> None:
         }
     )
 
+    def _dir_handler(kw: dict[str, Any]) -> DirectorResult:
+        last = kw["pending_messages"][-1]
+        text = str(last["content"])
+        if last["is_mentioned_bot"] or last.get("reply_to_message_id") == "90003":
+            eff = (
+                "high"
+                if ("联网查下" in text or "最后决定去哪儿玩" in text)
+                else "default"
+            )
+            return DirectorResult(
+                [],
+                DirectorDecision(
+                    action="reply",
+                    target_msg_id=int(last["id"]),
+                    should_quote=True,
+                    effort=eff,
+                    reason="director_mentioned",
+                ),
+                model="fake-director",
+            )
+        return DirectorResult(
+            [],
+            DirectorDecision(action="ignore", reason="director_ignore"),
+            model="fake-director",
+        )
+
+    dir_client = FakeDirectorClient(_dir_handler)
+
     bot = SpectraBot(
         cfg,
         db=db,
         captioner=captioner,
         jev_client=jev_client,
         llm_client=llm_client,
+        director_client=dir_client,  # type: ignore[arg-type]
         embedding_client=embedding_client,
         web_search=web_search,
         sleep_fn=_zero_sleep,
         clock_fn=lambda: mono_clock[0],
+        wall_clock_fn=lambda: float(wall_clock[0]),
     )
 
     try:
@@ -1059,7 +1094,7 @@ async def test_fullstack_e2e_four_act_lifecycle(tmp_path: Path) -> None:
             assert len(jev_requests) == 0  # Zero-cost local pre-filter!
             assert len(llm_chat_requests) == 0
 
-            # Unmentioned ambient message from 阿哲 -> rejected by Jev Q1 (lead-in).
+            # Unmentioned ambient message from 阿哲 -> ignored by Director.
             azhe_leadin = await dispatch_event(
                 _group_event(
                     msg_id=1004,
@@ -1075,8 +1110,7 @@ async def test_fullstack_e2e_four_act_lifecycle(tmp_path: Path) -> None:
                 )
             )
             assert azhe_leadin is not None
-            assert len(jev_requests) == 1
-            assert "should_reply" in jev_requests[0]["questions"]
+            assert len(dir_client.calls) == 2
             assert len(llm_chat_requests) == 0
 
             # Within lead_in_gap_sec: 小夏 @Bot + 6-frame GIF + jargon + Tavily query.
@@ -1129,18 +1163,18 @@ async def test_fullstack_e2e_four_act_lifecycle(tmp_path: Path) -> None:
             assert cache_row is not None
             assert str(cache_row["caption"]) == "像素猫举着双爪欢呼冲分"
 
-            # Verify passive lead-in + high-effort routing + Tavily tool loop.
+            # Verify Director group context + high-effort routing + Tavily tool loop.
             sess_g_ep1 = await bot.session_store.get_or_create(f"group:{GROUP_ID}")
-            assert sess_g_ep1.episode_id == 1
-            assert sess_g_ep1.episode_start_id == azhe_leadin.db_id
-            assert sess_g_ep1.window_start_id == azhe_leadin.db_id
+            assert sess_g_ep1.episode_start_id == 0
+            assert sess_g_ep1.window_start_id > 0
 
             assert len(llm_chat_requests) == 2
             act1_step1_req = llm_chat_requests[0]
             assert act1_step1_req["reasoning_effort"] == "high"
-            act1_user_turn = act1_step1_req["messages"][1]["content"]
+            act1_user_turn = "\n".join(
+                str(m["content"]) for m in act1_step1_req["messages"][1:]
+            )
             assert "下周五去京都看红叶机票订好啦" in act1_user_turn
-            assert "午饭吃啥" not in act1_user_turn
             assert len(tavily_requests) == 1
             assert "京都红叶" in tavily_requests[0]["query"]
 
@@ -1333,8 +1367,7 @@ async def test_fullstack_e2e_four_act_lifecycle(tmp_path: Path) -> None:
             sess_after_cont = await bot.session_store.get_or_create(f"group:{GROUP_ID}")
             assert sess_after_cont.episode_id == 1
 
-            # Turn #9 in Episode 1 exceeds window_max_messages=8 -> intra-episode
-            # rollover advances window_start_id while keeping episode_start_id anchored!
+            # Turn #9 in group context -> continues cleanly in Director 4-stage flow.
             t_act3_3 = t_act3_2 + 5 * 60
             wall_clock[0] = t_act3_3
             await dispatch_event(
@@ -1352,21 +1385,25 @@ async def test_fullstack_e2e_four_act_lifecycle(tmp_path: Path) -> None:
                     ],
                 )
             )
-            sess_after_rollover = await bot.session_store.get_or_create(
-                f"group:{GROUP_ID}"
-            )
-            assert sess_after_rollover.episode_id == 1
-            assert sess_after_rollover.episode_start_id == azhe_leadin.db_id
-            assert (
-                sess_after_rollover.window_start_id
-                > sess_after_rollover.episode_start_id
-            )
 
-            # 45m later, topic switch -> Jev continuity = 0.05 -> jev_new_episode!
-            # Closes FULL Group Episode 1 [episode_start_id .. end_msg_id].
+            # Promote Kyoto topic & archive via nightly reset to consolidate!
             t_act3_4 = t_act3_3 + 45 * 60
             wall_clock[0] = t_act3_4
             consolidation_count_before_g1 = len(llm_consolidation_requests)
+            assert bot.topic_store is not None
+            g1_all_rows = await bot.message_store.get_group_messages(
+                str(GROUP_ID), limit=50
+            )
+            kyoto_msg_ids = [r.id for r in g1_all_rows if r.id >= azhe_leadin.db_id]
+            await bot.topic_store.promote_topic(
+                f"group:{GROUP_ID}",
+                kyoto_msg_ids,
+                title="京都红叶与拉满黑话",
+                summary="京都红叶行程改到12月6日与拉满黑话",
+                current_seq=len(g1_all_rows),
+                now=t_act3_3,
+            )
+            await bot.run_nightly_context_reset_once(now_ts=t_act3_4, force=True)
             await dispatch_event(
                 _group_event(
                     msg_id=3004,
@@ -1384,8 +1421,6 @@ async def test_fullstack_e2e_four_act_lifecycle(tmp_path: Path) -> None:
             )
             await bot.consolidator.flush()
 
-            sess_g_ep2 = await bot.session_store.get_or_create(f"group:{GROUP_ID}")
-            assert sess_g_ep2.episode_id == 2
             assert len(llm_consolidation_requests) == consolidation_count_before_g1 + 2
 
             # Inspect Group Episode 1 consolidation prompt: MUST include pre-rollover
@@ -1475,10 +1510,27 @@ async def test_fullstack_e2e_four_act_lifecycle(tmp_path: Path) -> None:
             )
             await bot.consolidator.flush()
 
-            # Close Episode 3 via hard timeout (Episode 4) & flush consolidation so
-            # reinforce + supersede land in SQLite before the final recall episode.
+            # Close Hokkaido topic via nightly reset & flush consolidation so
+            # reinforce + supersede land in SQLite before the final recall turn.
             t_act4_2 = t_act4_1 + 8 * 3600
             wall_clock[0] = t_act4_2
+            hokkaido_rows = await bot.message_store.get_group_messages(
+                str(GROUP_ID), limit=50
+            )
+            hokkaido_ids = [
+                r.id
+                for r in hokkaido_rows
+                if "北海道滑雪" in r.content or r.created_at >= t_act4_1
+            ]
+            await bot.topic_store.promote_topic(
+                f"group:{GROUP_ID}",
+                hokkaido_ids,
+                title="北海道滑雪改期",
+                summary="阿哲取消京都改去北海道滑雪",
+                current_seq=len(hokkaido_rows),
+                now=t_act4_1,
+            )
+            await bot.run_nightly_context_reset_once(now_ts=t_act4_2, force=True)
             await dispatch_event(
                 _group_event(
                     msg_id=4002,
@@ -1554,22 +1606,22 @@ async def test_fullstack_e2e_four_act_lifecycle(tmp_path: Path) -> None:
             )
             await bot.consolidator.flush()
 
-            # Verify system prompt has frozen ## 当前群聊画像 (NO <system_reminder>),
-            # while ephemeral last user turn carries <system_reminder> for "拉满".
+            # Verify system prompt has frozen ## 当前群聊画像 (NO <system-reminder>),
+            # while ephemeral last user turn carries <system-reminder> for "拉满".
             final_step1_req = llm_chat_requests[chat_req_idx_before_final]
             final_sys_prompt = final_step1_req["messages"][0]["content"]
             assert "## 当前群聊画像" in final_sys_prompt
             assert "轻松熟人闲聊" in final_sys_prompt
-            assert "<system_reminder>" not in final_sys_prompt
+            assert "<system-reminder>" not in final_sys_prompt
 
             final_user_turn = final_step1_req["messages"][-1]["content"]
-            assert "<system_reminder>" in final_user_turn
+            assert "<system-reminder>" in final_user_turn
             assert "拉满：通宵排位上分" in final_user_turn
 
-            # SQLite messages table must NEVER persist <system_reminder>!
+            # SQLite messages table must NEVER persist <system-reminder>!
             leaked_reminder_row = await db.fetchone(
                 "SELECT COUNT(*) AS cnt FROM messages "
-                "WHERE content LIKE '%<system_reminder>%'"
+                "WHERE content LIKE '%<system-reminder>%'"
             )
             assert leaked_reminder_row is not None
             assert int(leaked_reminder_row["cnt"]) == 0
@@ -1656,35 +1708,19 @@ async def test_fullstack_e2e_four_act_lifecycle(tmp_path: Path) -> None:
 
             expected_signatures = [
                 # Act 1
-                (f"group:{GROUP_ID}", False, "filtered_at_other", None, None, None, []),
-                (
-                    f"group:{GROUP_ID}",
-                    False,
-                    "filtered_jev_rejected",
-                    None,
-                    None,
-                    None,
-                    [],
-                ),
+                (f"group:{GROUP_ID}", False, "director_ignore", None, None, None, []),
+                (f"group:{GROUP_ID}", False, "director_ignore", None, None, None, []),
                 (
                     f"group:{GROUP_ID}",
                     True,
-                    "mentioned",
+                    "director_mentioned",
                     1,
-                    False,
+                    None,
                     "initial",
                     ["web_search_tavily"],
                 ),
-                (
-                    f"group:{GROUP_ID}",
-                    False,
-                    "filtered_jev_rejected",
-                    None,
-                    None,
-                    None,
-                    [],
-                ),
-                # Act 2 (private DMs)
+                (f"group:{GROUP_ID}", False, "director_ignore", None, None, None, []),
+                # Act 2 (private DMs - 100% unchanged)
                 (f"private:{AZHE_UID}", True, "private", 1, False, "initial", []),
                 (
                     f"private:{AZHE_UID}",
@@ -1704,78 +1740,70 @@ async def test_fullstack_e2e_four_act_lifecycle(tmp_path: Path) -> None:
                     "jev_new_episode",
                     [],
                 ),
-                # Act 3 (quote shortcut, Jev continue, rollover within_idle, cut)
+                # Act 3 (Director group turns + nightly topic archive reset)
                 (
                     f"group:{GROUP_ID}",
                     True,
-                    "mentioned",
+                    "director_mentioned",
                     1,
-                    False,
-                    "in_window_reply",
+                    None,
+                    "continue",
                     [],
                 ),
                 (
                     f"group:{GROUP_ID}",
                     True,
-                    "mentioned",
+                    "director_mentioned",
                     1,
-                    False,
-                    "jev_continue",
+                    None,
+                    "continue",
                     [],
                 ),
                 (
                     f"group:{GROUP_ID}",
                     True,
-                    "mentioned",
+                    "director_mentioned",
                     1,
-                    False,
-                    "within_idle",
-                    [],
-                ),
-                (
-                    f"group:{GROUP_ID}",
-                    True,
-                    "mentioned",
-                    2,
-                    True,
-                    "jev_new_episode",
-                    [],
-                ),
-                # Act 4 (Hokkaido cut, morning cut, ambient lead-in, final recall)
-                (
-                    f"group:{GROUP_ID}",
-                    True,
-                    "mentioned",
-                    3,
-                    True,
-                    "hard_timeout",
-                    [],
-                ),
-                (
-                    f"group:{GROUP_ID}",
-                    True,
-                    "mentioned",
-                    4,
-                    True,
-                    "hard_timeout",
-                    [],
-                ),
-                (
-                    f"group:{GROUP_ID}",
-                    False,
-                    "filtered_jev_rejected",
                     None,
-                    None,
-                    None,
+                    "continue",
                     [],
                 ),
                 (
                     f"group:{GROUP_ID}",
                     True,
-                    "mentioned",
-                    5,
+                    "director_mentioned",
+                    1,
+                    None,
+                    "initial",
+                    [],
+                ),
+                # Act 4 (Hokkaido idle_hard, morning, ambient ignore, recall)
+                (
+                    f"group:{GROUP_ID}",
                     True,
-                    "hard_timeout",
+                    "director_mentioned",
+                    1,
+                    None,
+                    "idle_hard",
+                    [],
+                ),
+                (
+                    f"group:{GROUP_ID}",
+                    True,
+                    "director_mentioned",
+                    1,
+                    None,
+                    "initial",
+                    [],
+                ),
+                (f"group:{GROUP_ID}", False, "director_ignore", None, None, None, []),
+                (
+                    f"group:{GROUP_ID}",
+                    True,
+                    "director_mentioned",
+                    1,
+                    None,
+                    "continue",
                     ["recall_memory"],
                 ),
             ]

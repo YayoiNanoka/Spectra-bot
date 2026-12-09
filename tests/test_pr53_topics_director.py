@@ -52,15 +52,14 @@ async def _add(
 
 def test_director_config_defaults_hot_reload_and_secret_masking() -> None:
     cfg = AppConfig()
-    assert not cfg.director.enabled
+    assert not hasattr(cfg.director, "enabled")
+    assert "enabled" not in HOT_RELOAD_DIRECTOR_FIELDS
     assert cfg.director.topic_expire_messages == 50
     assert cfg.director.topic_promote_min_messages == 3
     assert cfg.director.max_active_topics == 8
     assert HOT_RELOAD_FIELDS_BY_SECTION["director"] == HOT_RELOAD_DIRECTOR_FIELDS
 
-    d_hot = cfg.director.model_copy(
-        update={"enabled": True, "topic_expire_messages": 60}
-    )
+    d_hot = cfg.director.model_copy(update={"topic_expire_messages": 60})
     assert not config_change_requires_restart(
         cfg, cfg.model_copy(update={"director": d_hot})
     )
@@ -75,6 +74,27 @@ def test_director_config_defaults_hot_reload_and_secret_masking() -> None:
     assert "sk-director-secret-123456" not in redact_secrets(
         'director.api_key="sk-director-secret-123456"'
     )
+
+
+def test_director_config_strips_deprecated_enabled_and_forbids_other_extras(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from pydantic import ValidationError
+
+    with caplog.at_level("INFO", logger="spectra.config"):
+        c_false = AppConfig.model_validate(
+            {"director": {"enabled": False, "model": "dir-m"}}
+        )
+        c_true = AppConfig.model_validate({"director": {"enabled": True}})
+    assert c_false.director.model == "dir-m"
+    assert "enabled" not in c_false.director.model_dump()
+    assert "enabled" not in c_true.director.model_dump()
+    assert any("director.enabled" in r.message for r in caplog.records)
+
+    with pytest.raises(ValidationError):
+        DirectorConfig.model_validate({"enabled": False, "unknown_extra_key": 123})
+    with pytest.raises(ValidationError):
+        DirectorConfig.model_validate({"unknown_extra_key": 123})
 
 
 def test_director_config_connection_fallback() -> None:

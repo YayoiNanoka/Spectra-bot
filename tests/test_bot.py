@@ -12,6 +12,7 @@ from typing import Any
 
 import httpx
 import pytest
+from helpers_director import FakeDirectorClient
 from openai import AsyncOpenAI
 from PIL import Image
 from tenacity import wait_none
@@ -21,6 +22,7 @@ from spectra.bot import SpectraBot
 from spectra.config import (
     AppConfig,
     DatabaseConfig,
+    DirectorConfig,
     GateConfig,
     JevConfig,
     LLMConfig,
@@ -34,6 +36,7 @@ from spectra.config import (
     load_config,
 )
 from spectra.db import Database
+from spectra.director import DirectorDecision, DirectorResult
 from spectra.jev import JevClient
 from spectra.llm import LLMClient, ToolSpec
 from spectra.vision import ImageCaptioner
@@ -172,6 +175,7 @@ def _make_app_config(
             api_key=jev_api_key,
             model="jev-1.14",
         ),
+        director=DirectorConfig(natural_batch_debounce_sec=0.0, recall_top_k=0),
         gate=GateConfig(
             proactive_mode=proactive_mode,  # type: ignore[arg-type]
             private_debounce_sec=0.0,
@@ -310,12 +314,26 @@ async def test_bot_fullstack_e2e_group_mention_tool_loop_and_trace(
         rpc_calls.append((action, params))
         return {"message_id": 9001}
 
+    dir_client = FakeDirectorClient(
+        lambda kw: DirectorResult(
+            [],
+            DirectorDecision(
+                action="reply",
+                target_msg_id=int(kw["pending_messages"][-1]["id"]),
+                should_quote=True,
+                effort="high",
+                reason="director_mentioned",
+            ),
+            model="fake-director",
+        )
+    )
     bot = SpectraBot(
         cfg,
         db=db,
         captioner=captioner,
         jev_client=jev_client,
         llm_client=llm_client,
+        director_client=dir_client,  # type: ignore[arg-type]
         tools=(weather_tool,),
         sleep_fn=_zero_sleep,
     )
@@ -351,14 +369,14 @@ async def test_bot_fullstack_e2e_group_mention_tool_loop_and_trace(
 
             await waiter.wait_count(1)
 
-            # Verify Jev received effort-only request with captioned image.
-            assert len(jev_requests) == 1
-            assert "should_reply" not in jev_requests[0]["questions"]
-            assert "effort" in jev_requests[0]["questions"]
-            assert "[图片: 晴朗蓝天白云]" in jev_requests[0]["state"]["latest_batch"][0]
+            # Verify Director received captioned image and routed high effort.
+            assert len(dir_client.calls) == 1
+            assert "[图片: 晴朗蓝天白云]" in str(
+                dir_client.calls[0]["pending_messages"][0]["content"]
+            )
 
             # Verify LLM received group persona, formatted [昵称(QQ号) HH:MM]: message,
-            # and high reasoning_effort routed from Jev.
+            # and high reasoning_effort routed from Director.
             assert len(llm_requests) == 2
             first_req = llm_requests[0]
             assert first_req["reasoning_effort"] == "high"
@@ -369,10 +387,11 @@ async def test_bot_fullstack_e2e_group_mention_tool_loop_and_trace(
             assert first_req["messages"][1] == {
                 "role": "user",
                 "content": (
-                    "[小明(10001) 10:30]: @Bot 帮我查下上海天气 [图片: 晴朗蓝天白云]\n"
-                    "<system_reminder>\n"
+                    "[小明(10001) 10:30]: @Bot 帮我查下上海天气 "
+                    "[图片: 晴朗蓝天白云]\n\n"
+                    "<system-reminder>\n"
                     "Current datetime: 2026-01-01 10:30 (CST), Weekday: Thursday\n"
-                    "</system_reminder>"
+                    "</system-reminder>"
                 ),
             }
 
@@ -406,11 +425,10 @@ async def test_bot_fullstack_e2e_group_mention_tool_loop_and_trace(
             assert len(trace_lines) == 1
             trace = json.loads(trace_lines[0])
             assert trace["session_key"] == "group:50001"
-            assert trace["reason"] == "mentioned"
+            assert trace["source"] == "director"
+            assert trace["reason"] == "director_mentioned"
             assert trace["should_reply"] is True
             assert trace["effort"] == "high"
-            assert trace["jev_model"] == "jev-1.14"
-            assert trace["jev_high_effort_probability"] == 0.85
             assert trace["llm_model"] == "gpt-4o"
             assert trace["steps"] == 2
             assert trace["tool_calls"] == ["lookup_weather"]
@@ -421,7 +439,7 @@ async def test_bot_fullstack_e2e_group_mention_tool_loop_and_trace(
             assert trace["reply_sent"] is True
             assert trace["error"] is None
             assert trace["episode_id"] == 1
-            assert trace["new_episode"] is False
+            assert trace["new_episode"] is None
             assert trace["continuity_reason"] == "initial"
             assert trace["continuity_probability"] is None
     finally:
@@ -461,7 +479,12 @@ async def test_bot_private_chat_no_quote_and_multi_turn_context(
         rpc_calls.append((action, params))
         return {"message_id": 9100}
 
-    bot = SpectraBot(cfg, llm_client=llm_client, sleep_fn=_zero_sleep)
+    bot = SpectraBot(
+        cfg,
+        llm_client=llm_client,
+        director_client=FakeDirectorClient(),  # type: ignore[arg-type]
+        sleep_fn=_zero_sleep,
+    )
     try:
         async with bot:
             assert bot.adapter is not None
@@ -571,6 +594,7 @@ async def test_bot_shadow_and_filtered_decisions_write_single_trace_without_llm(
         cfg,
         jev_client=jev_client,
         llm_client=llm_client,
+        director_client=FakeDirectorClient(),  # type: ignore[arg-type]
         sleep_fn=_zero_sleep,
     )
     try:
@@ -623,16 +647,16 @@ async def test_bot_shadow_and_filtered_decisions_write_single_trace_without_llm(
                 for line in cfg.trace.path.read_text(encoding="utf-8").splitlines()
             ]
             assert len(lines) == 2
-            assert lines[0]["reason"] == "shadow_jev"
-            assert lines[0]["shadow"] is True
+            assert lines[0]["source"] == "director"
+            assert lines[0]["reason"] == "director_ignore"
             assert lines[0]["should_reply"] is False
-            assert lines[0]["jev_reply_probability"] == 0.91
             assert lines[0]["llm_model"] is None
             assert lines[0]["reply_sent"] is False
 
-            assert lines[1]["reason"] == "filtered_at_other"
+            assert lines[1]["source"] == "director"
+            assert lines[1]["reason"] == "director_ignore"
             assert lines[1]["should_reply"] is False
-            assert lines[1]["jev_model"] is None
+            assert lines[1]["llm_model"] is None
             assert lines[1]["reply_sent"] is False
     finally:
         await sdk_client.close()
@@ -662,7 +686,12 @@ async def test_bot_empty_reply_and_llm_error_trace_and_recovery(
         rpc_calls.append((action, params))
         return {}
 
-    bot = SpectraBot(cfg, llm_client=llm_client, sleep_fn=_zero_sleep)
+    bot = SpectraBot(
+        cfg,
+        llm_client=llm_client,
+        director_client=FakeDirectorClient(),  # type: ignore[arg-type]
+        sleep_fn=_zero_sleep,
+    )
     try:
         async with bot:
             assert bot.adapter is not None
@@ -903,7 +932,12 @@ async def test_bot_fallback_user_turn_when_db_rows_missing(tmp_path: Path) -> No
         rpc_calls.append((action, params))
         return {}
 
-    bot = SpectraBot(cfg, llm_client=llm_client, sleep_fn=_zero_sleep)
+    bot = SpectraBot(
+        cfg,
+        llm_client=llm_client,
+        director_client=FakeDirectorClient(),  # type: ignore[arg-type]
+        sleep_fn=_zero_sleep,
+    )
     try:
         async with bot:
             assert bot.adapter is not None
@@ -911,15 +945,15 @@ async def test_bot_fallback_user_turn_when_db_rows_missing(tmp_path: Path) -> No
             bot.adapter.bot.call_action = fake_call_action  # type: ignore[method-assign]
             waiter = _TraceWaiter(bot)
 
-            # Delete message rows right before build_context runs to simulate race.
+            # Delete message rows right before build_director_group_messages runs.
             assert bot.session_store is not None
-            real_build = bot.session_store.build_context
+            real_build = bot.session_store.build_director_group_messages
 
             async def deleting_build(*args: Any, **kwargs: Any) -> list[dict[str, Any]]:
                 await bot.db.execute("DELETE FROM messages")
                 return await real_build(*args, **kwargs)
 
-            bot.session_store.build_context = deleting_build  # type: ignore[method-assign]
+            bot.session_store.build_director_group_messages = deleting_build  # type: ignore[method-assign]
 
             ts = int(datetime(2026, 1, 1, 2, 30, 0, tzinfo=UTC).timestamp())
             await bot.adapter.handle_event(
@@ -943,10 +977,10 @@ async def test_bot_fallback_user_turn_when_db_rows_missing(tmp_path: Path) -> No
             assert len(seen_messages) == 1
             assert [m["role"] for m in seen_messages[0]] == ["system", "user"]
             assert seen_messages[0][1]["content"] == (
-                "[小明(10001) 10:30]: @Bot 测试兜底\n"
-                "<system_reminder>\n"
+                "[小明(10001) 10:30]: @Bot 测试兜底\n\n"
+                "<system-reminder>\n"
                 "Current datetime: 2026-01-01 10:30 (CST), Weekday: Thursday\n"
-                "</system_reminder>"
+                "</system-reminder>"
             )
             assert len(rpc_calls) == 1
     finally:
@@ -993,7 +1027,12 @@ async def test_bot_forwards_session_key_to_opencode_go_llm(tmp_path: Path) -> No
     async def fake_call_action(action: str, **params: Any) -> dict[str, Any]:
         return {"message_id": 9200}
 
-    bot = SpectraBot(cfg, llm_client=llm_client, sleep_fn=_zero_sleep)
+    bot = SpectraBot(
+        cfg,
+        llm_client=llm_client,
+        director_client=FakeDirectorClient(),  # type: ignore[arg-type]
+        sleep_fn=_zero_sleep,
+    )
     try:
         async with bot:
             assert bot.adapter is not None
@@ -1223,6 +1262,7 @@ async def test_bot_frozen_profile_snapshot_privacy_and_episode_closed_callback(
             )
         }
     )
+    cfg.sleep.enabled = False
 
     llm_requests: list[dict[str, Any]] = []
     replies = iter(
@@ -1231,6 +1271,7 @@ async def test_bot_frozen_profile_snapshot_privacy_and_episode_closed_callback(
             "同片段续聊回复。",
             "新片段刷新画像回复。",
             "私聊首轮回复。",
+            "私聊新片段回复。",
         ]
     )
 
@@ -1259,11 +1300,27 @@ async def test_bot_frozen_profile_snapshot_privacy_and_episode_closed_callback(
         closed_episodes.append(closed)
         raise RuntimeError("extractor failed but live reply must succeed")
 
+    always_reply_dir = FakeDirectorClient(
+        lambda kw: DirectorResult(
+            [],
+            DirectorDecision(
+                action="reply",
+                target_msg_id=int(kw["pending_messages"][-1]["id"]),
+                should_quote=True,
+                effort="default",
+                reason="director_reply",
+            ),
+            model="fake-director",
+        )
+    )
+    wall_clock = [1700000000.0]
     bot = SpectraBot(
         cfg,
         llm_client=llm_client,
+        director_client=always_reply_dir,  # type: ignore[arg-type]
         on_episode_closed=on_episode_closed,
         sleep_fn=_zero_sleep,
+        wall_clock_fn=lambda: wall_clock[0],
     )
     try:
         async with bot:
@@ -1314,8 +1371,9 @@ async def test_bot_frozen_profile_snapshot_privacy_and_episode_closed_callback(
                 interaction_style="严肃专业v2",
             )
 
-            # Turn 2 (group, 45 min later): quote bubble #2 (9502) -> in_window_reply
-            # continues episode 1 with frozen v1 snapshot (KV cache stability!).
+            # Turn 2 (group, 45 min later): quote bubble #2 (9502) -> continues
+            # with frozen v1 snapshot (KV cache stability!).
+            wall_clock[0] = float(1700000000 + 45 * 60)
             await bot.adapter.handle_event(
                 {
                     "post_type": "message",
@@ -1337,9 +1395,10 @@ async def test_bot_frozen_profile_snapshot_privacy_and_episode_closed_callback(
             assert sys2 == sys1
             assert "严肃专业v2" not in sys2
 
-            # Turn 3 (group, 3h later > hard timeout 2h): new episode 2!
-            # on_episode_closed fires (even though it raises, reply still succeeds!),
-            # and fresh v2 group profile snapshot is loaded.
+            # Turn 3 (group, 4h later > group_idle_reset_no_active_hours 3h):
+            # Director idle_no_active resets context & loads fresh v2 group profile;
+            # group chats no longer emit ClosedEpisode (handled by TopicStore).
+            wall_clock[0] = float(1700000000 + 45 * 60 + 4 * 3600)
             await bot.adapter.handle_event(
                 {
                     "post_type": "message",
@@ -1348,7 +1407,7 @@ async def test_bot_frozen_profile_snapshot_privacy_and_episode_closed_callback(
                     "group_id": 50001,
                     "user_id": 10001,
                     "message_id": 103,
-                    "time": 1700000000 + 45 * 60 + 3 * 3600,
+                    "time": 1700000000 + 45 * 60 + 4 * 3600,
                     "sender": {"nickname": "小明"},
                     "message": [
                         {"type": "at", "data": {"qq": "99999"}},
@@ -1360,9 +1419,7 @@ async def test_bot_frozen_profile_snapshot_privacy_and_episode_closed_callback(
             sys3 = llm_requests[2]["messages"][0]["content"]
             assert "严肃专业v2" in sys3
             assert "轻松玩梗v1" not in sys3
-            assert len(closed_episodes) == 1
-            assert closed_episodes[0].session_key == "group:50001"
-            assert closed_episodes[0].episode_id == 1
+            assert closed_episodes == []
 
             # Turn 4 (private DM for user 10001): injects full user_profile
             # including private_notes!
@@ -1383,6 +1440,25 @@ async def test_bot_frozen_profile_snapshot_privacy_and_episode_closed_callback(
             assert "## 当前私聊对象画像" in sys4
             assert "绝密私聊备注-绝不能进群聊" in sys4
 
+            # Turn 5 (private DM, 5h later > hard timeout 4h): closes DM episode 1
+            # and verifies on_episode_closed exception does not break live reply!
+            await bot.adapter.handle_event(
+                {
+                    "post_type": "message",
+                    "message_type": "private",
+                    "self_id": 99999,
+                    "user_id": 10001,
+                    "message_id": 202,
+                    "time": 1700020000 + 5 * 3600,
+                    "sender": {"nickname": "小明"},
+                    "message": [{"type": "text", "data": {"text": "私聊新话题"}}],
+                }
+            )
+            await waiter.wait_count(5)
+            assert len(closed_episodes) == 1
+            assert closed_episodes[0].session_key == "private:10001"
+            assert closed_episodes[0].episode_id == 1
+
             traces = [
                 json.loads(line)
                 for line in cfg.trace.path.read_text(encoding="utf-8").splitlines()
@@ -1391,10 +1467,11 @@ async def test_bot_frozen_profile_snapshot_privacy_and_episode_closed_callback(
                 (t["episode_id"], t["new_episode"], t["continuity_reason"])
                 for t in traces
             ] == [
+                (1, None, "initial"),
+                (1, None, "continue"),
+                (1, None, "idle_no_active"),
                 (1, False, "initial"),
-                (1, False, "in_window_reply"),
                 (2, True, "hard_timeout"),
-                (1, False, "initial"),
             ]
             assert all(t["reply_sent"] is True for t in traces)
         assert bot.embedding_client._closed is True
@@ -1468,7 +1545,12 @@ async def test_bot_recall_memory_tool_privacy_and_jargon_ephemeral_footnote(
     async def fake_call_action(action: str, **params: Any) -> dict[str, Any]:
         return {"message_id": 9600}
 
-    bot = SpectraBot(cfg, llm_client=llm_client, sleep_fn=_zero_sleep)
+    bot = SpectraBot(
+        cfg,
+        llm_client=llm_client,
+        director_client=FakeDirectorClient(),  # type: ignore[arg-type]
+        sleep_fn=_zero_sleep,
+    )
     try:
         async with bot:
             assert bot.adapter is not None
@@ -1667,7 +1749,12 @@ async def test_bot_persona_hot_reload_begin_dialogs_and_custom_error_reply(
         sent_replies.append((action, params))
         return {"message_id": 9700 + len(sent_replies)}
 
-    bot = SpectraBot(cfg, llm_client=llm_client, sleep_fn=_zero_sleep)
+    bot = SpectraBot(
+        cfg,
+        llm_client=llm_client,
+        director_client=FakeDirectorClient(),  # type: ignore[arg-type]
+        sleep_fn=_zero_sleep,
+    )
     try:
         async with bot:
             assert bot.adapter is not None
@@ -1715,8 +1802,8 @@ async def test_bot_persona_hot_reload_begin_dialogs_and_custom_error_reply(
             assert "你是猫娘 Spectra，说话带喵。" in req1_msgs[0]["content"]
             assert req1_msgs[1] == {"role": "user", "content": "打个招呼"}
             assert req1_msgs[2] == {"role": "assistant", "content": "喵~ 你好呀！"}
-            assert "<system_reminder>" not in req1_msgs[1]["content"]
-            assert "<system_reminder>" in req1_msgs[3]["content"]
+            assert "<system-reminder>" not in req1_msgs[1]["content"]
+            assert "<system-reminder>" in req1_msgs[3]["content"]
 
             # begin_dialogs must never be persisted to SQLite messages.
             db_rows = await bot.message_store.get_group_messages("50001")

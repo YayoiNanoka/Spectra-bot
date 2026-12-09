@@ -8,6 +8,7 @@ panel without duplicating schema definitions.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import tempfile
@@ -18,6 +19,8 @@ from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_VISION_PROMPT = (
     "请用简短中文（30字以内）描述这张图片或表情包的画面内容、图中文字和情绪。"
@@ -3095,15 +3098,26 @@ class DirectorConfig(BaseModel):
         extra="forbid",
         title="群聊场控配置",
         json_schema_extra={
-            "description": "群聊并发话题池与单次结构化场控决策引擎配置（不影响私聊）。"
+            "description": (
+                "群聊并发话题池与单次结构化场控决策引擎配置（群聊常驻启用，不影响私聊）。"
+            )
         },
     )
 
-    enabled: bool = Field(
-        default=False,
-        title="启用群聊场控引擎",
-        description="关闭时保持原有 legacy_jev 行为；开启后群聊启用话题池与场控。",
-    )
+    @model_validator(mode="before")
+    @classmethod
+    def _strip_deprecated_enabled(cls, data: Any) -> Any:
+        """Accept legacy ``director.enabled`` keys without raising ValidationError."""
+        if isinstance(data, dict) and "enabled" in data:
+            cleaned = dict(data)
+            cleaned.pop("enabled", None)
+            logger.info(
+                "Deprecated config key 'director.enabled' ignored; "
+                "group Director engine is always enabled."
+            )
+            return cleaned
+        return data
+
     base_url: str = Field(
         default="",
         title="场控接口地址",
@@ -3375,7 +3389,7 @@ class AppConfig(BaseModel):
         title="群聊场控引擎",
         description=(
             "群聊并发话题池与单次结构化场控（Director）决策引擎配置"
-            "（关闭时保持原有 legacy_jev 行为，不影响私聊）。"
+            "（群聊常驻启用，不影响私聊）。"
         ),
     )
 
@@ -3430,7 +3444,6 @@ HOT_RELOAD_SLEEP_FIELDS: frozenset[str] = frozenset(
 )
 HOT_RELOAD_DIRECTOR_FIELDS: frozenset[str] = frozenset(
     {
-        "enabled",
         "topic_expire_messages",
         "topic_promote_min_messages",
         "max_active_topics",

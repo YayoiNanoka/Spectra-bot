@@ -1887,7 +1887,6 @@ class SessionStore:
 
         async def _reset_and_persist(
             win_id: int,
-            ep_start: int,
             compacted_summary: str,
             reason: str,
             compacted_flag: bool,
@@ -1898,12 +1897,11 @@ class SessionStore:
             )
             next_ext = max(session.last_extracted_id, max(0, win_id - 1))
             await self._db.execute(
-                "UPDATE sessions SET episode_start_id=?, window_start_id=?, "
+                "UPDATE sessions SET episode_start_id=0, window_start_id=?, "
                 "last_message_at=?, last_extracted_id=?, profile_snapshot=?, "
                 "injected_speaker_ids_json=?, compacted_prefix_summary=?, "
                 "updated_at=? WHERE session_key=?",
                 (
-                    int(ep_start),
                     int(win_id),
                     next_last_msg,
                     next_ext,
@@ -1917,7 +1915,7 @@ class SessionStore:
             rec = SessionRecord(
                 session_key,
                 session.episode_id,
-                int(ep_start),
+                0,
                 int(win_id),
                 next_last_msg,
                 next_ext,
@@ -1992,7 +1990,7 @@ class SessionStore:
                     [_row_to_message(r) for r in raw_rows], trim_keep=False
                 )
             return await _reset_and_persist(
-                win_id, win_id, compacted_summary, "initial", compacted_flag, True
+                win_id, compacted_summary, "initial", compacted_flag, True
             )
 
         prev_row = await self._db.fetchone(
@@ -2014,7 +2012,6 @@ class SessionStore:
             )
             return await _reset_and_persist(
                 first_new_msg_id,
-                first_new_msg_id,
                 compacted,
                 "idle_hard",
                 bool(compacted),
@@ -2026,7 +2023,7 @@ class SessionStore:
             and idle_sec >= self._config.group_idle_reset_no_active_hours * 3600.0
         ):
             return await _reset_and_persist(
-                first_new_msg_id, first_new_msg_id, "", "idle_no_active", False, True
+                first_new_msg_id, "", "idle_no_active", False, True
             )
 
         effective_start = session.window_start_id or first_new_msg_id
@@ -2047,7 +2044,6 @@ class SessionStore:
             new_start_id = _pick_keep_start(active, trim_keep=True)
             return await _reset_and_persist(
                 new_start_id,
-                session.episode_start_id or new_start_id,
                 format_compacted_prefix_summary(
                     active_topics, list(recent_archived_topics)[:2]
                 ),
@@ -2057,14 +2053,15 @@ class SessionStore:
             )
 
         await self._db.execute(
-            "UPDATE sessions SET last_message_at=?, updated_at=? WHERE session_key=?",
+            "UPDATE sessions SET episode_start_id=0, last_message_at=?, updated_at=? "
+            "WHERE session_key=?",
             (next_last_msg, next_updated, session_key),
         )
         return DirectorGroupContextState(
             SessionRecord(
                 session.session_key,
                 session.episode_id,
-                session.episode_start_id,
+                0,
                 session.window_start_id,
                 next_last_msg,
                 session.last_extracted_id,
@@ -2203,6 +2200,12 @@ class SessionStore:
         )
         closed_episodes: list[ClosedEpisode] = []
         groups_reset = 0
+        has_topics_tbl = (
+            await self._db.fetchone(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='topics'"
+            )
+            is not None
+        )
 
         async def _reset_one(session_key: str) -> None:
             nonlocal groups_reset
@@ -2234,9 +2237,20 @@ class SessionStore:
             if not has_active_state:
                 return
 
+            has_group_topics = False
+            if has_topics_tbl:
+                has_group_topics = (
+                    await self._db.fetchone(
+                        "SELECT 1 FROM topics WHERE session_key = ? LIMIT 1",
+                        (session_key,),
+                    )
+                    is not None
+                )
+
             closed_ep: ClosedEpisode | None = None
             if (
-                session.episode_start_id > 0
+                not has_group_topics
+                and session.episode_start_id > 0
                 and max_msg_id is not None
                 and max_msg_id >= session.episode_start_id
             ):
