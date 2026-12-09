@@ -96,10 +96,77 @@ def test_parse_token_usage_all_provider_formats() -> None:
         total_tokens=350,
     )
     assert parse_token_usage(sdk_obj) == TokenUsage(300, 150, 50, 12, 350)
+    # Slotted / @dataclass(slots=True) objects without __dict__
+    assert parse_token_usage(TokenUsage(400, 120, 60, 15, 460)) == TokenUsage(
+        400, 120, 60, 15, 460
+    )
+
+    class _SlottedDetails:
+        __slots__ = ("cached_tokens", "reasoning_tokens")
+
+        def __init__(self, cached: int = 0, reasoning: int = 0) -> None:
+            self.cached_tokens = cached
+            self.reasoning_tokens = reasoning
+
+    class _SlottedUsage:
+        __slots__ = (
+            "prompt_tokens",
+            "completion_tokens",
+            "prompt_tokens_details",
+            "completion_tokens_details",
+        )
+
+        def __init__(self) -> None:
+            self.prompt_tokens = 250
+            self.completion_tokens = 50
+            self.prompt_tokens_details = _SlottedDetails(cached=100)
+            self.completion_tokens_details = _SlottedDetails(reasoning=20)
+
+    assert parse_token_usage(_SlottedUsage()) == TokenUsage(250, 100, 50, 20, 300)
     assert parse_token_usage(None) == TokenUsage()
+    assert parse_token_usage("not-usage") == TokenUsage()
+    assert parse_token_usage([1, 2, 3]) == TokenUsage()
     assert (
         parse_token_usage({"prompt_tokens": True, "cached_tokens": -5}) == TokenUsage()
     )
+
+
+def test_sanitize_payload_sensitive_keys_depth_and_cycles() -> None:
+    payload = {
+        "api_key": "plain-secret-xyz",
+        "access_token": "tok-123",
+        "X-Auth-Token": "hdr-456",
+        "client_secret": "cs-789",
+        "password": "pw-000",
+        "nested": {"refresh-token": "ref-111", "safe": "ok"},
+    }
+    redacted = sanitize_payload_for_trace(payload)
+    assert redacted["api_key"] == "[REDACTED]"
+    assert redacted["access_token"] == "[REDACTED]"
+    assert redacted["X-Auth-Token"] == "[REDACTED]"
+    assert redacted["client_secret"] == "[REDACTED]"
+    assert redacted["password"] == "[REDACTED]"
+    assert redacted["nested"]["refresh-token"] == "[REDACTED]"
+    assert redacted["nested"]["safe"] == "ok"
+
+    deep: dict[str, Any] = {"leaf": "ok"}
+    for _ in range(100):
+        deep = {"child": deep}
+    safe_deep = sanitize_payload_for_trace(deep, max_depth=8)
+    cur: Any = safe_deep
+    for _ in range(8):
+        cur = cur["child"]
+    assert cur == "<truncated: max depth exceeded>"
+
+    cyc_dict: dict[str, Any] = {"name": "root"}
+    cyc_dict["self"] = cyc_dict
+    safe_cyc = sanitize_payload_for_trace(cyc_dict)
+    assert safe_cyc["name"] == "root"
+    assert safe_cyc["self"] == "<circular reference>"
+
+    cyc_list: list[Any] = ["ok"]
+    cyc_list.append(cyc_list)
+    assert sanitize_payload_for_trace(cyc_list) == ["ok", "<circular reference>"]
 
 
 def test_sanitize_payload_for_trace() -> None:

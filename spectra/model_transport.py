@@ -37,7 +37,36 @@ DEFAULT_RETRYABLE_STATUS_CODES: frozenset[int] = frozenset(
 _DATA_IMAGE_B64_RE = re.compile(
     r"data:(image/[a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/=\r\n\t ]+)", re.IGNORECASE
 )
-_SENSITIVE_HEADERS = frozenset({"authorization", "x-api-key", "api-key"})
+_SENSITIVE_KEYS = frozenset(
+    {
+        "authorization",
+        "x_api_key",
+        "api_key",
+        "access_token",
+        "auth_token",
+        "webui_token",
+        "x_auth_token",
+        "refresh_token",
+        "client_secret",
+        "password",
+    }
+)
+_PRIMITIVE_NON_USAGE = (
+    bool,
+    int,
+    float,
+    str,
+    bytes,
+    bytearray,
+    list,
+    tuple,
+    set,
+    frozenset,
+)
+
+
+def _is_sensitive_key(key: Any) -> bool:
+    return str(key).strip().lower().replace("-", "_") in _SENSITIVE_KEYS
 
 
 def _non_neg_int(v: Any) -> int | None:
@@ -62,10 +91,8 @@ class TokenUsage:
 
 
 def parse_token_usage(usage_obj: Any) -> TokenUsage:
-    """Parse token usage from a provider dict or SDK usage object."""
-    if usage_obj is None or (
-        not isinstance(usage_obj, Mapping) and not hasattr(usage_obj, "__dict__")
-    ):
+    """Parse token usage from a provider dict or SDK/slotted usage object."""
+    if usage_obj is None or isinstance(usage_obj, _PRIMITIVE_NON_USAGE):
         return TokenUsage()
     in_tok = _first_int(
         _get(usage_obj, "input_tokens"), _get(usage_obj, "prompt_tokens")
@@ -141,32 +168,45 @@ def sanitize_error_body(
 
 
 def sanitize_payload_for_trace(
-    obj: Any, *, secrets: Sequence[str] = (), max_str_len: int = 16000
+    obj: Any,
+    *,
+    secrets: Sequence[str] = (),
+    max_str_len: int = 16000,
+    max_depth: int = 32,
 ) -> Any:
     """Deep-copy and sanitize a JSON-like payload for safe trace persistence."""
-    if obj is None or isinstance(obj, bool | int | float):
-        return obj
-    if isinstance(obj, str):
-        return sanitize_text_for_trace(obj, secrets=secrets, max_str_len=max_str_len)
-    if isinstance(obj, bytes | bytearray):
-        return f"<omitted bytes: {len(obj)} B>"
-    if isinstance(obj, Mapping):
-        return {
-            str(k): (
-                "[REDACTED]"
-                if str(k).lower() in _SENSITIVE_HEADERS
-                else sanitize_payload_for_trace(
-                    v, secrets=secrets, max_str_len=max_str_len
-                )
+
+    def _walk(val: Any, depth: int, seen: frozenset[int]) -> Any:
+        if val is None or isinstance(val, bool | int | float):
+            return val
+        if isinstance(val, str):
+            return sanitize_text_for_trace(
+                val, secrets=secrets, max_str_len=max_str_len
             )
-            for k, v in obj.items()
-        }
-    if isinstance(obj, list | tuple):
-        return [
-            sanitize_payload_for_trace(x, secrets=secrets, max_str_len=max_str_len)
-            for x in obj
-        ]
-    return sanitize_text_for_trace(str(obj), secrets=secrets, max_str_len=max_str_len)
+        if isinstance(val, bytes | bytearray):
+            return f"<omitted bytes: {len(val)} B>"
+        if isinstance(val, Mapping | list | tuple):
+            obj_id = id(val)
+            if obj_id in seen:
+                return "<circular reference>"
+            if depth >= max_depth:
+                return "<truncated: max depth exceeded>"
+            next_seen = seen | {obj_id}
+            if isinstance(val, Mapping):
+                return {
+                    str(k): (
+                        "[REDACTED]"
+                        if _is_sensitive_key(k)
+                        else _walk(v, depth + 1, next_seen)
+                    )
+                    for k, v in val.items()
+                }
+            return [_walk(x, depth + 1, next_seen) for x in val]
+        return sanitize_text_for_trace(
+            str(val), secrets=secrets, max_str_len=max_str_len
+        )
+
+    return _walk(obj, 0, frozenset())
 
 
 def _extract_chat_output(
@@ -333,11 +373,7 @@ def _collect_secrets(
 ) -> tuple[str, ...]:
     items = [s for s in extra if isinstance(s, str) and s.strip()]
     for name, val in headers.items():
-        if (
-            name.lower() in _SENSITIVE_HEADERS
-            and isinstance(val, str)
-            and (s := val.strip())
-        ):
+        if _is_sensitive_key(name) and isinstance(val, str) and (s := val.strip()):
             items.append(s)
             if s.lower().startswith("bearer ") and (tok := s[7:].strip()):
                 items.append(tok)
