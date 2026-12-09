@@ -10,26 +10,24 @@ from __future__ import annotations
 import asyncio
 import copy
 import functools
-import json
 import logging
 import math
 import struct
-import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Self
 
 import httpx
-from tenacity import (
-    AsyncRetrying,
-    RetryCallState,
-    retry_if_exception_type,
-    stop_after_attempt,
-    wait_exponential_jitter,
-)
+from tenacity import wait_exponential_jitter
 from tenacity.wait import wait_base
 
 from spectra.config import EmbeddingConfig
+from spectra.model_transport import (
+    ModelHttpTransport,
+    RetryPolicy,
+    TokenUsage,
+    parse_token_usage,
+)
 from spectra.providers import (
     EmbeddingEndpointProfile,
     resolve_embedding_profile,
@@ -41,8 +39,17 @@ logger = logging.getLogger(__name__)
 
 _FLOAT32_BYTES = 4
 _MIN_VECTOR_NORM = 1e-12
-_RETRYABLE_STATUS_CODES: frozenset[int] = frozenset({408, 409, 429})
-_ERROR_BODY_PREVIEW_CHARS = 200
+
+
+def _extract_embedding_usage(data: Mapping[str, Any]) -> TokenUsage:
+    raw_usage = data.get("usage")
+    parsed = parse_token_usage(raw_usage)
+    if parsed.input_tokens > 0 or not isinstance(raw_usage, Mapping):
+        return parsed
+    total = raw_usage.get("total_tokens")
+    if isinstance(total, int) and not isinstance(total, bool) and total >= 0:
+        return TokenUsage(input_tokens=total, total_tokens=total)
+    return parsed
 
 
 @functools.lru_cache(maxsize=64)
@@ -221,10 +228,6 @@ class EmbeddingResult:
     model_tag: str
 
 
-class _RetryableEmbeddingError(Exception):
-    """Internal retryable error carrying an already-redacted message."""
-
-
 class _NonRetryableEmbeddingError(Exception):
     """Internal fail-fast error carrying an already-redacted message."""
 
@@ -249,8 +252,6 @@ class EmbeddingClient:
         usage_callback: UsageCallback | None = None,
     ) -> None:
         self._config = config
-        self._http_client = http_client
-        self._owns_client = http_client is None
         self._closed = False
         self._usage_callback = usage_callback
         self._profile: EmbeddingEndpointProfile = resolve_embedding_profile(config)
@@ -260,10 +261,18 @@ class EmbeddingClient:
             multiplier=0.2,
             max=10.0,
         )
+        self._transport = ModelHttpTransport(
+            http_client=http_client,
+            default_timeout_sec=config.timeout_sec,
+        )
 
     def set_usage_callback(self, callback: UsageCallback | None) -> None:
         """Attach or replace the model usage telemetry callback."""
         self._usage_callback = callback
+
+    @property
+    def _http_client(self) -> httpx.AsyncClient | None:
+        return self._transport.http_client
 
     @property
     def profile(self) -> EmbeddingEndpointProfile:
@@ -281,18 +290,12 @@ class EmbeddingClient:
         return text
 
     def _get_http_client(self) -> httpx.AsyncClient:
-        if self._http_client is None:
-            self._http_client = httpx.AsyncClient(timeout=self._config.timeout_sec)
-            self._owns_client = True
-        return self._http_client
+        return self._transport.get_http_client()
 
     async def close(self) -> None:
         """Close the owned HTTP client idempotently."""
         self._closed = True
-        if self._owns_client and self._http_client is not None:
-            client = self._http_client
-            self._http_client = None
-            await client.aclose()
+        await self._transport.aclose()
 
     async def __aenter__(self) -> Self:
         return self
@@ -300,19 +303,7 @@ class EmbeddingClient:
     async def __aexit__(self, *args: object) -> None:
         await self.close()
 
-    def _log_retry(self, retry_state: RetryCallState) -> None:
-        error = retry_state.outcome.exception() if retry_state.outcome else None
-        detail = self._redact(str(error)) if error is not None else "UnknownError"
-        logger.warning(
-            "Embedding request to model %r failed with retryable error; "
-            "retrying (%d/%d): %s",
-            self._profile.model,
-            retry_state.attempt_number,
-            self._config.max_retries,
-            detail,
-        )
-
-    def _build_batch_body(self, batch_texts: Sequence[str]) -> bytes:
+    def _build_batch_payload(self, batch_texts: Sequence[str]) -> dict[str, Any]:
         payload: dict[str, Any] = copy.deepcopy(self._profile.extra_body)
         payload["model"] = self._profile.model
         payload["input"] = list(batch_texts)
@@ -321,11 +312,7 @@ class EmbeddingClient:
             self._config.dimensions_mode,
         ):
             payload["dimensions"] = self._config.dimensions
-        return json.dumps(
-            payload,
-            ensure_ascii=False,
-            allow_nan=False,
-        ).encode("utf-8")
+        return payload
 
     def _parse_batch_response(
         self,
@@ -393,70 +380,6 @@ class EmbeddingClient:
             for blob, dim in packed
         ]
 
-    async def _send_batch_once(
-        self,
-        client: httpx.AsyncClient,
-        body_bytes: bytes,
-        headers: dict[str, str],
-        expected_count: int,
-    ) -> tuple[list[EmbeddingResult], str, int]:
-        try:
-            response = await client.post(
-                self._endpoint,
-                content=body_bytes,
-                headers=headers,
-                timeout=self._config.timeout_sec,
-            )
-        except asyncio.CancelledError:
-            raise
-        except (httpx.TransportError, TimeoutError) as exc:
-            raise _RetryableEmbeddingError(
-                self._redact(f"{type(exc).__name__}: {exc}")
-            ) from None
-        except Exception as exc:
-            raise _NonRetryableEmbeddingError(
-                self._redact(f"{type(exc).__name__}: {exc}")
-            ) from None
-
-        status = response.status_code
-        if status < 200 or status >= 300:
-            preview = " ".join(response.text[:_ERROR_BODY_PREVIEW_CHARS].split())
-            detail = self._redact(
-                f"HTTP {status}: {preview}" if preview else f"HTTP {status}"
-            )
-            if status in _RETRYABLE_STATUS_CODES or status >= 500:
-                raise _RetryableEmbeddingError(detail) from None
-            raise _NonRetryableEmbeddingError(detail) from None
-
-        try:
-            data = response.json()
-        except Exception as exc:
-            raise _NonRetryableEmbeddingError(
-                self._redact(f"Invalid JSON response: {exc}")
-            ) from None
-
-        parsed = self._parse_batch_response(data, expected_count)
-        input_tokens = 0
-        actual_model = self._profile.model
-        if isinstance(data, Mapping):
-            raw_model = data.get("model")
-            if isinstance(raw_model, str) and raw_model.strip():
-                actual_model = raw_model.strip()
-            usage = data.get("usage")
-            if isinstance(usage, Mapping):
-                raw_tokens = usage.get("prompt_tokens")
-                if raw_tokens is None:
-                    raw_tokens = usage.get("input_tokens")
-                if raw_tokens is None:
-                    raw_tokens = usage.get("total_tokens")
-                if (
-                    isinstance(raw_tokens, int)
-                    and not isinstance(raw_tokens, bool)
-                    and raw_tokens >= 0
-                ):
-                    input_tokens = raw_tokens
-        return parsed, actual_model, input_tokens
-
     async def _embed_batch(
         self,
         batch_texts: Sequence[str],
@@ -468,48 +391,24 @@ class EmbeddingClient:
         if "content-type" not in {k.lower() for k in headers}:
             headers["Content-Type"] = "application/json"
 
-        try:
-            body_bytes = self._build_batch_body(batch_texts)
-        except Exception as exc:
-            raise _NonRetryableEmbeddingError(
-                self._redact(f"Failed to serialize embedding request payload: {exc}")
-            ) from None
-
-        client = self._get_http_client()
-        retrying = AsyncRetrying(
-            retry=retry_if_exception_type(_RetryableEmbeddingError),
-            stop=stop_after_attempt(self._config.max_retries + 1),
-            wait=self._retry_wait,
-            before_sleep=self._log_retry,
-            reraise=True,
+        payload = self._build_batch_payload(batch_texts)
+        resp = await self._transport.post_json(
+            self._endpoint,
+            payload,
+            headers,
+            timeout_sec=self._config.timeout_sec,
+            retry_policy=RetryPolicy(
+                max_retries=self._config.max_retries,
+                wait=self._retry_wait,
+            ),
+            scene=resolved_scene,
+            role_label="embedding",
+            protocol="openai_embeddings",
+            model=self._profile.model,
+            usage_extractor=_extract_embedding_usage,
+            secrets=(self._api_key,) if self._api_key else (),
         )
-        started = time.monotonic()
-        try:
-            async for attempt in retrying:
-                with attempt:
-                    parsed, actual_model, input_tokens = await self._send_batch_once(
-                        client,
-                        body_bytes,
-                        headers,
-                        len(batch_texts),
-                    )
-                    latency_ms = max(0.0, (time.monotonic() - started) * 1000.0)
-                    await emit_usage(
-                        self._usage_callback,
-                        UsageRecord(
-                            kind="embedding",
-                            scene=resolved_scene,
-                            model=actual_model,
-                            ok=True,
-                            input_tokens=input_tokens,
-                            latency_ms=latency_ms,
-                        ),
-                    )
-                    return parsed
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            latency_ms = max(0.0, (time.monotonic() - started) * 1000.0)
+        if not resp.ok or resp.data is None:
             await emit_usage(
                 self._usage_callback,
                 UsageRecord(
@@ -517,11 +416,39 @@ class EmbeddingClient:
                     scene=resolved_scene,
                     model=self._profile.model,
                     ok=False,
-                    latency_ms=latency_ms,
+                    latency_ms=resp.latency_ms,
+                ),
+            )
+            detail = resp.error_body or resp.error_code or "embedding_request_failed"
+            raise _NonRetryableEmbeddingError(self._redact(detail))
+
+        try:
+            parsed = self._parse_batch_response(resp.data, len(batch_texts))
+        except Exception:
+            await emit_usage(
+                self._usage_callback,
+                UsageRecord(
+                    kind="embedding",
+                    scene=resolved_scene,
+                    model=self._profile.model,
+                    ok=False,
+                    latency_ms=resp.latency_ms,
                 ),
             )
             raise
-        raise AssertionError("Unreachable: tenacity AsyncRetrying exhausted.")
+
+        await emit_usage(
+            self._usage_callback,
+            UsageRecord(
+                kind="embedding",
+                scene=resolved_scene,
+                model=resp.model or self._profile.model,
+                ok=True,
+                input_tokens=resp.usage.input_tokens,
+                latency_ms=resp.latency_ms,
+            ),
+        )
+        return parsed
 
     async def embed_texts(
         self,

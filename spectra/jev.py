@@ -9,7 +9,6 @@ so online chat never stalls.
 from __future__ import annotations
 
 import asyncio
-import copy
 import json
 import logging
 import math
@@ -45,6 +44,12 @@ from spectra.config import (
     JevConfig,
     JevPromptsConfig,
 )
+from spectra.model_transport import (
+    ModelHttpTransport,
+    OpenAIChatTransport,
+    RetryPolicy,
+    parse_token_usage,
+)
 from spectra.providers import (
     DecisionEndpointProfile,
     DecisionProtocol,
@@ -52,6 +57,7 @@ from spectra.providers import (
     normalize_decision_answers,
     resolve_decision_endpoint,
     resolve_decision_profile,
+    resolve_openai_compat,
 )
 from spectra.usage import UsageCallback, UsageRecord, emit_usage
 
@@ -71,64 +77,15 @@ _CODE_FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.IGNORECASE)
 _JSON_DECODER = json.JSONDecoder()
 
 
-def _non_neg_int(value: Any) -> int | None:
-    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
-        return value
-    return None
-
-
 def _extract_jev_usage(usage: Any) -> tuple[int, int, int, int]:
     """Extract ``(input, cached, output, reasoning)`` token counts from usage."""
-    if not isinstance(usage, Mapping):
-        return 0, 0, 0, 0
-
-    raw_in = usage.get("input_tokens")
-    if raw_in is None:
-        raw_in = usage.get("prompt_tokens")
-    input_tokens = _non_neg_int(raw_in) or 0
-
-    raw_out = usage.get("output_tokens")
-    if raw_out is None:
-        raw_out = usage.get("completion_tokens")
-    output_tokens = _non_neg_int(raw_out) or 0
-
-    cached_candidates: list[Any] = []
-    ptd = usage.get("prompt_tokens_details")
-    if isinstance(ptd, Mapping):
-        cached_candidates.append(ptd.get("cached_tokens"))
-    itd = usage.get("input_tokens_details")
-    if isinstance(itd, Mapping):
-        cached_candidates.append(itd.get("cached_tokens"))
-    cached_candidates.extend(
-        (
-            usage.get("prompt_cache_hit_tokens"),
-            usage.get("cached_tokens"),
-            usage.get("cache_read_input_tokens"),
-        )
+    parsed = parse_token_usage(usage)
+    return (
+        parsed.input_tokens,
+        parsed.cached_tokens,
+        parsed.output_tokens,
+        parsed.reasoning_tokens,
     )
-    cached_tokens = 0
-    for candidate in cached_candidates:
-        parsed = _non_neg_int(candidate)
-        if parsed is not None:
-            cached_tokens = parsed
-            break
-
-    reasoning_candidates: list[Any] = []
-    ctd = usage.get("completion_tokens_details")
-    if isinstance(ctd, Mapping):
-        reasoning_candidates.append(ctd.get("reasoning_tokens"))
-    otd = usage.get("output_tokens_details")
-    if isinstance(otd, Mapping):
-        reasoning_candidates.append(otd.get("reasoning_tokens"))
-    reasoning_candidates.append(usage.get("reasoning_tokens"))
-    reasoning_tokens = 0
-    for candidate in reasoning_candidates:
-        parsed = _non_neg_int(candidate)
-        if parsed is not None:
-            reasoning_tokens = parsed
-            break
-
-    return input_tokens, cached_tokens, output_tokens, reasoning_tokens
 
 
 def _extract_question_options(
@@ -756,16 +713,40 @@ class JevClient:
         usage_callback: UsageCallback | None = None,
     ) -> None:
         self._config = config
-        self._http_client = http_client
-        self._owns_client = http_client is None
         self._closed = False
         self._usage_callback = usage_callback
+        self._api_key = config.api_key.strip()
         self._profile: DecisionEndpointProfile = resolve_decision_profile(config)
         self._endpoint = self._profile.endpoint_url
+        self._transport = ModelHttpTransport(
+            http_client=http_client,
+            default_timeout_sec=config.timeout_sec,
+        )
+        self._chat_transport: OpenAIChatTransport | None = None
+        if self._profile.protocol == "openai_chat":
+            compat = resolve_openai_compat(
+                base_url=config.base_url,
+                model=self._profile.model,
+                custom_headers=config.custom_headers,
+                extra_body=config.openai_chat_extra_body,
+            )
+            self._chat_transport = OpenAIChatTransport(
+                profile=compat,
+                model=self._profile.model,
+                api_key=self._api_key,
+                default_session="spectra:jev",
+                transport=self._transport,
+            )
+            if self._chat_transport.endpoint_url:
+                self._endpoint = self._chat_transport.endpoint_url
 
     def set_usage_callback(self, callback: UsageCallback | None) -> None:
         """Attach or replace the model usage telemetry callback."""
         self._usage_callback = callback
+
+    @property
+    def _http_client(self) -> httpx.AsyncClient | None:
+        return self._transport.http_client
 
     @property
     def endpoint(self) -> str:
@@ -788,18 +769,12 @@ class JevClient:
         return bool(self._config.is_configured and self._endpoint)
 
     def _get_http_client(self) -> httpx.AsyncClient:
-        if self._http_client is None:
-            self._http_client = httpx.AsyncClient(timeout=self._config.timeout_sec)
-            self._owns_client = True
-        return self._http_client
+        return self._transport.get_http_client()
 
     async def close(self) -> None:
         """Close the owned HTTP client idempotently."""
         self._closed = True
-        if self._owns_client and self._http_client is not None:
-            client = self._http_client
-            self._http_client = None
-            await client.aclose()
+        await self._transport.aclose()
 
     async def __aenter__(self) -> Self:
         return self
@@ -856,70 +831,48 @@ class JevClient:
                 ),
             )
 
-        client = self._get_http_client()
         try:
             payload = build_decision_payload(
                 self._profile,
                 state=state,
                 questions=questions,
             )
-            if debug_out is not None:
-                debug_out["input_payload"] = payload
-            body_bytes = json.dumps(
-                payload,
-                ensure_ascii=False,
-                allow_nan=False,
-            ).encode("utf-8")
-            response = await client.post(
-                self._endpoint,
-                content=body_bytes,
-                headers=headers,
-                timeout=self._config.timeout_sec,
-            )
-        except asyncio.CancelledError:
-            raise
         except Exception as exc:
             await _report_error()
             logger.warning(
-                "Jev %s request failed (%s: %s); degrading.",
+                "Jev %s failed to build payload (%s: %s); degrading.",
                 operation,
                 type(exc).__name__,
                 exc,
             )
             return None
 
-        if response.status_code < 200 or response.status_code >= 300:
+        if debug_out is not None:
+            debug_out["input_payload"] = payload
+
+        resp = await self._transport.post_json(
+            self._endpoint,
+            payload,
+            headers,
+            timeout_sec=self._config.timeout_sec,
+            retry_policy=RetryPolicy(max_retries=0),
+            scene=scene,
+            role_label=f"jev:{operation}",
+            protocol=self._profile.protocol,
+            model=fallback_model,
+            secrets=(self._api_key,) if self._api_key else (),
+        )
+        if not resp.ok or resp.data is None:
             await _report_error()
-            logger.warning(
-                "Jev %s returned HTTP %d; degrading.",
-                operation,
-                response.status_code,
-            )
             return None
 
-        try:
-            data = response.json()
-        except Exception as exc:
-            await _report_error()
-            logger.warning(
-                "Jev %s returned invalid JSON (%s); degrading.",
-                operation,
-                exc,
-            )
-            return None
-
-        if not isinstance(data, Mapping):
-            await _report_error()
-            logger.warning(
-                "Jev %s response root is not a JSON object; degrading.", operation
-            )
-            return None
-
-        raw_response = dict(data)
+        raw_response = resp.data
         if debug_out is not None:
             debug_out["raw_response"] = raw_response
 
-        answers = normalize_decision_answers(data, protocol=self._profile.protocol)
+        answers = normalize_decision_answers(
+            raw_response, protocol=self._profile.protocol
+        )
         if answers is None:
             await _report_error()
             logger.warning(
@@ -929,13 +882,10 @@ class JevClient:
             )
             return None
 
-        raw_model = data.get("model")
+        raw_model = raw_response.get("model")
         model = raw_model if isinstance(raw_model, str) else ""
 
-        input_tokens, cached_tokens, output_tokens, reasoning_tokens = (
-            _extract_jev_usage(data.get("usage"))
-        )
-
+        usage = resp.usage
         latency_ms = max(0.0, (time.monotonic() - started) * 1000.0)
         await emit_usage(
             self._usage_callback,
@@ -944,10 +894,10 @@ class JevClient:
                 scene=scene,
                 model=model.strip() or fallback_model,
                 ok=True,
-                input_tokens=input_tokens,
-                cached_tokens=cached_tokens,
-                output_tokens=output_tokens,
-                reasoning_tokens=reasoning_tokens,
+                input_tokens=usage.input_tokens,
+                cached_tokens=usage.cached_tokens,
+                output_tokens=usage.output_tokens,
+                reasoning_tokens=usage.reasoning_tokens,
                 latency_ms=latency_ms,
             ),
         )
@@ -955,7 +905,7 @@ class JevClient:
         return _NormalizedDecisionResponse(
             answers=answers,
             model=model,
-            input_tokens=input_tokens,
+            input_tokens=usage.input_tokens,
             input_payload=payload,
             raw_response=raw_response,
         )
@@ -972,6 +922,8 @@ class JevClient:
         started: float,
         debug_out: dict[str, Any] | None = None,
     ) -> _NormalizedDecisionResponse | None:
+        _ = headers  # Headers are built by OpenAIChatTransport with gateway profiles.
+
         async def _report_error() -> None:
             latency_ms = max(0.0, (time.monotonic() - started) * 1000.0)
             await emit_usage(
@@ -985,6 +937,7 @@ class JevClient:
                 ),
             )
 
+        assert self._chat_transport is not None
         system_prompt = _build_openai_chat_system_prompt(questions)
         try:
             user_content = json.dumps(
@@ -1004,107 +957,33 @@ class JevClient:
 
         min_tokens = min(4096, max(64, len(questions) * 48 + 32))
         max_tokens = max(self._config.openai_chat_max_tokens, min_tokens)
-        payload: dict[str, Any] = {
-            "model": self._profile.model,
-            "messages": [
+        resp = await self._chat_transport.chat_completions(
+            [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_content},
             ],
-            "temperature": self._config.openai_chat_temperature,
-            "max_tokens": max_tokens,
-            "response_format": {"type": "json_object"},
-        }
-        if self._config.openai_chat_extra_body:
-            for k, v in self._config.openai_chat_extra_body.items():
-                if k not in ("model", "messages"):
-                    payload[k] = copy.deepcopy(v)
+            temperature=self._config.openai_chat_temperature,
+            max_tokens=max_tokens,
+            response_format={"type": "json_object"},
+            extra_body=self._config.openai_chat_extra_body,
+            timeout_sec=self._config.timeout_sec,
+            retry_policy=RetryPolicy(max_retries=0),
+            scene=scene,
+            role_label=f"jev:{operation}",
+            strip_response_format_on_400=True,
+        )
+        if debug_out is not None:
+            debug_out["input_payload"] = resp.request_payload
 
-        client = self._get_http_client()
-        try:
-            if debug_out is not None:
-                debug_out["input_payload"] = payload
-            body_bytes = json.dumps(
-                payload,
-                ensure_ascii=False,
-                allow_nan=False,
-            ).encode("utf-8")
-            response = await client.post(
-                self._endpoint,
-                content=body_bytes,
-                headers=headers,
-                timeout=self._config.timeout_sec,
-            )
-            if response.status_code == 400 and "response_format" in payload:
-                err_lower = response.text.lower()
-                if "response_format" in err_lower or "json_object" in err_lower:
-                    remaining = self._config.timeout_sec - (time.monotonic() - started)
-                    if remaining > 0.1:
-                        logger.info(
-                            "Jev openai_chat %s endpoint rejected response_format; "
-                            "retrying once without it.",
-                            operation,
-                        )
-                        payload = {
-                            k: v for k, v in payload.items() if k != "response_format"
-                        }
-                        if debug_out is not None:
-                            debug_out["input_payload"] = payload
-                        retry_bytes = json.dumps(
-                            payload,
-                            ensure_ascii=False,
-                            allow_nan=False,
-                        ).encode("utf-8")
-                        response = await client.post(
-                            self._endpoint,
-                            content=retry_bytes,
-                            headers=headers,
-                            timeout=remaining,
-                        )
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
+        if not resp.ok or resp.data is None:
             await _report_error()
-            logger.warning(
-                "Jev openai_chat %s request failed (%s: %s); degrading.",
-                operation,
-                type(exc).__name__,
-                exc,
-            )
             return None
 
-        if response.status_code < 200 or response.status_code >= 300:
-            await _report_error()
-            logger.warning(
-                "Jev openai_chat %s returned HTTP %d; degrading.",
-                operation,
-                response.status_code,
-            )
-            return None
-
-        try:
-            data = response.json()
-        except Exception as exc:
-            await _report_error()
-            logger.warning(
-                "Jev openai_chat %s returned invalid JSON (%s); degrading.",
-                operation,
-                exc,
-            )
-            return None
-
-        if not isinstance(data, Mapping):
-            await _report_error()
-            logger.warning(
-                "Jev openai_chat %s response root is not a JSON object; degrading.",
-                operation,
-            )
-            return None
-
-        raw_response = dict(data)
+        raw_response = resp.data
         if debug_out is not None:
             debug_out["raw_response"] = raw_response
 
-        content_text = _extract_chat_message_text(data)
+        content_text = resp.output_text
         if not content_text:
             await _report_error()
             logger.warning(
@@ -1132,13 +1011,10 @@ class JevClient:
             )
             return None
 
-        raw_model = data.get("model")
+        raw_model = raw_response.get("model")
         model = raw_model if isinstance(raw_model, str) else ""
 
-        input_tokens, cached_tokens, output_tokens, reasoning_tokens = (
-            _extract_jev_usage(data.get("usage"))
-        )
-
+        usage = resp.usage
         latency_ms = max(0.0, (time.monotonic() - started) * 1000.0)
         await emit_usage(
             self._usage_callback,
@@ -1147,10 +1023,10 @@ class JevClient:
                 scene=scene,
                 model=model.strip() or fallback_model,
                 ok=True,
-                input_tokens=input_tokens,
-                cached_tokens=cached_tokens,
-                output_tokens=output_tokens,
-                reasoning_tokens=reasoning_tokens,
+                input_tokens=usage.input_tokens,
+                cached_tokens=usage.cached_tokens,
+                output_tokens=usage.output_tokens,
+                reasoning_tokens=usage.reasoning_tokens,
                 latency_ms=latency_ms,
             ),
         )
@@ -1158,8 +1034,8 @@ class JevClient:
         return _NormalizedDecisionResponse(
             answers=answers,
             model=model,
-            input_tokens=input_tokens,
-            input_payload=payload,
+            input_tokens=usage.input_tokens,
+            input_payload=resp.request_payload,
             raw_response=raw_response,
         )
 

@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
-import copy
 import json
 import logging
 import time
@@ -20,17 +18,13 @@ from spectra.config import (
     JevConfig,
     LLMConfig,
 )
-from spectra.jev import (
-    _extract_chat_message_text,
-    _extract_jev_usage,
-    _parse_json_object_from_text,
+from spectra.jev import _parse_json_object_from_text
+from spectra.model_transport import (
+    ModelHttpTransport,
+    OpenAIChatTransport,
+    RetryPolicy,
 )
-from spectra.providers import (
-    OPENROUTER_REFERER,
-    OPENROUTER_TITLE,
-    build_provider_headers,
-    resolve_decision_endpoint,
-)
+from spectra.providers import resolve_openai_compat
 from spectra.usage import UsageCallback, UsageRecord, emit_usage
 
 logger = logging.getLogger(__name__)
@@ -102,6 +96,9 @@ class DirectorResult:
     input_tokens: int = 0
     cached_tokens: int = 0
     output_tokens: int = 0
+    error_body: str = ""
+    reasoning_tokens: int = 0
+    reasoning_content: str = ""
 
 
 def _fail_closed(error: str, latency_ms: float = 0.0, **kw: Any) -> DirectorResult:
@@ -282,42 +279,38 @@ class DirectorClient:
         usage_callback: UsageCallback | None = None,
     ) -> None:
         self._config = config
-        self._http_client = http_client
-        self._owns_client = http_client is None
         self._closed = False
         self._usage_callback = usage_callback
 
         base_url, api_key, model, custom_headers = config.resolve_connection(
             jev=jev_config, llm=llm_config
         )
-        self._endpoint = resolve_decision_endpoint(base_url, protocol="openai_chat")
+        self._compat = resolve_openai_compat(
+            base_url=base_url,
+            model=model,
+            custom_headers=custom_headers,
+            extra_body=config.extra_body,
+        )
+        self._transport = ModelHttpTransport(
+            http_client=http_client,
+            default_timeout_sec=config.timeout_sec,
+        )
+        self._chat_transport = OpenAIChatTransport(
+            profile=self._compat,
+            model=model,
+            api_key=api_key,
+            default_session="spectra:director",
+            transport=self._transport,
+        )
+        self._endpoint = self._chat_transport.endpoint_url
         self._model = model
-
-        gw: dict[str, str] = {}
-        try:
-            host = (
-                (httpx.URL(self._endpoint).host or "").lower().rstrip(".")
-                if self._endpoint
-                else ""
-            )
-        except httpx.InvalidURL:
-            host = ""
-        if host == "openrouter.ai" or host.endswith(".openrouter.ai"):
-            gw.update(
-                {
-                    "HTTP-Referer": OPENROUTER_REFERER,
-                    "X-OpenRouter-Title": OPENROUTER_TITLE,
-                }
-            )
-        if api_key:
-            gw["Authorization"] = f"Bearer {api_key}"
-        self._headers = build_provider_headers(custom_headers, gateway_headers=gw)
-        self._headers.setdefault(
-            "Content-Type", "application/json"
-        ) if "content-type" not in {k.lower() for k in self._headers} else None
 
     def set_usage_callback(self, callback: UsageCallback | None) -> None:
         self._usage_callback = callback
+
+    @property
+    def _http_client(self) -> httpx.AsyncClient | None:
+        return self._transport.http_client
 
     @property
     def endpoint(self) -> str:
@@ -332,16 +325,11 @@ class DirectorClient:
         return bool(self._endpoint and self._model)
 
     def _get_http_client(self) -> httpx.AsyncClient:
-        if self._http_client is None:
-            self._http_client = httpx.AsyncClient(timeout=self._config.timeout_sec)
-            self._owns_client = True
-        return self._http_client
+        return self._transport.get_http_client()
 
     async def close(self) -> None:
         self._closed = True
-        if self._owns_client and self._http_client is not None:
-            client, self._http_client = self._http_client, None
-            await client.aclose()
+        await self._transport.aclose()
 
     async def __aenter__(self) -> Self:
         return self
@@ -405,67 +393,34 @@ class DirectorClient:
         except Exception as exc:
             return await self._fail(started, f"serialize_error:{type(exc).__name__}")
 
-        payload: dict[str, Any] = {
-            "model": self._model,
-            "messages": [
+        resp = await self._chat_transport.chat_completions(
+            [
                 {"role": "system", "content": sys_prompt},
                 {"role": "user", "content": user_str},
             ],
-            "temperature": cfg.temperature,
-            "max_tokens": cfg.max_tokens,
-            "response_format": {"type": "json_object"},
-        }
-        for k, v in (cfg.extra_body or {}).items():
-            if k not in ("model", "messages"):
-                payload[k] = copy.deepcopy(v)
-
-        client = self._get_http_client()
-        try:
-            enc = lambda p: json.dumps(p, ensure_ascii=False, allow_nan=False).encode()  # noqa: E731
-            resp = await client.post(
-                self._endpoint,
-                content=enc(payload),
-                headers=self._headers,
-                timeout=cfg.timeout_sec,
-            )
-            if resp.status_code == 400 and "response_format" in payload:
-                low = resp.text.lower()
-                rem = cfg.timeout_sec - (time.monotonic() - started)
-                if ("response_format" in low or "json_object" in low) and rem > 0.1:
-                    payload = {
-                        k: v for k, v in payload.items() if k != "response_format"
-                    }
-                    resp = await client.post(
-                        self._endpoint,
-                        content=enc(payload),
-                        headers=self._headers,
-                        timeout=rem,
-                    )
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            logger.warning("Director request failed (%s: %s).", type(exc).__name__, exc)
+            temperature=cfg.temperature,
+            max_tokens=cfg.max_tokens,
+            response_format={"type": "json_object"},
+            reasoning_effort=cfg.reasoning_effort,
+            extra_body=cfg.extra_body,
+            timeout_sec=cfg.timeout_sec,
+            retry_policy=RetryPolicy(max_retries=0),
+            scene="director",
+            role_label="director",
+            strip_response_format_on_400=True,
+        )
+        if not resp.ok or resp.data is None:
             return await self._fail(
-                started, f"request_error:{type(exc).__name__}", input_payload=payload
+                started,
+                resp.error_code or "request_error",
+                input_payload=resp.request_payload,
+                error_body=resp.error_body,
+                model=resp.model or self._model,
             )
 
-        if not (200 <= resp.status_code < 300):
-            return await self._fail(
-                started, f"http_{resp.status_code}", input_payload=payload
-            )
-        try:
-            data = resp.json()
-        except Exception:
-            return await self._fail(started, "invalid_http_json", input_payload=payload)
-        if not isinstance(data, Mapping):
-            return await self._fail(
-                started, "non_object_http_json", input_payload=payload
-            )
-
-        raw = dict(data)
-        rm = data.get("model")
-        model = rm.strip() if isinstance(rm, str) and rm.strip() else self._model
-        text = _extract_chat_message_text(data)
+        raw = resp.data
+        model = resp.model or self._model
+        text = resp.output_text
         parsed = _parse_json_object_from_text(text) if text else None
         norm = parse_director_response(parsed) if parsed is not None else None
         if norm is None:
@@ -479,11 +434,20 @@ class DirectorClient:
                 )
             )
             return await self._fail(
-                started, err, input_payload=payload, raw_response=raw, model=model
+                started,
+                err,
+                input_payload=resp.request_payload,
+                raw_response=raw,
+                model=model,
+                reasoning_tokens=resp.usage.reasoning_tokens,
+                reasoning_content=resp.reasoning_content,
             )
 
         updates, decision = norm
-        in_tok, cached_tok, out_tok, r_tok = _extract_jev_usage(data.get("usage"))
+        in_tok = resp.usage.input_tokens
+        cached_tok = resp.usage.cached_tokens
+        out_tok = resp.usage.output_tokens
+        r_tok = resp.usage.reasoning_tokens
         ms = max(0.0, (time.monotonic() - started) * 1000.0)
         await emit_usage(
             self._usage_callback,
@@ -503,7 +467,7 @@ class DirectorClient:
         return DirectorResult(
             updates,
             decision,
-            payload,
+            resp.request_payload,
             raw,
             ms,
             False,
@@ -512,4 +476,7 @@ class DirectorClient:
             in_tok,
             cached_tok,
             out_tok,
+            "",
+            r_tok,
+            resp.reasoning_content,
         )

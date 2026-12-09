@@ -47,6 +47,11 @@ from spectra.memory import (
     format_mid_episode_user_reminder,
 )
 from spectra.messages import MessageStore
+from spectra.model_transport import (
+    sanitize_error_body,
+    sanitize_payload_for_trace,
+    sanitize_text_for_trace,
+)
 from spectra.napcat import (
     GroupMutedError,
     InboundMessage,
@@ -2628,14 +2633,33 @@ class SpectraBot:
             "model": dir_res.model,
             "degraded": dir_res.degraded,
             "error": dir_res.error,
+            "error_body": (
+                sanitize_error_body(dir_res.error_body) if dir_res.error_body else ""
+            ),
             "latency_ms": round(dir_res.latency_ms, 3),
             "input_tokens": dir_res.input_tokens,
             "cached_tokens": dir_res.cached_tokens,
             "output_tokens": dir_res.output_tokens,
+            "reasoning_tokens": dir_res.reasoning_tokens,
+            "reasoning_content": (
+                sanitize_text_for_trace(dir_res.reasoning_content)
+                if dir_res.reasoning_content
+                else ""
+            ),
             "message_updates": [asdict(u) for u in dir_res.message_updates],
             "decision": asdict(dir_res.decision),
             "topic_crud": crud,
             "recalled_memories": list(recalled_memories),
+            "input_payload": (
+                sanitize_payload_for_trace(dir_res.input_payload)
+                if dir_res.input_payload is not None
+                else None
+            ),
+            "raw_response": (
+                sanitize_payload_for_trace(dir_res.raw_response)
+                if dir_res.raw_response is not None
+                else None
+            ),
         }
 
     async def _emit_director_trace(
