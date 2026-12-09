@@ -3140,12 +3140,31 @@ class DirectorConfig(BaseModel):
         description="额外 HTTP 请求头（留空时随回退源继承）。",
     )
     timeout_sec: float = Field(
-        default=8.0,
-        gt=0.0,
+        default=20.0,
+        ge=1.0,
+        le=120.0,
         allow_inf_nan=False,
         title="场控请求超时（秒）",
-        description="单次场控 HTTP 硬超时（秒），超时严格 Fail-Closed 降级。",
+        description=(
+            "单次场控 HTTP 硬超时（秒，1.0~120.0），超时严格 Fail-Closed 降级。"
+        ),
     )
+    reasoning_effort: Literal["", "none", "minimal", "low", "medium", "high"] = Field(
+        default="low",
+        title="场控推理强度",
+        description=(
+            "传给推理模型的 reasoning_effort（none/minimal/low/medium/high）；"
+            "留空表示不传该字段。"
+        ),
+    )
+
+    @field_validator("reasoning_effort", mode="before")
+    @classmethod
+    def _normalize_reasoning_effort(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return value.strip().lower()
+        return value
+
     max_tokens: int = Field(
         default=768,
         ge=64,
@@ -3444,6 +3463,7 @@ HOT_RELOAD_SLEEP_FIELDS: frozenset[str] = frozenset(
 )
 HOT_RELOAD_DIRECTOR_FIELDS: frozenset[str] = frozenset(
     {
+        "reasoning_effort",
         "topic_expire_messages",
         "topic_promote_min_messages",
         "max_active_topics",

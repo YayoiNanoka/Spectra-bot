@@ -17,10 +17,10 @@ from spectra.db import Database
 
 logger = logging.getLogger(__name__)
 
-UsageKind = Literal["llm", "vision", "embedding", "jev"]
+UsageKind = Literal["llm", "vision", "embedding", "jev", "director"]
 UsageWindow = Literal["today", "7d", "30d", "all"]
 
-USAGE_KINDS: tuple[str, ...] = ("llm", "vision", "embedding", "jev")
+USAGE_KINDS: tuple[str, ...] = ("llm", "vision", "embedding", "jev", "director")
 VALID_USAGE_KINDS: frozenset[str] = frozenset(USAGE_KINDS)
 VALID_USAGE_WINDOWS: frozenset[str] = frozenset({"today", "7d", "30d", "all"})
 
