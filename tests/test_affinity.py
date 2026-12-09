@@ -388,83 +388,61 @@ async def test_gate_affinity_estranged_and_tier_thresholds(tmp_path: Path) -> No
             rand_fn=lambda: next(rand_vals, 0.9),
         )
         try:
-            for mid, gid, uid, txt, ment, ts in (
-                ("m1", "g1", "u_est", "大家好", False, 100),
-                ("m2", "g1", "u_est", "@Bot 你好", True, 101),
-                ("m3", None, "u_est", "在吗", True, 102),
-                ("m4", "g2", "u_cls", "今晚吃啥", False, 103),
-            ):
-                db_id = await msg_store.append_message(
-                    group_id=gid,
-                    user_id=uid,
-                    sender_name=uid,
-                    role="user",
-                    content=txt,
-                    created_at=ts,
-                )
-                await gate.submit(_inmsg(db_id, mid, gid, uid, txt, mentioned=ment))
-                await _drain_gate(gate)
+            est_snap = make_affinity_snapshot("u_est", scores["u_est"])
+            cls_snap = make_affinity_snapshot("u_cls", scores["u_cls"])
 
-            assert decisions[0].reason == "filtered_affinity_avoid"
-            assert decisions[1].reason == "filtered_affinity_avoid"
+            # Group guardrails: unmentioned estranged -> avoid; mentioned estranged
+            # with rand=0.2 < 0.5 -> avoid; close unmentioned -> allowed.
             assert (
-                decisions[2].should_reply is True and decisions[2].reason == "private"
+                gate.check_director_guardrails(
+                    "g1",
+                    (_inmsg(1, "m1", "g1", "u_est", "大家好", mentioned=False),),
+                    batch_mentioned=False,
+                    target_user_id="u_est",
+                    affinity=est_snap,
+                )
+                == "filtered_affinity_avoid"
             )
-            assert decisions[3].should_reply is True
-            assert decisions[3].effective_threshold == pytest.approx(0.50)
+            assert (
+                gate.check_director_guardrails(
+                    "g1",
+                    (_inmsg(2, "m2", "g1", "u_est", "@Bot 你好", mentioned=True),),
+                    batch_mentioned=True,
+                    target_user_id="u_est",
+                    affinity=est_snap,
+                )
+                == "filtered_affinity_avoid"
+            )
+            assert (
+                gate.check_director_guardrails(
+                    "g2",
+                    (_inmsg(4, "m4", "g2", "u_cls", "今晚吃啥", mentioned=False),),
+                    batch_mentioned=False,
+                    target_user_id="u_cls",
+                    affinity=cls_snap,
+                )
+                is None
+            )
+
+            # Private chat via EntryGate.submit: estranged with rand=0.8 >= 0.5 replies.
+            db_id = await msg_store.append_message(
+                group_id=None,
+                user_id="u_est",
+                sender_name="u_est",
+                role="user",
+                content="在吗",
+                created_at=102,
+            )
+            await gate.submit(
+                _inmsg(db_id, "m3", None, "u_est", "在吗", mentioned=True)
+            )
+            await _drain_gate(gate)
+
+            assert len(decisions) == 1
+            assert (
+                decisions[0].should_reply is True and decisions[0].reason == "private"
+            )
             assert "affinity" not in json.dumps(jev.states[-1], ensure_ascii=False)
-        finally:
-            await gate.close()
-
-
-async def test_gate_affinity_prob_fallback_multiplier(tmp_path: Path) -> None:
-    cfg = AppConfig.model_validate(
-        {
-            "db": {"path": str(tmp_path / "bot.db")},
-            "gate": {
-                "group_debounce_sec": 0.0,
-                "proactive_mode": "on",
-                "proactive_cooldown_sec": 0.0,
-                "active_reply": {"possibility_reply": 0.2},
-            },
-            "affinity": {"enabled": True},
-        }
-    )
-
-    async def _noop_sleep(_sec: float) -> None:
-        return None
-
-    async with Database(cfg.db.path) as db:
-        msg_store = MessageStore(db)
-        await msg_store.init()
-        decisions: list[GateDecision] = []
-        gate = EntryGate(
-            cfg,
-            msg_store,
-            on_decision=decisions.append,
-            affinity_resolver=lambda u: make_affinity_snapshot(
-                u, 110 if u == "u_tru" else 20
-            ),
-            sleep_fn=_noop_sleep,
-            rand_fn=lambda: 0.30,
-        )
-        try:
-            for idx, uid in enumerate(("u_str", "u_tru"), start=1):
-                db_id = await msg_store.append_message(
-                    group_id=f"g_p{idx}",
-                    user_id=uid,
-                    sender_name=uid,
-                    role="user",
-                    content="随便聊聊",
-                    created_at=200 + idx,
-                )
-                await gate.submit(
-                    _inmsg(db_id, f"mp{idx}", f"g_p{idx}", uid, "随便聊聊")
-                )
-                await _drain_gate(gate)
-            assert decisions[0].reason == "filtered_prob_rejected"
-            assert decisions[1].should_reply is True
-            assert decisions[1].reason == "proactive_astrbot_prob"
         finally:
             await gate.close()
 

@@ -355,19 +355,21 @@ async def test_gate_and_napcat_partial_send_mute_persistence(tmp_path: Path) -> 
                 is_pure_sticker=s,
             )
 
-        await gate._evaluate_and_dispatch(
-            "group:g1", _SessionState(), (_im(1, "g1", "bad", "闭嘴", m=True),)
+        block_reason = gate.check_director_guardrails(
+            "g1",
+            (_im(1, "g1", "bad", "闭嘴", m=True),),
+            batch_mentioned=True,
+            target_user_id="bad",
+            affinity=aff["bad"],
         )
-        assert (
-            "g1" in gate._refusal_until and decs[-1].reason == "filtered_affinity_avoid"
-        )
+        assert "g1" in gate._refusal_until and block_reason == "filtered_affinity_avoid"
         gate._refusal_until.clear()
-        await gate._evaluate_and_dispatch(
-            "group:g1",
-            _SessionState(),
+        target_msg, _ = await gate._select_target_and_affinity(
+            "g1",
             (_im(2, "g1", "good", "嗨"), _im(3, "g1", "bad", "[动画表情]", s=True)),
+            False,
         )
-        assert decs[-1].should_reply and decs[-1].user_id == "good"
+        assert target_msg.user_id == "good"
         await gate._evaluate_and_dispatch(
             "private:99999", _SessionState(), (_im(4, None, "99999", "在吗"),)
         )

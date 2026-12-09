@@ -1505,6 +1505,11 @@ class SpectraBot:
             adapter=self._adapter,
             message_store=self._message_store,
             gate=self._gate,
+            submit_fn=(
+                self._submit_director_group_message
+                if event.group_id is not None
+                else None
+            ),
             details_out=details,
         )
         if outcome == "reversed":
@@ -1921,7 +1926,7 @@ class SpectraBot:
                 if len(context_messages) == prefix_len:
                     fallback_content = self._session_store.format_inbound_batch(
                         decision.messages,
-                        is_group=decision.group_id is not None,
+                        is_group=False,
                     )
                     if fallback_content:
                         context_messages.append(
@@ -2001,20 +2006,7 @@ class SpectraBot:
                     matched_jargon_list = [
                         {"term": j.term, "meaning": j.meaning} for j in matched_jargon
                     ]
-                    reminder = format_jargon_reminder(matched_jargon)
-                    if is_director:
-                        dir_jargon_text = reminder
-                    elif reminder:
-                        for idx in range(len(context_messages) - 1, prefix_len - 1, -1):
-                            if context_messages[idx].get("role") == "user":
-                                base_text = str(
-                                    context_messages[idx].get("content") or ""
-                                )
-                                context_messages[idx] = {
-                                    **context_messages[idx],
-                                    "content": f"{base_text}\n\n{reminder}",
-                                }
-                                break
+                    dir_jargon_text = format_jargon_reminder(matched_jargon)
 
                     already_injected = set(active_session.injected_speaker_ids)
                     self_id = str(decision.self_id).strip()
@@ -2046,26 +2038,8 @@ class SpectraBot:
                         newcomer_entries
                     )
                     if newcomer_reminder:
-                        injected_into_context = is_director
-                        if is_director:
-                            dir_newcomer_text = newcomer_reminder
-                        else:
-                            for idx in range(
-                                len(context_messages) - 1, prefix_len - 1, -1
-                            ):
-                                if context_messages[idx].get("role") == "user":
-                                    base_text = str(
-                                        context_messages[idx].get("content") or ""
-                                    )
-                                    context_messages[idx] = {
-                                        **context_messages[idx],
-                                        "content": (
-                                            f"{base_text}\n\n{newcomer_reminder}"
-                                        ),
-                                    }
-                                    injected_into_context = True
-                                    break
-                        if injected_into_context and newly_injected_ids:
+                        dir_newcomer_text = newcomer_reminder
+                        if newly_injected_ids:
                             pending_injected_ids = newly_injected_ids
                             newcomer_profiles_injected = [
                                 {"user_id": uid, "label": label, "brief": brief}
@@ -2082,20 +2056,7 @@ class SpectraBot:
                 consume_fn = getattr(self._adapter, "consume_unmute_anchor", None)
                 anchor = consume_fn(decision.group_id) if callable(consume_fn) else None
                 if anchor is not None:
-                    unmute_reminder = _format_unmute_reminder(anchor)
-                    if is_director:
-                        dir_unmute_text = unmute_reminder
-                    else:
-                        for idx in range(len(context_messages) - 1, prefix_len - 1, -1):
-                            if context_messages[idx].get("role") == "user":
-                                base_text = str(
-                                    context_messages[idx].get("content") or ""
-                                )
-                                context_messages[idx] = {
-                                    **context_messages[idx],
-                                    "content": f"{base_text}\n\n{unmute_reminder}",
-                                }
-                                break
+                    dir_unmute_text = _format_unmute_reminder(anchor)
 
             if is_director:
                 assert decision.group_id is not None
@@ -2201,15 +2162,11 @@ class SpectraBot:
                 if len(new_user_msgs) >= self._config.jev.still_fits_min_new_messages:
                     threshold = self._config.jev.still_fits_threshold
                     bot_name = self._config.napcat.bot_name
-                    topic_titles = (
-                        {t.id: t.title for t in dir_active_topics}
-                        if is_director
-                        else {}
-                    )
+                    topic_titles = {t.id: t.title for t in dir_active_topics}
                     tid = dir_target_topic_id
                     orig_prefix = (
                         f"[话题:{topic_titles.get(tid, f'#{tid}')}] "
-                        if is_director and tid is not None
+                        if tid is not None
                         else ""
                     )
                     original_batch = [
@@ -2219,7 +2176,7 @@ class SpectraBot:
                     formatted_new_msgs = [
                         (
                             f"[话题:{topic_titles.get(m.topic_id, f'#{m.topic_id}')}] "
-                            if is_director and m.topic_id is not None
+                            if m.topic_id is not None
                             else ""
                         )
                         + f"[{m.sender_name or m.user_id}]: {m.content}"

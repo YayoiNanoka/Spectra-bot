@@ -281,7 +281,7 @@ async def test_bot_proactive_and_poke_trace_payload_capture(tmp_path: Path) -> N
                 content=text,
                 created_at=ts,
             )
-            await bot.gate.submit(
+            await bot._handle_inbound_message(
                 InboundMessage(
                     db_id=db_id,
                     message_id=mid,
@@ -295,8 +295,7 @@ async def test_bot_proactive_and_poke_trace_payload_capture(tmp_path: Path) -> N
                     timestamp=ts,
                 )
             )
-            for task in list(bot.gate._tasks):
-                await task
+            await bot.wait_director_idle()
 
         await bot._handle_poke(
             InboundPokeEvent(
@@ -315,12 +314,15 @@ async def test_bot_proactive_and_poke_trace_payload_capture(tmp_path: Path) -> N
                 "group:100001", [m.id for m in grp_msgs]
             )
         }
-        assert {"mentioned", "filtered_proactive_off", "reverse_poke"} <= set(reasons)
+        assert {"director_mentioned", "filtered_proactive_off", "reverse_poke"} <= set(
+            reasons
+        )
         full = await bot.trace_payload_store.get_payload(
-            reasons["mentioned"]["trace_id"]
+            reasons["director_mentioned"]["trace_id"]
         )
         assert full is not None and set(full["payload"]) == {
             "gate",
+            "director",
             "context",
             "llm",
             "delivery",
@@ -329,7 +331,7 @@ async def test_bot_proactive_and_poke_trace_payload_capture(tmp_path: Path) -> N
         assert len(full["payload"]["llm"]["tool_steps"]) == 2
         assert (
             full["payload"]["delivery"]["reply_db_id"]
-            == reasons["mentioned"]["reply_db_id"]
+            == reasons["director_mentioned"]["reply_db_id"]
         )
         assert reasons["reverse_poke"]["source"] == "poke"
         assert await bot.trace_payload_store.get_payload(

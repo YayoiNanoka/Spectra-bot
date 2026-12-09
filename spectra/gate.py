@@ -1,8 +1,9 @@
-"""Session debounce, local pre-filters, and Jev/AstrBot entry gate.
+"""Private-chat session debounce / Jev effort gate and shared group guardrails.
 
-Coordinates per-session message batching, busy-session protection, local
-zero-cost group pre-filters, System One / Jev proactive + effort routing,
-and AstrBot-aligned ``active_reply`` probabilistic fallback.
+Coordinates per-session message batching and Jev effort routing for private
+chats, while providing shared group-chat hard guardrails (mute, refusal
+cooldown, estranged affinity avoidance, density/hourly caps) and reply-density
+tracking reused by the group Director pipeline.
 """
 
 from __future__ import annotations
@@ -11,7 +12,6 @@ import asyncio
 import inspect
 import logging
 import random
-import re
 import time
 from collections import defaultdict, deque
 from collections.abc import Awaitable, Callable, Sequence
@@ -28,7 +28,6 @@ logger = logging.getLogger(__name__)
 
 _HOUR_SECONDS = 3600.0
 _REFUSAL_NEGATIONS: tuple[str, ...] = ("不要", "不用", "别")
-_PURE_MEDIA_TAG_RE = re.compile(r"\[(?:表情包|图片)(?:[:：][^\]\n]*)?\]|\[表情\]")
 
 
 def _make_session_key(group_id: str | None, user_id: str) -> str:
@@ -60,16 +59,6 @@ def _contains_refusal_keyword(
                     return True
                 start = idx + len(kw)
     return False
-
-
-def _is_pure_media_chatter(batch: Sequence[InboundMessage]) -> bool:
-    """Return ``True`` if every message in ``batch`` is solely stickers/images."""
-    if not batch:
-        return False
-    return all(
-        msg.is_pure_sticker or _PURE_MEDIA_TAG_RE.sub("", msg.content).strip() == ""
-        for msg in batch
-    )
 
 
 @dataclass(slots=True, frozen=True)
@@ -253,68 +242,23 @@ class EntryGate:
             )
 
     async def submit(self, msg: InboundMessage) -> None:
-        """Submit a persisted inbound message to the per-session entry gate."""
+        """Submit a persisted private-chat inbound message to the entry gate."""
         if self._closed:
             return
-
-        session_key = _make_session_key(msg.group_id, msg.user_id)
-
-        if (
-            msg.group_id is not None
-            and self._is_group_muted is not None
-            and self._is_group_muted(msg.group_id)
-        ):
-            decision = GateDecision(
-                session_key=session_key,
-                group_id=msg.group_id,
-                user_id=msg.user_id,
-                self_id=msg.self_id,
-                reply_to_msg_id=msg.message_id,
-                messages=(msg,),
-                batch_mentioned=msg.is_mentioned_bot,
-                should_reply=False,
-                shadow=False,
-                effort="default",
-                reason="filtered_group_muted",
-                jev=None,
-                decision_latency_ms=0.0,
+        if msg.group_id is not None:
+            logger.warning(
+                "EntryGate.submit received group message (group=%s, db_id=%d); "
+                "group chats are handled by Director, ignoring.",
+                msg.group_id,
+                msg.db_id,
             )
-            await self._emit_decision(decision)
             return
 
+        session_key = _make_session_key(None, msg.user_id)
         state = self._sessions.setdefault(session_key, _SessionState())
 
-        has_mentioned_pending = any(m.is_mentioned_bot for m in state.pending)
-        if (
-            state.generating
-            and msg.group_id is not None
-            and not msg.is_mentioned_bot
-            and not has_mentioned_pending
-        ):
-            decision = GateDecision(
-                session_key=session_key,
-                group_id=msg.group_id,
-                user_id=msg.user_id,
-                self_id=msg.self_id,
-                reply_to_msg_id=msg.message_id,
-                messages=(msg,),
-                batch_mentioned=False,
-                should_reply=False,
-                shadow=False,
-                effort="default",
-                reason="filtered_busy",
-                jev=None,
-                decision_latency_ms=0.0,
-            )
-            await self._emit_decision(decision)
-            return
-
         now = self._clock()
-        debounce_sec = (
-            self._config.gate.private_debounce_sec
-            if msg.group_id is None
-            else self._config.gate.group_debounce_sec
-        )
+        debounce_sec = self._config.gate.private_debounce_sec
         max_wait = self._config.gate.max_batch_wait_sec
 
         if not state.pending:
@@ -358,10 +302,7 @@ class EntryGate:
                     slept_until = max(slept_until, target)
                     continue
 
-                is_direct_pending = state.pending[0].group_id is None or any(
-                    m.is_mentioned_bot for m in state.pending
-                )
-                if state.evaluating or (is_direct_pending and state.generating):
+                if state.evaluating or state.generating:
                     wait_event = state.state_changed
                     await wait_event.wait()
                     continue
@@ -416,11 +357,8 @@ class EntryGate:
     async def _build_jev_state(
         self,
         *,
-        group_id: str | None,
         user_id: str,
         batch: tuple[InboundMessage, ...],
-        in_hot_window: bool = False,
-        reply_density: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         bot_name = self._config.napcat.bot_name
         limit = self._config.gate.state_message_limit
@@ -430,16 +368,10 @@ class EntryGate:
         prior_rows: list[MessageRecord] = []
 
         while True:
-            if group_id is not None:
-                rows = await self._message_store.get_group_messages(
-                    group_id,
-                    limit=fetch_limit,
-                )
-            else:
-                rows = await self._message_store.get_private_messages(
-                    user_id,
-                    limit=fetch_limit,
-                )
+            rows = await self._message_store.get_private_messages(
+                user_id,
+                limit=fetch_limit,
+            )
 
             prior_rows = [rec for rec in rows if rec.id < min_batch_db_id]
             if (
@@ -460,16 +392,13 @@ class EntryGate:
             for rec in recent_rows
         ]
         latest_batch = [f"[{m.sender_name}]: {m.content}" for m in batch]
-        state: dict[str, Any] = {
-            "chat_type": "group" if group_id is not None else "private",
+        return {
+            "chat_type": "private",
             "bot_name": bot_name,
             "recent_messages": recent_messages,
             "latest_batch": latest_batch,
-            "in_hot_window": in_hot_window,
+            "in_hot_window": False,
         }
-        if reply_density is not None:
-            state["reply_density"] = reply_density
-        return state
 
     def _is_locked_owner(
         self,
@@ -541,421 +470,75 @@ class EntryGate:
         batch: tuple[InboundMessage, ...],
     ) -> None:
         started = self._clock()
-        group_id = batch[0].group_id
         batch_mentioned = any(m.is_mentioned_bot for m in batch)
         target, affinity = await self._select_target_and_affinity(
-            group_id, batch, batch_mentioned
+            None, batch, batch_mentioned
         )
 
         def make_decision(
             *,
             should_reply: bool,
-            shadow: bool,
             effort: EffortLevel,
             reason: str,
             jev: JevDecision | None = None,
-            effective_threshold: float | None = None,
         ) -> GateDecision:
             latency_ms = max(0.0, (self._clock() - started) * 1000.0)
             return GateDecision(
                 session_key=session_key,
-                group_id=group_id,
+                group_id=None,
                 user_id=target.user_id,
                 self_id=target.self_id,
                 reply_to_msg_id=target.message_id,
                 messages=batch,
                 batch_mentioned=batch_mentioned,
                 should_reply=should_reply,
-                shadow=shadow,
+                shadow=False,
                 effort=effort,
                 reason=reason,
                 jev=jev,
                 decision_latency_ms=latency_ms,
-                effective_threshold=effective_threshold,
             )
-
-        # 0. Muted group short-circuit (covers groups muted during debounce).
-        if self._group_is_muted(group_id):
-            await self._emit_decision(
-                make_decision(
-                    should_reply=False,
-                    shadow=False,
-                    effort="default",
-                    reason="filtered_group_muted",
-                )
-            )
-            return
-
-        # 1. Direct wake: private chat or group batch containing @Bot / reply-to-bot.
-        gate_cfg = self._config.gate
-        if group_id is None or batch_mentioned:
-            has_refusal = bool(
-                group_id is not None
-                and batch_mentioned
-                and _contains_refusal_keyword(batch, gate_cfg.refusal_keywords)
-            )
-            if has_refusal and group_id is not None:
-                if gate_cfg.refusal_cooldown_sec > 0.0:
-                    self._refusal_until[group_id] = (
-                        self._clock() + gate_cfg.refusal_cooldown_sec
-                    )
-            if self._is_estranged(target.user_id, affinity):
-                avoid_prob = self._config.affinity.estranged_avoid_direct_prob
-                if avoid_prob > 0.0 and self._rand() < avoid_prob:
-                    await self._emit_decision(
-                        make_decision(
-                            should_reply=False,
-                            shadow=False,
-                            effort="default",
-                            reason="filtered_affinity_avoid",
-                        )
-                    )
-                    return
-            if group_id is not None and batch_mentioned and not has_refusal:
-                self._refusal_until.pop(group_id, None)
-            jev_res: JevDecision | None = None
-            effort: EffortLevel = "default"
-            if self._config.jev.is_configured:
-                jev_state = await self._build_jev_state(
-                    group_id=group_id,
-                    user_id=target.user_id,
-                    batch=batch,
-                )
-                jev_res = await self._jev_client.evaluate(
-                    jev_state,
-                    include_should_reply=False,
-                )
-                effort = jev_res.effort
-
-            while state.generating:
-                if self._closed:
-                    return
-                wait_event = state.state_changed
-                await wait_event.wait()
-            if self._closed:
-                return
-            if self._group_is_muted(group_id):
-                await self._emit_decision(
-                    make_decision(
-                        should_reply=False,
-                        shadow=False,
-                        effort="default",
-                        reason="filtered_group_muted",
-                        jev=jev_res,
-                    )
-                )
-                return
-
-            reason = "private" if group_id is None else "mentioned"
-            decision = make_decision(
-                should_reply=True,
-                shadow=False,
-                effort=effort,
-                reason=reason,
-                jev=jev_res,
-            )
-            await self._run_trigger_locked(state, decision, is_proactive=False)
-            return
-
-        # 2. Unmentioned group chatter: local zero-cost pre-filters in strict order.
-        if gate_cfg.proactive_mode == "off":
-            await self._emit_decision(
-                make_decision(
-                    should_reply=False,
-                    shadow=False,
-                    effort="default",
-                    reason="filtered_proactive_off",
-                )
-            )
-            return
-
-        whitelist = gate_cfg.active_reply.whitelist
-        if whitelist and group_id not in whitelist:
-            await self._emit_decision(
-                make_decision(
-                    should_reply=False,
-                    shadow=False,
-                    effort="default",
-                    reason="filtered_whitelist",
-                )
-            )
-            return
-
-        now = self._clock()
-        last_bot = self._last_bot_reply_at.get(group_id)
-        in_hot_window = (
-            gate_cfg.hot_window_sec > 0.0
-            and last_bot is not None
-            and (now - last_bot) <= gate_cfg.hot_window_sec
-        )
-
-        if in_hot_window and _contains_refusal_keyword(
-            batch, gate_cfg.refusal_keywords
-        ):
-            if gate_cfg.refusal_cooldown_sec > 0.0:
-                self._refusal_until[group_id] = now + gate_cfg.refusal_cooldown_sec
-            await self._emit_decision(
-                make_decision(
-                    should_reply=False,
-                    shadow=False,
-                    effort="default",
-                    reason="filtered_refusal_cooldown",
-                )
-            )
-            return
-
-        if now < self._refusal_until.get(group_id, 0.0):
-            await self._emit_decision(
-                make_decision(
-                    should_reply=False,
-                    shadow=False,
-                    effort="default",
-                    reason="filtered_refusal_cooldown",
-                )
-            )
-            return
 
         if self._is_estranged(target.user_id, affinity):
-            await self._emit_decision(
-                make_decision(
-                    should_reply=False,
-                    shadow=False,
-                    effort="default",
-                    reason="filtered_affinity_avoid",
-                )
-            )
-            return
-
-        if state.generating:
-            await self._emit_decision(
-                make_decision(
-                    should_reply=False,
-                    shadow=False,
-                    effort="default",
-                    reason="filtered_busy",
-                )
-            )
-            return
-
-        if batch[-1].starts_with_at_other or (
-            batch[0].starts_with_at_other
-            and all(m.user_id == batch[0].user_id for m in batch)
-        ):
-            await self._emit_decision(
-                make_decision(
-                    should_reply=False,
-                    shadow=False,
-                    effort="default",
-                    reason="filtered_at_other",
-                )
-            )
-            return
-
-        if not in_hot_window and _is_pure_media_chatter(batch):
-            pass_prob = gate_cfg.pure_sticker_pass_prob
-            if pass_prob <= 0.0 or self._rand() >= pass_prob:
+            avoid_prob = self._config.affinity.estranged_avoid_direct_prob
+            if avoid_prob > 0.0 and self._rand() < avoid_prob:
                 await self._emit_decision(
                     make_decision(
                         should_reply=False,
-                        shadow=False,
                         effort="default",
-                        reason="filtered_sticker_spam",
+                        reason="filtered_affinity_avoid",
                     )
                 )
                 return
 
-        d_factor, recent_replies = self.density_factor(group_id, now)
-        if gate_cfg.density_limit_enabled and d_factor <= 0.0:
-            await self._emit_decision(
-                make_decision(
-                    should_reply=False,
-                    shadow=False,
-                    effort="default",
-                    reason="filtered_density_cap",
-                )
-            )
-            return
-
-        timestamps = self._proactive_timestamps[group_id]
-        while timestamps and (now - timestamps[0]) >= _HOUR_SECONDS:
-            timestamps.popleft()
-        if len(timestamps) >= gate_cfg.proactive_max_per_hour:
-            await self._emit_decision(
-                make_decision(
-                    should_reply=False,
-                    shadow=False,
-                    effort="default",
-                    reason="filtered_hourly_cap",
-                )
-            )
-            return
-
-        last_proactive = self._last_proactive_at.get(group_id)
-        if (
-            not in_hot_window
-            and last_proactive is not None
-            and (now - last_proactive) < gate_cfg.proactive_cooldown_sec
-        ):
-            await self._emit_decision(
-                make_decision(
-                    should_reply=False,
-                    shadow=False,
-                    effort="default",
-                    reason="filtered_cooldown",
-                )
-            )
-            return
-
-        # 3. Model / probability gate.
+        jev_res: JevDecision | None = None
+        effort: EffortLevel = "default"
         if self._config.jev.is_configured:
-            reply_density = (
-                {
-                    "recent_replies": recent_replies,
-                    "max_replies": gate_cfg.density_max_replies,
-                    "fatigue_factor": round(d_factor, 3),
-                }
-                if gate_cfg.density_limit_enabled
-                else None
-            )
             jev_state = await self._build_jev_state(
-                group_id=group_id,
                 user_id=target.user_id,
                 batch=batch,
-                in_hot_window=in_hot_window,
-                reply_density=reply_density,
             )
-            effective_threshold = self._config.jev.reply_threshold
-            if in_hot_window and d_factor >= 1.0:
-                effective_threshold = max(
-                    0.05,
-                    effective_threshold - gate_cfg.hot_window_jev_relax,
-                )
-            elif d_factor < 1.0:
-                effective_threshold = min(
-                    0.95,
-                    effective_threshold + (1.0 - d_factor) * 0.25,
-                )
-            if affinity is not None:
-                offset = float(
-                    self._config.affinity.jev_threshold_offsets.get(affinity.tier, 0.0)
-                )
-                effective_threshold = min(0.98, max(0.05, effective_threshold + offset))
             jev_res = await self._jev_client.evaluate(
                 jev_state,
-                include_should_reply=True,
-                reply_threshold_override=effective_threshold,
+                include_should_reply=False,
             )
+            effort = jev_res.effort
+
+        while state.generating:
             if self._closed:
                 return
-            if jev_res.degraded:
-                await self._emit_decision(
-                    make_decision(
-                        should_reply=False,
-                        shadow=False,
-                        effort="default",
-                        reason="filtered_jev_degraded",
-                        jev=jev_res,
-                        effective_threshold=effective_threshold,
-                    )
-                )
-                return
-            if not jev_res.should_reply:
-                await self._emit_decision(
-                    make_decision(
-                        should_reply=False,
-                        shadow=False,
-                        effort=jev_res.effort,
-                        reason="filtered_jev_rejected",
-                        jev=jev_res,
-                        effective_threshold=effective_threshold,
-                    )
-                )
-                return
-            if gate_cfg.proactive_mode == "shadow":
-                await self._emit_decision(
-                    make_decision(
-                        should_reply=False,
-                        shadow=True,
-                        effort=jev_res.effort,
-                        reason="shadow_jev",
-                        jev=jev_res,
-                        effective_threshold=effective_threshold,
-                    )
-                )
-                return
-            if state.generating:
-                await self._emit_decision(
-                    make_decision(
-                        should_reply=False,
-                        shadow=False,
-                        effort=jev_res.effort,
-                        reason="filtered_busy",
-                        jev=jev_res,
-                        effective_threshold=effective_threshold,
-                    )
-                )
-                return
-            if self._group_is_muted(group_id):
-                await self._emit_decision(
-                    make_decision(
-                        should_reply=False,
-                        shadow=False,
-                        effort="default",
-                        reason="filtered_group_muted",
-                        jev=jev_res,
-                        effective_threshold=effective_threshold,
-                    )
-                )
-                return
-            decision = make_decision(
-                should_reply=True,
-                shadow=False,
-                effort=jev_res.effort,
-                reason="proactive_jev",
-                jev=jev_res,
-                effective_threshold=effective_threshold,
-            )
-            await self._run_trigger_locked(state, decision, is_proactive=True)
+            wait_event = state.state_changed
+            await wait_event.wait()
+        if self._closed:
             return
 
-        # Fallback: AstrBot active_reply possibility_reply.
-        prob = gate_cfg.active_reply.possibility_reply
-        if in_hot_window:
-            prob = max(prob, gate_cfg.hot_window_prob_boost)
-        effective_prob = prob * d_factor
-        if affinity is not None:
-            mult = float(
-                self._config.affinity.active_reply_multipliers.get(affinity.tier, 1.0)
-            )
-            effective_prob = min(1.0, max(0.0, effective_prob * max(0.0, mult)))
-        passed = False if effective_prob <= 0.0 else (self._rand() < effective_prob)
-        if not passed:
-            await self._emit_decision(
-                make_decision(
-                    should_reply=False,
-                    shadow=False,
-                    effort="default",
-                    reason="filtered_prob_rejected",
-                )
-            )
-            return
-        if gate_cfg.proactive_mode == "shadow":
-            await self._emit_decision(
-                make_decision(
-                    should_reply=False,
-                    shadow=True,
-                    effort="default",
-                    reason="shadow_astrbot_prob",
-                )
-            )
-            return
         decision = make_decision(
             should_reply=True,
-            shadow=False,
-            effort="default",
-            reason="proactive_astrbot_prob",
+            effort=effort,
+            reason="private",
+            jev=jev_res,
         )
-        await self._run_trigger_locked(state, decision, is_proactive=True)
+        await self._run_trigger_locked(state, decision)
 
     def record_group_reply(
         self,
@@ -988,6 +571,8 @@ class EntryGate:
         """Enforce physical hard guardrails for a group Director batch."""
         gate_cfg = self._config.gate
         now = self._clock()
+        if self._group_is_muted(group_id):
+            return "filtered_group_muted"
         if batch_mentioned:
             has_refusal = _contains_refusal_keyword(batch, gate_cfg.refusal_keywords)
             if has_refusal and gate_cfg.refusal_cooldown_sec > 0.0:
@@ -1039,8 +624,6 @@ class EntryGate:
         self,
         state: _SessionState,
         decision: GateDecision,
-        *,
-        is_proactive: bool,
     ) -> None:
         current_task = asyncio.current_task()
         state.generating = True
@@ -1049,11 +632,9 @@ class EntryGate:
             state.notify_state_changed()
         try:
             await self._emit_decision(decision)
-            if self._on_trigger is None:
-                succeeded = True
-            else:
+            if self._on_trigger is not None:
                 try:
-                    result = await self._on_trigger(decision)
+                    await self._on_trigger(decision)
                 except asyncio.CancelledError:
                     raise
                 except Exception:
@@ -1063,21 +644,6 @@ class EntryGate:
                         decision.session_key,
                         decision.reason,
                     )
-                    succeeded = False
-                else:
-                    succeeded = result is not False
-
-            if succeeded and decision.group_id is not None:
-                done_now = self._clock()
-                self._last_bot_reply_at[decision.group_id] = done_now
-                dq = self._bot_reply_timestamps[decision.group_id]
-                dq.append(done_now)
-                window = self._config.gate.density_window_sec
-                while dq and (done_now - dq[0]) >= window:
-                    dq.popleft()
-                if is_proactive:
-                    self._last_proactive_at[decision.group_id] = done_now
-                    self._proactive_timestamps[decision.group_id].append(done_now)
         finally:
             state.generating = False
             state.notify_state_changed()
