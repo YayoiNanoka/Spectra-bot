@@ -69,6 +69,10 @@
           <span class="rail-nav-icon" aria-hidden="true">&#9636;</span>
           <span class="rail-nav-label">用量统计</span>
         </button>
+        <button id="mode-model-calls" class="rail-nav-item" type="button" role="tab" aria-selected="false" data-page="model-calls">
+          <span class="rail-nav-icon" aria-hidden="true">&#9889;</span>
+          <span class="rail-nav-label">模型调用</span>
+        </button>
       </nav>
 
       <div class="app-rail-footer">
@@ -188,6 +192,10 @@
                 </div>
               </div>
               <div class="chat-stream-actions">
+                <div id="chat-subview-tabs" class="view-toggle chat-subview-tabs" role="tablist" aria-label="聊天室子视图">
+                  <button id="chat-subview-stream" class="toggle-btn active" type="button" role="tab" aria-selected="true" data-chat-subview="stream">消息流</button>
+                  <button id="chat-subview-bg" class="toggle-btn" type="button" role="tab" aria-selected="false" data-chat-subview="bg">后台调用</button>
+                </div>
                 <button
                   id="chat-group-dry-run-toggle"
                   type="button"
@@ -228,7 +236,7 @@
               </div>
             </div>
 
-            <div class="chat-stream-filters">
+            <div id="chat-stream-filters" class="chat-stream-filters">
               <input
                 id="chat-msg-search"
                 class="text-input chat-msg-search-input"
@@ -237,13 +245,14 @@
                 autocomplete="off"
                 aria-label="筛选消息关键词"
               />
+              <div id="chat-call-filter-chips" class="view-toggle chat-call-filter-chips" role="group" aria-label="模型调用筛选">
+                <button class="toggle-btn active" type="button" data-chat-call-filter="all" aria-pressed="true">全部</button>
+                <button class="toggle-btn" type="button" data-chat-call-filter="has_calls" aria-pressed="false">有模型调用</button>
+                <button class="toggle-btn" type="button" data-chat-call-filter="errors" aria-pressed="false">仅异常</button>
+              </div>
               <label class="sticker-toggle-label">
                 <input id="chat-filter-bot-only" type="checkbox" />
                 <span>仅 Bot 相关</span>
-              </label>
-              <label class="sticker-toggle-label">
-                <input id="chat-filter-errors-only" type="checkbox" />
-                <span>仅异常</span>
               </label>
               <span id="chat-stream-status" class="chat-stream-status mono"></span>
             </div>
@@ -256,6 +265,15 @@
               </div>
               <div id="chat-messages-stream" class="chat-messages-stream">
                 <div class="loading-state">请选择左侧会话查看 QQ 聊天室回放与全链路 Trace。</div>
+              </div>
+            </div>
+            <div id="chat-bg-calls-pane" class="chat-bg-calls-pane hidden">
+              <div class="chat-bg-calls-head">
+                <span id="chat-bg-calls-summary" class="chat-stream-status mono">本会话后台异步模型调用</span>
+                <button id="btn-chat-bg-refresh" class="btn btn-secondary btn-sm" type="button">刷新后台调用</button>
+              </div>
+              <div id="chat-bg-calls-list" class="chat-bg-calls-list">
+                <div class="loading-state">请选择会话查看后台异步模型调用。</div>
               </div>
             </div>
             <button
@@ -283,14 +301,19 @@
               <div class="chat-drawer-title-group">
                 <div class="chat-drawer-title-row">
                   <h3 class="chat-drawer-title">全链路 Trace 透视</h3>
+                  <button id="btn-chat-trace-expand" class="btn btn-secondary btn-sm hidden" type="button" title="宽屏透视模型输入输出">&#10530; 放大查看</button>
                   <button id="btn-chat-copy-llm-msgs" class="btn btn-secondary btn-sm hidden" type="button">复制 LLM Messages</button>
                   <button id="btn-chat-drawer-close" class="icon-btn chat-drawer-close-btn" type="button" title="收起 Trace 面板" aria-label="收起 Trace 面板">&times;</button>
                 </div>
                 <div id="chat-drawer-meta" class="chat-drawer-meta"></div>
+                <div id="chat-drawer-tabs" class="view-toggle chat-drawer-tabs" role="tablist" aria-label="Trace 视图切换">
+                  <button id="chat-drawer-tab-calls" class="toggle-btn active" type="button" role="tab" aria-selected="true" data-drawer-tab="calls">模型请求 (0)</button>
+                  <button id="chat-drawer-tab-pipeline" class="toggle-btn" type="button" role="tab" aria-selected="false" data-drawer-tab="pipeline">业务流水线</button>
+                </div>
               </div>
             </div>
             <div id="chat-drawer-body" class="chat-drawer-body">
-              <div class="loading-state">点击任意消息气泡或 Trace 状态胶囊即可透视四阶段流水线。</div>
+              <div class="loading-state">点击任意消息气泡或 Trace 状态胶囊即可透视模型请求与流水线。</div>
             </div>
           </aside>
         </div>
@@ -655,6 +678,49 @@
           </article>
         </section>
 
+        <section id="page-model-calls" class="editor-view hidden" data-page="model-calls">
+          <div class="persona-header">
+            <div>
+              <h2 class="section-heading">全站模型调用流水</h2>
+              <p class="section-desc">
+                统一浏览聊天室主链路与后台异步任务（识图、场控、记忆沉淀、画像合成、日记、Embedding、Jev）的真实模型请求与响应。
+              </p>
+            </div>
+            <div class="persona-header-actions">
+              <span id="mc-count-pill" class="pill mono">0 条</span>
+              <button id="btn-mc-refresh" class="btn btn-secondary" type="button">刷新</button>
+            </div>
+          </div>
+
+          <div class="mc-filters-bar">
+            <div id="mc-scope-tabs" class="view-toggle" role="tablist" aria-label="调用范围筛选">
+              <button class="toggle-btn active" type="button" role="tab" aria-selected="true" data-mc-scope="all">全部</button>
+              <button class="toggle-btn" type="button" role="tab" aria-selected="false" data-mc-scope="bg">仅后台任务</button>
+              <button class="toggle-btn" type="button" role="tab" aria-selected="false" data-mc-scope="errors">仅异常</button>
+            </div>
+            <select id="mc-scene-filter" class="select-input mc-scene-select" aria-label="按场景筛选">
+              <option value="">全部场景</option>
+            </select>
+            <input
+              id="mc-session-filter"
+              class="text-input mc-session-input"
+              type="search"
+              placeholder="按会话 Key 筛选（如 group:123）..."
+              autocomplete="off"
+              aria-label="按会话筛选"
+            />
+          </div>
+
+          <article class="overview-panel mc-table-panel">
+            <div id="mc-table-wrap" class="usage-table-wrap">
+              <div class="loading-state">正在加载模型调用流水...</div>
+            </div>
+            <div class="mc-load-more-wrap">
+              <button id="btn-mc-load-more" class="btn btn-secondary hidden" type="button">加载更多</button>
+            </div>
+          </article>
+        </section>
+
         <section id="settings-view" class="editor-view settings-view hidden">
           <div class="settings-topbar">
             <div class="settings-topbar-left">
@@ -900,6 +966,24 @@
           <button id="sticker-modal-save" class="btn btn-primary" type="submit">保存并重算向量</button>
         </div>
       </form>
+    </div>
+  </div>
+
+  <div id="mc-modal" class="modal-backdrop mc-modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="mc-modal-title">
+    <div class="mc-modal-card">
+      <div class="mc-modal-header">
+        <div class="mc-modal-title-group">
+          <h2 id="mc-modal-title" class="mc-modal-title">模型调用透视</h2>
+          <div id="mc-modal-meta" class="chat-drawer-meta"></div>
+        </div>
+        <button id="mc-modal-close" class="icon-btn" type="button" title="关闭透视 (Esc)" aria-label="关闭透视">&times;</button>
+      </div>
+      <div class="mc-modal-body">
+        <aside id="mc-modal-list" class="mc-modal-list" aria-label="调用列表"></aside>
+        <div id="mc-modal-detail" class="mc-modal-detail">
+          <div class="loading-state">请选择左侧调用记录查看详情。</div>
+        </div>
+      </div>
     </div>
   </div>
 
