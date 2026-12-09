@@ -685,6 +685,7 @@ async def test_run_bot_starts_and_closes_webui_when_enabled(
             message_store: Any = None,
             session_store: Any = None,
             trace_payload_store: Any = None,
+            model_call_store: Any = None,
             usage_store: Any = None,
             uptime_provider: Any = None,
             adapter: Any = None,

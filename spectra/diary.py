@@ -30,6 +30,7 @@ from spectra.jev import JevClient
 from spectra.llm import LLMClient, ToolSpec
 from spectra.memory import MemoryStore
 from spectra.messages import MessageRecord, MessageStore, _row_to_record
+from spectra.model_transport import model_call_scope
 from spectra.napcat import NapCatAdapter
 from spectra.owner_channel import OwnerChannel
 from spectra.personas import PersonaStore
@@ -718,6 +719,20 @@ class DiaryManager:
         weight: float,
         sem: asyncio.Semaphore,
     ) -> SessionDiaryRecord | None:
+        with model_call_scope(trace_id=None, session_key=cand["session_key"]):
+            return await self._run_subagent_body(
+                diary_date, cand, worth_score=worth_score, weight=weight, sem=sem
+            )
+
+    async def _run_subagent_body(
+        self,
+        diary_date: str,
+        cand: dict[str, Any],
+        *,
+        worth_score: float,
+        weight: float,
+        sem: asyncio.Semaphore,
+    ) -> SessionDiaryRecord | None:
         async with sem:
             gid, uid, skey = cand["group_id"], cand["user_id"], cand["session_key"]
             persona = await self._persona_store.resolve_effective_persona(
@@ -873,13 +888,22 @@ class DiaryManager:
         self, diary_date: str, *, force: bool = False
     ) -> DailyDiaryRecord | None:
         """Generate (or fetch) the daily diary for ``diary_date`` under a lock."""
-        rec, _ = await self._generate_for_date_with_status(diary_date, force=force)
+        with model_call_scope(trace_id=None, session_key=f"diary:{diary_date}"):
+            rec, _ = await self._generate_for_date_with_status(diary_date, force=force)
         return rec
 
     async def _generate_for_date_with_status(
         self, diary_date: str, *, force: bool = False
     ) -> tuple[DailyDiaryRecord | None, bool]:
         """Return ``(daily_diary, is_truly_empty)`` under ``self._lock``."""
+        with model_call_scope(trace_id=None, session_key=f"diary:{diary_date}"):
+            return await self._generate_for_date_with_status_body(
+                diary_date, force=force
+            )
+
+    async def _generate_for_date_with_status_body(
+        self, diary_date: str, *, force: bool = False
+    ) -> tuple[DailyDiaryRecord | None, bool]:
         async with self._lock:
             if not force:
                 existing = await self._store.get_daily_diary(diary_date)

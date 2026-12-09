@@ -35,6 +35,7 @@ from spectra.jev import JevClient
 from spectra.llm import LLMClient, ToolSpec
 from spectra.memory import MemoryStore, build_recall_memory_tool
 from spectra.messages import MessageStore
+from spectra.model_transport import model_call_scope
 from spectra.napcat import (
     NapCatAdapter,
     OutboundSticker,
@@ -536,6 +537,19 @@ class ProactiveChatScheduler:
         return triggered_users
 
     async def _trigger_for_user(
+        self,
+        uid: str,
+        *,
+        state: ProactiveStateRecord,
+        now_ts: int,
+        local_dt: datetime,
+    ) -> bool:
+        with model_call_scope(trace_id=None, session_key=f"private:{uid}"):
+            return await self._trigger_for_user_body(
+                uid, state=state, now_ts=now_ts, local_dt=local_dt
+            )
+
+    async def _trigger_for_user_body(
         self,
         uid: str,
         *,

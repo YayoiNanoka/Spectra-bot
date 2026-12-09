@@ -22,6 +22,8 @@ from aiocqhttp import CQHttp
 
 from spectra.config import AppConfig, SegmentedReplyConfig
 from spectra.messages import MessageStore
+from spectra.model_calls import capture_model_call_ids
+from spectra.model_transport import model_call_scope
 from spectra.sanitizer import clean_assistant_text
 from spectra.vision import ImageCaptioner
 
@@ -196,6 +198,7 @@ class InboundMessage:
     timestamp: int
     reply_to_message_id: str | None = None
     is_pure_sticker: bool = False
+    vision_call_ids: tuple[int, ...] = ()
 
 
 def _extract_inner_summary(summary: str) -> str:
@@ -854,6 +857,18 @@ class NapCatAdapter:
             now=now_dt,
         )
 
+        vision_call_ids: list[int] = []
+        msg_session_key = (
+            f"group:{group_id}" if group_id is not None else f"private:{user_id}"
+        )
+
+        async def _call_vision(coro: Any) -> Any:
+            with (
+                model_call_scope(session_key=msg_session_key),
+                capture_model_call_ids(vision_call_ids),
+            ):
+                return await coro
+
         for seg in raw_segments:
             if not isinstance(seg, Mapping):
                 continue
@@ -951,11 +966,13 @@ class NapCatAdapter:
                             self._captioner, "caption_with_media", None
                         )
                         if callable(cap_with_media):
-                            caption, media_sha, media_mime = await cap_with_media(
-                                source
+                            caption, media_sha, media_mime = await _call_vision(
+                                cap_with_media(source)
                             )
                         else:
-                            caption = await self._captioner.caption(source)
+                            caption = await _call_vision(
+                                self._captioner.caption(source)
+                            )
                     label = caption or _extract_inner_summary(summary)
                     if label:
                         tokens.append((False, f"[表情包: {label}]"))
@@ -985,8 +1002,8 @@ class NapCatAdapter:
                             self._captioner, "analyze_inbound_image", None
                         )
                         if callable(analyze_with_media):
-                            typed_res, media_sha, media_mime = await analyze_with_media(
-                                source
+                            typed_res, media_sha, media_mime = await _call_vision(
+                                analyze_with_media(source)
                             )
                             if typed_res is not None:
                                 typed_tag = typed_res.format_tag(
@@ -995,7 +1012,7 @@ class NapCatAdapter:
                                 media_category = typed_res.category
                                 media_caption = typed_res.summary or typed_res.ocr_text
                         elif callable(analyze_fn):
-                            typed_res = await analyze_fn(source)
+                            typed_res = await _call_vision(analyze_fn(source))
                             if typed_res is not None:
                                 typed_tag = typed_res.format_tag(
                                     nsfw_mode=self._config.vision.nsfw_mode
@@ -1003,7 +1020,9 @@ class NapCatAdapter:
                                 media_category = typed_res.category
                                 media_caption = typed_res.summary or typed_res.ocr_text
                         else:
-                            caption = await self._captioner.caption(source)
+                            caption = await _call_vision(
+                                self._captioner.caption(source)
+                            )
                             if caption:
                                 typed_tag = f"[图片: {caption}]"
                                 media_caption = caption
@@ -1059,9 +1078,11 @@ class NapCatAdapter:
                         self._captioner, "caption_with_media", None
                     )
                     if callable(cap_with_media):
-                        caption, media_sha, media_mime = await cap_with_media(source)
+                        caption, media_sha, media_mime = await _call_vision(
+                            cap_with_media(source)
+                        )
                     else:
-                        caption = await self._captioner.caption(source)
+                        caption = await _call_vision(self._captioner.caption(source))
                 summary = str(data.get("summary") or "").strip()
                 label = caption or _extract_inner_summary(summary)
                 if label:
@@ -1124,6 +1145,7 @@ class NapCatAdapter:
             timestamp=timestamp,
             reply_to_message_id=reply_to_message_id,
             is_pure_sticker=is_pure_sticker,
+            vision_call_ids=tuple(vision_call_ids),
         )
 
         if self._on_message is not None:

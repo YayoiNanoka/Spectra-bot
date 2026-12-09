@@ -79,7 +79,7 @@ def test_default_config_values() -> None:
     assert cfg.vision.prompt == DEFAULT_VISION_PROMPT
     assert cfg.vision.montage_prompt_note == DEFAULT_MONTAGE_PROMPT_NOTE
     assert cfg.vision.max_size == 1280
-    assert cfg.vision.reasoning_effort == ""
+    assert cfg.vision.reasoning_effort == "low"
     assert cfg.vision.custom_headers == {}
     assert cfg.vision.extra_body == {}
     assert not hasattr(cfg.vision, "max_input_bytes")

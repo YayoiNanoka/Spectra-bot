@@ -47,10 +47,14 @@ from spectra.memory import (
     format_mid_episode_user_reminder,
 )
 from spectra.messages import MessageStore
+from spectra.model_calls import ModelCallStore
 from spectra.model_transport import (
+    get_global_model_call_observer,
+    model_call_scope,
     sanitize_error_body,
     sanitize_payload_for_trace,
     sanitize_text_for_trace,
+    set_global_model_call_observer,
 )
 from spectra.napcat import (
     GroupMutedError,
@@ -330,6 +334,9 @@ class SpectraBot:
         self._prompt_loader: PromptLoader | None = None
         self._trace_logger: TraceLogger | None = None
         self._trace_payload_store: TracePayloadStore | None = None
+        self._model_call_store: ModelCallStore | None = None
+        self._registered_model_call_observer: Any = None
+        self._prev_model_call_observer: Any = None
         self._gate: EntryGate | None = None
         self._started_at: float | None = None
         self._owner_turn_lock = asyncio.Lock()
@@ -416,6 +423,11 @@ class SpectraBot:
     def trace_payload_store(self) -> TracePayloadStore | None:
         """Return the active :class:`TracePayloadStore`, if initialized."""
         return self._trace_payload_store
+
+    @property
+    def model_call_store(self) -> ModelCallStore | None:
+        """Return the active :class:`ModelCallStore`, if initialized."""
+        return self._model_call_store
 
     @property
     def captioner(self) -> ImageCaptioner | None:
@@ -673,6 +685,11 @@ class SpectraBot:
             self._trace_logger = TraceLogger(self._config.trace)
             self._trace_payload_store = TracePayloadStore(self._db)
             await self._trace_payload_store.init()
+            self._model_call_store = ModelCallStore(self._db.db_path)
+            self._registered_model_call_observer = self._model_call_store.record
+            self._prev_model_call_observer = set_global_model_call_observer(
+                self._registered_model_call_observer
+            )
 
             if self._jev_client is None:
                 self._jev_client = JevClient(
@@ -970,6 +987,8 @@ class SpectraBot:
             and self._trace_payload_store is not None
         )
         dry_run = self._is_dry_run(msg.group_id)
+        tid = new_trace_id()
+        self._attach_batch_vision_calls((msg,), tid, session_key)
         entry = TraceEntry(
             timestamp=datetime.fromtimestamp(
                 int(msg.timestamp), tz=ZoneInfo("UTC")
@@ -988,7 +1007,7 @@ class SpectraBot:
             reply_sent=False,
             total_latency_ms=0.0,
             dry_run=dry_run,
-            trace_id=new_trace_id(),
+            trace_id=tid,
             has_payload=capture,
             source="sleep",
             skip_reason="filtered_sleep",
@@ -1664,10 +1683,29 @@ class SpectraBot:
             "decision_latency_ms": round(decision.decision_latency_ms, 3),
         }
 
+    def _attach_batch_vision_calls(
+        self,
+        messages: Sequence[InboundMessage],
+        trace_id: str,
+        session_key: str,
+    ) -> None:
+        if self._model_call_store is None or not trace_id:
+            return
+        ids = [
+            cid
+            for msg in messages
+            for cid in getattr(msg, "vision_call_ids", ())
+            if isinstance(cid, int) and cid > 0
+        ]
+        if ids:
+            self._model_call_store.attach_trace_id(ids, trace_id, session_key)
+
     async def _handle_decision(self, decision: GateDecision) -> None:
         """Record filtered and shadow decisions immediately to the trace log."""
         if decision.should_reply:
             return
+        tid = (decision.trace_id or "").strip() or new_trace_id()
+        self._attach_batch_vision_calls(decision.messages, tid, decision.session_key)
         if self._trace_logger is None and self._trace_payload_store is None:
             return
         capture = bool(
@@ -1678,7 +1716,7 @@ class SpectraBot:
             decision,
             total_latency_ms=decision.decision_latency_ms,
             dry_run=self._is_dry_run(decision.group_id),
-            trace_id=new_trace_id(),
+            trace_id=tid,
             has_payload=capture,
             source="gate",
         )
@@ -1706,6 +1744,24 @@ class SpectraBot:
         director_ctx: dict[str, Any] | None = None,
     ) -> bool:
         """Execute context building, LLM tool loop, outbound send, and tracing."""
+        trace_id = (decision.trace_id or "").strip() or new_trace_id()
+        self._attach_batch_vision_calls(
+            decision.messages, trace_id, decision.session_key
+        )
+        with model_call_scope(trace_id=trace_id, session_key=decision.session_key):
+            return await self._handle_trigger_locked_body(
+                decision,
+                trace_id=trace_id,
+                director_ctx=director_ctx,
+            )
+
+    async def _handle_trigger_locked_body(
+        self,
+        decision: GateDecision,
+        *,
+        trace_id: str,
+        director_ctx: dict[str, Any] | None = None,
+    ) -> bool:
         assert self._persona_store is not None
         assert self._session_store is not None
         assert self._llm_client is not None
@@ -2488,7 +2544,7 @@ class SpectraBot:
                     continuity_reason=continuity_reason,
                     continuity_probability=continuity_probability,
                     dry_run=dry_run,
-                    trace_id=new_trace_id(),
+                    trace_id=trace_id,
                     reply_db_id=reply_db_id,
                     persona_id=persona.persona_id if persona is not None else None,
                     has_payload=capture,
@@ -2673,11 +2729,12 @@ class SpectraBot:
         if self._trace_logger is None and self._trace_payload_store is None:
             return
         cap = bool(self._config.trace.capture_payloads and self._trace_payload_store)
+        tid = (decision.trace_id or "").strip() or new_trace_id()
         entry = TraceEntry.from_decision(
             decision,
             total_latency_ms=decision.decision_latency_ms,
             dry_run=self._is_dry_run(decision.group_id),
-            trace_id=new_trace_id(),
+            trace_id=tid,
             persona_id=persona_id,
             has_payload=cap,
             source="director",
@@ -2763,6 +2820,19 @@ class SpectraBot:
         batch: tuple[InboundMessage, ...],
     ) -> None:
         """Run Director evaluation, topic CRUD, hippocampus dispatch, and Speaker."""
+        trace_id = new_trace_id()
+        session_key = f"group:{group_id}"
+        self._attach_batch_vision_calls(batch, trace_id, session_key)
+        with model_call_scope(trace_id=trace_id, session_key=session_key):
+            await self._process_director_batch_body(group_id, batch, trace_id=trace_id)
+
+    async def _process_director_batch_body(
+        self,
+        group_id: str,
+        batch: tuple[InboundMessage, ...],
+        *,
+        trace_id: str,
+    ) -> None:
         assert self._topic_store is not None
         assert self._director_client is not None
         assert self._message_store is not None
@@ -2801,6 +2871,7 @@ class SpectraBot:
                 effort,
                 reason,
                 decision_latency_ms=latency_ms,
+                trace_id=trace_id,
             )
 
         if self._is_group_muted(group_id):
@@ -3320,3 +3391,14 @@ class SpectraBot:
                 await closer()
             except Exception:
                 logger.exception("Error while closing %s during shutdown.", name)
+
+        if (
+            self._registered_model_call_observer is not None
+            and get_global_model_call_observer() is self._registered_model_call_observer
+        ):
+            set_global_model_call_observer(self._prev_model_call_observer)
+        self._registered_model_call_observer = None
+        self._prev_model_call_observer = None
+        if self._model_call_store is not None:
+            store, self._model_call_store = self._model_call_store, None
+            store.close()

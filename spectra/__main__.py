@@ -248,6 +248,7 @@ async def _run_bot(
                 message_store=bot.message_store,
                 session_store=bot.session_store,
                 trace_payload_store=bot.trace_payload_store,
+                model_call_store=getattr(bot, "model_call_store", None),
                 usage_store=getattr(bot, "usage_store", None),
                 uptime_provider=(
                     (lambda: (bot.started_at, bot.get_uptime_seconds()))

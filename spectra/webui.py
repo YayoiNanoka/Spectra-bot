@@ -51,6 +51,7 @@ from spectra.embedding import EmbeddingClient
 from spectra.log_system import RingBufferLogHandler, read_log_file_tail, redact_secrets
 from spectra.memory import MemoryStore
 from spectra.messages import MessageStore
+from spectra.model_calls import ModelCallStore
 from spectra.napcat_webui import (
     NapCatQRRefreshStuckError,
     NapCatWebUIClient,
@@ -1041,6 +1042,7 @@ def create_webui_app(
     message_store: MessageStore | None = None,
     session_store: SessionStore | None = None,
     trace_payload_store: TracePayloadStore | None = None,
+    model_call_store: ModelCallStore | None = None,
     usage_store: UsageStore | None = None,
     uptime_provider: Callable[[], tuple[float | None, float | None]] | None = None,
     adapter: NapCatAdapter | None = None,
@@ -1091,6 +1093,7 @@ def create_webui_app(
     owned_message_store: MessageStore | None = None
     owned_session_store: SessionStore | None = None
     owned_trace_payload_store: TracePayloadStore | None = None
+    owned_model_call_store: ModelCallStore | None = None
     owned_usage_store: UsageStore | None = None
     owned_avatar_client: httpx.AsyncClient | None = None
     owned_napcat_webui: NapCatWebUIClient | None = None
@@ -1303,6 +1306,41 @@ def create_webui_app(
             owned_trace_payload_store = store
             return store
 
+    async def _get_model_call_store() -> ModelCallStore:
+        nonlocal owned_model_call_store
+        if model_call_store is not None:
+            return model_call_store
+        if owned_model_call_store is not None:
+            return owned_model_call_store
+        async with store_lock:
+            if owned_model_call_store is not None:
+                return owned_model_call_store
+            shared_db_path = next(
+                (
+                    d.db_path
+                    for c in (
+                        trace_payload_store,
+                        message_store,
+                        session_store,
+                        usage_store,
+                    )
+                    if (d := getattr(c, "_db", None)) is not None
+                    and getattr(d, "db_path", None)
+                ),
+                None,
+            )
+            if shared_db_path is None:
+                cfg = await asyncio.to_thread(
+                    _load_standalone_app_config, resolved_config_path
+                )
+                shared_db_path = _resolve_relative_path(
+                    cfg.db.path, resolved_config_path.parent
+                )
+            owned_model_call_store = await asyncio.to_thread(
+                ModelCallStore, shared_db_path
+            )
+            return owned_model_call_store
+
     async def _get_usage_store() -> UsageStore:
         nonlocal owned_usage_store
         if usage_store is not None:
@@ -1430,6 +1468,7 @@ def create_webui_app(
         nonlocal owned_embedding_client, owned_sticker_store, owned_diary_store
         nonlocal owned_memory_store, owned_message_store, owned_session_store
         nonlocal owned_trace_payload_store, owned_usage_store, owned_avatar_client
+        nonlocal owned_model_call_store
         nonlocal import_task, owned_napcat_webui, owned_napcat_webui_sig
         task = import_task
         import_task = None
@@ -1453,10 +1492,14 @@ def create_webui_app(
             owned_message_store = None
             owned_session_store = None
             owned_trace_payload_store = None
+            mc_store = owned_model_call_store
+            owned_model_call_store = None
             owned_usage_store = None
             owned_persona_store = None
             owned_db = None
             avatar_cache.clear()
+        if mc_store is not None:
+            mc_store.close()
         if nc_webui is not None:
             await nc_webui.close()
         if avatar_client is not None:
@@ -3324,6 +3367,29 @@ def create_webui_app(
                 if tid not in bucket:
                     bucket.append(tid)
 
+        tids = [
+            t
+            for t in dict.fromkeys(
+                str(tr.get("trace_id") or "").strip() for tr in traces
+            )
+            if t and not t.startswith("legacy:")
+        ]
+        call_badges_by_trace_id = (
+            await asyncio.to_thread(
+                (await _get_model_call_store()).get_badges_by_trace_ids, tids
+            )
+            if tids
+            else {}
+        )
+        for msg in page["messages"]:
+            seen_cids: set[int] = set()
+            msg["call_badges"] = [
+                b
+                for t in traces_by_msg_id.get(str(msg["id"]), ())
+                for b in call_badges_by_trace_id.get(t, ())
+                if (cid := int(b["id"])) not in seen_cids and not seen_cids.add(cid)
+            ]
+
         episodes: list[dict[str, Any]] = []
         if has_scope:
             episodes = await (await _get_session_store()).list_episodes_for_range(
@@ -3361,6 +3427,7 @@ def create_webui_app(
                     else None,
                     "traces": traces,
                     "traces_by_msg_id": traces_by_msg_id,
+                    "call_badges_by_trace_id": call_badges_by_trace_id,
                     "episodes": episodes,
                     "topics": topics,
                     "topic_by_msg_id": topic_by_msg_id,
@@ -3399,15 +3466,65 @@ def create_webui_app(
             },
         )
 
+    @app.get("/api/traces/<trace_id>")
     @app.get("/api/traces/<trace_id>/payload")
     async def _get_trace_payload(trace_id: str) -> Response | tuple[Response, int]:
         if (denied := _check_auth()) is not None:
             return denied
         data = await (await _get_trace_payload_store()).get_payload(trace_id)
+        mc_store = await _get_model_call_store()
+        calls = await asyncio.to_thread(
+            mc_store.get_calls_by_trace_id, trace_id, include_payload=True
+        )
+        if data is not None:
+            return jsonify({**data, "model_calls": calls}), 200
+        if calls:
+            return jsonify({"trace_id": trace_id, "model_calls": calls}), 200
+        return _json_err(404, "Not Found", "未找到对应的追踪载荷记录。")
+
+    @app.get("/api/model-calls")
+    async def _get_model_calls() -> Response | tuple[Response, int]:
+        if (denied := _check_auth()) is not None:
+            return denied
+        truthy = {"1", "true", "yes"}
+        try:
+            limit = max(1, min(200, int(request.args.get("limit", "50"))))
+        except ValueError:
+            limit = 50
+        before_raw = request.args.get("before_id", "").strip()
+        try:
+            before_id = int(before_raw) if before_raw else None
+        except ValueError:
+            return _json_err(400, "Bad Request", "before_id 必须为整数。")
+        mc_store = await _get_model_call_store()
+        rows = await asyncio.to_thread(
+            mc_store.list_calls,
+            session_key=request.args.get("session_key", "").strip() or None,
+            background_only=request.args.get("background_only", "").strip().lower()
+            in truthy,
+            scene=request.args.get("scene", "").strip() or None,
+            status=request.args.get("status", "").strip() or None,
+            errors_only=request.args.get("errors_only", "").strip().lower() in truthy,
+            limit=limit + 1,
+            before_id=before_id,
+        )
+        has_more, calls = len(rows) > limit, rows[:limit]
+        next_before = calls[-1]["id"] if has_more and calls else None
+        return jsonify(
+            {"calls": calls, "has_more": has_more, "next_before_id": next_before}
+        ), 200
+
+    @app.get("/api/model-calls/<int:call_id>")
+    async def _get_model_call_detail(call_id: int) -> Response | tuple[Response, int]:
+        if (denied := _check_auth()) is not None:
+            return denied
+        detail = await asyncio.to_thread(
+            (await _get_model_call_store()).get_call_detail, call_id
+        )
         return (
-            (jsonify(data), 200)
-            if data is not None
-            else _json_err(404, "Not Found", "未找到对应的追踪载荷记录。")
+            (jsonify(detail), 200)
+            if detail is not None
+            else _json_err(404, "Not Found", "未找到对应的模型调用记录。")
         )
 
     @app.get("/api/avatar/<kind>/<target_id>")
@@ -4043,6 +4160,7 @@ class WebUIServer:
         message_store: MessageStore | None = None,
         session_store: SessionStore | None = None,
         trace_payload_store: TracePayloadStore | None = None,
+        model_call_store: ModelCallStore | None = None,
         usage_store: UsageStore | None = None,
         uptime_provider: Callable[[], tuple[float | None, float | None]] | None = None,
         adapter: NapCatAdapter | None = None,
@@ -4075,6 +4193,7 @@ class WebUIServer:
             message_store=message_store,
             session_store=session_store,
             trace_payload_store=trace_payload_store,
+            model_call_store=model_call_store,
             usage_store=usage_store,
             uptime_provider=uptime_provider,
             adapter=adapter,

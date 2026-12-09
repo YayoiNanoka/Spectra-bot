@@ -24,6 +24,7 @@ from spectra.memory import (
     _extract_public_brief_text,
 )
 from spectra.messages import MessageStore
+from spectra.model_transport import model_call_scope
 
 logger = logging.getLogger(__name__)
 
@@ -288,7 +289,10 @@ class ProfileSynthesisManager:
         sys_p = tpl.replace("{group_max_chars}", str(gl)).replace(
             "{brief_max_chars}", str(bl)
         )
-        parsed = await self._call_json(sys_p, payload, f"spectra:profile_synth:g:{gid}")
+        with model_call_scope(trace_id=None, session_key=f"group:{gid}"):
+            parsed = await self._call_json(
+                sys_p, payload, f"spectra:profile_synth:g:{gid}"
+            )
         if parsed is None:
             return False, 0, expired_orphans
         raw_gp = parsed.get("group_profile")
@@ -364,11 +368,12 @@ class ProfileSynthesisManager:
         }
         dl = m.user_detailed_profile_max_chars
         tpl = m.prompts.private_profile_synthesis_prompt.strip() or _DEF_PRIV
-        parsed = await self._call_json(
-            tpl.replace("{detailed_max_chars}", str(dl)),
-            payload,
-            f"spectra:profile_synth:p:{uid}",
-        )
+        with model_call_scope(trace_id=None, session_key=f"private:{uid}"):
+            parsed = await self._call_json(
+                tpl.replace("{detailed_max_chars}", str(dl)),
+                payload,
+                f"spectra:profile_synth:p:{uid}",
+            )
         raw_det = parsed.get("detailed_profile") if parsed else None
         if not isinstance(raw_det, str) or not raw_det.strip():
             return False, 0

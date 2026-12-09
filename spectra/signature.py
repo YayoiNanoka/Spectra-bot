@@ -15,6 +15,7 @@ from spectra.config import DEFAULT_DIARY_SIGNATURE_PROMPT, AppConfig
 from spectra.db import Database
 from spectra.diary import DailyDiaryRecord, DiaryStore
 from spectra.llm import LLMClient, ToolSpec
+from spectra.model_transport import model_call_scope
 from spectra.napcat import NapCatAdapter
 from spectra.personas import PersonaStore
 
@@ -181,14 +182,17 @@ class SignatureManager:
             f"公开日记：\n{diary.public_diary}"
         )
         try:
-            resp = await self._llm_client.complete(
-                [
-                    {"role": "system", "content": system_content},
-                    {"role": "user", "content": user_content},
-                ],
-                session_key=f"signature:diary:{diary.diary_date}",
-                scene="signature",
-            )
+            with model_call_scope(
+                trace_id=None, session_key=f"signature:{diary.diary_date}"
+            ):
+                resp = await self._llm_client.complete(
+                    [
+                        {"role": "system", "content": system_content},
+                        {"role": "user", "content": user_content},
+                    ],
+                    session_key=f"signature:diary:{diary.diary_date}",
+                    scene="signature",
+                )
         except Exception:
             logger.exception(
                 "Failed to generate signature from diary (%s).",

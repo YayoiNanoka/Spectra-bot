@@ -67,7 +67,7 @@
     "montage_prompt_note": "（注：这是一张动图或动态表情包按时间顺序均匀抽取的4×4帧网格图，请结合整体动作变化和文字内容进行简短描述。）",
     "timeout_sec": 15.0,
     "max_size": 1280,
-    "reasoning_effort": "",
+    "reasoning_effort": "low",
     "custom_headers": {},
     "extra_body": {}
   },
