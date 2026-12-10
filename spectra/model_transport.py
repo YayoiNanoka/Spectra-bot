@@ -223,17 +223,19 @@ def sanitize_payload_for_trace(
 
 def _extract_chat_output(
     data: Mapping[str, Any], *, reasoning_key: str = "reasoning_content"
-) -> tuple[str, str]:
+) -> tuple[str, str, str]:
     choices = data.get("choices")
     if (
         not isinstance(choices, list)
         or not choices
         or not isinstance(choices[0], Mapping)
     ):
-        return "", ""
+        return "", "", ""
+    fr_raw = choices[0].get("finish_reason")
+    finish_reason = fr_raw.strip() if isinstance(fr_raw, str) else ""
     msg = choices[0].get("message")
     if not isinstance(msg, Mapping):
-        return "", ""
+        return "", "", finish_reason
     content = msg.get("content")
     if isinstance(content, str):
         text = content
@@ -253,7 +255,7 @@ def _extract_chat_output(
         ),
         "",
     )
-    return text, reasoning
+    return text, reasoning, finish_reason
 
 
 @dataclass(slots=True, frozen=True)
@@ -377,7 +379,7 @@ async def emit_model_call(event: ModelCallEvent) -> None:
 
 def build_httpx_timeout(timeout_sec: float) -> httpx.Timeout:
     t = max(0.05, float(timeout_sec))
-    return httpx.Timeout(connect=min(5.0, t), read=t, write=min(10.0, t), pool=5.0)
+    return httpx.Timeout(connect=min(10.0, t), read=t, write=min(10.0, t), pool=5.0)
 
 
 def _extract_url_parts(url: str) -> tuple[str, str]:
@@ -547,6 +549,7 @@ class RetryPolicy:
     retryable_statuses: frozenset[int] = DEFAULT_RETRYABLE_STATUS_CODES
     wait: wait_base | None = None
     retry_on_timeout: bool = True
+    retry_on_read_timeout: bool = True
     retry_on_transport_error: bool = True
 
     def is_status_retryable(self, status_code: int) -> bool:
@@ -568,6 +571,7 @@ class TransportResponse:
     error_body: str = ""
     output_text: str = ""
     reasoning_content: str = ""
+    finish_reason: str = ""
 
 
 @dataclass(slots=True)
@@ -663,6 +667,7 @@ class ModelHttpTransport:
             error_body: str = "",
             output_text: str = "",
             reasoning_content: str = "",
+            finish_reason: str = "",
         ) -> TransportResponse:
             ms = max(0.0, (time.monotonic() - started_mono) * 1000.0)
             if usage_callback is not None and usage_kind:
@@ -720,6 +725,7 @@ class ModelHttpTransport:
                 error_body,
                 output_text,
                 reasoning_content,
+                finish_reason,
             )
 
         try:
@@ -769,6 +775,7 @@ class ModelHttpTransport:
 
         async def _attempt() -> httpx.Response:
             nonlocal sent_payload, body_bytes
+            attempt_started = time.monotonic()
             try:
                 resp = await client.post(
                     url,
@@ -782,7 +789,7 @@ class ModelHttpTransport:
                     and "response_format" in sent_payload
                 ):
                     low = resp.text.lower()
-                    rem = timeout_sec - (time.monotonic() - started_mono)
+                    rem = timeout_sec - (time.monotonic() - attempt_started)
                     if ("response_format" in low or "json_object" in low) and rem > 0.1:
                         logger.info(
                             "Endpoint rejected response_format (scene=%s, model=%s, "
@@ -812,7 +819,12 @@ class ModelHttpTransport:
                     "timeout",
                     "timeout",
                     exc,
-                    policy.retry_on_timeout and max_attempts > 1,
+                    policy.retry_on_timeout
+                    and (
+                        policy.retry_on_read_timeout
+                        or not isinstance(exc, httpx.ReadTimeout)
+                    )
+                    and max_attempts > 1,
                 ) from None
             except httpx.TransportError as exc:
                 raise _exc_fail(
@@ -904,7 +916,7 @@ class ModelHttpTransport:
                     if usage_extractor is not None
                     else parse_token_usage(data.get("usage"))
                 )
-                out_txt, reasoning = _extract_chat_output(
+                out_txt, reasoning, finish_reason = _extract_chat_output(
                     data, reasoning_key=reasoning_key
                 )
                 return await _finish(
@@ -917,6 +929,7 @@ class ModelHttpTransport:
                     usage=usage,
                     output_text=out_txt,
                     reasoning_content=reasoning,
+                    finish_reason=finish_reason,
                 )
             err_code = "non_object_http_json"
             err_body = f"Non-object JSON root: {type(parsed).__name__}"

@@ -25,6 +25,7 @@ from spectra.config import (
     TraceConfig,
 )
 from spectra.db import Database
+from spectra.director import DirectorClient
 from spectra.gate import GateDecision
 from spectra.llm import LLMClient
 from spectra.messages import MessageStore
@@ -404,11 +405,22 @@ async def test_spectra_bot_end_to_end_dry_run_flow(tmp_path: Path) -> None:
         max_retries=0,
     )
     llm_client = LLMClient(cfg.llm, openai_client=sdk_client, retry_wait=wait_none())
+    director_client = DirectorClient(
+        cfg.director,
+        llm_config=cfg.llm,
+        http_client=http_client,
+        retry_wait=wait_none(),
+    )
 
     async def zero_sleep(_: float) -> None:
         return None
 
-    bot = SpectraBot(cfg, llm_client=llm_client, sleep_fn=zero_sleep)
+    bot = SpectraBot(
+        cfg,
+        llm_client=llm_client,
+        director_client=director_client,
+        sleep_fn=zero_sleep,
+    )
     await bot.start()
     try:
         assert bot.adapter is not None

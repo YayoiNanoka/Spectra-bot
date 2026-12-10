@@ -7,6 +7,7 @@ from typing import Any
 
 import httpx
 import pytest
+from tenacity import wait_none
 
 from spectra.config import (
     HOT_RELOAD_DIRECTOR_FIELDS,
@@ -470,7 +471,9 @@ async def test_director_client_fail_closed_on_errors(resp_fn: Any) -> None:
         model="deepseek-chat",
     )
     async with httpx.AsyncClient(transport=httpx.MockTransport(resp_fn)) as hc:
-        async with DirectorClient(cfg, http_client=hc) as client:
+        async with DirectorClient(
+            cfg, http_client=hc, retry_wait=wait_none()
+        ) as client:
             res = await client.evaluate(pending_messages=[{"id": 1, "content": "hi"}])
     assert res.degraded and res.decision.action == "ignore" and not res.message_updates
 

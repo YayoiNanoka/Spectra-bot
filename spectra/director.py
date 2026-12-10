@@ -10,6 +10,8 @@ from dataclasses import dataclass
 from typing import Any, Literal, Self
 
 import httpx
+from tenacity import wait_exponential_jitter
+from tenacity.wait import wait_base
 
 from spectra.config import (
     DEFAULT_DIRECTOR_REPLY_CRITERIA_PROMPT,
@@ -99,6 +101,7 @@ class DirectorResult:
     error_body: str = ""
     reasoning_tokens: int = 0
     reasoning_content: str = ""
+    finish_reason: str = ""
 
 
 def _fail_closed(error: str, latency_ms: float = 0.0, **kw: Any) -> DirectorResult:
@@ -276,11 +279,13 @@ class DirectorClient:
         jev_config: JevConfig | None = None,
         llm_config: LLMConfig | None = None,
         http_client: httpx.AsyncClient | None = None,
+        retry_wait: wait_base | None = None,
         usage_callback: UsageCallback | None = None,
     ) -> None:
         self._config = config
         self._closed = False
         self._usage_callback = usage_callback
+        self._retry_wait = retry_wait or wait_exponential_jitter(initial=0.5, max=2.0)
 
         base_url, api_key, model, custom_headers = config.resolve_connection(
             jev=jev_config, llm=llm_config
@@ -346,6 +351,10 @@ class DirectorClient:
                 scene="director",
                 model=kw.get("model") or self._model or "director",
                 ok=False,
+                input_tokens=int(kw.get("input_tokens") or 0),
+                cached_tokens=int(kw.get("cached_tokens") or 0),
+                output_tokens=int(kw.get("output_tokens") or 0),
+                reasoning_tokens=int(kw.get("reasoning_tokens") or 0),
                 latency_ms=ms,
             ),
         )
@@ -404,7 +413,11 @@ class DirectorClient:
             reasoning_effort=cfg.reasoning_effort,
             extra_body=cfg.extra_body,
             timeout_sec=cfg.timeout_sec,
-            retry_policy=RetryPolicy(max_retries=0),
+            retry_policy=RetryPolicy(
+                max_retries=2,
+                wait=self._retry_wait,
+                retry_on_read_timeout=False,
+            ),
             scene="director",
             role_label="director",
             strip_response_format_on_400=True,
@@ -439,8 +452,12 @@ class DirectorClient:
                 input_payload=resp.request_payload,
                 raw_response=raw,
                 model=model,
+                input_tokens=resp.usage.input_tokens,
+                cached_tokens=resp.usage.cached_tokens,
+                output_tokens=resp.usage.output_tokens,
                 reasoning_tokens=resp.usage.reasoning_tokens,
                 reasoning_content=resp.reasoning_content,
+                finish_reason=resp.finish_reason,
             )
 
         updates, decision = norm
@@ -479,4 +496,5 @@ class DirectorClient:
             "",
             r_tok,
             resp.reasoning_content,
+            resp.finish_reason,
         )
