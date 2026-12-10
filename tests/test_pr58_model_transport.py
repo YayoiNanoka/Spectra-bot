@@ -53,7 +53,7 @@ def _dir_resp(
         200,
         json={
             "model": "kimi-k2.5",
-            "choices": [{"index": 0, "message": msg}],
+            "choices": [{"index": 0, "finish_reason": "stop", "message": msg}],
             "usage": {
                 "prompt_tokens": 200,
                 "completion_tokens": 40,
@@ -246,16 +246,27 @@ async def test_model_call_scope_nested_and_exception_safe() -> None:
 
 
 def test_timeout_and_director_config_defaults() -> None:
-    t = build_httpx_timeout(20.0)
-    assert (t.connect, t.read, t.write, t.pool) == (5.0, 20.0, 10.0, 5.0)
+    t = build_httpx_timeout(30.0)
+    assert (t.connect, t.read, t.write, t.pool) == (10.0, 30.0, 10.0, 5.0)
+    t_short = build_httpx_timeout(3.0)
+    assert (t_short.connect, t_short.read, t_short.write, t_short.pool) == (
+        3.0,
+        3.0,
+        3.0,
+        5.0,
+    )
     cfg = DirectorConfig()
-    assert cfg.timeout_sec == 20.0 and cfg.reasoning_effort == "low"
+    assert cfg.timeout_sec == 30.0
+    assert cfg.max_tokens == 2048
+    assert cfg.reasoning_effort == "low"
+    assert DirectorConfig(max_tokens=8192).max_tokens == 8192
     assert "reasoning_effort" in HOT_RELOAD_DIRECTOR_FIELDS
     assert DirectorConfig(reasoning_effort=" HIGH ").reasoning_effort == "high"
     assert DirectorConfig(reasoning_effort="").reasoning_effort == ""
     for bad in (
         {"timeout_sec": 0.5},
         {"timeout_sec": 121.0},
+        {"max_tokens": 8193},
         {"reasoning_effort": "x"},
     ):
         with pytest.raises(ValidationError):
@@ -535,3 +546,136 @@ async def test_model_http_transport_retries_and_usage_callback() -> None:
 
     assert resp.ok and attempts == 3 and len(recorded) == 1
     assert recorded[0].kind == "director" and recorded[0].input_tokens == 12
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transient_kind", ["connect_timeout", "http_503"])
+async def test_director_retries_transient_errors_once_and_does_not_double_count(
+    transient_kind: str,
+) -> None:
+    attempts = 0
+    usages: list[UsageRecord] = []
+    events: list[ModelCallEvent] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            if transient_kind == "connect_timeout":
+                raise httpx.ConnectTimeout("connect timed out", request=req)
+            return httpx.Response(503, text="service unavailable")
+        return _dir_resp({"message_updates": [], "decision": {"action": "ignore"}})
+
+    cfg = DirectorConfig(
+        base_url="https://api.example.com/v1",
+        api_key="sk-test",
+        model="kimi-k2.5",
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as hc:
+        async with DirectorClient(
+            cfg,
+            http_client=hc,
+            retry_wait=wait_none(),
+            usage_callback=usages.append,
+        ) as client:
+            with model_call_scope(trace_id="t-retry", sink=events):
+                res = await client.evaluate(
+                    pending_messages=[{"id": 1, "content": "hi"}]
+                )
+
+    assert attempts == 2
+    assert not res.degraded and res.decision.action == "ignore"
+    assert res.finish_reason == "stop"
+    assert len(usages) == 1 and usages[0].ok is True
+    assert len(events) == 1 and events[0].status == "ok"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status_code", [401, 403])
+async def test_director_does_not_retry_auth_errors(status_code: int) -> None:
+    attempts = 0
+
+    def handler(_req: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        return httpx.Response(status_code, text="unauthorized")
+
+    cfg = DirectorConfig(
+        base_url="https://api.example.com/v1",
+        api_key="sk-bad",
+        model="kimi-k2.5",
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as hc:
+        async with DirectorClient(
+            cfg, http_client=hc, retry_wait=wait_none()
+        ) as client:
+            res = await client.evaluate(pending_messages=[{"id": 1, "content": "hi"}])
+
+    assert attempts == 1
+    assert res.degraded and res.error == f"http_{status_code}"
+
+
+@pytest.mark.asyncio
+async def test_director_degraded_preserves_usage_and_finish_reason() -> None:
+    usages: list[UsageRecord] = []
+
+    def handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "model": "kimi-k2.5",
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": "length",
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "reasoning_content": "long reasoning truncated",
+                        },
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 3000,
+                    "completion_tokens": 768,
+                    "prompt_tokens_details": {"cached_tokens": 2000},
+                    "completion_tokens_details": {"reasoning_tokens": 768},
+                },
+            },
+        )
+
+    cfg = DirectorConfig(
+        base_url="https://api.example.com/v1",
+        api_key="sk-test",
+        model="kimi-k2.5",
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as hc:
+        async with DirectorClient(
+            cfg,
+            http_client=hc,
+            retry_wait=wait_none(),
+            usage_callback=usages.append,
+        ) as client:
+            res = await client.evaluate(pending_messages=[{"id": 1, "content": "hi"}])
+
+    assert res.degraded and res.error == "missing_assistant_content"
+    assert res.finish_reason == "length"
+    assert res.input_tokens == 3000
+    assert res.cached_tokens == 2000
+    assert res.output_tokens == 768
+    assert res.reasoning_tokens == 768
+    assert res.reasoning_content == "long reasoning truncated"
+
+    assert len(usages) == 1
+    assert usages[0].ok is False
+    assert usages[0].input_tokens == 3000
+    assert usages[0].cached_tokens == 2000
+    assert usages[0].output_tokens == 768
+    assert usages[0].reasoning_tokens == 768
+
+    ser = SpectraBot._serialize_director_payload(res)
+    assert ser["finish_reason"] == "length"
+    assert ser["input_tokens"] == 3000
+    assert ser["cached_tokens"] == 2000
+    assert ser["output_tokens"] == 768
+    assert ser["reasoning_tokens"] == 768

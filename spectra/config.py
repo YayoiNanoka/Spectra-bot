@@ -3141,7 +3141,7 @@ class DirectorConfig(BaseModel):
         description="额外 HTTP 请求头（留空时随回退源继承）。",
     )
     timeout_sec: float = Field(
-        default=20.0,
+        default=30.0,
         ge=1.0,
         le=120.0,
         allow_inf_nan=False,
@@ -3167,11 +3167,11 @@ class DirectorConfig(BaseModel):
         return value
 
     max_tokens: int = Field(
-        default=768,
+        default=2048,
         ge=64,
-        le=4096,
+        le=8192,
         title="场控最大输出 Token",
-        description="单次结构化 JSON 决策最大输出 Token（64~4096）。",
+        description="单次结构化 JSON 决策最大输出 Token（64~8192）。",
     )
     temperature: float = Field(
         default=0.0,

@@ -2702,6 +2702,7 @@ class SpectraBot:
                 if dir_res.reasoning_content
                 else ""
             ),
+            "finish_reason": dir_res.finish_reason,
             "message_updates": [asdict(u) for u in dir_res.message_updates],
             "decision": asdict(dir_res.decision),
             "topic_crud": crud,
