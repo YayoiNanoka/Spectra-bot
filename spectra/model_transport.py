@@ -549,6 +549,7 @@ class RetryPolicy:
     retryable_statuses: frozenset[int] = DEFAULT_RETRYABLE_STATUS_CODES
     wait: wait_base | None = None
     retry_on_timeout: bool = True
+    retry_on_read_timeout: bool = True
     retry_on_transport_error: bool = True
 
     def is_status_retryable(self, status_code: int) -> bool:
@@ -818,7 +819,12 @@ class ModelHttpTransport:
                     "timeout",
                     "timeout",
                     exc,
-                    policy.retry_on_timeout and max_attempts > 1,
+                    policy.retry_on_timeout
+                    and (
+                        policy.retry_on_read_timeout
+                        or not isinstance(exc, httpx.ReadTimeout)
+                    )
+                    and max_attempts > 1,
                 ) from None
             except httpx.TransportError as exc:
                 raise _exc_fail(

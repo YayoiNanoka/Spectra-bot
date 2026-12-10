@@ -413,7 +413,11 @@ class DirectorClient:
             reasoning_effort=cfg.reasoning_effort,
             extra_body=cfg.extra_body,
             timeout_sec=cfg.timeout_sec,
-            retry_policy=RetryPolicy(max_retries=2, wait=self._retry_wait),
+            retry_policy=RetryPolicy(
+                max_retries=2,
+                wait=self._retry_wait,
+                retry_on_read_timeout=False,
+            ),
             scene="director",
             role_label="director",
             strip_response_format_on_400=True,

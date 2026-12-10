@@ -616,6 +616,30 @@ async def test_director_does_not_retry_auth_errors(status_code: int) -> None:
 
 
 @pytest.mark.asyncio
+async def test_director_does_not_retry_read_timeout() -> None:
+    attempts = 0
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        raise httpx.ReadTimeout("read timed out", request=req)
+
+    cfg = DirectorConfig(
+        base_url="https://api.example.com/v1",
+        api_key="sk-test",
+        model="kimi-k2.5",
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as hc:
+        async with DirectorClient(
+            cfg, http_client=hc, retry_wait=wait_none()
+        ) as client:
+            res = await client.evaluate(pending_messages=[{"id": 1, "content": "hi"}])
+
+    assert attempts == 1
+    assert res.degraded and res.error == "timeout:ReadTimeout"
+
+
+@pytest.mark.asyncio
 async def test_director_degraded_preserves_usage_and_finish_reason() -> None:
     usages: list[UsageRecord] = []
 
