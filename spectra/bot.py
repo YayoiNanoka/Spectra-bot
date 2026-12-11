@@ -115,6 +115,25 @@ from spectra.web_search import WebSearchToolkit
 logger = logging.getLogger(__name__)
 
 _NIGHTLY_RESET_WINDOW_MINUTES = 60
+BEDTIME_GOODNIGHT_ACTIVE_WINDOW_SEC = 1800
+_BEDTIME_GOODNIGHT_CONTEXT_LIMIT = 12
+_BEDTIME_GOODNIGHT_PROMPT_TEMPLATE = (
+    "现在是当地时间 {now_str}，快到你准备睡觉的时间（{sleep_start}）了。\n"
+    "下面是刚才这个群里的最近几条聊天记录：\n"
+    "{recent_chat}\n\n"
+    "请保持你的人设语气，结合刚才大家聊的氛围，自然、简短地跟群里道一声晚安"
+    "（1~2 句即可，像真正在聊天的群友困了准备去睡一样，不要突然总结复盘，"
+    "也不要出现任何 AI/系统/定时器自指措辞）。"
+)
+
+
+@dataclass(slots=True, frozen=True)
+class BedtimeGoodnightReport:
+    """Summary returned by :meth:`SpectraBot.run_bedtime_goodnight_once`."""
+
+    sleep_date: str
+    sent_groups: tuple[str, ...] = ()
+    skipped_groups: tuple[str, ...] = ()
 
 
 @dataclass(slots=True, frozen=True)
@@ -347,6 +366,8 @@ class SpectraBot:
         self._nightly_reset_lock = asyncio.Lock()
         self._nightly_reset_task: asyncio.Task[None] | None = None
         self._nightly_config_changed = asyncio.Event()
+        self._goodnight_lock = asyncio.Lock()
+        self._goodnight_sent_groups: dict[str, set[str]] = {}
         self._base_tools: tuple[ToolSpec, ...] = _merge_tools(tools, ())
         self._tools: tuple[ToolSpec, ...] = self._base_tools
         self._sleep_fn = sleep_fn
@@ -573,6 +594,11 @@ class SpectraBot:
         old_webui_timeout = float(self._config.napcat.webui_timeout_sec)
         old_nightly_enabled = self._config.sleep.nightly_context_reset_enabled
         old_nightly_time = self._config.sleep.nightly_context_reset_time
+        old_sleep_enabled = self._config.sleep.enabled
+        old_sleep_start = self._config.sleep.start_time
+        old_sleep_end = self._config.sleep.end_time
+        old_goodnight_enabled = self._config.sleep.goodnight_enabled
+        old_goodnight_lead = self._config.sleep.goodnight_lead_minutes
 
         for field_name in HOT_RELOAD_NAPCAT_FIELDS:
             val = getattr(new_config.napcat, field_name)
@@ -614,6 +640,11 @@ class SpectraBot:
         if (
             self._config.sleep.nightly_context_reset_enabled != old_nightly_enabled
             or self._config.sleep.nightly_context_reset_time != old_nightly_time
+            or self._config.sleep.enabled != old_sleep_enabled
+            or self._config.sleep.start_time != old_sleep_start
+            or self._config.sleep.end_time != old_sleep_end
+            or self._config.sleep.goodnight_enabled != old_goodnight_enabled
+            or self._config.sleep.goodnight_lead_minutes != old_goodnight_lead
         ):
             self._nightly_config_changed.set()
 
@@ -960,6 +991,18 @@ class SpectraBot:
             if self._config.diary.enabled:
                 self._diary_manager.start()
 
+            if self._session_store is not None:
+                cur_sleep_date = self._config.sleep.goodnight_sleep_date(
+                    self._now_local_dt(),
+                    require_enabled=False,
+                )
+                if cur_sleep_date is not None:
+                    sent = await self._session_store.list_goodnight_groups(
+                        cur_sleep_date
+                    )
+                    if sent:
+                        self._goodnight_sent_groups = {cur_sleep_date: sent}
+
             self._nightly_config_changed.clear()
             self._nightly_reset_task = asyncio.create_task(
                 self._nightly_reset_loop(),
@@ -991,14 +1034,33 @@ class SpectraBot:
         ts = self._wall_clock_fn() if now_ts is None else now_ts
         return datetime.fromtimestamp(ts, tz=ZoneInfo(self._config.session.timezone))
 
+    def _mark_goodnight_sent_in_memory(self, sleep_date: str, group_id: str) -> None:
+        gid = str(group_id)
+        if sleep_date not in self._goodnight_sent_groups:
+            self._goodnight_sent_groups = {sleep_date: {gid}}
+        else:
+            self._goodnight_sent_groups[sleep_date].add(gid)
+
     def _is_sleep_blocked(self, group_id: str | None, user_id: str) -> bool:
+        now_dt = self._now_local_dt()
         chat_type = "group" if group_id is not None else "private"
         is_owner = self._config.access.is_owner(user_id)
-        return self._config.sleep.should_sleep_block(
+        if self._config.sleep.should_sleep_block(
             chat_type,
             is_owner,
-            now=self._now_local_dt(),
-        )
+            now=now_dt,
+        ):
+            return True
+        if group_id is not None and self._config.sleep.enabled:
+            sleep_date = self._config.sleep.goodnight_sleep_date(
+                now_dt,
+                require_enabled=False,
+            )
+            if sleep_date is not None and str(
+                group_id
+            ) in self._goodnight_sent_groups.get(sleep_date, ()):
+                return True
+        return False
 
     async def _record_sleep_trace(self, msg: InboundMessage) -> None:
         """Write a lightweight filtered_sleep trace without calling any model."""
@@ -3065,6 +3127,15 @@ class SpectraBot:
                 trace_id=trace_id,
             )
 
+        if self._is_sleep_blocked(group_id, target.user_id):
+            lat = max(0.0, (self._clock_fn() - started) * 1000.0)
+            await self._emit_director_trace(
+                decision=_mk_dec(target, False, "filtered_sleep", latency_ms=lat),
+                director_payload=None,
+                skip_reason="filtered_sleep",
+            )
+            return
+
         if self._is_group_muted(group_id):
             lat = max(0.0, (self._clock_fn() - started) * 1000.0)
             await self._emit_director_trace(
@@ -3340,6 +3411,361 @@ class SpectraBot:
                     _add(rec.user_id)
         return tuple(speakers)
 
+    def _seconds_until_next_goodnight(self, now_ts: float) -> float | None:
+        """Compute seconds until the next bedtime goodnight trigger instant."""
+        return self._config.sleep.seconds_until_next_goodnight(
+            self._now_local_dt(now_ts)
+        )
+
+    async def _send_bedtime_goodnight_for_group(
+        self,
+        group_id: str,
+        *,
+        sleep_date: str,
+        now_ts: int,
+    ) -> bool:
+        """Send one natural bedtime goodnight message to ``group_id`` under lock."""
+        if (
+            self._session_store is None
+            or self._message_store is None
+            or self._llm_client is None
+            or self._adapter is None
+        ):
+            return False
+        gid = str(group_id).strip()
+        if not gid:
+            return False
+        session_key = f"group:{gid}"
+        since_ts = now_ts - BEDTIME_GOODNIGHT_ACTIVE_WINDOW_SEC
+
+        async with self.get_session_lock(session_key):
+            if (
+                not self._config.sleep.enabled
+                or not self._config.sleep.goodnight_enabled
+                or not self._config.access.is_group_allowed(gid)
+                or self._is_group_muted(gid)
+            ):
+                return False
+            if await self._session_store.has_goodnight_sent(sleep_date, gid):
+                self._mark_goodnight_sent_in_memory(sleep_date, gid)
+                return False
+            if not await self._message_store.has_dual_recent_group_activity(
+                gid, since_ts=since_ts
+            ):
+                return False
+
+            started = self._clock_fn()
+            trace_id = new_trace_id()
+            tz = ZoneInfo(self._config.session.timezone)
+            recent_msgs = await self._message_store.get_group_messages(
+                gid, limit=_BEDTIME_GOODNIGHT_CONTEXT_LIMIT
+            )
+            bot_name = self._config.napcat.bot_name or "我"
+            lines = [
+                f"[{datetime.fromtimestamp(r.created_at, tz=tz).strftime('%H:%M')}] "
+                f"{f'{bot_name}(我)' if r.role == 'assistant' else r.sender_name}: "
+                f"{text}"
+                for r in recent_msgs
+                if (text := r.content.strip())
+            ]
+            recent_chat = "\n".join(lines) if lines else "（刚才大家聊得很开心）"
+
+            persona = (
+                await self._persona_store.resolve_effective_persona(
+                    group_id=gid,
+                    user_id="",
+                    default_persona_id=self._config.session.default_persona_id,
+                )
+                if self._persona_store is not None
+                else None
+            )
+            system_prompt = (
+                persona.system_prompt
+                if persona is not None
+                else (
+                    self._prompt_loader.load_system_prompt()
+                    if self._prompt_loader is not None
+                    else ""
+                )
+            )
+            if (
+                self._config.stickers.enabled
+                and self._config.stickers.inject_system_prompt
+                and self._sticker_store is not None
+                and await self._sticker_store.has_enabled_stickers(group_id=gid)
+            ):
+                up = (
+                    self._config.stickers.prompts.usage_system_prompt.strip()
+                    or DEFAULT_STICKER_USAGE_PROMPT
+                )
+                system_prompt = f"{system_prompt}\n\n{up}" if system_prompt else up
+
+            user_prompt = _BEDTIME_GOODNIGHT_PROMPT_TEMPLATE.format(
+                now_str=self._now_local_dt(now_ts).strftime("%H:%M"),
+                sleep_start=self._config.sleep.start_time,
+                recent_chat=recent_chat,
+            )
+            llm_messages: list[dict[str, Any]] = []
+            if system_prompt.strip():
+                llm_messages.append({"role": "system", "content": system_prompt})
+            llm_messages.append({"role": "user", "content": user_prompt})
+
+            llm_started = self._clock_fn()
+            with model_call_scope(trace_id=trace_id, session_key=session_key):
+                llm_resp = await self._llm_client.complete(
+                    llm_messages,
+                    effort="default",
+                    tools=(),
+                    session_key=session_key,
+                    scene="bedtime_goodnight",
+                    role_label="bedtime_goodnight",
+                )
+            llm_latency_ms = max(0.0, (self._clock_fn() - llm_started) * 1000.0)
+
+            raw_reply = clean_assistant_text(llm_resp.content)
+            sticker_queries: list[str] = []
+            if self._config.stickers.enabled and raw_reply:
+                reply_text, sticker_queries = extract_sticker_queries(
+                    raw_reply, max_queries=self._config.stickers.max_stickers_per_turn
+                )
+            else:
+                reply_text = raw_reply
+            reply_text = sanitize_outbound_reply_text(
+                reply_text, has_stickers=bool(sticker_queries)
+            )
+
+            resolved_stickers: list[StickerRecord] = []
+            outbound_stickers: list[OutboundSticker] = []
+            if (
+                sticker_queries
+                and self._config.stickers.enabled
+                and self._sticker_store is not None
+                and (
+                    not reply_text
+                    or self._rand_fn() < self._config.stickers.send_probability
+                )
+            ):
+                resolved_stickers = (
+                    await self._sticker_store.resolve_stickers_for_queries(
+                        sticker_queries,
+                        group_id=gid,
+                        user_id="",
+                        jev_client=self._jev_client,
+                        reply_text=reply_text,
+                        recent_messages=[r.content for r in recent_msgs[-4:]],
+                    )
+                )
+                for rec in resolved_stickers:
+                    uri = load_sticker_base64_uri(
+                        rec, storage_dir=self._config.stickers.storage_dir
+                    )
+                    if uri is not None:
+                        outbound_stickers.append(
+                            OutboundSticker(
+                                file_uri=uri,
+                                description=rec.description,
+                                sticker_id=rec.id,
+                            )
+                        )
+            reply_text = sanitize_outbound_reply_text(
+                reply_text, has_stickers=bool(outbound_stickers)
+            )
+            if not reply_text and not outbound_stickers:
+                logger.warning(
+                    "Bedtime goodnight empty reply (group=%s, sleep_date=%s)",
+                    gid,
+                    sleep_date,
+                )
+                return False
+
+            dry_run = self._is_dry_run(gid)
+            try:
+                sent_res = await self._adapter.send_reply(
+                    reply_text,
+                    group_id=gid,
+                    user_id=bot_name,
+                    reply_to_msg_id=None,
+                    stickers=outbound_stickers,
+                )
+            except GroupMutedError as exc:
+                logger.warning(
+                    "Aborted bedtime goodnight (group=%s muted until %s)",
+                    exc.group_id,
+                    exc.muted_until,
+                )
+                return False
+
+            reply_db_id = (
+                sent_res
+                if isinstance(sent_res, int) and not isinstance(sent_res, bool)
+                else None
+            )
+            if resolved_stickers and self._sticker_store is not None:
+                try:
+                    await self._sticker_store.record_used(
+                        [r.id for r in resolved_stickers]
+                    )
+                except Exception:
+                    logger.warning("Failed to record goodnight sticker usage.")
+
+            sent_ts = int(self._wall_clock_fn())
+            await self._session_store.record_goodnight_sent(
+                sleep_date, gid, sent_at=sent_ts, dry_run=dry_run
+            )
+            self._mark_goodnight_sent_in_memory(sleep_date, gid)
+
+            if self._trace_logger is not None or self._trace_payload_store is not None:
+                capture = bool(
+                    self._config.trace.capture_payloads
+                    and self._trace_payload_store is not None
+                )
+                usage = getattr(llm_resp, "usage", None)
+                entry = TraceEntry(
+                    timestamp=datetime.fromtimestamp(
+                        sent_ts, tz=ZoneInfo("UTC")
+                    ).isoformat(timespec="milliseconds"),
+                    session_key=session_key,
+                    group_id=gid,
+                    user_id=bot_name,
+                    batch_size=0,
+                    batch_db_ids=[],
+                    batch_mentioned=False,
+                    should_reply=True,
+                    shadow=False,
+                    reason="bedtime_goodnight",
+                    effort="default",
+                    decision_latency_ms=0.0,
+                    llm_model=getattr(llm_resp, "model", None)
+                    or self._config.llm.model,
+                    steps=1,
+                    tool_calls=[],
+                    input_other_tokens=getattr(usage, "input_other", None),
+                    input_cached_tokens=getattr(usage, "input_cached", None),
+                    output_tokens=getattr(usage, "output", None),
+                    reply_chars=len(reply_text),
+                    reply_sent=True,
+                    llm_latency_ms=round(llm_latency_ms, 3),
+                    total_latency_ms=round(
+                        max(0.0, (self._clock_fn() - started) * 1000.0), 3
+                    ),
+                    dry_run=dry_run,
+                    trace_id=trace_id,
+                    reply_db_id=reply_db_id,
+                    persona_id=persona.persona_id if persona is not None else None,
+                    has_payload=capture,
+                    source="sleep",
+                )
+                if self._trace_logger is not None:
+                    try:
+                        await self._trace_logger.write(entry)
+                    except Exception:
+                        logger.warning("Failed to write bedtime_goodnight trace.")
+                if capture and self._trace_payload_store is not None:
+                    payload = {
+                        "gate": {
+                            "source": "sleep",
+                            "reason": "bedtime_goodnight",
+                            "sleep_date": sleep_date,
+                            "sleep_window": (
+                                f"{self._config.sleep.start_time}-"
+                                f"{self._config.sleep.end_time}"
+                            ),
+                        },
+                        "context": {
+                            "persona_id": (
+                                persona.persona_id if persona is not None else None
+                            ),
+                            "llm_input_messages": llm_messages,
+                        },
+                        "reply": {
+                            "text": reply_text,
+                            "stickers": [s.description for s in outbound_stickers],
+                        },
+                    }
+                    try:
+                        await self._trace_payload_store.save_payload(
+                            entry,
+                            payload,
+                            max_entries=self._config.trace.payload_max_entries,
+                            created_at=sent_ts,
+                        )
+                    except Exception:
+                        logger.warning("Failed to save bedtime_goodnight payload.")
+            logger.info(
+                "Sent bedtime goodnight "
+                "(group=%s, sleep_date=%s, dry_run=%s, chars=%d)",
+                gid,
+                sleep_date,
+                dry_run,
+                len(reply_text),
+            )
+            return True
+
+    async def run_bedtime_goodnight_once(
+        self,
+        *,
+        now_ts: int | None = None,
+    ) -> BedtimeGoodnightReport | None:
+        """Send natural bedtime goodnight to dual-active groups once per cycle."""
+        if (
+            self._session_store is None
+            or self._message_store is None
+            or not self._config.sleep.enabled
+            or not self._config.sleep.goodnight_enabled
+        ):
+            return None
+
+        ts = int(self._wall_clock_fn()) if now_ts is None else int(now_ts)
+        sleep_date = self._config.sleep.goodnight_sleep_date(
+            self._now_local_dt(ts),
+            require_enabled=True,
+        )
+        if sleep_date is None:
+            return None
+
+        async with self._goodnight_lock:
+            already_sent = await self._session_store.list_goodnight_groups(sleep_date)
+            if already_sent:
+                self._goodnight_sent_groups = {sleep_date: set(already_sent)}
+
+            since_ts = ts - BEDTIME_GOODNIGHT_ACTIVE_WINDOW_SEC
+            candidates = await self._message_store.list_recently_active_groups(
+                since_ts=since_ts
+            )
+            sent_groups: list[str] = []
+            skipped_groups: list[str] = []
+            for gid in candidates:
+                if (
+                    gid in already_sent
+                    or not self._config.access.is_group_allowed(gid)
+                    or self._is_group_muted(gid)
+                ):
+                    skipped_groups.append(gid)
+                    continue
+                try:
+                    sent = await self._send_bedtime_goodnight_for_group(
+                        gid,
+                        sleep_date=sleep_date,
+                        now_ts=ts,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.exception(
+                        "Failed to send bedtime goodnight for group %s.", gid
+                    )
+                    skipped_groups.append(gid)
+                    continue
+                if sent:
+                    sent_groups.append(gid)
+                else:
+                    skipped_groups.append(gid)
+            return BedtimeGoodnightReport(
+                sleep_date=sleep_date,
+                sent_groups=tuple(sent_groups),
+                skipped_groups=tuple(skipped_groups),
+            )
+
     def _seconds_until_next_nightly_reset(self, now_ts: float) -> float:
         """Compute seconds until the next configured nightly context reset time."""
         local_dt = self._now_local_dt(now_ts)
@@ -3468,17 +3894,24 @@ class SpectraBot:
             )
 
     async def _nightly_reset_loop(self) -> None:
-        """Background daily scheduler for nightly group context cleanup."""
+        """Background daily scheduler for bedtime goodnight & nightly group cleanup."""
         while not self._closed:
             try:
                 self._nightly_config_changed.clear()
+                if self._config.sleep.enabled and self._config.sleep.goodnight_enabled:
+                    await self.run_bedtime_goodnight_once()
                 if self._config.sleep.nightly_context_reset_enabled:
                     await self.run_nightly_context_reset_once()
-                    delay = self._seconds_until_next_nightly_reset(
-                        self._wall_clock_fn()
-                    )
-                else:
-                    delay = 3600.0
+
+                now_ts = self._wall_clock_fn()
+                delays: list[float] = []
+                if self._config.sleep.nightly_context_reset_enabled:
+                    delays.append(self._seconds_until_next_nightly_reset(now_ts))
+                if self._config.sleep.enabled and self._config.sleep.goodnight_enabled:
+                    gn_delay = self._seconds_until_next_goodnight(now_ts)
+                    if gn_delay is not None:
+                        delays.append(gn_delay)
+                delay = min(delays) if delays else 3600.0
                 try:
                     await asyncio.wait_for(
                         self._nightly_config_changed.wait(),

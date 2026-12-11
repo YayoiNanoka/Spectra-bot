@@ -75,6 +75,15 @@ _MIGRATIONS: tuple[str, ...] = (
     ALTER TABLE sessions
         ADD COLUMN compacted_prefix_summary TEXT NOT NULL DEFAULT '';
     """,
+    """
+    CREATE TABLE IF NOT EXISTS goodnight_log (
+        sleep_date TEXT NOT NULL,
+        group_id INTEGER NOT NULL,
+        sent_at INTEGER NOT NULL,
+        dry_run INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (sleep_date, group_id)
+    );
+    """,
 )
 
 _SESSION_COLUMNS = (
@@ -2217,6 +2226,54 @@ class SessionStore:
             (cleanup_date, int(executed_at), int(groups_reset), int(episodes_closed)),
         )
         return res.rowcount > 0
+
+    @staticmethod
+    def _normalize_goodnight_group_id(group_id: str | int) -> int | str:
+        if isinstance(group_id, int) and not isinstance(group_id, bool):
+            return group_id
+        s = str(group_id).strip()
+        return int(s) if s.isdigit() else s
+
+    async def has_goodnight_sent(self, sleep_date: str, group_id: str | int) -> bool:
+        """Return whether bedtime goodnight was already sent to ``group_id``."""
+        row = await self._db.fetchone(
+            "SELECT 1 FROM goodnight_log WHERE sleep_date = ? AND group_id = ?",
+            (sleep_date, self._normalize_goodnight_group_id(group_id)),
+        )
+        return row is not None
+
+    async def record_goodnight_sent(
+        self,
+        sleep_date: str,
+        group_id: str | int,
+        *,
+        sent_at: int,
+        dry_run: bool = False,
+    ) -> bool:
+        """Persist idempotent bedtime goodnight log for ``(sleep_date, group_id)``."""
+        res = await self._db.execute(
+            """
+            INSERT OR IGNORE INTO goodnight_log (
+                sleep_date, group_id, sent_at, dry_run
+            )
+            VALUES (?, ?, ?, ?)
+            """,
+            (
+                sleep_date,
+                self._normalize_goodnight_group_id(group_id),
+                int(sent_at),
+                1 if dry_run else 0,
+            ),
+        )
+        return res.rowcount > 0
+
+    async def list_goodnight_groups(self, sleep_date: str) -> set[str]:
+        """Return group IDs (str) that already received goodnight on ``sleep_date``."""
+        rows = await self._db.fetchall(
+            "SELECT group_id FROM goodnight_log WHERE sleep_date = ?",
+            (sleep_date,),
+        )
+        return {str(row["group_id"]) for row in rows}
 
     async def reset_group_contexts_for_nightly_cleanup(
         self,

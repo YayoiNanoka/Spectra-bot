@@ -5253,6 +5253,7 @@ const OVERVIEW_FEATURE_ITEMS = [
 
 export const USAGE_SCENE_LABELS = {
   chat_reply: "主聊天回复",
+  bedtime_goodnight: "睡前自然道晚安",
   owner_notify: "主人通知",
   proactive: "主动私聊",
   memory_extract: "记忆提取",
@@ -8403,6 +8404,15 @@ function getTracePillMeta(tr) {
   if (skipReason === "filtered_sleep" || reason === "filtered_sleep") {
     return { label: "睡眠静默", cls: "is-sleep" };
   }
+  if (reason === "bedtime_goodnight") {
+    const parts = ["睡前自然道晚安"];
+    if (tr.dry_run) parts.push("DRY-RUN");
+    if (lat) parts.push(lat);
+    return {
+      label: parts.join(" · "),
+      cls: tr.dry_run ? "is-dryrun" : "is-replied",
+    };
+  }
   if (skipReason === "cancelled_stale" || reason === "cancelled_stale") {
     const parts = ["过时取消"];
     if (lat) parts.push(lat);
@@ -9908,6 +9918,7 @@ const DIRECTOR_TOPIC_OP_LABELS = {
 
 const TRACE_REASON_ZH = {
   filtered_sleep: "睡眠时段静默拦截 (filtered_sleep)",
+  bedtime_goodnight: "睡前自然道晚安 (bedtime_goodnight)",
   cancelled_stale: "发送前过时取消 (cancelled_stale)",
   cancelled_low_value: "发前质检拦截（空话/低价值） (cancelled_low_value)",
   speaker_no_reply: "发言阶段主动弃权 [NO_REPLY] (speaker_no_reply)",
