@@ -208,15 +208,27 @@ class TopicStore:
         )
 
     async def list_unassigned_messages(
-        self, group_id: str, *, limit: int = 15
+        self,
+        group_id: str,
+        *,
+        limit: int = 15,
+        before_id: int | None = None,
     ) -> list[MessageRecord]:
         if (cap := max(0, int(limit))) == 0:
             return []
-        rows = await self._db.fetchall(
-            f"SELECT {_MCOLS} FROM messages WHERE group_id = ? AND topic_id IS NULL "
-            "ORDER BY id DESC LIMIT ?",
-            (str(group_id).strip(), cap),
-        )
+        if before_id is None:
+            rows = await self._db.fetchall(
+                f"SELECT {_MCOLS} FROM messages "
+                "WHERE group_id = ? AND topic_id IS NULL ORDER BY id DESC LIMIT ?",
+                (str(group_id).strip(), cap),
+            )
+        else:
+            rows = await self._db.fetchall(
+                f"SELECT {_MCOLS} FROM messages "
+                "WHERE group_id = ? AND topic_id IS NULL AND id < ? "
+                "ORDER BY id DESC LIMIT ?",
+                (str(group_id).strip(), int(before_id), cap),
+            )
         rows.reverse()
         return [_row_to_record(r) for r in rows]
 

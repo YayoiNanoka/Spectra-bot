@@ -443,15 +443,17 @@ class MessageStore:
         *,
         limit: int = 50,
         after_id: int | None = None,
+        before_id: int | None = None,
     ) -> list[MessageRecord]:
         """Fetch messages for a group in ascending ``id`` order.
 
         Args:
             group_id: Group QQ ID.
             limit: Maximum number of rows to return.
-            after_id: When ``None``, returns the latest ``limit`` rows in
-                chronological order. When provided, returns the first ``limit``
-                rows with ``id > after_id`` in chronological order.
+            after_id: When provided, returns the first ``limit`` rows with
+                ``id > after_id`` (and ``id < before_id`` if set) chronologically.
+            before_id: When ``after_id`` is ``None``, returns the latest ``limit``
+                rows with ``id < before_id`` in chronological order.
 
         Returns:
             List of :class:`MessageRecord` objects ordered by ``id ASC``.
@@ -464,7 +466,7 @@ class MessageStore:
         if limit == 0:
             return []
 
-        if after_id is None:
+        if after_id is None and before_id is None:
             rows = await self._db.fetchall(
                 f"""
                 SELECT {_SELECT_COLUMNS}
@@ -476,7 +478,19 @@ class MessageStore:
                 (str(group_id), limit),
             )
             rows.reverse()
-        else:
+        elif after_id is None:
+            rows = await self._db.fetchall(
+                f"""
+                SELECT {_SELECT_COLUMNS}
+                FROM messages
+                WHERE group_id = ? AND id < ?
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (str(group_id), int(before_id), limit),
+            )
+            rows.reverse()
+        elif before_id is None:
             rows = await self._db.fetchall(
                 f"""
                 SELECT {_SELECT_COLUMNS}
@@ -485,7 +499,18 @@ class MessageStore:
                 ORDER BY id ASC
                 LIMIT ?
                 """,
-                (str(group_id), after_id, limit),
+                (str(group_id), int(after_id), limit),
+            )
+        else:
+            rows = await self._db.fetchall(
+                f"""
+                SELECT {_SELECT_COLUMNS}
+                FROM messages
+                WHERE group_id = ? AND id > ? AND id < ?
+                ORDER BY id ASC
+                LIMIT ?
+                """,
+                (str(group_id), int(after_id), int(before_id), limit),
             )
         return [_row_to_record(row) for row in rows]
 

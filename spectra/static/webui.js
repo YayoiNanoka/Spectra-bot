@@ -9922,10 +9922,19 @@ function renderDirectorTraceBlock(dir) {
     ["场控模型", dir.model || "—"],
     ["场控耗时", formatLatencyShort(dir.latency_ms)],
     ["社交指向 (addressee)", addresseeVal],
-    ["语意完整度", completenessVal],
-    ["目标消息 (target_msg_id)", dec.target_msg_id ?? "—"],
-    ["引用回复 (should_quote)", dec.should_quote ? "是" : "否"],
   ];
+  const showCompleteness =
+    primaryUpdate?.completeness === "incomplete" ||
+    (dec.reply_brief == null &&
+      dec.addressee == null &&
+      Boolean(primaryUpdate?.completeness));
+  if (showCompleteness) {
+    kvItems.push(["语意完整度", completenessVal]);
+  }
+  kvItems.push(
+    ["目标消息 (target_msg_id)", dec.target_msg_id ?? "—"],
+    ["引用回复 (should_quote)", dec.should_quote ? "是" : "否"]
+  );
   const personaFit = dec.persona_fit ?? dir.persona_fit;
   const knowledgeFit = dec.knowledge_fit ?? dir.knowledge_fit;
   if (personaFit !== undefined && personaFit !== null) {

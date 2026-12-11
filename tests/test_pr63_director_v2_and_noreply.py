@@ -4,6 +4,7 @@ reply_brief handoff, single-layer <system-reminder>, and Speaker [NO_REPLY].
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from pathlib import Path
@@ -422,6 +423,7 @@ def test_is_speaker_no_reply_strict_matching() -> None:
         "NO_REPLY",
         "  [NO_REPLY]  ",
         "`[NO_REPLY]`",
+        "**[NO_REPLY]**",
         "[NO_REPLY]。",
     ):
         assert _is_speaker_no_reply(hit) is True
@@ -595,3 +597,159 @@ def test_webui_js_pr63_trace_contract_and_csp_safety() -> None:
     assert "innerHTML" not in js
     assert "outerHTML" not in js
     assert "res.json(" not in js
+
+
+@pytest.mark.asyncio
+async def test_p1_strict_alternation_prefix_cache_sticker_noreply_and_before_id(
+    tmp_path: Path,
+) -> None:
+    # P1-1: history ending with `user` merges Stage-3 JSON into last user turn.
+    bodies: list[dict[str, Any]] = []
+
+    def _h(req: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(req.content.decode("utf-8")))
+        return httpx.Response(
+            200,
+            json={
+                "model": "m",
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "message_updates": [],
+                                    "decision": {
+                                        "action": "ignore",
+                                        "addressee": "open_to_group",
+                                        "reason": "ok",
+                                    },
+                                }
+                            )
+                        }
+                    }
+                ],
+            },
+        )
+
+    cfg_d = DirectorConfig(
+        base_url="https://api.example.invalid/v1", api_key="k", model="m"
+    )
+    h1 = [
+        {"id": 1, "role": "user", "sender_name": "小明", "content": "第一句"},
+        {"id": 2, "role": "assistant", "sender_name": "小鲸鱼", "content": "回应"},
+        {"id": 3, "role": "user", "sender_name": "小红", "content": "第二句"},
+    ]
+    h2 = [*h1, {"id": 4, "role": "user", "sender_name": "小明", "content": "第三句"}]
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_h)) as hc:
+        async with DirectorClient(cfg_d, http_client=hc) as dc:
+            await dc.evaluate(
+                history_messages=h1, pending_messages=[{"id": 4, "content": "第三句"}]
+            )
+            await dc.evaluate(
+                history_messages=h2, pending_messages=[{"id": 5, "content": "第四句"}]
+            )
+    m1, m2 = bodies[0]["messages"], bodies[1]["messages"]
+    assert [m["role"] for m in m1] == ["system", "user", "assistant", "user"]
+    assert [m["role"] for m in m2] == ["system", "user", "assistant", "user"]
+    assert m1[:-1] == m2[:-1]
+    assert "【当前场控台状态 JSON】" in m1[-1]["content"]
+    assert m2[-1]["content"].startswith(
+        m1[-1]["content"].split("\n\n【当前场控台状态 JSON】")[0]
+    )
+
+    # P1-2 & P1-3: group [NO_REPLY]+sticker blocked, private [NO_REPLY] NOT blocked,
+    # and cold-start history/unassigned strictly respect id < batch_min_id.
+    cfg = _make_cfg(tmp_path)
+    cfg.stickers.enabled = True
+    llm = _FakeLLM(["[NO_REPLY] &&摆烂&&", "[NO_REPLY]"])
+    ad = _FakeAdapter()
+    d = _FakeDir(
+        lambda kw: DirectorResult(
+            [],
+            DirectorDecision(
+                action="reply",
+                target_msg_id=kw["pending_messages"][-1]["id"],
+                should_quote=False,
+            ),
+            model="fake-dir",
+        )
+    )
+    async with SpectraBot(cfg, llm_client=llm, director_client=d, adapter=ad) as bot:
+        ad._ms = bot.message_store
+        assert bot.message_store is not None
+        for i in range(25):
+            await bot.message_store.append_message(
+                group_id="g_back",
+                user_id="u1",
+                sender_name="小明",
+                role="user",
+                content=f"旧消息{i}",
+                created_at=1_700_000_000 + i,
+            )
+        target_id = await bot.message_store.append_message(
+            group_id="g_back",
+            user_id="u1",
+            sender_name="小明",
+            role="user",
+            content="目标批",
+            created_at=1_700_000_100,
+            platform_message_id="mt",
+        )
+        for i in range(10):
+            await bot.message_store.append_message(
+                group_id="g_back",
+                user_id="u2",
+                sender_name="小红",
+                role="user",
+                content=f"未来积压{i}",
+                created_at=1_700_000_200 + i,
+            )
+        batch_msg = InboundMessage(
+            target_id,
+            "mt",
+            "bot1",
+            "g_back",
+            "u1",
+            "小明",
+            "目标批",
+            False,
+            False,
+            1_700_000_100,
+        )
+        await bot._handle_inbound_message(batch_msg)
+        await bot.wait_director_idle("g_back")
+
+        # P1-3: exact 20 prior msgs, zero future IDs in history or unassigned_msg_ids.
+        call = d.calls[-1]
+        assert len(call["history_messages"]) == 20
+        assert all(m["id"] < target_id for m in call["history_messages"])
+        assert all(i < target_id for i in call["unassigned_msg_ids"])
+        # P1-2: "[NO_REPLY] &&摆烂&&" silently aborted (no send, no sticker).
+        assert len(ad.sent) == 0
+
+        # P1-2: private chat returning "[NO_REPLY]" is NOT swallowed.
+        pid = await bot.message_store.append_message(
+            group_id=None,
+            user_id="u9",
+            sender_name="私聊友",
+            role="user",
+            content="测试私聊",
+            created_at=1_700_000_300,
+            platform_message_id="mp",
+        )
+        await bot._handle_inbound_message(
+            InboundMessage(
+                pid,
+                "mp",
+                "bot1",
+                None,
+                "u9",
+                "私聊友",
+                "测试私聊",
+                True,
+                False,
+                1_700_000_300,
+            )
+        )
+        await asyncio.sleep(0.05)
+        assert len(ad.sent) == 1 and ad.sent[0]["text"] == "[NO_REPLY]"

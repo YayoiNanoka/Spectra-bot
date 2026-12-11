@@ -516,11 +516,17 @@ class DirectorClient:
         except Exception as exc:
             return await self._fail(started, f"serialize_error:{type(exc).__name__}")
 
-        messages: list[dict[str, str]] = [
-            {"role": "system", "content": sys_prompt},
-            *history_turns,
-            {"role": "user", "content": user_str},
-        ]
+        messages: list[dict[str, str]] = [{"role": "system", "content": sys_prompt}]
+        if history_turns:
+            messages.extend(dict(t) for t in history_turns)
+            if messages[-1]["role"] == "user":
+                messages[-1]["content"] = (
+                    f"{messages[-1]['content']}\n\n【当前场控台状态 JSON】\n{user_str}"
+                )
+            else:
+                messages.append({"role": "user", "content": user_str})
+        else:
+            messages.append({"role": "user", "content": user_str})
         resp = await self._chat_transport.chat_completions(
             messages,
             temperature=cfg.temperature,

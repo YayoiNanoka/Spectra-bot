@@ -14,7 +14,7 @@ import inspect
 import json
 import sqlite3
 import time
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -306,7 +306,7 @@ def format_director_dynamic_reminder(
         sections.append("【当前活跃话题看板】\n" + "\n".join(board))
     brief_lines: list[str] = []
     if reply_brief is not None:
-        if isinstance(reply_brief, dict):
+        if isinstance(reply_brief, Mapping):
             b_intent = str(reply_brief.get("intent") or "").strip().lower()
             b_dir = str(reply_brief.get("direction") or "").strip()
             b_avoid = str(reply_brief.get("avoid") or "").strip()

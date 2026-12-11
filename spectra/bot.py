@@ -154,7 +154,7 @@ _GROUP_SPEAKER_NO_EMPTY_TALK_PROMPT = (
     "请直接只输出 `[NO_REPLY]` 放弃本次发言（不要附带解释或其他文字）。"
 )
 
-_NO_REPLY_STRIP_CHARS = " \t\r\n`\"'“”‘’.,。!！?"
+_NO_REPLY_STRIP_CHARS = " \t\r\n`\"'“”‘’.,。!！?？*"
 
 
 def _is_speaker_no_reply(text: str) -> bool:
@@ -2231,24 +2231,56 @@ class SpectraBot:
 
             raw_reply = clean_assistant_text(result.content)
             raw_reply_text = raw_reply
-            if _is_speaker_no_reply(raw_reply):
+            speaker_abstained = is_director and _is_speaker_no_reply(raw_reply)
+            if not speaker_abstained:
+                if self._config.stickers.enabled and raw_reply:
+                    reply_text, sticker_queries = extract_sticker_queries(
+                        raw_reply,
+                        max_queries=self._config.stickers.max_stickers_per_turn,
+                    )
+                else:
+                    reply_text = raw_reply
+                reply_text = sanitize_outbound_reply_text(reply_text)
+                if is_director and _is_speaker_no_reply(reply_text):
+                    speaker_abstained = True
+            if speaker_abstained:
                 skip_reason = "speaker_no_reply"
+                sticker_queries = []
                 final_reply_text = ""
                 reply_chars = 0
-                logger.info(
-                    "Speaker abstained with [NO_REPLY] (session=%s, group=%s).",
-                    decision.session_key,
-                    decision.group_id,
-                )
+                if poke_sent_targets:
+                    assistant_uid = (
+                        decision.self_id
+                        if decision.group_id is not None
+                        else decision.user_id
+                    )
+                    reply_db_id = await self._message_store.append_message(
+                        group_id=decision.group_id,
+                        user_id=assistant_uid,
+                        sender_name=self._config.napcat.bot_name,
+                        role="assistant",
+                        content=POKE_OUTBOUND_ACTION_TEXT,
+                        created_at=batch_ts,
+                    )
+                    await self._session_store.record_turn(
+                        decision.session_key,
+                        message_at=batch_ts,
+                        message_id=reply_db_id,
+                    )
+                    logger.warning(
+                        "Speaker abstained with [NO_REPLY] after send_poke "
+                        "(session=%s, group=%s, poke_sent_targets=%s).",
+                        decision.session_key,
+                        decision.group_id,
+                        poke_sent_targets,
+                    )
+                else:
+                    logger.info(
+                        "Speaker abstained with [NO_REPLY] (session=%s, group=%s).",
+                        decision.session_key,
+                        decision.group_id,
+                    )
                 return False
-            if self._config.stickers.enabled and raw_reply:
-                reply_text, sticker_queries = extract_sticker_queries(
-                    raw_reply,
-                    max_queries=self._config.stickers.max_stickers_per_turn,
-                )
-            else:
-                reply_text = raw_reply
-            reply_text = sanitize_outbound_reply_text(reply_text)
             final_reply_text = reply_text
 
             draft_for_check = reply_text or " ".join(
@@ -2908,7 +2940,8 @@ class SpectraBot:
             session = await self._session_store.get_or_create(session_key)
             recent = await self._message_store.get_group_messages(
                 group_id,
-                limit=_DIRECTOR_HISTORY_KEEP_MESSAGES + batch_len,
+                limit=_DIRECTOR_HISTORY_KEEP_MESSAGES,
+                before_id=batch_min_id,
             )
             prior = [
                 r
@@ -3057,11 +3090,14 @@ class SpectraBot:
         history_id_set = {r.id for r in history_rows}
         unassigned_rows = await self._topic_store.list_unassigned_messages(
             group_id,
-            limit=cfg.unassigned_window_messages + len(batch),
+            limit=cfg.unassigned_window_messages,
+            before_id=batch_min_id,
         )
-        unassigned_prior = [r for r in unassigned_rows if r.id not in batch_id_set][
-            -cfg.unassigned_window_messages :
-        ]
+        unassigned_prior = [
+            r
+            for r in unassigned_rows
+            if r.id < batch_min_id and r.id not in batch_id_set
+        ][-cfg.unassigned_window_messages :]
         unassigned_msg_ids = [r.id for r in unassigned_prior]
         unassigned_older = [r for r in unassigned_prior if r.id not in history_id_set]
 

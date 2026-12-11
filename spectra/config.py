@@ -3236,8 +3236,10 @@ class DirectorConfig(BaseModel):
         default=8,
         ge=1,
         le=50,
-        title="近期群聊微窗口",
-        description="送给场控的近期群聊微窗口条数（默认 8）。",
+        title="近期群聊微窗口（兼容保留）",
+        description=(
+            "历史配置兼容字段（已由场控第 2 段 60→20 固定锚点原味对话流接管）。"
+        ),
     )
     recall_top_k: int = Field(
         default=3,
