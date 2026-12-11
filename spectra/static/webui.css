@@ -3492,6 +3492,77 @@ body.is-chat-resizing {
 [data-theme="light"] .topic-color-6 { --topic-fg: #c2410c; --topic-bg: rgba(249, 115, 22, 0.10); --topic-border: rgba(194, 65, 12, 0.35); }
 [data-theme="light"] .topic-color-7 { --topic-fg: #7e22ce; --topic-bg: rgba(192, 132, 252, 0.10); --topic-border: rgba(126, 34, 206, 0.35); }
 
+/* ---------- PR #64: Group Chat Topic-Tinted Message Runs ---------- */
+
+.chat-topic-band {
+  --topic-band-rgb: 59, 130, 246;
+  --topic-band-accent-rgb: 96, 165, 250;
+  --topic-band-bg-alpha: 0.07;
+  --topic-band-border-alpha: 0.16;
+  --topic-band-rail-alpha: 0.55;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  max-width: 100%;
+  margin: 2px 0;
+  padding: 6px 10px;
+  border-radius: 10px;
+  background: rgba(var(--topic-band-rgb), var(--topic-band-bg-alpha));
+  border: 1px solid rgba(var(--topic-band-accent-rgb), var(--topic-band-border-alpha));
+  border-left: 3px solid rgba(var(--topic-band-accent-rgb), var(--topic-band-rail-alpha));
+  transition: background 0.16s ease, border-color 0.16s ease;
+}
+
+[data-theme="light"] .chat-topic-band {
+  --topic-band-bg-alpha: 0.055;
+  --topic-band-border-alpha: 0.15;
+  --topic-band-rail-alpha: 0.52;
+}
+
+.chat-topic-band.is-archived {
+  --topic-band-bg-alpha: 0.035;
+  --topic-band-border-alpha: 0.12;
+  --topic-band-rail-alpha: 0.38;
+  border-left-style: dashed;
+}
+
+[data-theme="light"] .chat-topic-band.is-archived {
+  --topic-band-bg-alpha: 0.03;
+  --topic-band-border-alpha: 0.11;
+  --topic-band-rail-alpha: 0.36;
+}
+
+.chat-topic-band.is-filtered-active {
+  --topic-band-bg-alpha: 0.1;
+  --topic-band-border-alpha: 0.24;
+  --topic-band-rail-alpha: 0.75;
+}
+
+[data-theme="light"] .chat-topic-band.is-filtered-active {
+  --topic-band-bg-alpha: 0.09;
+  --topic-band-border-alpha: 0.22;
+  --topic-band-rail-alpha: 0.72;
+}
+
+.chat-topic-band--c0 { --topic-band-rgb: 59, 130, 246; --topic-band-accent-rgb: 96, 165, 250; }
+.chat-topic-band--c1 { --topic-band-rgb: 16, 185, 129; --topic-band-accent-rgb: 52, 211, 153; }
+.chat-topic-band--c2 { --topic-band-rgb: 245, 158, 11; --topic-band-accent-rgb: 251, 191, 36; }
+.chat-topic-band--c3 { --topic-band-rgb: 236, 72, 153; --topic-band-accent-rgb: 244, 114, 182; }
+.chat-topic-band--c4 { --topic-band-rgb: 139, 92, 246; --topic-band-accent-rgb: 167, 139, 250; }
+.chat-topic-band--c5 { --topic-band-rgb: 6, 182, 212; --topic-band-accent-rgb: 34, 211, 238; }
+.chat-topic-band--c6 { --topic-band-rgb: 249, 115, 22; --topic-band-accent-rgb: 251, 146, 60; }
+.chat-topic-band--c7 { --topic-band-rgb: 192, 132, 252; --topic-band-accent-rgb: 192, 132, 252; }
+
+[data-theme="light"] .chat-topic-band--c0 { --topic-band-accent-rgb: 29, 78, 216; }
+[data-theme="light"] .chat-topic-band--c1 { --topic-band-accent-rgb: 4, 120, 87; }
+[data-theme="light"] .chat-topic-band--c2 { --topic-band-accent-rgb: 180, 83, 9; }
+[data-theme="light"] .chat-topic-band--c3 { --topic-band-accent-rgb: 190, 24, 93; }
+[data-theme="light"] .chat-topic-band--c4 { --topic-band-accent-rgb: 109, 40, 217; }
+[data-theme="light"] .chat-topic-band--c5 { --topic-band-accent-rgb: 14, 116, 144; }
+[data-theme="light"] .chat-topic-band--c6 { --topic-band-accent-rgb: 194, 65, 12; }
+[data-theme="light"] .chat-topic-band--c7 { --topic-band-accent-rgb: 126, 34, 206; }
+
 .chat-trace-pill.is-sleep {
   color: #a78bfa;
   border-color: rgba(167, 139, 250, 0.45);
