@@ -9406,6 +9406,24 @@ function getFilteredChatMessages() {
   });
 }
 
+function buildChatTopicRuns(messages) {
+  const runs = [];
+  if (!Array.isArray(messages) || messages.length === 0) return runs;
+  let current = null;
+  for (const msg of messages) {
+    const tid =
+      msg && typeof msg.topic_id === "number" && Number.isFinite(msg.topic_id)
+        ? msg.topic_id
+        : null;
+    if (!current || current.topicId !== tid) {
+      current = { topicId: tid, messages: [] };
+      runs.push(current);
+    }
+    current.messages.push(msg);
+  }
+  return runs;
+}
+
 function renderChatStream() {
   if (!els.chatMessagesStream) return;
   els.chatMessagesStream.textContent = "";
@@ -9444,7 +9462,7 @@ function renderChatStream() {
   const frag = document.createDocumentFragment();
   const isGroupChat = String(state.chatActiveSessionKey || "").startsWith("group:");
   const episodeGroups = isGroupChat
-    ? [{ episode: null, messages: filtered }]
+    ? []
     : buildChatEpisodeGroups(filtered);
 
   const buildMsgRow = (msg) => {
@@ -9610,48 +9628,76 @@ function renderChatStream() {
     return row;
   };
 
-  let bandIndex = 0;
-  for (const group of episodeGroups) {
-    if (!group.episode) {
-      for (const msg of group.messages) {
-        frag.appendChild(buildMsgRow(msg));
+  if (isGroupChat) {
+    const topicRuns = buildChatTopicRuns(filtered);
+    for (const run of topicRuns) {
+      if (run.topicId == null) {
+        for (const msg of run.messages) {
+          frag.appendChild(buildMsgRow(msg));
+        }
+        continue;
       }
-      continue;
+      const topic = state.chatTopicsMap.get(run.topicId) || null;
+      const band = document.createElement("div");
+      band.className = `chat-topic-band chat-topic-band--c${getTopicColorIndex(
+        run.topicId
+      )}`;
+      band.dataset.topicId = String(run.topicId);
+      if (topic && topic.status === "archived") {
+        band.classList.add("is-archived");
+      }
+      if (state.chatTopicFilter === run.topicId) {
+        band.classList.add("is-filtered-active");
+      }
+      for (const msg of run.messages) {
+        band.appendChild(buildMsgRow(msg));
+      }
+      frag.appendChild(band);
     }
-    const ep = group.episode;
-    const band = document.createElement("section");
-    band.className = `chat-episode-band ${
-      bandIndex % 2 === 0 ? "chat-episode-band--a" : "chat-episode-band--b"
-    }`;
-    bandIndex += 1;
+  } else {
+    let bandIndex = 0;
+    for (const group of episodeGroups) {
+      if (!group.episode) {
+        for (const msg of group.messages) {
+          frag.appendChild(buildMsgRow(msg));
+        }
+        continue;
+      }
+      const ep = group.episode;
+      const band = document.createElement("section");
+      band.className = `chat-episode-band ${
+        bandIndex % 2 === 0 ? "chat-episode-band--a" : "chat-episode-band--b"
+      }`;
+      bandIndex += 1;
 
-    const head = document.createElement("div");
-    head.className = "chat-episode-band-head";
-    const startClock = formatEpisodeClock(ep.started_at || group.messages[0]?.created_at);
-    const reasonText = formatEpisodeReason(ep.open_reason, ep.continuity_probability);
-    const headParts = [`话题 #${ep.episode_id}`];
-    if (startClock) headParts.push(`开始于 ${startClock}`);
-    if (reasonText) headParts.push(reasonText);
-    const headTitle = document.createElement("span");
-    headTitle.textContent = headParts.join(" · ");
-    head.appendChild(headTitle);
+      const head = document.createElement("div");
+      head.className = "chat-episode-band-head";
+      const startClock = formatEpisodeClock(ep.started_at || group.messages[0]?.created_at);
+      const reasonText = formatEpisodeReason(ep.open_reason, ep.continuity_probability);
+      const headParts = [`话题 #${ep.episode_id}`];
+      if (startClock) headParts.push(`开始于 ${startClock}`);
+      if (reasonText) headParts.push(reasonText);
+      const headTitle = document.createElement("span");
+      headTitle.textContent = headParts.join(" · ");
+      head.appendChild(headTitle);
 
-    const body = document.createElement("div");
-    body.className = "chat-episode-band-body";
-    for (const msg of group.messages) {
-      body.appendChild(buildMsgRow(msg));
+      const body = document.createElement("div");
+      body.className = "chat-episode-band-body";
+      for (const msg of group.messages) {
+        body.appendChild(buildMsgRow(msg));
+      }
+
+      const foot = document.createElement("div");
+      foot.className = "chat-episode-band-foot";
+      const footText = document.createElement("span");
+      footText.textContent = ep.is_active
+        ? `当前活跃话题 · 共 ${group.messages.length} 条`
+        : `话题 #${ep.episode_id} 结束 · 共 ${group.messages.length} 条`;
+      foot.appendChild(footText);
+
+      band.append(head, body, foot);
+      frag.appendChild(band);
     }
-
-    const foot = document.createElement("div");
-    foot.className = "chat-episode-band-foot";
-    const footText = document.createElement("span");
-    footText.textContent = ep.is_active
-      ? `当前活跃话题 · 共 ${group.messages.length} 条`
-      : `话题 #${ep.episode_id} 结束 · 共 ${group.messages.length} 条`;
-    foot.appendChild(footText);
-
-    band.append(head, body, foot);
-    frag.appendChild(band);
   }
 
   els.chatMessagesStream.appendChild(frag);
