@@ -788,7 +788,6 @@ class SpectraBot:
                     session_store=self._session_store,
                     memory_store=self._memory_store,
                     llm_client=self._llm_client,
-                    persona_name=self._config.napcat.bot_name.strip() or "小鲸鱼",
                 )
             if (
                 self._profile_synthesizer is None

@@ -450,12 +450,13 @@ class MemoryConsolidator:
         is_group: bool,
     ) -> str:
         lines: list[str] = []
+        persona_name = self._resolve_persona_name()
         for rec in records:
             ts_str = datetime.fromtimestamp(rec.created_at, tz=self._tz).strftime(
                 "%Y-%m-%d %H:%M"
             )
             if rec.role == "assistant":
-                lines.append(f"[{ts_str}] Bot: {rec.content}")
+                lines.append(f"[{ts_str}] {persona_name}: {rec.content}")
             elif is_group:
                 lines.append(
                     f"[{ts_str}] {rec.sender_name}({rec.user_id}): {rec.content}"

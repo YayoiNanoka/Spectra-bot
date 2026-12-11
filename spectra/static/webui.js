@@ -11096,21 +11096,25 @@ function renderChatTraceDrawer(summary, payloadRecord, loading = false) {
   const finalErr = deliv.error ?? sum.error;
   const delivSkipReason = deliv.skip_reason ?? sum.skip_reason ?? "";
   const isStaleCancelled = delivSkipReason === "cancelled_stale";
+  const isLowValueCancelled = delivSkipReason === "cancelled_low_value";
   const isSpeakerNoReply = delivSkipReason === "speaker_no_reply";
   const hasDeliv =
     Boolean(payload?.delivery) ||
     Boolean(finalErr) ||
     isStaleCancelled ||
+    isLowValueCancelled ||
     isSpeakerNoReply;
   const stage4Badge = finalErr
     ? "异常"
     : isStaleCancelled
       ? "过时取消"
-      : isSpeakerNoReply
-        ? "主动弃权"
-        : deliv.dry_run || sum.dry_run
-          ? "DRY-RUN"
-          : "";
+      : isLowValueCancelled
+        ? "低价值拦截"
+        : isSpeakerNoReply
+          ? "主动弃权"
+          : deliv.dry_run || sum.dry_run
+            ? "DRY-RUN"
+            : "";
   els.chatDrawerBody.appendChild(
     createTraceStage(
       "④ 表情包与出站结果（Sticker & Delivery）",
@@ -11167,13 +11171,19 @@ function renderChatTraceDrawer(summary, payloadRecord, loading = false) {
               : sc.probability;
           const scKv = [
             ["是否取消", sc.cancelled ? `是（${cancelCode || "cancelled_stale"}）` : "否"],
-            [
+          ];
+          if (
+            sc.check_stale !== false ||
+            typeof sfProb === "number" ||
+            typeof sc.threshold === "number"
+          ) {
+            scKv.push([
               "适配概率 / 阈值",
               `${typeof sfProb === "number" ? sfProb.toFixed(4) : "—"} / ${
                 typeof sc.threshold === "number" ? sc.threshold.toFixed(2) : "—"
               }`,
-            ],
-          ];
+            ]);
+          }
           if (
             typeof sc.meaningful_prob === "number" ||
             typeof sc.meaningful_threshold === "number" ||

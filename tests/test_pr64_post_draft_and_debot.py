@@ -561,12 +561,12 @@ async def test_debot_prompts_and_consolidation_persona_name(tmp_path: Path) -> N
             await llm_sdk.close()
             await llm_http.aclose()
 
-    # Verify consolidation renders {persona_name} and has no "机器人"
-    captured_prompts: list[str] = []
+    # Verify consolidation renders {persona_name}, omits "Bot:", and handles braces
+    captured_reqs: list[list[dict[str, Any]]] = []
 
     def llm_handler(req: httpx.Request) -> httpx.Response:
         body = json.loads(req.content.decode("utf-8"))
-        captured_prompts.append(body["messages"][-1]["content"])
+        captured_reqs.append(body["messages"])
         return httpx.Response(
             200, json=_chat_completion_json('{"memory_ops":[],"jargon_ops":[]}')
         )
@@ -587,6 +587,14 @@ async def test_debot_prompts_and_consolidation_persona_name(tmp_path: Path) -> N
             content="我最喜欢喝冰美式",
             created_at=1700000000,
         )
+        g_bot_id = await msg_store.append_message(
+            group_id="g64",
+            user_id="99999",
+            sender_name="小鲸鱼",
+            role="assistant",
+            content="冰美式提神呀！",
+            created_at=1700000010,
+        )
         p_id = await msg_store.append_message(
             group_id=None,
             user_id="u2",
@@ -603,26 +611,198 @@ async def test_debot_prompts_and_consolidation_persona_name(tmp_path: Path) -> N
                 session_store=sess_store,
                 memory_store=mem_store,
                 llm_client=llm,
-                persona_name="小鲸鱼",
                 time_fn=lambda: 1700003700.0,
             )
             await consolidator.consolidate_episode(
-                ClosedEpisode("group:g64", "g64", "u1", 1, g_id, g_id, 1700003600)
+                ClosedEpisode("group:g64", "g64", "u1", 1, g_id, g_bot_id, 1700003600)
             )
             await consolidator.consolidate_episode(
                 ClosedEpisode("private:u2", None, "u2", 1, p_id, p_id, 1700003700)
+            )
+            # Custom prompt with JSON braces and no {persona_name} must not KeyError
+            cfg.memory.prompts.group_consolidation_prompt = (
+                '自定义规则，只输出 {"memory_ops": [], "custom_key": "{not_a_var}"}'
+            )
+            await consolidator.consolidate_episode(
+                ClosedEpisode("group:g64", "g64", "u1", 2, g_id, g_bot_id, 1700003800)
             )
         finally:
             await llm_sdk.close()
             await llm_http.aclose()
 
-    # Call 1 (group memory extract) and Call 3 (private memory extract)
-    mem_extract_prompts = [p for p in captured_prompts if "memory_ops" in p]
-    assert len(mem_extract_prompts) == 2
-    for prompt_text in mem_extract_prompts:
+    # Check transcript uses persona name, never "] Bot: "
+    sys_transcript = captured_reqs[0][0]["content"]
+    assert "小鲸鱼: 冰美式提神呀！" in sys_transcript
+    assert "] Bot: " not in sys_transcript
+
+    # Default group & private prompts rendered {persona_name} cleanly
+    default_mem_prompts = [
+        msgs[-1]["content"]
+        for msgs in captured_reqs[:4]
+        if "memory_ops" in msgs[-1]["content"]
+    ]
+    assert len(default_mem_prompts) == 2
+    for prompt_text in default_mem_prompts:
         assert "小鲸鱼" in prompt_text
         assert "{persona_name}" not in prompt_text
         assert "机器人" not in prompt_text
+    assert "{not_a_var}" in captured_reqs[4][-1]["content"]
+
+
+@pytest.mark.asyncio
+async def test_evaluate_post_draft_openai_decision_and_openai_chat() -> None:
+    # 1) openai_decision with out-of-order answers matches by name
+    oai_cfg = JevConfig(
+        enabled=True,
+        base_url="https://oai.example.com/v1/decisions",
+        api_key="sk-test",
+        model="jev-oai",
+        protocol="openai_decision",
+    )
+
+    def oai_handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "model": "jev-oai",
+                "answers": [
+                    {"name": "meaningful", "type": "predicate", "probability": 0.81},
+                    {"name": "still_fits", "type": "predicate", "probability": 0.24},
+                ],
+            },
+        )
+
+    c_oai, h_oai = _make_jev_client(oai_cfg, oai_handler)
+    try:
+        res = await c_oai.evaluate_post_draft(
+            bot_name="小鲸鱼",
+            original_batch=["[Alice]: 吃啥"],
+            draft_reply="推荐拉面",
+            new_messages=["[Bob]: 线上挂了"],
+            check_stale=True,
+            check_low_value=True,
+        )
+        assert res.still_fits is False
+        assert res.still_fits_prob == pytest.approx(0.24)
+        assert res.meaningful is True
+        assert res.meaningful_prob == pytest.approx(0.81)
+        assert res.degraded is False
+    finally:
+        await c_oai.close()
+        await h_oai.aclose()
+
+    # 2) openai_chat dual, single, and partial missing-answer fail-open
+    chat_cfg = JevConfig(
+        enabled=True,
+        base_url="https://api.deepseek.com/v1",
+        api_key="sk-ds",
+        model="deepseek-chat",
+        protocol="openai_chat",
+    )
+    chat_replies = [
+        '{"answers":{"still_fits":{"probability":0.88},"meaningful":{"probability":0.2}}}',
+        '{"answers":{"meaningful":{"probability":0.91}}}',
+        '{"answers":{"still_fits":{"probability":0.15}}}',
+    ]
+
+    def chat_handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200, json=_chat_completion_json(chat_replies.pop(0), model="deepseek-chat")
+        )
+
+    c_chat, h_chat = _make_jev_client(chat_cfg, chat_handler)
+    try:
+        r_dual = await c_chat.evaluate_post_draft(
+            bot_name="小鲸鱼",
+            original_batch=["[Alice]: hi"],
+            draft_reply="哈哈确实",
+            new_messages=["[Bob]: ok"],
+            check_stale=True,
+            check_low_value=True,
+        )
+        assert r_dual.still_fits is True
+        assert r_dual.meaningful is False
+        assert r_dual.degraded is False
+
+        r_single = await c_chat.evaluate_post_draft(
+            bot_name="小鲸鱼",
+            original_batch=["[Alice]: 咋修"],
+            draft_reply="检查端口占用",
+            check_stale=False,
+            check_low_value=True,
+        )
+        assert r_single.still_fits_prob is None
+        assert r_single.meaningful is True
+        assert r_single.meaningful_prob == pytest.approx(0.91)
+
+        r_partial = await c_chat.evaluate_post_draft(
+            bot_name="小鲸鱼",
+            original_batch=["[Alice]: 吃啥"],
+            draft_reply="拉面",
+            new_messages=["[Bob]: 别聊吃的了"],
+            check_stale=True,
+            check_low_value=True,
+        )
+        assert r_partial.still_fits is False
+        assert r_partial.meaningful is True
+        assert r_partial.meaningful_prob is None
+        assert r_partial.degraded is True
+        assert r_partial.error == "missing_meaningful_answer"
+    finally:
+        await c_chat.close()
+        await h_chat.aclose()
+
+
+@pytest.mark.asyncio
+async def test_bot_dual_fail_prioritizes_cancelled_stale(tmp_path: Path) -> None:
+    cfg = _make_config(tmp_path)
+    jev, jev_http = _make_jev_client(
+        cfg.jev,
+        lambda _req: httpx.Response(
+            200,
+            json={
+                "model": "typesafe/jev-1.14",
+                "answers": {
+                    "still_fits": {"noul": 0.15},
+                    "meaningful": {"noul": 0.10},
+                },
+            },
+        ),
+    )
+    llm, llm_http, llm_sdk = _make_llm_client(
+        cfg.llm,
+        lambda _req: httpx.Response(200, json=_chat_completion_json("哈哈确实")),
+    )
+    bot = SpectraBot(cfg, llm_client=llm, jev_client=jev)
+    await bot.start()
+    try:
+        assert bot.adapter is not None
+        assert bot.message_store is not None
+        assert bot.trace_payload_store is not None
+        bot.adapter.send_reply = AsyncMock(return_value=1)  # type: ignore[method-assign]
+        dec = await _seed_trigger_decision(bot, group_id="64009")
+        await bot.message_store.append_message(
+            group_id="64009",
+            user_id="10002",
+            sender_name="Bob",
+            role="user",
+            content="话题翻篇啦",
+            created_at=int(time.time()) + 1,
+        )
+        assert await bot._handle_trigger_locked(dec) is False
+        traces = _read_traces(cfg.trace.path)
+        assert traces[0]["skip_reason"] == "cancelled_stale"
+        detail = await bot.trace_payload_store.get_payload(traces[0]["trace_id"])
+        assert detail is not None
+        sc = detail["payload"]["delivery"]["stale_check"]
+        assert sc["cancel_reason"] == "cancelled_stale"
+        assert sc["still_fits_prob"] == pytest.approx(0.15)
+        assert sc["meaningful_prob"] == pytest.approx(0.10)
+    finally:
+        await bot.close()
+        await llm_sdk.close()
+        await llm_http.aclose()
+        await jev_http.aclose()
 
 
 # ---------------------------------------------------------------------------
@@ -634,6 +814,8 @@ def test_webui_js_cancelled_low_value_and_csp() -> None:
     js_path = Path(__file__).resolve().parent.parent / "spectra" / "static" / "webui.js"
     js_text = js_path.read_text(encoding="utf-8")
     assert "cancelled_low_value" in js_text
+    assert "isLowValueCancelled" in js_text
+    assert "低价值拦截" in js_text
     assert "发前质检拦截（空话/低价值）" in js_text
     assert "meaningful_prob" in js_text
     assert "meaningful_threshold" in js_text
