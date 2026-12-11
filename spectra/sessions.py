@@ -242,6 +242,25 @@ def format_compacted_prefix_summary(
     return ("【前情提要（冻结摘要）】\n" + "\n".join(lines)) if lines else ""
 
 
+_REPLY_INTENT_LABELS: dict[str, str] = {
+    "help": "帮忙解答",
+    "humor": "玩梗吐槽",
+    "care": "温柔接住",
+    "engage": "推进互动",
+}
+
+
+def _strip_outer_reminder_tag(text: str) -> str:
+    s = text.strip()
+    for open_tag, close_tag in (
+        ("<system_reminder>", "</system_reminder>"),
+        ("<system-reminder>", "</system-reminder>"),
+    ):
+        if s.startswith(open_tag) and s.endswith(close_tag):
+            s = s[len(open_tag) : -len(close_tag)].strip()
+    return s
+
+
 def format_director_dynamic_reminder(
     *,
     timestamp: int | None = None,
@@ -253,6 +272,7 @@ def format_director_dynamic_reminder(
     unmute_text: str = "",
     active_topics: Sequence[Any] = (),
     target_topic_id: int | None = None,
+    reply_brief: Any = None,
     reply_aspects: Sequence[str] = (),
     recalled_memories: Sequence[str] = (),
 ) -> str:
@@ -269,7 +289,7 @@ def format_director_dynamic_reminder(
     sections.extend(
         s
         for t in (newcomer_profiles_text, jargon_text, unmute_text)
-        if (s := t.strip())
+        if (s := _strip_outer_reminder_tag(t))
     )
     if active_topics:
         board = []
@@ -284,7 +304,27 @@ def format_director_dynamic_reminder(
                 else f"- #{tid} {title}{mark}"
             )
         sections.append("【当前活跃话题看板】\n" + "\n".join(board))
-    if aspects := [str(a).strip() for a in reply_aspects if str(a).strip()]:
+    brief_lines: list[str] = []
+    if reply_brief is not None:
+        if isinstance(reply_brief, dict):
+            b_intent = str(reply_brief.get("intent") or "").strip().lower()
+            b_dir = str(reply_brief.get("direction") or "").strip()
+            b_avoid = str(reply_brief.get("avoid") or "").strip()
+        else:
+            b_intent = str(getattr(reply_brief, "intent", "") or "").strip().lower()
+            b_dir = str(getattr(reply_brief, "direction", "") or "").strip()
+            b_avoid = str(getattr(reply_brief, "avoid", "") or "").strip()
+        if b_dir or b_avoid:
+            if b_intent:
+                zh = _REPLY_INTENT_LABELS.get(b_intent, b_intent)
+                brief_lines.append(f"- 意图：{zh} ({b_intent})")
+            if b_dir:
+                brief_lines.append(f"- 切入方向：{b_dir}")
+            if b_avoid:
+                brief_lines.append(f"- 避雷提示：{b_avoid}")
+    if brief_lines:
+        sections.append("【本轮回复交接单】\n" + "\n".join(brief_lines))
+    elif aspects := [str(a).strip() for a in reply_aspects if str(a).strip()]:
         sections.append("【场控回复方向指导】\n" + "\n".join(f"- {a}" for a in aspects))
     if mems := [str(m).strip() for m in recalled_memories if str(m).strip()]:
         sections.append("【本轮召回记忆片段】\n" + "\n".join(f"- {m}" for m in mems))

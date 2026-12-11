@@ -577,6 +577,30 @@ class EntryGate:
             self._last_proactive_at[group_id] = done_now
             self._proactive_timestamps[group_id].append(done_now)
 
+    def get_group_rhythm(
+        self, group_id: str, *, now: float | None = None
+    ) -> dict[str, Any]:
+        """Return lightweight group reply rhythm stats for Director Stage 3."""
+        cur = self._clock() if now is None else now
+        gate_cfg = self._config.gate
+        dq = self._bot_reply_timestamps[group_id]
+        window = gate_cfg.density_window_sec
+        while dq and (cur - dq[0]) >= window:
+            dq.popleft()
+        pro_dq = self._proactive_timestamps[group_id]
+        while pro_dq and (cur - pro_dq[0]) >= _HOUR_SECONDS:
+            pro_dq.popleft()
+        last_bot = self._last_bot_reply_at.get(group_id)
+        return {
+            "recent_replies_in_window": len(dq),
+            "density_window_sec": int(window),
+            "proactive_used_this_hour": len(pro_dq),
+            "proactive_max_per_hour": gate_cfg.proactive_max_per_hour,
+            "sec_since_last_reply": (
+                max(0, int(cur - last_bot)) if last_bot is not None else None
+            ),
+        }
+
     def check_director_guardrails(
         self,
         group_id: str,

@@ -16,6 +16,7 @@ from zoneinfo import ZoneInfo
 
 from spectra.affinity import AffinitySnapshot, resolve_user_affinity
 from spectra.config import (
+    DEFAULT_DIRECTOR_PERSONA_CARD,
     DEFAULT_STICKER_USAGE_PROMPT,
     HOT_RELOAD_AFFINITY_FIELDS,
     HOT_RELOAD_DIRECTOR_FIELDS,
@@ -46,7 +47,7 @@ from spectra.memory import (
     format_jargon_reminder,
     format_mid_episode_user_reminder,
 )
-from spectra.messages import MessageStore
+from spectra.messages import MessageRecord, MessageStore
 from spectra.model_calls import ModelCallStore
 from spectra.model_transport import (
     get_global_model_call_observer,
@@ -142,7 +143,30 @@ def _format_mute_duration(duration_sec: int) -> str:
     return f"{duration_sec}秒"
 
 
-def _format_unmute_reminder(anchor: UnmuteAnchor) -> str:
+_DIRECTOR_HISTORY_MAX_MESSAGES = 60
+_DIRECTOR_HISTORY_KEEP_MESSAGES = 20
+
+_GROUP_SPEAKER_NO_EMPTY_TALK_PROMPT = (
+    "【群聊发言底线】\n"
+    "只说有具体内容的话（真能帮上忙、有具体梗点或贴合细节的回应），"
+    "绝不说空泛附和、无意义客套或硬挤出来的废话。"
+    "如果你结合上下文与工具结果思考后，发现此刻确实没有有帮助、有趣或贴合细节的话可说，"
+    "请直接只输出 `[NO_REPLY]` 放弃本次发言（不要附带解释或其他文字）。"
+)
+
+_NO_REPLY_STRIP_CHARS = " \t\r\n`\"'“”‘’.,。!！?"
+
+
+def _is_speaker_no_reply(text: str) -> bool:
+    """Return True iff the speaker output is strictly a ``[NO_REPLY]`` abstention."""
+    cleaned = text.strip().strip(_NO_REPLY_STRIP_CHARS).strip()
+    if not cleaned:
+        return False
+    upper = cleaned.upper()
+    return upper in {"[NO_REPLY]", "NO_REPLY"}
+
+
+def _format_unmute_reminder(anchor: UnmuteAnchor, *, wrap_tag: bool = True) -> str:
     """Format a one-shot ephemeral ``<system_reminder>`` for post-unmute turns."""
     op = anchor.operator_name.strip() or "管理员"
     dur = _format_mute_duration(anchor.duration_sec)
@@ -158,6 +182,8 @@ def _format_unmute_reminder(anchor: UnmuteAnchor) -> str:
             "刚刚解除禁言并恢复发言；无需刻意强行提起或刷屏，"
             "如语境合适可按自身人设自然带出一句反应。"
         )
+    if not wrap_tag:
+        return body
     return f"<system_reminder>\n{body}\n</system_reminder>"
 
 
@@ -317,6 +343,7 @@ class SpectraBot:
         self._on_topic_archived = on_topic_archived
         self._director_queues: dict[str, list[InboundMessage]] = {}
         self._director_workers: dict[str, asyncio.Task[None]] = {}
+        self._director_window_start_id: dict[str, int] = {}
         self._nightly_reset_lock = asyncio.Lock()
         self._nightly_reset_task: asyncio.Task[None] | None = None
         self._nightly_config_changed = asyncio.Event()
@@ -1882,6 +1909,12 @@ class SpectraBot:
                 active_session = ctx_state.session
                 dir_reset_reason = ctx_state.reset_reason
                 dir_compacted = ctx_state.compacted
+                if (
+                    ctx_state.reset_triggered
+                    and ctx_state.reset_reason != "initial"
+                    and decision.group_id is not None
+                ):
+                    self._director_window_start_id.pop(decision.group_id, None)
                 episode_id = active_session.episode_id
                 continuity_reason = dir_reset_reason
             else:
@@ -1925,6 +1958,12 @@ class SpectraBot:
                 default_persona_id=self._config.session.default_persona_id,
             )
             effective_system_prompt = persona.system_prompt
+            if is_director:
+                effective_system_prompt = (
+                    f"{effective_system_prompt}\n\n{_GROUP_SPEAKER_NO_EMPTY_TALK_PROMPT}"
+                    if effective_system_prompt
+                    else _GROUP_SPEAKER_NO_EMPTY_TALK_PROMPT
+                )
             if (
                 self._config.stickers.enabled
                 and self._config.stickers.inject_system_prompt
@@ -2067,7 +2106,9 @@ class SpectraBot:
                     matched_jargon_list = [
                         {"term": j.term, "meaning": j.meaning} for j in matched_jargon
                     ]
-                    dir_jargon_text = format_jargon_reminder(matched_jargon)
+                    dir_jargon_text = format_jargon_reminder(
+                        matched_jargon, wrap_tag=not is_director
+                    )
 
                     already_injected = set(active_session.injected_speaker_ids)
                     self_id = str(decision.self_id).strip()
@@ -2096,7 +2137,7 @@ class SpectraBot:
                             newly_injected_ids.append(uid)
 
                     newcomer_reminder = format_mid_episode_user_reminder(
-                        newcomer_entries
+                        newcomer_entries, wrap_tag=not is_director
                     )
                     if newcomer_reminder:
                         dir_newcomer_text = newcomer_reminder
@@ -2117,7 +2158,9 @@ class SpectraBot:
                 consume_fn = getattr(self._adapter, "consume_unmute_anchor", None)
                 anchor = consume_fn(decision.group_id) if callable(consume_fn) else None
                 if anchor is not None:
-                    dir_unmute_text = _format_unmute_reminder(anchor)
+                    dir_unmute_text = _format_unmute_reminder(
+                        anchor, wrap_tag=not is_director
+                    )
 
             if is_director:
                 assert decision.group_id is not None
@@ -2134,6 +2177,9 @@ class SpectraBot:
                     unmute_text=dir_unmute_text,
                     active_topics=dir_active_topics,
                     target_topic_id=dir_target_topic_id,
+                    reply_brief=(
+                        dir_res.decision.reply_brief if dir_res is not None else None
+                    ),
                     reply_aspects=(
                         dir_res.decision.reply_aspects if dir_res is not None else ()
                     ),
@@ -2185,6 +2231,16 @@ class SpectraBot:
 
             raw_reply = clean_assistant_text(result.content)
             raw_reply_text = raw_reply
+            if _is_speaker_no_reply(raw_reply):
+                skip_reason = "speaker_no_reply"
+                final_reply_text = ""
+                reply_chars = 0
+                logger.info(
+                    "Speaker abstained with [NO_REPLY] (session=%s, group=%s).",
+                    decision.session_key,
+                    decision.group_id,
+                )
+                return False
             if self._config.stickers.enabled and raw_reply:
                 reply_text, sticker_queries = extract_sticker_queries(
                     raw_reply,
@@ -2827,6 +2883,68 @@ class SpectraBot:
         with model_call_scope(trace_id=trace_id, session_key=session_key):
             await self._process_director_batch_body(group_id, batch, trace_id=trace_id)
 
+    async def _resolve_director_history_rows(
+        self,
+        *,
+        group_id: str,
+        session_key: str,
+        batch_min_id: int,
+        batch_ts: int,
+        batch_len: int,
+        active_topics: Sequence[Any],
+    ) -> list[MessageRecord]:
+        """Maintain a Prefix-Cache-friendly 60->20 fixed-anchor Stage-2 window."""
+        assert self._message_store is not None
+        assert self._session_store is not None
+        if batch_min_id <= 1:
+            return []
+
+        sess_cfg = self._config.session
+        hard_sec = sess_cfg.group_idle_reset_hard_hours * 3600.0
+        no_active_sec = sess_cfg.group_idle_reset_no_active_hours * 3600.0
+
+        anchor = self._director_window_start_id.get(group_id)
+        if anchor is None:
+            session = await self._session_store.get_or_create(session_key)
+            recent = await self._message_store.get_group_messages(
+                group_id,
+                limit=_DIRECTOR_HISTORY_KEEP_MESSAGES + batch_len,
+            )
+            prior = [
+                r
+                for r in recent
+                if r.id < batch_min_id
+                and (session.window_start_id <= 0 or r.id >= session.window_start_id)
+            ][-_DIRECTOR_HISTORY_KEEP_MESSAGES:]
+            if prior:
+                gap = max(0, batch_ts - prior[-1].created_at)
+                if gap >= hard_sec or (not active_topics and gap >= no_active_sec):
+                    self._director_window_start_id[group_id] = batch_min_id
+                    return []
+                self._director_window_start_id[group_id] = max(
+                    session.window_start_id, prior[0].id
+                )
+            return prior
+
+        if anchor >= batch_min_id:
+            return []
+        rows = await self._message_store.get_messages_in_range(
+            group_id=group_id,
+            user_id="",
+            start_id=anchor,
+            end_id=batch_min_id - 1,
+        )
+        if not rows:
+            return []
+        gap = max(0, batch_ts - rows[-1].created_at)
+        if gap >= hard_sec or (not active_topics and gap >= no_active_sec):
+            self._director_window_start_id[group_id] = batch_min_id
+            return []
+        if len(rows) > _DIRECTOR_HISTORY_MAX_MESSAGES:
+            rows = rows[-_DIRECTOR_HISTORY_KEEP_MESSAGES:]
+            self._director_window_start_id[group_id] = rows[0].id
+        return rows
+
     async def _process_director_batch_body(
         self,
         group_id: str,
@@ -2890,16 +3008,19 @@ class SpectraBot:
             user_id=target.user_id,
             default_persona_id=self._config.session.default_persona_id,
         )
-        persona_card = persona.system_prompt.strip()[:600]
+        persona_card = cfg.persona_card.strip() or DEFAULT_DIRECTOR_PERSONA_CARD
         group_profile = ""
-        jargon_entries: list[dict[str, str]] = []
+        matched_jargon: list[dict[str, str]] = []
         recalled_memories: list[str] = []
 
         if self._config.memory.enabled and self._memory_store is not None:
             group_profile = await self._memory_store.render_group_profile(group_id)
-            jargon = await self._memory_store.list_group_jargon(group_id, limit=30)
-            jargon_entries = [{"term": j.term, "meaning": j.meaning} for j in jargon]
             q_txt = "\n".join(m.content for m in batch if m.content.strip())
+            if q_txt:
+                jargon = await self._memory_store.match_jargon_in_text(group_id, q_txt)
+                matched_jargon = [
+                    {"term": j.term, "meaning": j.meaning} for j in jargon
+                ]
             if cfg.recall_top_k > 0 and self._config.embedding.is_configured and q_txt:
                 spk = list(
                     dict.fromkeys(u for m in batch if (u := str(m.user_id).strip()))
@@ -2924,6 +3045,16 @@ class SpectraBot:
                     )
 
         active_topics = await self._topic_store.list_active_topics(session_key)
+        current_seq = await self._topic_store.get_current_group_seq(group_id)
+        history_rows = await self._resolve_director_history_rows(
+            group_id=group_id,
+            session_key=session_key,
+            batch_min_id=batch_min_id,
+            batch_ts=batch_ts,
+            batch_len=len(batch),
+            active_topics=active_topics,
+        )
+        history_id_set = {r.id for r in history_rows}
         unassigned_rows = await self._topic_store.list_unassigned_messages(
             group_id,
             limit=cfg.unassigned_window_messages + len(batch),
@@ -2931,13 +3062,8 @@ class SpectraBot:
         unassigned_prior = [r for r in unassigned_rows if r.id not in batch_id_set][
             -cfg.unassigned_window_messages :
         ]
-        recent_rows = await self._message_store.get_group_messages(
-            group_id,
-            limit=cfg.recent_context_messages + len(batch),
-        )
-        recent_prior = [r for r in recent_rows if r.id < batch_min_id][
-            -cfg.recent_context_messages :
-        ]
+        unassigned_msg_ids = [r.id for r in unassigned_prior]
+        unassigned_older = [r for r in unassigned_prior if r.id not in history_id_set]
 
         # Fetch group_seq for pending batch messages from DB.
         msg_meta: dict[int, dict[str, Any]] = {}
@@ -2965,7 +3091,16 @@ class SpectraBot:
         dir_res = await self._director_client.evaluate(
             persona_card=persona_card,
             group_profile=group_profile,
-            jargon_entries=jargon_entries,
+            history_messages=[
+                {
+                    "id": r.id,
+                    "role": r.role,
+                    "sender_name": r.sender_name,
+                    "content": r.content,
+                    "created_at": r.created_at,
+                }
+                for r in history_rows
+            ],
             active_topics=[
                 {
                     "id": t.id,
@@ -2974,36 +3109,37 @@ class SpectraBot:
                     "participants": list(t.participants),
                     "msg_count": t.msg_count,
                     "last_msg_seq": t.last_msg_seq,
+                    "self_participated": t.bot_reply_count > 0,
+                    "msgs_since_self_reply": (
+                        max(0, current_seq - t.last_bot_seq)
+                        if t.last_bot_seq is not None
+                        else None
+                    ),
                 }
                 for t in active_topics
             ],
+            unassigned_msg_ids=unassigned_msg_ids,
             unassigned_messages=[
                 {
                     "id": r.id,
                     "group_seq": r.group_seq,
                     "sender_name": r.sender_name,
-                    "content": r.content,
+                    "content": r.content[:120],
                 }
-                for r in unassigned_prior
+                for r in unassigned_older
             ],
-            recent_messages=[
-                {
-                    "id": r.id,
-                    "role": r.role,
-                    "sender_name": r.sender_name,
-                    "content": r.content,
-                    "topic_id": r.topic_id,
-                }
-                for r in recent_prior
-            ],
+            matched_jargon=matched_jargon,
             recalled_memories=recalled_memories,
+            group_rhythm=self._gate.get_group_rhythm(group_id),
             pending_messages=pending_payload,
+            session_key=session_key,
+            tz=ZoneInfo(self._config.session.timezone),
         )
 
         crud_res = await self._topic_store.apply_director_updates(
             session_key,
             dir_res.message_updates,
-            current_seq=await self._topic_store.get_current_group_seq(group_id),
+            current_seq=current_seq,
             msg_meta=msg_meta,
             expire_after=cfg.topic_expire_messages,
             max_active=cfg.max_active_topics,
@@ -3193,6 +3329,8 @@ class SpectraBot:
                 closed_ep: ClosedEpisode | None,
                 reset_ts: int,
             ) -> None:
+                if session_key.startswith("group:"):
+                    self._director_window_start_id.pop(session_key[6:], None)
                 if self._topic_store is not None:
                     archived = await self._topic_store.archive_all_active_topics(
                         session_key,

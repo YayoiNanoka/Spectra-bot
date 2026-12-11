@@ -236,10 +236,14 @@ async def test_director_full_pipeline_batch_quote_trace_archive(tmp_path: Path) 
     llm, ad = _FakeLLM(["丝之歌太期待了！", "带引号回复你"]), _FakeAdapter()
 
     def _decide(kw: dict[str, Any]) -> DirectorResult:
-        p, u, a = kw["pending_messages"], kw["unassigned_messages"], kw["active_topics"]
+        p, u_ids, a = (
+            kw["pending_messages"],
+            kw["unassigned_msg_ids"],
+            kw["active_topics"],
+        )
         last, txt = p[-1], p[-1]["content"]
         if "丝之歌" in txt and not a:
-            seeds = tuple(m["id"] for m in (*u, *p))
+            seeds = tuple(u_ids) + tuple(m["id"] for m in p)
             upd = DirectorMessageUpdate(
                 last["id"],
                 "complete",
@@ -342,7 +346,7 @@ async def test_silent_topic_archive_consolidates_hippocampus(tmp_path: Path) -> 
     def _decide(kw: dict[str, Any]) -> DirectorResult:
         last = kw["pending_messages"][-1]
         if last["content"] == "触发建话题" and not kw["active_topics"]:
-            seeds = tuple(m["id"] for m in kw["unassigned_messages"]) + (last["id"],)
+            seeds = tuple(kw["unassigned_msg_ids"]) + (last["id"],)
             upd = DirectorMessageUpdate(
                 last["id"],
                 topic_op="promote_new",

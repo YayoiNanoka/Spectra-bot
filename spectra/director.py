@@ -7,13 +7,16 @@ import logging
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any, Literal, Self
+from zoneinfo import ZoneInfo
 
 import httpx
 from tenacity import wait_exponential_jitter
 from tenacity.wait import wait_base
 
 from spectra.config import (
+    DEFAULT_DIRECTOR_PERSONA_CARD,
     DEFAULT_DIRECTOR_REPLY_CRITERIA_PROMPT,
     DEFAULT_DIRECTOR_SYSTEM_PROMPT,
     DirectorConfig,
@@ -27,33 +30,54 @@ from spectra.model_transport import (
     RetryPolicy,
 )
 from spectra.providers import resolve_openai_compat
+from spectra.sanitizer import clean_assistant_text
 from spectra.usage import UsageCallback, UsageRecord, emit_usage
 
 logger = logging.getLogger(__name__)
 
 Completeness = Literal["complete", "incomplete"]
 TopicOp = Literal["assign", "promote_new", "none"]
-Addressee = Literal["to_bot", "to_other", "open_to_group", "self_mutter"]
+Addressee = Literal["to_self", "open_to_group", "pair_private"]
 DirectorAction = Literal["reply", "wait", "ignore"]
 EffortLevel = Literal["default", "high"]
+ReplyIntent = Literal["help", "humor", "care", "engage"]
 
 _COMP_SET = frozenset({"complete", "incomplete"})
 _OP_SET = frozenset({"assign", "promote_new", "none"})
-_ADDR_SET = frozenset({"to_bot", "to_other", "open_to_group", "self_mutter"})
+_ADDR_MAP: dict[str, Addressee] = {
+    "to_self": "to_self",
+    "to_bot": "to_self",
+    "open_to_group": "open_to_group",
+    "self_mutter": "open_to_group",
+    "pair_private": "pair_private",
+    "to_other": "pair_private",
+}
 _ACT_SET = frozenset({"reply", "wait", "ignore"})
+_INTENT_SET = frozenset({"help", "humor", "care", "engage"})
 
 _SCHEMA_BLOCK = (
     "【严格 JSON 输出格式】\n"
     "必须只输出一个合法 JSON 对象，严禁输出 Markdown 代码块、解释文字或任何额外内容。\n"
-    "根对象必须包含 `message_updates`（数组）与 `decision`（对象）：\n"
-    '{"message_updates":['
-    '{"msg_id":101,"completeness":"complete|incomplete",'
-    '"topic_op":"assign|promote_new|none","topic_id":null,"summary_update":null,'
-    '"title":null,"summary":null,"seed_msg_ids":[],'
-    '"addressee":"to_bot|to_other|open_to_group|self_mutter"}'
-    '],"decision":{"action":"reply|wait|ignore","target_msg_id":null,'
-    '"should_quote":false,"reply_aspects":[],"effort":"default|high","reason":""}}'
+    "根对象包含 `message_updates`（数组）与 `decision`（对象）：\n"
+    '- `message_updates` 每项：{"msg_id":101,"topic_op":"assign|promote_new|none",'
+    '"topic_id":null,"summary_update":null,"title":null,"summary":null,"seed_msg_ids":[]}\n'
+    "- 非 `reply`（`wait`/`ignore`）时 `decision` 只填 3 个字段："
+    '{"addressee":"to_self|open_to_group|pair_private","action":"wait|ignore","reason":""}\n'
+    '- 仅当 `action == "reply"` 时 `decision` 填完整交接单：'
+    '{"addressee":"to_self|open_to_group|pair_private","action":"reply",'
+    '"target_msg_id":101,"should_quote":false,"effort":"low|high",'
+    '"reply_brief":{"intent":"help|humor|care|engage","direction":"","avoid":""},'
+    '"reason":""}'
 )
+
+
+@dataclass(slots=True, frozen=True)
+class ReplyBrief:
+    """Structured Director -> Speaker handoff brief."""
+
+    intent: ReplyIntent = "engage"
+    direction: str = ""
+    avoid: str = ""
 
 
 @dataclass(slots=True, frozen=True)
@@ -81,6 +105,8 @@ class DirectorDecision:
     reply_aspects: tuple[str, ...] = ()
     effort: EffortLevel = "default"
     reason: str = ""
+    addressee: Addressee = "open_to_group"
+    reply_brief: ReplyBrief | None = None
 
 
 @dataclass(slots=True, frozen=True)
@@ -140,11 +166,33 @@ def _parse_int_list(raw: Any) -> tuple[int, ...]:
     return tuple(dict.fromkeys(v for item in raw if (v := _as_int(item)) is not None))
 
 
+def _normalize_addressee(raw: Any, default: Addressee = "open_to_group") -> Addressee:
+    key = str(raw or "").strip().lower()
+    return _ADDR_MAP.get(key, default)
+
+
+def _parse_reply_brief(
+    raw_brief: Any,
+    aspects: tuple[str, ...],
+) -> ReplyBrief | None:
+    if isinstance(raw_brief, Mapping):
+        raw_intent = str(raw_brief.get("intent") or "").strip().lower()
+        intent: ReplyIntent = (
+            raw_intent if raw_intent in _INTENT_SET else "engage"  # type: ignore[assignment]
+        )
+        direction = str(raw_brief.get("direction") or "").strip()
+        avoid = str(raw_brief.get("avoid") or "").strip()
+        if direction or avoid or raw_intent in _INTENT_SET:
+            return ReplyBrief(intent=intent, direction=direction, avoid=avoid)
+    if aspects:
+        return ReplyBrief(intent="engage", direction="；".join(aspects), avoid="")
+    return None
+
+
 def build_director_system_prompt(
     *,
     persona_card: str = "",
     group_profile: str = "",
-    jargon_entries: Sequence[Any] = (),
     system_prompt: str = "",
     reply_criteria_prompt: str = "",
     topic_promote_min_messages: int = 3,
@@ -157,42 +205,84 @@ def build_director_system_prompt(
     criteria = (
         reply_criteria_prompt or ""
     ).strip() or DEFAULT_DIRECTOR_REPLY_CRITERIA_PROMPT
+    card = (persona_card or "").strip() or DEFAULT_DIRECTOR_PERSONA_CARD
 
-    sections: list[str] = []
-    if p := (persona_card or "").strip():
-        sections.append(f"【机器人人设精简卡】\n{p}")
+    sections: list[str] = [f"【角色内核卡】\n{card}"]
     if g := (group_profile or "").strip():
-        sections.append(f"【本群画像摘要】\n{g}")
-    jlines: list[str] = []
-    for entry in jargon_entries:
-        if isinstance(entry, str) and entry.strip():
-            jlines.append(f"- {entry.strip()}")
-        elif isinstance(entry, Mapping) and (t := str(entry.get("term") or "").strip()):
-            m = str(entry.get("meaning") or "").strip()
-            jlines.append(f"- {t}：{m}" if m else f"- {t}")
-    if jlines:
-        sections.append("【本群核心黑话】\n" + "\n".join(jlines))
+        sections.append(f"【这个群的氛围与熟人】\n{g}")
     sections.extend([rules, criteria, _SCHEMA_BLOCK])
     return "\n\n".join(sections)
+
+
+def build_director_history_messages(
+    history_messages: Sequence[Mapping[str, Any]],
+    *,
+    tz: ZoneInfo | None = None,
+) -> list[dict[str, str]]:
+    """Build immutable Stage-2 alternating ``user``/``assistant`` chat turns."""
+    turns: list[dict[str, str]] = []
+    for item in history_messages:
+        role = str(item.get("role") or "user").strip().lower()
+        raw_content = str(item.get("content") or "")
+        if role == "assistant":
+            formatted = clean_assistant_text(raw_content)
+            if not formatted or not turns:
+                continue
+            turn_role = "assistant"
+        else:
+            content = raw_content.strip()
+            if not content:
+                continue
+            mid = _as_int(item.get("id"))
+            sender = str(item.get("sender_name") or "").strip() or "群友"
+            ts = _as_int(item.get("created_at"))
+            prefix_parts: list[str] = []
+            if ts is not None and ts > 0:
+                dt = (
+                    datetime.fromtimestamp(ts, tz=tz)
+                    if tz is not None
+                    else datetime.fromtimestamp(ts)
+                )
+                prefix_parts.append(f"[{dt.strftime('%H:%M')}]")
+            if mid is not None:
+                prefix_parts.append(f"#{mid}")
+            prefix_parts.append(f"{sender}:")
+            formatted = f"{' '.join(prefix_parts)} {content}"
+            turn_role = "user"
+        if turns and turns[-1]["role"] == turn_role:
+            turns[-1]["content"] = f"{turns[-1]['content']}\n{formatted}"
+        else:
+            turns.append({"role": turn_role, "content": formatted})
+    return turns
 
 
 def build_director_user_payload(
     *,
     active_topics: Sequence[Mapping[str, Any]] = (),
+    unassigned_msg_ids: Sequence[int] = (),
     unassigned_messages: Sequence[Mapping[str, Any]] = (),
-    recent_messages: Sequence[Mapping[str, Any]] = (),
     recalled_memories: Sequence[Any] = (),
+    matched_jargon: Sequence[Mapping[str, Any]] = (),
+    group_rhythm: Mapping[str, Any] | None = None,
     pending_messages: Sequence[Mapping[str, Any]] = (),
     extra_context: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Assemble the compact dynamic JSON payload for the ``user`` message."""
+    """Assemble the compact Stage-3 dynamic JSON payload for the final ``user`` turn."""
     out: dict[str, Any] = {
         "active_topics": [dict(t) for t in active_topics],
-        "unassigned_messages": [dict(m) for m in unassigned_messages],
-        "recent_messages": [dict(m) for m in recent_messages],
-        "recalled_memories": list(recalled_memories),
+        "unassigned_msg_ids": [
+            v for raw in unassigned_msg_ids if (v := _as_int(raw)) is not None
+        ],
         "pending_messages": [dict(m) for m in pending_messages],
     }
+    if unassigned_messages:
+        out["unassigned_messages"] = [dict(m) for m in unassigned_messages]
+    if matched_jargon:
+        out["matched_jargon"] = [dict(j) for j in matched_jargon]
+    if recalled_memories:
+        out["recalled_memories"] = list(recalled_memories)
+    if group_rhythm:
+        out["group_rhythm"] = dict(group_rhythm)
     if extra_context:
         out.update({k: v for k, v in extra_context.items() if k not in out})
     return out
@@ -222,50 +312,68 @@ def parse_director_response(
         if str(raw_dec.get("effort") or "").strip().lower() == "high"
         else "default"
     )
+    raw_updates = parsed.get("message_updates")
+    updates: list[DirectorMessageUpdate] = []
+    if raw_updates is not None:
+        if not isinstance(raw_updates, list):
+            return None
+        for item in raw_updates:
+            if (
+                not isinstance(item, Mapping)
+                or (mid := _as_int(item.get("msg_id"))) is None
+            ):
+                return None
+            comp = str(item.get("completeness") or "complete").strip().lower()
+            op_raw = str(item.get("topic_op") or "none").strip().lower()
+            op: TopicOp = op_raw if op_raw in _OP_SET else "none"  # type: ignore[assignment]
+            updates.append(
+                DirectorMessageUpdate(
+                    msg_id=mid,
+                    completeness=comp if comp in _COMP_SET else "complete",  # type: ignore[arg-type]
+                    topic_op=op,
+                    topic_id=_as_int(item.get("topic_id")) if op == "assign" else None,
+                    summary_update=_as_str(item.get("summary_update"))
+                    if op == "assign"
+                    else None,
+                    title=_as_str(item.get("title")) if op == "promote_new" else None,
+                    summary=_as_str(item.get("summary"))
+                    if op == "promote_new"
+                    else None,
+                    seed_msg_ids=_parse_int_list(item.get("seed_msg_ids"))
+                    if op == "promote_new"
+                    else (),
+                    addressee=_normalize_addressee(item.get("addressee")),
+                )
+            )
+
+    target_id = _as_int(raw_dec.get("target_msg_id")) if is_reply else None
+    fallback_addr: Addressee = "open_to_group"
+    if updates:
+        prim = next(
+            (u for u in updates if target_id is not None and u.msg_id == target_id),
+            updates[0],
+        )
+        fallback_addr = prim.addressee
+    dec_addr = (
+        _normalize_addressee(raw_dec.get("addressee"), fallback_addr)
+        if raw_dec.get("addressee") is not None
+        else fallback_addr
+    )
+    reply_brief = (
+        _parse_reply_brief(raw_dec.get("reply_brief"), aspects) if is_reply else None
+    )
     decision = DirectorDecision(
         action=action,
-        target_msg_id=_as_int(raw_dec.get("target_msg_id")) if is_reply else None,
+        target_msg_id=target_id,
         should_quote=_as_bool(raw_dec.get("should_quote", False))
         if is_reply
         else False,
         reply_aspects=aspects if is_reply else (),
         effort=eff,
         reason=str(raw_dec.get("reason") or "").strip(),
+        addressee=dec_addr,
+        reply_brief=reply_brief,
     )
-    raw_updates = parsed.get("message_updates")
-    if raw_updates is None:
-        return [], decision
-    if not isinstance(raw_updates, list):
-        return None
-
-    updates: list[DirectorMessageUpdate] = []
-    for item in raw_updates:
-        if (
-            not isinstance(item, Mapping)
-            or (mid := _as_int(item.get("msg_id"))) is None
-        ):
-            return None
-        comp = str(item.get("completeness") or "complete").strip().lower()
-        op_raw = str(item.get("topic_op") or "none").strip().lower()
-        addr = str(item.get("addressee") or "open_to_group").strip().lower()
-        op: TopicOp = op_raw if op_raw in _OP_SET else "none"  # type: ignore[assignment]
-        updates.append(
-            DirectorMessageUpdate(
-                msg_id=mid,
-                completeness=comp if comp in _COMP_SET else "complete",  # type: ignore[arg-type]
-                topic_op=op,
-                topic_id=_as_int(item.get("topic_id")) if op == "assign" else None,
-                summary_update=_as_str(item.get("summary_update"))
-                if op == "assign"
-                else None,
-                title=_as_str(item.get("title")) if op == "promote_new" else None,
-                summary=_as_str(item.get("summary")) if op == "promote_new" else None,
-                seed_msg_ids=_parse_int_list(item.get("seed_msg_ids"))
-                if op == "promote_new"
-                else (),
-                addressee=addr if addr in _ADDR_SET else "open_to_group",  # type: ignore[arg-type]
-            )
-        )
     return updates, decision
 
 
@@ -365,33 +473,39 @@ class DirectorClient:
         *,
         persona_card: str = "",
         group_profile: str = "",
-        jargon_entries: Sequence[Any] = (),
+        history_messages: Sequence[Mapping[str, Any]] = (),
         active_topics: Sequence[Mapping[str, Any]] = (),
+        unassigned_msg_ids: Sequence[int] = (),
         unassigned_messages: Sequence[Mapping[str, Any]] = (),
-        recent_messages: Sequence[Mapping[str, Any]] = (),
         recalled_memories: Sequence[Any] = (),
+        matched_jargon: Sequence[Mapping[str, Any]] = (),
+        group_rhythm: Mapping[str, Any] | None = None,
         pending_messages: Sequence[Mapping[str, Any]] = (),
         extra_context: Mapping[str, Any] | None = None,
+        session_key: str | None = None,
+        tz: ZoneInfo | None = None,
     ) -> DirectorResult:
-        """Run one structured Director call with strict Fail-Closed fallback."""
+        """Run one structured 3-segment Director call with Fail-Closed fallback."""
         started = time.monotonic()
         if self._closed or not self.is_configured:
             return _fail_closed("client_closed" if self._closed else "not_configured")
 
         cfg = self._config
         sys_prompt = build_director_system_prompt(
-            persona_card=persona_card,
+            persona_card=persona_card or cfg.persona_card,
             group_profile=group_profile,
-            jargon_entries=jargon_entries,
             system_prompt=cfg.system_prompt,
             reply_criteria_prompt=cfg.reply_criteria_prompt,
             topic_promote_min_messages=cfg.topic_promote_min_messages,
         )
+        history_turns = build_director_history_messages(history_messages, tz=tz)
         user_obj = build_director_user_payload(
             active_topics=active_topics,
+            unassigned_msg_ids=unassigned_msg_ids,
             unassigned_messages=unassigned_messages,
-            recent_messages=recent_messages,
             recalled_memories=recalled_memories,
+            matched_jargon=matched_jargon,
+            group_rhythm=group_rhythm,
             pending_messages=pending_messages,
             extra_context=extra_context,
         )
@@ -402,17 +516,20 @@ class DirectorClient:
         except Exception as exc:
             return await self._fail(started, f"serialize_error:{type(exc).__name__}")
 
+        messages: list[dict[str, str]] = [
+            {"role": "system", "content": sys_prompt},
+            *history_turns,
+            {"role": "user", "content": user_str},
+        ]
         resp = await self._chat_transport.chat_completions(
-            [
-                {"role": "system", "content": sys_prompt},
-                {"role": "user", "content": user_str},
-            ],
+            messages,
             temperature=cfg.temperature,
             max_tokens=cfg.max_tokens,
             response_format={"type": "json_object"},
             reasoning_effort=cfg.reasoning_effort,
             extra_body=cfg.extra_body,
             timeout_sec=cfg.timeout_sec,
+            session_key=session_key,
             retry_policy=RetryPolicy(
                 max_retries=2,
                 wait=self._retry_wait,

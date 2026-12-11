@@ -2420,22 +2420,27 @@ class MemoryStore:
         }
 
 
-def format_jargon_reminder(entries: Sequence[JargonEntry]) -> str:
+def format_jargon_reminder(
+    entries: Sequence[JargonEntry],
+    *,
+    wrap_tag: bool = True,
+) -> str:
     """Format matched group jargon entries as an ephemeral reminder block."""
     lines = [f"- {entry.term}：{entry.meaning}" for entry in entries]
     if not lines:
         return ""
-    body = "\n".join(lines)
-    return (
-        "<system_reminder>\n"
-        "本群黑话/梗词参考（仅供理解语境，请自然交流勿生硬解释）：\n"
-        f"{body}\n"
-        "</system_reminder>"
+    body = "本群黑话/梗词参考（仅供理解语境，请自然交流勿生硬解释）：\n" + "\n".join(
+        lines
     )
+    if not wrap_tag:
+        return body
+    return f"<system_reminder>\n{body}\n</system_reminder>"
 
 
 def format_mid_episode_user_reminder(
     entries: Sequence[tuple[str, str]],
+    *,
+    wrap_tag: bool = True,
 ) -> str:
     """Format mid-episode newcomer public briefs as an ephemeral reminder block."""
     lines: list[str] = []
@@ -2452,8 +2457,10 @@ def format_mid_episode_user_reminder(
             lines.append(f"- {clean_brief}")
     if not lines:
         return ""
-    body = "\n".join(lines)
-    return f"<system_reminder>\n【新加入对话成员印象】\n{body}\n</system_reminder>"
+    body = "【新加入对话成员印象】\n" + "\n".join(lines)
+    if not wrap_tag:
+        return body
+    return f"<system_reminder>\n{body}\n</system_reminder>"
 
 
 def build_recall_memory_tool(
