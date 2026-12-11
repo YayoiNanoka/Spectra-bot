@@ -254,7 +254,7 @@ def build_set_signature_tool(
     return ToolSpec(
         name="set_signature",
         description=(
-            "修改机器人自己的 QQ 个性签名（单行纯文本，不含用户隐私或换行）。"
+            "更新自己的 QQ 个性签名（单行纯文本，不含用户隐私或换行）。"
             "每轮最多调用一次，并受每日修改次数上限约束。"
         ),
         parameters={

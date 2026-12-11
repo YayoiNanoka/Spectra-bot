@@ -111,7 +111,7 @@ def test_default_config_values() -> None:
     assert cfg.jev.model == "typesafe/jev-1.14"
     assert cfg.jev.protocol == "auto"
     assert cfg.jev.custom_headers == {}
-    assert cfg.jev.timeout_sec == 1.5
+    assert cfg.jev.timeout_sec == 5.0
     assert cfg.jev.reply_threshold == 0.65
     assert cfg.jev.high_effort_threshold == 0.60
     assert cfg.jev.is_configured is False

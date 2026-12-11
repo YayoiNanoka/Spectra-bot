@@ -788,6 +788,7 @@ class SpectraBot:
                     session_store=self._session_store,
                     memory_store=self._memory_store,
                     llm_client=self._llm_client,
+                    persona_name=self._config.napcat.bot_name.strip() or "小鲸鱼",
                 )
             if (
                 self._profile_synthesizer is None
@@ -2286,30 +2287,42 @@ class SpectraBot:
             draft_for_check = reply_text or " ".join(
                 f"[表情意图:{q}]" for q in sticker_queries
             )
+            check_stale_candidate = self._config.jev.still_fits_enabled and not (
+                decision.batch_mentioned and self._config.jev.still_fits_skip_direct
+            )
+            check_low_value = (
+                self._config.jev.low_value_check_enabled
+                and not decision.batch_mentioned
+            )
             if (
                 draft_for_check
                 and decision.group_id is not None
-                and not (
-                    decision.batch_mentioned and self._config.jev.still_fits_skip_direct
-                )
-                and self._config.jev.still_fits_enabled
+                and (check_stale_candidate or check_low_value)
                 and self._jev_client is not None
                 and self._jev_client.is_configured
                 and self._message_store is not None
             ):
-                later_rows = await self._message_store.get_group_messages(
-                    decision.group_id,
-                    limit=20,
-                    after_id=up_to_id,
+                new_user_msgs: list[Any] = []
+                if check_stale_candidate:
+                    later_rows = await self._message_store.get_group_messages(
+                        decision.group_id,
+                        limit=20,
+                        after_id=up_to_id,
+                    )
+                    self_id_norm = str(decision.self_id).strip()
+                    new_user_msgs = [
+                        m
+                        for m in later_rows
+                        if m.role == "user" and str(m.user_id).strip() != self_id_norm
+                    ]
+                check_stale = (
+                    check_stale_candidate
+                    and len(new_user_msgs)
+                    >= self._config.jev.still_fits_min_new_messages
                 )
-                self_id_norm = str(decision.self_id).strip()
-                new_user_msgs = [
-                    m
-                    for m in later_rows
-                    if m.role == "user" and str(m.user_id).strip() != self_id_norm
-                ]
-                if len(new_user_msgs) >= self._config.jev.still_fits_min_new_messages:
-                    threshold = self._config.jev.still_fits_threshold
+                if check_stale or check_low_value:
+                    sf_threshold = self._config.jev.still_fits_threshold
+                    lv_threshold = self._config.jev.low_value_threshold
                     bot_name = self._config.napcat.bot_name
                     topic_titles = {t.id: t.title for t in dir_active_topics}
                     tid = dir_target_topic_id
@@ -2337,23 +2350,26 @@ class SpectraBot:
                         if not ctx_content:
                             continue
                         if ctx_msg.get("role") == "assistant":
-                            recent_for_check.append(f"[{bot_name}(Bot)]: {ctx_content}")
+                            recent_for_check.append(f"[{bot_name}]: {ctx_content}")
                         else:
                             recent_for_check.append(ctx_content)
                     try:
-                        sf_res = await self._jev_client.evaluate_still_fits(
+                        pd_res = await self._jev_client.evaluate_post_draft(
                             bot_name=bot_name,
                             original_batch=original_batch,
                             draft_reply=draft_for_check,
                             new_messages=formatted_new_msgs,
                             recent_messages=recent_for_check or None,
-                            threshold=threshold,
+                            check_stale=check_stale,
+                            check_low_value=check_low_value,
+                            still_fits_threshold=sf_threshold,
+                            low_value_threshold=lv_threshold,
                         )
                     except asyncio.CancelledError:
                         raise
                     except Exception as exc:
                         logger.warning(
-                            "Pre-send still_fits check failed (%s: %s); failing open "
+                            "Pre-send post_draft check failed (%s: %s); failing open "
                             "(session=%s, group=%s).",
                             type(exc).__name__,
                             exc,
@@ -2362,53 +2378,77 @@ class SpectraBot:
                         )
                         stale_check_payload = {
                             "triggered": True,
+                            "check_stale": check_stale,
+                            "check_low_value": check_low_value,
                             "new_message_count": len(new_user_msgs),
                             "new_message_ids": [m.id for m in new_user_msgs],
                             "probability": None,
-                            "threshold": threshold,
+                            "still_fits_prob": None,
+                            "threshold": sf_threshold if check_stale else None,
+                            "meaningful_prob": None,
+                            "meaningful_threshold": (
+                                lv_threshold if check_low_value else None
+                            ),
                             "cancelled": False,
+                            "cancel_reason": None,
                             "degraded": True,
                             "error": f"{type(exc).__name__}: {exc}",
                             "draft_preview": draft_for_check[:200],
                         }
                     else:
+                        cancel_reason: str | None = None
+                        if check_stale and not pd_res.still_fits:
+                            cancel_reason = "cancelled_stale"
+                        elif check_low_value and not pd_res.meaningful:
+                            cancel_reason = "cancelled_low_value"
+                        post_draft_cancelled = cancel_reason is not None
                         stale_check_payload = {
                             "triggered": True,
+                            "check_stale": check_stale,
+                            "check_low_value": check_low_value,
                             "new_message_count": len(new_user_msgs),
                             "new_message_ids": [m.id for m in new_user_msgs],
-                            "probability": sf_res.probability,
-                            "threshold": threshold,
-                            "cancelled": not sf_res.still_fits,
-                            "degraded": sf_res.degraded,
-                            "error": sf_res.error,
+                            "probability": pd_res.still_fits_prob,
+                            "still_fits_prob": pd_res.still_fits_prob,
+                            "threshold": sf_threshold if check_stale else None,
+                            "meaningful_prob": pd_res.meaningful_prob,
+                            "meaningful_threshold": (
+                                lv_threshold if check_low_value else None
+                            ),
+                            "cancelled": post_draft_cancelled,
+                            "cancel_reason": cancel_reason,
+                            "degraded": pd_res.degraded,
+                            "error": pd_res.error,
                             "draft_preview": draft_for_check[:200],
                         }
-                        if not sf_res.still_fits:
-                            skip_reason = "cancelled_stale"
+                        if post_draft_cancelled and cancel_reason is not None:
+                            skip_reason = cancel_reason
                             reply_chars = len(reply_text)
                             if poke_sent_targets:
                                 stale_check_payload["poke_already_sent"] = True
                                 logger.warning(
-                                    "Pre-send still_fits cancelled stale reply after "
+                                    "Pre-send post_draft cancelled reply (%s) after "
                                     "send_poke already executed (session=%s, group=%s, "
-                                    "prob=%s, threshold=%.2f, new_msgs=%d, "
-                                    "poke_sent_targets=%s).",
+                                    "still_fits_prob=%s, meaningful_prob=%s, "
+                                    "new_msgs=%d, poke_sent_targets=%s).",
+                                    cancel_reason,
                                     decision.session_key,
                                     decision.group_id,
-                                    sf_res.probability,
-                                    threshold,
+                                    pd_res.still_fits_prob,
+                                    pd_res.meaningful_prob,
                                     len(new_user_msgs),
                                     poke_sent_targets,
                                 )
                             else:
                                 logger.info(
-                                    "Pre-send still_fits cancelled stale reply "
-                                    "(session=%s, group=%s, prob=%s, threshold=%.2f, "
-                                    "new_msgs=%d).",
+                                    "Pre-send post_draft cancelled reply (%s) "
+                                    "(session=%s, group=%s, still_fits_prob=%s, "
+                                    "meaningful_prob=%s, new_msgs=%d).",
+                                    cancel_reason,
                                     decision.session_key,
                                     decision.group_id,
-                                    sf_res.probability,
-                                    threshold,
+                                    pd_res.still_fits_prob,
+                                    pd_res.meaningful_prob,
                                     len(new_user_msgs),
                                 )
                             return False

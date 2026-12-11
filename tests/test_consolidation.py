@@ -1253,8 +1253,10 @@ async def test_consolidation_custom_prompts_fallback_and_privacy_guardrails() ->
             assert seen_sys_prompts == [
                 "自定义群聊整理系统提示词",
                 "自定义私聊整理系统提示词",
-                DEFAULT_GROUP_CONSOLIDATION_PROMPT,
-                DEFAULT_PRIVATE_CONSOLIDATION_PROMPT,
+                DEFAULT_GROUP_CONSOLIDATION_PROMPT.replace("{persona_name}", "Spectra"),
+                DEFAULT_PRIVATE_CONSOLIDATION_PROMPT.replace(
+                    "{persona_name}", "Spectra"
+                ),
             ]
     finally:
         await sdk_client.close()

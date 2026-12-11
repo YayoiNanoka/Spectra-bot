@@ -68,16 +68,16 @@ DEFAULT_VISION_OTHER_PROMPT = (
 
 DEFAULT_JEV_REPLY_INSTRUCTIONS = (
     "结合 `recent_messages` 的上下文，"
-    "判断机器人 `bot_name` 现在自然顺嘴接一句 "
+    "判断发言者 `bot_name` 现在自然顺嘴接一句 "
     "`latest_batch` 的话是否合适、不突兀？"
 )
 DEFAULT_JEV_REPLY_TRUE_CRITERIA = (
     "群友在抛开放话题、求助提问、玩梗吐槽、讨论公共话题，"
-    "或者正在延续刚才和机器人的对话，机器人像普通群友一样插一句很自然。"
+    "或者正在延续刚才和她的对话，她像普通群友一样插一句很自然。"
 )
 DEFAULT_JEV_REPLY_FALSE_CRITERIA = (
     "群友在和特定别人单聊对线、发纯表情包/哈哈/复读刷屏、"
-    "正经通知或严肃争吵，或者话没说完、机器人插嘴会显得突兀烦人。"
+    "正经通知或严肃争吵，或者话没说完、此时插嘴会显得突兀烦人。"
 )
 DEFAULT_JEV_EFFORT_INSTRUCTIONS = "回答 `latest_batch` 中的消息需要什么程度的思考深度？"
 DEFAULT_JEV_EFFORT_DEFAULT_CRITERIA = (
@@ -113,7 +113,7 @@ DEFAULT_JEV_RERANK_FALSE_CRITERIA = (
     "该条记忆说的是其他人、无关话题，或者对当前对话没有实质参考意义。"
 )
 DEFAULT_JEV_STILL_FITS_INSTRUCTIONS = (
-    "机器人 `bot_name` 原本准备针对 `original_batch` 发送草稿回复 `draft_reply`，"
+    "角色 `bot_name` 原本准备针对 `original_batch` 发送草稿回复 `draft_reply`，"
     "但在生成期间群里又发来了新消息 `new_messages`。"
     "结合 `recent_messages` 与新增消息，"
     "判断现在把这条 `draft_reply` 发出去是否依然贴合当前语境、自然不突兀？"
@@ -125,6 +125,21 @@ DEFAULT_JEV_STILL_FITS_TRUE = (
 DEFAULT_JEV_STILL_FITS_FALSE = (
     "群里话题已经明显翻篇、已有他人说完相同意思或问题已解决，或者新消息改变了语境，"
     "此时再发出 `draft_reply` 会显得过时、突兀或多余。"
+)
+DEFAULT_JEV_LOW_VALUE_PROMPT = (
+    "结合 `recent_messages` 与 `original_batch`（以及可能新增的 `new_messages`），"
+    "判断角色 `bot_name` 准备发出的草稿 `draft_reply` 相对当前群聊语境"
+    "是否真的有帮助、有趣、有温度或有信息增量，"
+    "而不是“哈哈确实/厉害了/嗯嗯/笑死”这类万能空话或无意义附和？"
+)
+DEFAULT_JEV_LOW_VALUE_TRUE = (
+    "草稿给出了具体帮助、实用信息或新视角，接住了具体梗点或笑点，"
+    "对真实低落/求助给出了有温度的回应，或能自然推进当前群聊讨论。"
+)
+DEFAULT_JEV_LOW_VALUE_FALSE = (
+    "草稿只是万能空话、敷衍附和、纯情绪感叹或换皮复读"
+    "（如“哈哈确实/厉害了/嗯嗯/笑死/好耶/加油”），"
+    "对当前群聊没有实质帮助、趣味或信息增量。"
 )
 
 DEFAULT_DIRECTOR_PERSONA_CARD = (
@@ -197,25 +212,27 @@ DEFAULT_DIRECTOR_REPLY_CRITERIA_PROMPT = (
 )
 
 DEFAULT_GROUP_MEMORY_EXTRACT_PROMPT = (
-    "你是 Spectra-bot 的后台长期记忆与群黑话提取器（群聊模式）。\n"
+    "你是角色「{persona_name}」的后台长期记忆与群黑话提取器（群聊模式）。\n"
     "请阅读上下文 A 中已结束的群聊对话片段，对照已有活跃记忆与群黑话，仅提取值得长期沉淀的记忆与黑话（不提取画像）。\n"  # noqa: E501
     "必须**只输出一个合法 JSON 对象**（无 Markdown 代码块）：\n"
     '{"memory_ops":[{"action":"add","kind":"fact|preference|event|promise","content":"原子化陈述","owner_user_id":"QQ或null","visibility":"public|group_only","confidence":0.75,"event_time":"YYYY-MM-DD或null"},{"action":"reinforce","target_id":123},{"action":"supersede","target_id":123,"kind":"...","content":"...","owner_user_id":"...","visibility":"public|group_only","confidence":0.85,"event_time":"YYYY-MM-DD或null"}],"jargon_ops":[{"term":"黑话","meaning":"释义","confidence":0.75}]}\n'  # noqa: E501
     "四类 kind：fact（稳定事实）、preference（稳定喜好/忌口）、event（重要经历/动态）、promise（明确约定）。\n"  # noqa: E501
     "原子化 content：严禁含日期前缀（2026-04-20）、场景前缀（在群里/在本群）或类型方括号（[偏好]）。错误：`2026-04-20 在群里表示 [偏好] 小明喜欢喝拿铁`；正确：`小明喜欢喝冰美式和拿铁`。\n"  # noqa: E501
-    "严格拒绝写入：寒暄与短应答（早安/嗯/好/666/哈哈/草）、纯表情包、玩笑/反讽/玩梗/RP、未证实传闻、一时念头（好困/想吃煎蛋）、纯转发新闻卡片、一次性灌水刷屏、临时状态泛化为永久性格、以及机器人自己的发言或承诺。\n"  # noqa: E501
+    "称谓规范：提取出的长期记忆若涉及角色本人，统一使用「{persona_name}」或自然人称，严禁往记忆库中写入 AI/Bot 等机械称谓。\n"  # noqa: E501
+    "严格拒绝写入：寒暄与短应答（早安/嗯/好/666/哈哈/草）、纯表情包、玩笑/反讽/玩梗/RP、未证实传闻、一时念头（好困/想吃煎蛋）、纯转发新闻卡片、一次性灌水刷屏、临时状态泛化为永久性格、以及角色「{persona_name}」自己的发言或承诺。\n"  # noqa: E501
     '约束：owner_user_id 仅限本片段人类发言人；visibility 仅 "public"（跨群且有 owner）或 "group_only"；target_id 来自已有活跃记忆；相对时间换算为 YYYY-MM-DD 写入 event_time。'  # noqa: E501
 )
 
 DEFAULT_GROUP_CONSOLIDATION_PROMPT = DEFAULT_GROUP_MEMORY_EXTRACT_PROMPT
 
 DEFAULT_PRIVATE_MEMORY_EXTRACT_PROMPT = (
-    "你是 Spectra-bot 的后台长期记忆提取器（私聊模式）。\n"
+    "你是角色「{persona_name}」的后台长期记忆提取器（私聊模式）。\n"
     "请阅读上下文 A 中已结束的私聊对话片段，对照已有活跃记忆，仅提取值得长期沉淀的私有记忆（不提取画像或黑话）。\n"  # noqa: E501
     "必须**只输出一个合法 JSON 对象**（无 Markdown 代码块）：\n"
     '{"memory_ops":[{"action":"add","kind":"fact|preference|event|promise","content":"原子化陈述","owner_user_id":"私聊对象QQ","visibility":"private","confidence":0.75,"event_time":"YYYY-MM-DD或null"},{"action":"reinforce","target_id":123},{"action":"supersede","target_id":123,"kind":"...","content":"...","owner_user_id":"私聊对象QQ","visibility":"private","confidence":0.85,"event_time":"YYYY-MM-DD或null"}]}\n'  # noqa: E501
     "四类 kind：fact、preference、event、promise。原子化 content 严禁含日期、场景前缀（在私聊中）或类型方括号（[偏好]）。错误：`2026-04-20 在私聊中提到 [事件] 下周去面试`；正确：`下周三要去参加后端开发面试`。\n"  # noqa: E501
-    "严格拒绝写入：寒暄与短应答（嗯/好/哈哈）、纯表情包、玩笑/反讽/RP、未证实传闻、一时念头（好困/想吃煎蛋）、纯转发卡片、临时状态泛化为永久习惯、以及机器人自己的发言或承诺。\n"  # noqa: E501
+    "称谓规范：提取出的长期记忆若涉及角色本人，统一使用「{persona_name}」或自然人称，严禁往记忆库中写入 AI/Bot 等机械称谓。\n"  # noqa: E501
+    "严格拒绝写入：寒暄与短应答（嗯/好/哈哈）、纯表情包、玩笑/反讽/RP、未证实传闻、一时念头（好困/想吃煎蛋）、纯转发卡片、临时状态泛化为永久习惯、以及角色「{persona_name}」自己的发言或承诺。\n"  # noqa: E501
     '约束：所有新增/替换记忆均为 visibility="private"；target_id 来自已有活跃记忆；相对时间换算为 YYYY-MM-DD 写入 event_time。'  # noqa: E501
 )
 
@@ -278,7 +295,7 @@ DEFAULT_STICKER_TAGGING_PROMPT = (
 )
 
 DEFAULT_STICKER_JEV_SELECT_INSTRUCTIONS = (
-    "结合对话上下文 recent_messages、机器人回复 reply_text 与配图意图 query，"
+    "结合对话上下文 recent_messages、角色回复 reply_text 与配图意图 query，"
     "从候选表情 candidates 中选出最贴切的一张；若均不贴切或配图多余则选择 none。"
 )
 DEFAULT_STICKER_JEV_NONE_CRITERIA = (
@@ -1211,12 +1228,12 @@ class JevConfig(BaseModel):
         ),
     )
     timeout_sec: float = Field(
-        default=1.5,
+        default=5.0,
         gt=0.0,
         allow_inf_nan=False,
         title="Jev 请求超时（秒）",
         description=(
-            "单次决策 HTTP 请求的硬超时时间（秒），超时后安全降级；"
+            "单次决策 HTTP 请求的硬超时时间（秒），默认 5.0 秒，超时后安全降级；"
             "使用 openai_chat（如 DeepSeek）时建议设为 5.0~8.0 秒。"
         ),
     )
@@ -1323,6 +1340,34 @@ class JevConfig(BaseModel):
         default=DEFAULT_JEV_STILL_FITS_FALSE,
         title="发送前复核负向判据（过时取消）",
         description="描述哪些情况下判定草稿已过时或突兀、应取消发送（still_fits=false）。",
+        json_schema_extra={"x_widget": "textarea", "x_rows": 3},
+    )
+    low_value_check_enabled: bool = Field(
+        default=True,
+        title="启用发送前低价值草稿拦截",
+        description=(
+            "群聊主动回复生成草稿后，在发送前调用 Jev 判断草稿是否具备实质价值"
+            "（非万能空话/敷衍附和）；与过时复核合并为单次多题请求，零额外往返。"
+        ),
+    )
+    low_value_threshold: float = Field(
+        default=0.5,
+        ge=0.0,
+        le=1.0,
+        allow_inf_nan=False,
+        title="低价值草稿放行阈值",
+        description=(
+            "发送前质检返回的 meaningful 概率低于该阈值（0~1）时"
+            "判定为低价值空话并取消发送。"
+        ),
+    )
+    low_value_prompt: str = Field(
+        default=DEFAULT_JEV_LOW_VALUE_PROMPT,
+        title="发送前低价值质检提示词",
+        description=(
+            "用于判断草稿 `draft_reply` 相对当前群聊语境是否真的有帮助、有趣、"
+            "有温度或有信息增量，而非万能空话的问题指令。"
+        ),
         json_schema_extra={"x_widget": "textarea", "x_rows": 3},
     )
 
@@ -3475,6 +3520,9 @@ HOT_RELOAD_JEV_FIELDS: frozenset[str] = frozenset(
         "still_fits_instructions",
         "still_fits_true",
         "still_fits_false",
+        "low_value_check_enabled",
+        "low_value_threshold",
+        "low_value_prompt",
     }
 )
 HOT_RELOAD_SLEEP_FIELDS: frozenset[str] = frozenset(
