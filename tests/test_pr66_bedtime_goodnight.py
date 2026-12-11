@@ -260,13 +260,27 @@ async def test_active_group_goodnight_and_immediate_early_sleep(tmp_path: Path) 
         assert not await bot._session_store.has_goodnight_sent("2026-04-20", "20002")
 
         traces = _read_traces(cfg.trace.path)
-        assert any(
-            t["reason"] == "bedtime_goodnight"
-            and t["group_id"] == "10001"
-            and t["reply_sent"] is True
-            and t["dry_run"] is False
-            for t in traces
+        gn_trace = next(
+            (
+                t
+                for t in traces
+                if t["reason"] == "bedtime_goodnight"
+                and t["group_id"] == "10001"
+                and t["reply_sent"] is True
+                and t["dry_run"] is False
+            ),
+            None,
         )
+        assert gn_trace is not None
+        assert bot._trace_payload_store is not None
+        saved = await bot._trace_payload_store.get_payload(gn_trace["trace_id"])
+        assert saved is not None
+        payload = saved["payload"]
+        assert payload["llm"]["reply_text"] == spy_llm.reply
+        assert payload["llm"]["raw_reply"] == spy_llm.reply
+        assert payload["delivery"]["dry_run"] is False
+        assert payload["delivery"]["reply_db_id"] == gn_trace["reply_db_id"]
+        assert payload["delivery"]["error"] is None
 
         # 2m later (03:44:10): user replies "晚安妈妈" -> filtered_sleep, no wakeup
         now_box[0] = _ts(2026, 4, 20, 3, 44, 10)
@@ -407,7 +421,7 @@ async def test_goodnight_respects_global_and_per_group_dry_run(
 
         row = await bot._db.fetchone(
             "SELECT dry_run FROM goodnight_log WHERE sleep_date = ? AND group_id = ?",
-            ("2026-04-20", 88888),
+            ("2026-04-20", "88888"),
         )
         assert row is not None and int(row["dry_run"]) == 1
         assert any(

@@ -78,7 +78,7 @@ _MIGRATIONS: tuple[str, ...] = (
     """
     CREATE TABLE IF NOT EXISTS goodnight_log (
         sleep_date TEXT NOT NULL,
-        group_id INTEGER NOT NULL,
+        group_id TEXT NOT NULL,
         sent_at INTEGER NOT NULL,
         dry_run INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (sleep_date, group_id)
@@ -2227,18 +2227,11 @@ class SessionStore:
         )
         return res.rowcount > 0
 
-    @staticmethod
-    def _normalize_goodnight_group_id(group_id: str | int) -> int | str:
-        if isinstance(group_id, int) and not isinstance(group_id, bool):
-            return group_id
-        s = str(group_id).strip()
-        return int(s) if s.isdigit() else s
-
     async def has_goodnight_sent(self, sleep_date: str, group_id: str | int) -> bool:
         """Return whether bedtime goodnight was already sent to ``group_id``."""
         row = await self._db.fetchone(
             "SELECT 1 FROM goodnight_log WHERE sleep_date = ? AND group_id = ?",
-            (sleep_date, self._normalize_goodnight_group_id(group_id)),
+            (sleep_date, str(group_id).strip()),
         )
         return row is not None
 
@@ -2260,7 +2253,7 @@ class SessionStore:
             """,
             (
                 sleep_date,
-                self._normalize_goodnight_group_id(group_id),
+                str(group_id).strip(),
                 int(sent_at),
                 1 if dry_run else 0,
             ),

@@ -3442,6 +3442,10 @@ class SpectraBot:
             if (
                 not self._config.sleep.enabled
                 or not self._config.sleep.goodnight_enabled
+                or self._config.sleep.goodnight_sleep_date(
+                    self._now_local_dt(), require_enabled=True
+                )
+                != sleep_date
                 or not self._config.access.is_group_allowed(gid)
                 or self._is_group_muted(gid)
             ):
@@ -3511,6 +3515,10 @@ class SpectraBot:
             llm_messages.append({"role": "user", "content": user_prompt})
 
             llm_started = self._clock_fn()
+            resolved_stickers: list[StickerRecord] = []
+            outbound_stickers: list[OutboundSticker] = []
+            sticker_queries: list[str] = []
+            sticker_debug: list[dict[str, Any]] = []
             with model_call_scope(trace_id=trace_id, session_key=session_key):
                 llm_resp = await self._llm_client.complete(
                     llm_messages,
@@ -3520,53 +3528,54 @@ class SpectraBot:
                     scene="bedtime_goodnight",
                     role_label="bedtime_goodnight",
                 )
-            llm_latency_ms = max(0.0, (self._clock_fn() - llm_started) * 1000.0)
+                llm_latency_ms = max(0.0, (self._clock_fn() - llm_started) * 1000.0)
 
-            raw_reply = clean_assistant_text(llm_resp.content)
-            sticker_queries: list[str] = []
-            if self._config.stickers.enabled and raw_reply:
-                reply_text, sticker_queries = extract_sticker_queries(
-                    raw_reply, max_queries=self._config.stickers.max_stickers_per_turn
+                raw_reply = clean_assistant_text(llm_resp.content)
+                if self._config.stickers.enabled and raw_reply:
+                    reply_text, sticker_queries = extract_sticker_queries(
+                        raw_reply,
+                        max_queries=self._config.stickers.max_stickers_per_turn,
+                    )
+                else:
+                    reply_text = raw_reply
+                reply_text = sanitize_outbound_reply_text(
+                    reply_text, has_stickers=bool(sticker_queries)
                 )
-            else:
-                reply_text = raw_reply
-            reply_text = sanitize_outbound_reply_text(
-                reply_text, has_stickers=bool(sticker_queries)
-            )
 
-            resolved_stickers: list[StickerRecord] = []
-            outbound_stickers: list[OutboundSticker] = []
-            if (
-                sticker_queries
-                and self._config.stickers.enabled
-                and self._sticker_store is not None
-                and (
-                    not reply_text
-                    or self._rand_fn() < self._config.stickers.send_probability
-                )
-            ):
-                resolved_stickers = (
-                    await self._sticker_store.resolve_stickers_for_queries(
-                        sticker_queries,
-                        group_id=gid,
-                        user_id="",
-                        jev_client=self._jev_client,
-                        reply_text=reply_text,
-                        recent_messages=[r.content for r in recent_msgs[-4:]],
+                if (
+                    sticker_queries
+                    and self._config.stickers.enabled
+                    and self._sticker_store is not None
+                    and (
+                        not reply_text
+                        or self._rand_fn() < self._config.stickers.send_probability
                     )
-                )
-                for rec in resolved_stickers:
-                    uri = load_sticker_base64_uri(
-                        rec, storage_dir=self._config.stickers.storage_dir
-                    )
-                    if uri is not None:
-                        outbound_stickers.append(
-                            OutboundSticker(
-                                file_uri=uri,
-                                description=rec.description,
-                                sticker_id=rec.id,
-                            )
+                ):
+                    resolved_stickers = (
+                        await self._sticker_store.resolve_stickers_for_queries(
+                            sticker_queries,
+                            group_id=gid,
+                            user_id="",
+                            jev_client=self._jev_client,
+                            reply_text=reply_text,
+                            recent_messages=[r.content for r in recent_msgs[-4:]],
+                            debug_out=sticker_debug
+                            if self._config.trace.capture_payloads
+                            else None,
                         )
+                    )
+                    for rec in resolved_stickers:
+                        uri = load_sticker_base64_uri(
+                            rec, storage_dir=self._config.stickers.storage_dir
+                        )
+                        if uri is not None:
+                            outbound_stickers.append(
+                                OutboundSticker(
+                                    file_uri=uri,
+                                    description=rec.description,
+                                    sticker_id=rec.id,
+                                )
+                            )
             reply_text = sanitize_outbound_reply_text(
                 reply_text, has_stickers=bool(outbound_stickers)
             )
@@ -3609,6 +3618,10 @@ class SpectraBot:
                     logger.warning("Failed to record goodnight sticker usage.")
 
             sent_ts = int(self._wall_clock_fn())
+            if reply_db_id is not None:
+                await self._session_store.record_turn(
+                    session_key, message_at=sent_ts, message_id=reply_db_id
+                )
             await self._session_store.record_goodnight_sent(
                 sleep_date, gid, sent_at=sent_ts, dry_run=dry_run
             )
@@ -3620,6 +3633,12 @@ class SpectraBot:
                     and self._trace_payload_store is not None
                 )
                 usage = getattr(llm_resp, "usage", None)
+                in_other = getattr(usage, "input_other", None)
+                in_cached = getattr(usage, "input_cached", None)
+                out_tok = getattr(usage, "output", None)
+                llm_model_name = (
+                    getattr(llm_resp, "model", None) or self._config.llm.model
+                )
                 entry = TraceEntry(
                     timestamp=datetime.fromtimestamp(
                         sent_ts, tz=ZoneInfo("UTC")
@@ -3635,13 +3654,12 @@ class SpectraBot:
                     reason="bedtime_goodnight",
                     effort="default",
                     decision_latency_ms=0.0,
-                    llm_model=getattr(llm_resp, "model", None)
-                    or self._config.llm.model,
+                    llm_model=llm_model_name,
                     steps=1,
                     tool_calls=[],
-                    input_other_tokens=getattr(usage, "input_other", None),
-                    input_cached_tokens=getattr(usage, "input_cached", None),
-                    output_tokens=getattr(usage, "output", None),
+                    input_other_tokens=in_other,
+                    input_cached_tokens=in_cached,
+                    output_tokens=out_tok,
                     reply_chars=len(reply_text),
                     reply_sent=True,
                     llm_latency_ms=round(llm_latency_ms, 3),
@@ -3677,9 +3695,35 @@ class SpectraBot:
                             ),
                             "llm_input_messages": llm_messages,
                         },
-                        "reply": {
-                            "text": reply_text,
-                            "stickers": [s.description for s in outbound_stickers],
+                        "llm": {
+                            "model": llm_model_name,
+                            "effort": "default",
+                            "steps": 1,
+                            "llm_latency_ms": round(llm_latency_ms, 3),
+                            "input_other_tokens": in_other,
+                            "input_cached_tokens": in_cached,
+                            "output_tokens": out_tok,
+                            "cache_hit_rate": compute_cache_hit_rate(
+                                in_other, in_cached
+                            ),
+                            "tool_steps": [],
+                            "raw_reply": raw_reply,
+                            "reply_text": reply_text,
+                        },
+                        "delivery": {
+                            "dry_run": dry_run,
+                            "reply_db_id": reply_db_id,
+                            "sticker_queries": sticker_queries,
+                            "sticker_debug": sticker_debug,
+                            "stickers_sent": [
+                                {
+                                    "id": r.id,
+                                    "description": r.description,
+                                    "category": r.category,
+                                }
+                                for r in resolved_stickers
+                            ],
+                            "error": None,
                         },
                     }
                     try:
