@@ -15,7 +15,7 @@ import random
 import time
 import uuid
 from collections import defaultdict, deque
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Self
 
@@ -161,6 +161,8 @@ class EntryGate:
         self._proactive_timestamps: dict[str, deque[float]] = defaultdict(deque)
         self._bot_reply_timestamps: dict[str, deque[float]] = defaultdict(deque)
         self._refusal_until: dict[str, float] = {}
+        self._unanswered_streak: dict[str, int] = {}
+        self._backoff_until: dict[str, float] = {}
         self._closed = False
 
     async def __aenter__(self) -> Self:
@@ -558,24 +560,115 @@ class EntryGate:
         )
         await self._run_trigger_locked(state, decision)
 
+    def _effective_hourly_cap(self, group_id: str) -> int:
+        gate_cfg = self._config.gate
+        gid = str(group_id).strip()
+        if gid in gate_cfg.group_hourly_cap_overrides:
+            return max(0, int(gate_cfg.group_hourly_cap_overrides[gid]))
+        return max(0, int(gate_cfg.proactive_max_per_hour))
+
+    def record_group_engagement(self, group_id: str) -> None:
+        """Clear unanswered proactive streak and backoff cooldown for ``group_id``."""
+        self._unanswered_streak.pop(group_id, None)
+        self._backoff_until.pop(group_id, None)
+
+    def hydrate_hourly_reply_timestamps(
+        self,
+        mapping: Mapping[str, Sequence[float]],
+        *,
+        wall_now: float | None = None,
+    ) -> None:
+        """Hydrate per-group hourly reply deques from persisted timestamps."""
+        mono_now = self._clock()
+        auto_wall_now: float | None = None
+        for raw_gid, raw_timestamps in mapping.items():
+            gid = str(raw_gid).strip()
+            if not gid:
+                continue
+            valid: list[float] = []
+            for raw_ts in raw_timestamps:
+                ts = float(raw_ts)
+                if wall_now is not None:
+                    ref_now = float(wall_now)
+                elif self._clock is time.monotonic and ts > mono_now + _HOUR_SECONDS:
+                    if auto_wall_now is None:
+                        auto_wall_now = time.time()
+                    ref_now = auto_wall_now
+                else:
+                    ref_now = mono_now
+                age = ref_now - ts
+                if age < _HOUR_SECONDS:
+                    valid.append(mono_now - max(0.0, age))
+            if valid:
+                valid.sort()
+                self._proactive_timestamps[gid] = deque(valid)
+
     def record_group_reply(
         self,
         group_id: str,
         *,
-        is_proactive: bool,
+        proactive: bool = True,
+        is_proactive: bool | None = None,
+        dry_run: bool = False,
         now: float | None = None,
     ) -> None:
-        """Record a sent group reply in shared density/hourly/hot-window trackers."""
+        """Record a sent group reply in shared density/hourly/backoff trackers."""
         done_now = self._clock() if now is None else now
+        effective_proactive = proactive if is_proactive is None else is_proactive
         self._last_bot_reply_at[group_id] = done_now
         dq = self._bot_reply_timestamps[group_id]
         dq.append(done_now)
         window = self._config.gate.density_window_sec
         while dq and (done_now - dq[0]) >= window:
             dq.popleft()
-        if is_proactive:
+        if effective_proactive:
             self._last_proactive_at[group_id] = done_now
-            self._proactive_timestamps[group_id].append(done_now)
+            pro_dq = self._proactive_timestamps[group_id]
+            pro_dq.append(done_now)
+            while pro_dq and (done_now - pro_dq[0]) >= _HOUR_SECONDS:
+                pro_dq.popleft()
+            if not dry_run:
+                streak = self._unanswered_streak.get(group_id, 0) + 1
+                self._unanswered_streak[group_id] = streak
+                gate_cfg = self._config.gate
+                if (
+                    gate_cfg.unanswered_backoff_threshold > 0
+                    and streak >= gate_cfg.unanswered_backoff_threshold
+                ):
+                    self._backoff_until[group_id] = (
+                        done_now + gate_cfg.unanswered_backoff_minutes * 60.0
+                    )
+        else:
+            self.record_group_engagement(group_id)
+
+    def get_group_rate_snapshot(
+        self,
+        group_id: str,
+        *,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Return per-group hourly quota and unanswered-backoff status snapshot."""
+        cur = self._clock() if now is None else now
+        gate_cfg = self._config.gate
+        pro_dq = self._proactive_timestamps[group_id]
+        while pro_dq and (cur - pro_dq[0]) >= _HOUR_SECONDS:
+            pro_dq.popleft()
+        hourly_used = len(pro_dq)
+        hourly_limit = self._effective_hourly_cap(group_id)
+        hourly_remaining = max(0, hourly_limit - hourly_used)
+        backoff_until = self._backoff_until.get(group_id, 0.0)
+        in_backoff = gate_cfg.unanswered_backoff_threshold > 0 and cur < backoff_until
+        if not in_backoff and group_id in self._backoff_until and cur >= backoff_until:
+            self._backoff_until.pop(group_id, None)
+        snapshot: dict[str, Any] = {
+            "hourly_used": hourly_used,
+            "hourly_limit": hourly_limit,
+            "hourly_remaining": hourly_remaining,
+            "in_unanswered_backoff": in_backoff,
+        }
+        if in_backoff:
+            snapshot["backoff_remaining_sec"] = max(1, int(backoff_until - cur))
+        return snapshot
 
     def get_group_rhythm(
         self, group_id: str, *, now: float | None = None
@@ -587,18 +680,17 @@ class EntryGate:
         window = gate_cfg.density_window_sec
         while dq and (cur - dq[0]) >= window:
             dq.popleft()
-        pro_dq = self._proactive_timestamps[group_id]
-        while pro_dq and (cur - pro_dq[0]) >= _HOUR_SECONDS:
-            pro_dq.popleft()
+        rate_snapshot = self.get_group_rate_snapshot(group_id, now=cur)
         last_bot = self._last_bot_reply_at.get(group_id)
         return {
             "recent_replies_in_window": len(dq),
             "density_window_sec": int(window),
-            "proactive_used_this_hour": len(pro_dq),
-            "proactive_max_per_hour": gate_cfg.proactive_max_per_hour,
+            "proactive_used_this_hour": rate_snapshot["hourly_used"],
+            "proactive_max_per_hour": rate_snapshot["hourly_limit"],
             "sec_since_last_reply": (
                 max(0, int(cur - last_bot)) if last_bot is not None else None
             ),
+            **rate_snapshot,
         }
 
     def check_director_guardrails(
@@ -634,6 +726,9 @@ class EntryGate:
             and group_id not in gate_cfg.active_reply.whitelist
         ):
             return "filtered_whitelist"
+        effective_hourly_cap = self._effective_hourly_cap(group_id)
+        if effective_hourly_cap == 0:
+            return "filtered_group_silent"
         last_bot = self._last_bot_reply_at.get(group_id)
         in_hot = (
             gate_cfg.hot_window_sec > 0.0
@@ -653,14 +748,15 @@ class EntryGate:
             and self.density_factor(group_id, now)[0] <= 0.0
         ):
             return "filtered_density_cap"
+        backoff_until = self._backoff_until.get(group_id, 0.0)
+        if gate_cfg.unanswered_backoff_threshold > 0 and now < backoff_until:
+            return "filtered_unanswered_backoff"
+        if group_id in self._backoff_until and now >= backoff_until:
+            self._backoff_until.pop(group_id, None)
         ts_dq = self._proactive_timestamps[group_id]
         while ts_dq and (now - ts_dq[0]) >= _HOUR_SECONDS:
             ts_dq.popleft()
-        return (
-            "filtered_hourly_cap"
-            if len(ts_dq) >= gate_cfg.proactive_max_per_hour
-            else None
-        )
+        return "filtered_hourly_cap" if len(ts_dq) >= effective_hourly_cap else None
 
     async def _run_trigger_locked(
         self,

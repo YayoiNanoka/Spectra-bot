@@ -535,6 +535,7 @@ async def test_check_director_guardrails_and_density_factor(
             "density_max_replies": 4,
             "density_soft_ratio": 0.5,
             "proactive_max_per_hour": 2,
+            "unanswered_backoff_threshold": 0,
             "active_reply": {"whitelist": ["g1", "g-muted"]},
         },
     )
