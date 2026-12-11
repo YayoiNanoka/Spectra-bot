@@ -390,7 +390,9 @@
     "block_private": true,
     "allow_owner_private": false,
     "nightly_context_reset_enabled": true,
-    "nightly_context_reset_time": "03:45"
+    "nightly_context_reset_time": "03:45",
+    "goodnight_enabled": true,
+    "goodnight_lead_minutes": 3
   },
   "director": {
     "base_url": "",

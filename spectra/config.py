@@ -12,7 +12,7 @@ import logging
 import os
 import re
 import tempfile
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlsplit
@@ -471,6 +471,15 @@ class AccessConfig(BaseModel):
         norm = str(user_id).strip()
         return self.is_owner(norm) or norm in self.admin_users
 
+    def is_group_allowed(self, group_id: str) -> bool:
+        """Return whether ``group_id`` passes the group whitelist/blacklist policy."""
+        gid = str(group_id).strip()
+        if not gid:
+            return False
+        if self.group_mode == "blacklist":
+            return gid not in self.group_blacklist
+        return gid in self.group_whitelist
+
     def is_allowed(
         self,
         *,
@@ -496,13 +505,7 @@ class AccessConfig(BaseModel):
         is_admin = self.is_admin(uid)
 
         if group_id is not None:
-            gid = str(group_id)
-            group_allowed = (
-                gid not in self.group_blacklist
-                if self.group_mode == "blacklist"
-                else gid in self.group_whitelist
-            )
-            if not group_allowed:
+            if not self.is_group_allowed(group_id):
                 return False
             return is_admin or uid not in self.private_blacklist
 
@@ -3124,6 +3127,24 @@ class SleepConfig(BaseModel):
             "（默认 03:45，早于 04:00 每日画像合成）。"
         ),
     )
+    goodnight_enabled: bool = Field(
+        default=True,
+        title="睡前向热聊群自然道晚安",
+        description=(
+            "开启后在入睡时间前几分钟，仅向近期正在双向热聊的群聊自然说一句晚安，"
+            "说完后该群即刻提前进入今夜睡眠态，不再被后续道晚安回复唤醒。"
+        ),
+    )
+    goodnight_lead_minutes: int = Field(
+        default=3,
+        ge=1,
+        le=15,
+        title="睡前道晚安提前分钟数",
+        description=(
+            "在入睡时间（start_time）之前提前多少分钟触发自然道晚安"
+            "（1–15 分钟，默认 3 分钟）。"
+        ),
+    )
 
     @field_validator("start_time", "end_time", "nightly_context_reset_time")
     @classmethod
@@ -3136,6 +3157,59 @@ class SleepConfig(BaseModel):
         if not self.enabled:
             return False
         return is_time_in_window(now, self.start_time, self.end_time)
+
+    def goodnight_sleep_date(
+        self,
+        now: datetime | None = None,
+        *,
+        require_enabled: bool = True,
+    ) -> str | None:
+        """Return the ``YYYY-MM-DD`` sleep cycle date if ``now`` is in the lead window.
+
+        The lead window is strictly half-open
+        ``[sleep_start - goodnight_lead_minutes, sleep_start)`` in local time.
+        Cross-midnight windows (e.g. ``start_time="00:02"`` with ``lead=5``,
+        spanning ``23:57`` on day D-1 through ``00:01`` on day D) consistently
+        attribute to ``sleep_start``'s calendar date (day D).
+        """
+        if not self.enabled:
+            return None
+        if require_enabled and not self.goodnight_enabled:
+            return None
+        sh, sm = parse_hhmm(self.start_time)
+        eh, em = parse_hhmm(self.end_time)
+        if (sh, sm) == (eh, em):
+            return None
+        current = now if now is not None else datetime.now().astimezone()
+        if self.is_in_sleep_window(current):
+            return None
+        lead = timedelta(minutes=int(self.goodnight_lead_minutes))
+        for day_offset in (0, 1):
+            d = current.date() + timedelta(days=day_offset)
+            sleep_start = datetime(
+                d.year, d.month, d.day, sh, sm, tzinfo=current.tzinfo
+            )
+            if sleep_start - lead <= current < sleep_start:
+                return sleep_start.strftime("%Y-%m-%d")
+        return None
+
+    def seconds_until_next_goodnight(self, now: datetime) -> float | None:
+        """Compute seconds until the next bedtime goodnight trigger instant."""
+        if not self.enabled or not self.goodnight_enabled:
+            return None
+        sh, sm = parse_hhmm(self.start_time)
+        eh, em = parse_hhmm(self.end_time)
+        if (sh, sm) == (eh, em):
+            return None
+        now_ts = now.timestamp()
+        lead = timedelta(minutes=int(self.goodnight_lead_minutes))
+        for day_offset in (0, 1, 2):
+            d = now.date() + timedelta(days=day_offset)
+            sleep_start = datetime(d.year, d.month, d.day, sh, sm, tzinfo=now.tzinfo)
+            trigger_dt = sleep_start - lead
+            if trigger_dt.timestamp() > now_ts:
+                return max(1.0, trigger_dt.timestamp() - now_ts)
+        return None
 
     def should_sleep_block(
         self,
@@ -3534,6 +3608,8 @@ HOT_RELOAD_SLEEP_FIELDS: frozenset[str] = frozenset(
         "allow_owner_private",
         "nightly_context_reset_enabled",
         "nightly_context_reset_time",
+        "goodnight_enabled",
+        "goodnight_lead_minutes",
     }
 )
 HOT_RELOAD_DIRECTOR_FIELDS: frozenset[str] = frozenset(

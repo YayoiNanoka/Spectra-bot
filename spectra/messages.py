@@ -622,6 +622,43 @@ class MessageStore:
             : int(limit)
         ]
 
+    async def list_recently_active_groups(self, *, since_ts: int) -> list[str]:
+        """Return group IDs with both user and assistant messages since ``since_ts``."""
+        rows = await self._db.fetchall(
+            """
+            SELECT group_id
+            FROM messages
+            WHERE group_id IS NOT NULL AND created_at >= ?
+            GROUP BY group_id
+            HAVING
+                SUM(CASE WHEN role = 'user' THEN 1 ELSE 0 END) > 0
+                AND SUM(CASE WHEN role = 'assistant' THEN 1 ELSE 0 END) > 0
+            ORDER BY MAX(created_at) DESC
+            """,
+            (int(since_ts),),
+        )
+        return [str(row["group_id"]) for row in rows if row["group_id"] is not None]
+
+    async def has_dual_recent_group_activity(
+        self, group_id: str, *, since_ts: int
+    ) -> bool:
+        """Return whether ``group_id`` has user & assistant rows since ``since_ts``."""
+        row = await self._db.fetchone(
+            """
+            SELECT
+                MAX(CASE WHEN role = 'user' THEN created_at END) AS last_user_at,
+                MAX(CASE WHEN role = 'assistant' THEN created_at END) AS last_bot_at
+            FROM messages
+            WHERE group_id = ? AND created_at >= ?
+            """,
+            (str(group_id), int(since_ts)),
+        )
+        return (
+            row is not None
+            and row["last_user_at"] is not None
+            and row["last_bot_at"] is not None
+        )
+
     async def list_chat_sessions(
         self,
         *,
