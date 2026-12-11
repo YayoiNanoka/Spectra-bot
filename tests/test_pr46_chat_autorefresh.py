@@ -302,11 +302,13 @@ async def test_api_chat_messages_incremental_messages_post_traces_and_episodes(
             assert "tr-post-m2" in body["traces_by_msg_id"][str(m2)]
             assert "tr-reply-m3" in body["traces_by_msg_id"][str(m3)]
 
-            assert len(body["episodes"]) == 1
-            assert body["episodes"][0]["start_msg_id"] == m1
-            assert body["episodes"][0]["end_msg_id"] == m3
+            # PR #62: group chats do not return legacy episodes (Topics replace them)
+            # and record_turn must not extend legacy group episodes.
+            assert body["episodes"] == []
+            eps_db = await sess_store.list_episodes_for_range("group:200", m1, m3)
+            assert len(eps_db) == 1 and eps_db[0]["end_msg_id"] == m2
 
-            # Incremental fetch when caught up (still returns visible traces & episodes)
+            # Incremental fetch when caught up (still returns visible traces)
             resp_idle = await client.get(
                 f"/api/chats/group:200/messages?after_id={m3}&since_msg_id={m1}",
                 headers=headers,

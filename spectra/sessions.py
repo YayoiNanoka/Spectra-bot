@@ -651,18 +651,20 @@ class SessionStore:
                 """,
                 (session_key, msg_ts, ts),
             )
-        ep_row = await self._db.fetchone(
-            "SELECT episode_id, episode_start_id FROM sessions WHERE session_key = ?",
-            (session_key,),
-        )
-        if ep_row is not None:
-            await self._extend_episode(
-                session_key=session_key,
-                episode_id=int(ep_row["episode_id"]),
-                end_msg_id=message_id,
-                ended_at=float(msg_ts),
-                fallback_start_msg_id=int(ep_row["episode_start_id"]),
+        if not session_key.startswith("group:"):
+            ep_row = await self._db.fetchone(
+                "SELECT episode_id, episode_start_id FROM sessions "
+                "WHERE session_key = ?",
+                (session_key,),
             )
+            if ep_row is not None:
+                await self._extend_episode(
+                    session_key=session_key,
+                    episode_id=int(ep_row["episode_id"]),
+                    end_msg_id=message_id,
+                    ended_at=float(msg_ts),
+                    fallback_start_msg_id=int(ep_row["episode_start_id"]),
+                )
 
     async def record_proactive_turn(
         self,
@@ -690,7 +692,13 @@ class SessionStore:
             else 0
         )
         if session_key.startswith("group:"):
-            is_group, group_id, user_id = True, session_key[6:], ""
+            await self.record_turn(
+                session_key,
+                message_at=ts,
+                message_id=message_id,
+                now=ts,
+            )
+            return None
         elif session_key.startswith("private:"):
             is_group, group_id, user_id = False, None, session_key[8:]
         else:

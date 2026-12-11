@@ -9001,7 +9001,13 @@ async function pollChatIncremental() {
         }
 
         let episodesChanged = false;
-        if (incomingEpisodes.length > 0 || state.chatEpisodes.length > 0) {
+        const isGroupSession = String(sessionSnapshot || "").startsWith("group:");
+        if (isGroupSession) {
+          if (state.chatEpisodes.length > 0) {
+            state.chatEpisodes = [];
+            episodesChanged = true;
+          }
+        } else if (incomingEpisodes.length > 0 || state.chatEpisodes.length > 0) {
           const epById = new Map();
           for (const ep of state.chatEpisodes) {
             if (ep && ep.episode_id != null) epById.set(ep.episode_id, ep);
@@ -9122,6 +9128,8 @@ function selectChatSession(sessionKey) {
   state.chatTracesById = new Map();
   state.chatTracesByMsgId = new Map();
   state.chatCallBadgesByTraceId = new Map();
+  state.chatBgReqSeq += 1;
+  state.chatBgLoading = false;
   state.chatBgCalls = [];
   clearChatUnreadNewPill();
   closeChatTraceDrawer();
@@ -9247,9 +9255,10 @@ async function loadChatMessages({ reset = true } = {}) {
     state.chatBotSelfId = data.bot_self_id || null;
     state.chatHasMore = Boolean(data.has_more);
 
+    const isGroupSession = String(sk || "").startsWith("group:");
     if (reset) {
       state.chatMessages = pageMsgs;
-      state.chatEpisodes = pageEpisodes;
+      state.chatEpisodes = isGroupSession ? [] : pageEpisodes;
       mergeChatTopics(pageTopics, { reset: true });
       state.chatOldestId = data.oldest_id ?? null;
       state.chatTracesById = new Map();
@@ -9260,13 +9269,17 @@ async function loadChatMessages({ reset = true } = {}) {
       const existingIds = new Set(state.chatMessages.map((m) => m.id));
       const older = pageMsgs.filter((m) => !existingIds.has(m.id));
       state.chatMessages = [...older, ...state.chatMessages];
-      const epById = new Map();
-      for (const ep of [...pageEpisodes, ...state.chatEpisodes]) {
-        if (ep && ep.episode_id != null) epById.set(ep.episode_id, ep);
+      if (isGroupSession) {
+        state.chatEpisodes = [];
+      } else {
+        const epById = new Map();
+        for (const ep of [...pageEpisodes, ...state.chatEpisodes]) {
+          if (ep && ep.episode_id != null) epById.set(ep.episode_id, ep);
+        }
+        state.chatEpisodes = Array.from(epById.values()).sort(
+          (a, b) => (a.start_msg_id ?? 0) - (b.start_msg_id ?? 0)
+        );
       }
-      state.chatEpisodes = Array.from(epById.values()).sort(
-        (a, b) => (a.start_msg_id ?? 0) - (b.start_msg_id ?? 0)
-      );
       mergeChatTopics(pageTopics, { reset: false });
       if (data.oldest_id != null) state.chatOldestId = data.oldest_id;
     }
@@ -9423,7 +9436,10 @@ function renderChatStream() {
 
   const highlightedIds = getLinkedMsgIdSet(state.chatSelectedTraceId);
   const frag = document.createDocumentFragment();
-  const episodeGroups = buildChatEpisodeGroups(filtered);
+  const isGroupChat = String(state.chatActiveSessionKey || "").startsWith("group:");
+  const episodeGroups = isGroupChat
+    ? [{ episode: null, messages: filtered }]
+    : buildChatEpisodeGroups(filtered);
 
   const buildMsgRow = (msg) => {
     const tids = state.chatTracesByMsgId.get(String(msg.id)) || [];
@@ -10456,14 +10472,18 @@ async function loadChatBgCalls() {
   try {
     const params = new URLSearchParams({ session_key: sk, background_only: "1", limit: "50" });
     const res = await apiFetch(`/api/model-calls?${params.toString()}`);
-    if (reqSeq !== state.chatBgReqSeq) return;
+    if (reqSeq !== state.chatBgReqSeq || state.chatActiveSessionKey !== sk) return;
     if (res.status === 401) { stopAllPolling(); openAuthModal("访问令牌无效或已过期，请重新验证。"); return; }
     state.chatBgCalls = res.ok && Array.isArray(res.data?.calls) ? res.data.calls : [];
     if (!res.ok) showToast(res.data?.detail || "加载后台模型调用失败。", "danger");
   } catch (err) {
+    if (reqSeq !== state.chatBgReqSeq || state.chatActiveSessionKey !== sk) return;
     showToast(`加载后台模型调用失败：${err instanceof Error ? err.message : String(err)}`, "danger");
   } finally {
-    if (reqSeq === state.chatBgReqSeq) { state.chatBgLoading = false; renderChatBgCalls(); }
+    if (reqSeq === state.chatBgReqSeq && state.chatActiveSessionKey === sk) {
+      state.chatBgLoading = false;
+      renderChatBgCalls();
+    }
   }
 }
 
@@ -11771,7 +11791,8 @@ function bindEvents() {
       !state.stickerModal &&
       document.activeElement?.tagName !== "INPUT" &&
       document.activeElement?.tagName !== "TEXTAREA" &&
-      document.activeElement?.tagName !== "SELECT"
+      document.activeElement?.tagName !== "SELECT" &&
+      !(document.activeElement && document.activeElement.isContentEditable)
     ) {
       if (stepChatTraceByKey(ev.key === "ArrowUp" ? -1 : 1)) {
         ev.preventDefault();

@@ -1777,7 +1777,7 @@ details.nested-collapsible[open] > .nested-summary .collapse-chevron {
   position: fixed;
   right: 20px;
   bottom: 20px;
-  z-index: 70;
+  z-index: 1300;
   display: flex;
   flex-direction: column;
   gap: 8px;
