@@ -3391,7 +3391,7 @@ def create_webui_app(
             ]
 
         episodes: list[dict[str, Any]] = []
-        if has_scope:
+        if has_scope and gid is None:
             episodes = await (await _get_session_store()).list_episodes_for_range(
                 sk,
                 range_min,

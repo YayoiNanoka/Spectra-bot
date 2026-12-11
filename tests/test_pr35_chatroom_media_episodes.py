@@ -251,16 +251,16 @@ async def test_episodes_backfill_tracking_and_chat_messages_api(tmp_path: Path) 
         msg_store = MessageStore(db)
         await msg_store.init()
         m1 = await msg_store.append_message(
-            group_id="300",
-            user_id="1",
+            group_id=None,
+            user_id="300",
             sender_name="U1",
             role="user",
             content="旧消息1",
             created_at=1000,
         )
         m2 = await msg_store.append_message(
-            group_id="300",
-            user_id="999",
+            group_id=None,
+            user_id="300",
             sender_name="Bot",
             role="assistant",
             content="旧回复1",
@@ -284,14 +284,14 @@ async def test_episodes_backfill_tracking_and_chat_messages_api(tmp_path: Path) 
             "INSERT INTO sessions (session_key, episode_id, episode_start_id,"
             " window_start_id, last_message_at, last_extracted_id,"
             " profile_snapshot, updated_at)"
-            " VALUES ('group:300', 1, ?, ?, 1005, 0, '', 1005)",
+            " VALUES ('private:300', 1, ?, ?, 1005, 0, '', 1005)",
             (m1, m1),
         )
 
         session_store = SessionStore(db, msg_store, SessionConfig())
         await session_store.init()
 
-        eps_init = await session_store.list_episodes_for_range("group:300", m1, m2)
+        eps_init = await session_store.list_episodes_for_range("private:300", m1, m2)
         assert len(eps_init) == 1
         assert (
             eps_init[0]["episode_id"],
@@ -301,24 +301,24 @@ async def test_episodes_backfill_tracking_and_chat_messages_api(tmp_path: Path) 
         ) == (1, m1, m2, True)
 
         m3 = await msg_store.append_message(
-            group_id="300",
-            user_id="2",
-            sender_name="U2",
+            group_id=None,
+            user_id="300",
+            sender_name="U1",
             role="user",
             content="新话题",
-            created_at=50000,
+            created_at=100000,
         )
         res = await session_store.resolve_episode(
-            session_key="group:300",
-            group_id="300",
-            user_id="2",
+            session_key="private:300",
+            group_id=None,
+            user_id="300",
             batch_messages=[
                 SimpleNamespace(
                     db_id=m3,
-                    timestamp=50000,
+                    timestamp=100000,
                     content="新话题",
-                    sender_name="U2",
-                    user_id="2",
+                    sender_name="U1",
+                    user_id="300",
                     reply_to_message_id=None,
                 )
             ],
@@ -326,16 +326,16 @@ async def test_episodes_backfill_tracking_and_chat_messages_api(tmp_path: Path) 
         assert res.new_episode is True and res.session.episode_id == 2
 
         m4 = await msg_store.append_message(
-            group_id="300",
-            user_id="999",
+            group_id=None,
+            user_id="300",
             sender_name="Bot",
             role="assistant",
             content="新回复",
-            created_at=50005,
+            created_at=100005,
         )
-        await session_store.record_turn("group:300", message_at=50005, message_id=m4)
+        await session_store.record_turn("private:300", message_at=100005, message_id=m4)
 
-        eps = await session_store.list_episodes_for_range("group:300", m1, m4)
+        eps = await session_store.list_episodes_for_range("private:300", m1, m4)
         assert [
             (e["episode_id"], e["start_msg_id"], e["end_msg_id"], e["is_active"])
             for e in eps
@@ -352,7 +352,7 @@ async def test_episodes_backfill_tracking_and_chat_messages_api(tmp_path: Path) 
             session_store=session_store,
         )
         try:
-            resp = await app.test_client().get("/api/chats/group:300/messages")
+            resp = await app.test_client().get("/api/chats/private:300/messages")
             assert resp.status_code == 200
             body = await resp.get_json()
             assert (
