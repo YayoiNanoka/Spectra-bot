@@ -8407,6 +8407,11 @@ function getTracePillMeta(tr) {
     if (lat) parts.push(lat);
     return { label: parts.join(" · "), cls: "is-stale" };
   }
+  if (skipReason === "speaker_no_reply" || reason === "speaker_no_reply") {
+    const parts = ["发言阶段主动弃权 [NO_REPLY]"];
+    if (lat) parts.push(lat);
+    return { label: parts.join(" · "), cls: "is-filtered" };
+  }
   if (tr.dry_run) {
     const parts = ["DRY-RUN"];
     if (prob) parts.push(prob);
@@ -8424,6 +8429,7 @@ function getTracePillMeta(tr) {
     director_degraded: "场控降级忽略",
     director_wait: "场控等待",
     director_ignore: "场控忽略",
+    speaker_no_reply: "发言阶段主动弃权 [NO_REPLY]",
     filtered_group_muted: "群禁言跳过",
   };
   const labelReason = reasonMap[skipReason] || reasonMap[reason] || reason || "skip";
@@ -9827,10 +9833,19 @@ const DIRECTOR_ACTION_LABELS = {
 };
 
 const DIRECTOR_ADDRESSEE_LABELS = {
+  to_self: "找她说话 (to_self)",
+  open_to_group: "面向全群 (open_to_group)",
+  pair_private: "私下双人聊 (pair_private)",
   to_bot: "对 Bot (to_bot)",
   to_other: "对他人 (to_other)",
-  open_to_group: "面向全群 (open_to_group)",
   self_mutter: "自言自语 (self_mutter)",
+};
+
+const DIRECTOR_INTENT_LABELS = {
+  help: "帮忙解答 (help)",
+  humor: "玩梗吐槽 (humor)",
+  care: "温柔接住 (care)",
+  engage: "推进互动 (engage)",
 };
 
 const DIRECTOR_TOPIC_OP_LABELS = {
@@ -9842,6 +9857,7 @@ const DIRECTOR_TOPIC_OP_LABELS = {
 const TRACE_REASON_ZH = {
   filtered_sleep: "睡眠时段静默拦截 (filtered_sleep)",
   cancelled_stale: "发送前过时取消 (cancelled_stale)",
+  speaker_no_reply: "发言阶段主动弃权 [NO_REPLY] (speaker_no_reply)",
   director_mentioned: "直接唤醒/场控回复 (director_mentioned)",
   director_degraded: "场控降级忽略 (director_degraded)",
   director_reply: "场控决定回复 (director_reply)",
@@ -9892,9 +9908,9 @@ function renderDirectorTraceBlock(dir) {
     ) ||
     updates[0] ||
     null;
-  const addresseeVal = primaryUpdate?.addressee
-    ? DIRECTOR_ADDRESSEE_LABELS[primaryUpdate.addressee] ||
-      String(primaryUpdate.addressee)
+  const rawAddr = dec.addressee || primaryUpdate?.addressee || "";
+  const addresseeVal = rawAddr
+    ? DIRECTOR_ADDRESSEE_LABELS[rawAddr] || String(rawAddr)
     : "—";
   const completenessVal = primaryUpdate?.completeness
     ? primaryUpdate.completeness === "complete"
@@ -9906,10 +9922,19 @@ function renderDirectorTraceBlock(dir) {
     ["场控模型", dir.model || "—"],
     ["场控耗时", formatLatencyShort(dir.latency_ms)],
     ["社交指向 (addressee)", addresseeVal],
-    ["语意完整度", completenessVal],
-    ["目标消息 (target_msg_id)", dec.target_msg_id ?? "—"],
-    ["引用回复 (should_quote)", dec.should_quote ? "是" : "否"],
   ];
+  const showCompleteness =
+    primaryUpdate?.completeness === "incomplete" ||
+    (dec.reply_brief == null &&
+      dec.addressee == null &&
+      Boolean(primaryUpdate?.completeness));
+  if (showCompleteness) {
+    kvItems.push(["语意完整度", completenessVal]);
+  }
+  kvItems.push(
+    ["目标消息 (target_msg_id)", dec.target_msg_id ?? "—"],
+    ["引用回复 (should_quote)", dec.should_quote ? "是" : "否"]
+  );
   const personaFit = dec.persona_fit ?? dir.persona_fit;
   const knowledgeFit = dec.knowledge_fit ?? dir.knowledge_fit;
   if (personaFit !== undefined && personaFit !== null) {
@@ -9921,8 +9946,27 @@ function renderDirectorTraceBlock(dir) {
   kvItems.push(["决策理由 (reason)", dec.reason || "—"]);
   box.appendChild(createTraceKvGrid(kvItems));
 
+  const brief =
+    dec.reply_brief && typeof dec.reply_brief === "object" ? dec.reply_brief : null;
+  const briefDir = brief ? String(brief.direction || "").trim() : "";
+  const briefAvoid = brief ? String(brief.avoid || "").trim() : "";
+  const briefIntent = brief ? String(brief.intent || "").trim().toLowerCase() : "";
   const aspects = Array.isArray(dec.reply_aspects) ? dec.reply_aspects : [];
-  if (aspects.length > 0) {
+  if (brief && (briefDir || briefAvoid || briefIntent)) {
+    const sub = document.createElement("div");
+    sub.className = "trace-sub-label";
+    sub.textContent = "回复交接单（reply_brief）";
+    const briefItems = [];
+    if (briefIntent) {
+      briefItems.push([
+        "意图",
+        DIRECTOR_INTENT_LABELS[briefIntent] || briefIntent,
+      ]);
+    }
+    if (briefDir) briefItems.push(["回复方向", briefDir]);
+    if (briefAvoid) briefItems.push(["避雷", briefAvoid]);
+    box.append(sub, createTraceKvGrid(briefItems));
+  } else if (aspects.length > 0) {
     const sub = document.createElement("div");
     sub.className = "trace-sub-label";
     sub.textContent = `应该回复哪些方面（reply_aspects · ${aspects.length}）`;
@@ -10999,14 +11043,21 @@ function renderChatTraceDrawer(summary, payloadRecord, loading = false) {
   const finalErr = deliv.error ?? sum.error;
   const delivSkipReason = deliv.skip_reason ?? sum.skip_reason ?? "";
   const isStaleCancelled = delivSkipReason === "cancelled_stale";
-  const hasDeliv = Boolean(payload?.delivery) || Boolean(finalErr) || isStaleCancelled;
+  const isSpeakerNoReply = delivSkipReason === "speaker_no_reply";
+  const hasDeliv =
+    Boolean(payload?.delivery) ||
+    Boolean(finalErr) ||
+    isStaleCancelled ||
+    isSpeakerNoReply;
   const stage4Badge = finalErr
     ? "异常"
     : isStaleCancelled
       ? "过时取消"
-      : deliv.dry_run || sum.dry_run
-        ? "DRY-RUN"
-        : "";
+      : isSpeakerNoReply
+        ? "主动弃权"
+        : deliv.dry_run || sum.dry_run
+          ? "DRY-RUN"
+          : "";
   els.chatDrawerBody.appendChild(
     createTraceStage(
       "④ 表情包与出站结果（Sticker & Delivery）",

@@ -407,7 +407,6 @@ async def test_director_client_prefix_cache_batch_usage_and_400_fallback() -> No
         static_kw: dict[str, Any] = {
             "persona_card": "爱玩游戏的活泼少女",
             "group_profile": "二次元游戏开黑群",
-            "jargon_entries": [{"term": "坐牢", "meaning": "副本反复团灭"}],
         }
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as hc:
             async with DirectorClient(
@@ -416,6 +415,7 @@ async def test_director_client_prefix_cache_batch_usage_and_400_fallback() -> No
                 assert client.endpoint == "https://api.deepseek.com/v1/chat/completions"
                 r1 = await client.evaluate(
                     **static_kw,
+                    matched_jargon=[{"term": "坐牢", "meaning": "副本反复团灭"}],
                     pending_messages=[
                         {"id": 10, "content": "卧槽"},
                         {"id": 11, "content": "@Bot 咋打"},
@@ -429,7 +429,8 @@ async def test_director_client_prefix_cache_batch_usage_and_400_fallback() -> No
         s0 = captured[0]["messages"][0]["content"]
         assert s0 == captured[1]["messages"][0]["content"]
         assert s0 == captured[2]["messages"][0]["content"]
-        assert "坐牢：副本反复团灭" in s0
+        assert "坐牢" not in s0
+        assert "坐牢" in captured[0]["messages"][-1]["content"]
         assert build_director_system_prompt(
             **static_kw, topic_promote_min_messages=4
         ) == (build_director_system_prompt(**static_kw, topic_promote_min_messages=4))
@@ -438,7 +439,7 @@ async def test_director_client_prefix_cache_batch_usage_and_400_fallback() -> No
         assert not r1.degraded and len(r1.message_updates) == 3
         u0, u1, u2 = r1.message_updates
         assert u0.completeness == "incomplete"
-        assert u1.topic_op == "assign" and u1.addressee == "to_bot"
+        assert u1.topic_op == "assign" and u1.addressee == "to_self"
         assert u2.topic_op == "promote_new" and u2.seed_msg_ids == (7, 8, 12)
         assert r1.decision.action == "reply" and r1.decision.target_msg_id == 11
         assert r1.decision.should_quote is True

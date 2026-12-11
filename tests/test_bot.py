@@ -380,10 +380,11 @@ async def test_bot_fullstack_e2e_group_mention_tool_loop_and_trace(
             assert len(llm_requests) == 2
             first_req = llm_requests[0]
             assert first_req["reasoning_effort"] == "high"
-            assert first_req["messages"][0] == {
-                "role": "system",
-                "content": "你是群50001里的技术搭子 Spectra。",
-            }
+            assert first_req["messages"][0]["role"] == "system"
+            assert first_req["messages"][0]["content"].startswith(
+                "你是群50001里的技术搭子 Spectra。"
+            )
+            assert "[NO_REPLY]" in first_req["messages"][0]["content"]
             assert first_req["messages"][1] == {
                 "role": "user",
                 "content": (
@@ -1617,8 +1618,10 @@ async def test_bot_recall_memory_tool_privacy_and_jargon_ephemeral_footnote(
             # Jargon footnote injected ONLY in last user turn (not system or DB).
             grp_sys = llm_requests[0]["messages"][0]["content"]
             grp_user = llm_requests[0]["messages"][-1]["content"]
+            assert "<system-reminder>" not in grp_sys
             assert "<system_reminder>" not in grp_sys
-            assert "<system_reminder>" in grp_user
+            assert "<system-reminder>" in grp_user
+            assert "<system_reminder>" not in grp_user
             assert "- 鸽王：经常放群友鸽子的人" in grp_user
 
             db_grp_rows = await bot.message_store.get_group_messages("50001")
