@@ -860,6 +860,28 @@ class MessageStore:
         )
         return [_row_to_record(r) for r in rows]
 
+    async def get_recent_assistant_timestamps_by_group(
+        self,
+        since_ts: int,
+    ) -> dict[str, list[float]]:
+        """Return recent group assistant reply timestamps grouped by ``group_id``."""
+        rows = await self._db.fetchall(
+            """
+            SELECT group_id, created_at
+            FROM messages
+            WHERE group_id IS NOT NULL
+              AND role = 'assistant'
+              AND created_at >= ?
+            ORDER BY created_at ASC
+            """,
+            (int(since_ts),),
+        )
+        grouped: dict[str, list[float]] = {}
+        for row in rows:
+            gid = str(row["group_id"])
+            grouped.setdefault(gid, []).append(float(row["created_at"]))
+        return grouped
+
     async def cleanup_expired_messages(
         self,
         before_created_at: int,

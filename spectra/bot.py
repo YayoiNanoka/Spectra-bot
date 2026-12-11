@@ -20,6 +20,7 @@ from spectra.config import (
     DEFAULT_STICKER_USAGE_PROMPT,
     HOT_RELOAD_AFFINITY_FIELDS,
     HOT_RELOAD_DIRECTOR_FIELDS,
+    HOT_RELOAD_GATE_FIELDS,
     HOT_RELOAD_JEV_FIELDS,
     HOT_RELOAD_NAPCAT_FIELDS,
     HOT_RELOAD_SESSION_FIELDS,
@@ -612,6 +613,11 @@ class SpectraBot:
                 field_name,
                 getattr(new_config.affinity, field_name),
             )
+        for field_name in HOT_RELOAD_GATE_FIELDS:
+            val = getattr(new_config.gate, field_name)
+            if isinstance(val, dict):
+                val = dict(val)
+            setattr(self._config.gate, field_name, val)
         for field_name in HOT_RELOAD_SESSION_FIELDS:
             setattr(
                 self._config.session,
@@ -856,6 +862,23 @@ class SpectraBot:
                 sleep_fn=self._sleep_fn,
                 rand_fn=self._rand_fn,
             )
+            try:
+                wall_now = float(self._wall_clock_fn())
+                since_ts = int(wall_now - 3600.0)
+                recent_assistant_ts = (
+                    await self._message_store.get_recent_assistant_timestamps_by_group(
+                        since_ts
+                    )
+                )
+                self._gate.hydrate_hourly_reply_timestamps(
+                    recent_assistant_ts,
+                    wall_now=wall_now,
+                )
+            except Exception:
+                logger.warning(
+                    "Failed to hydrate gate hourly reply timestamps on startup.",
+                    exc_info=True,
+                )
 
             if self._poke_manager is None:
                 self._poke_manager = PokeManager(
@@ -1142,6 +1165,11 @@ class SpectraBot:
                 now_ts=int(msg.timestamp),
             )
         if msg.group_id is not None:
+            if self._gate is not None and (
+                msg.is_mentioned_bot
+                or bool(getattr(msg, "is_direct_reply_to_bot", False))
+            ):
+                self._gate.record_group_engagement(msg.group_id)
             await self._submit_director_group_message(msg)
             return
         if self._gate is not None:
@@ -1612,6 +1640,13 @@ class SpectraBot:
                 event.user_id,
             )
             return
+        if (
+            event.group_id is not None
+            and self._gate is not None
+            and event.target_id == event.self_id
+            and event.user_id != event.self_id
+        ):
+            self._gate.record_group_engagement(event.group_id)
         details: dict[str, Any] = {}
         outcome = await self._poke_manager.handle_inbound_poke(
             event,
@@ -2647,7 +2682,8 @@ class SpectraBot:
             if is_director and decision.group_id is not None and self._gate is not None:
                 self._gate.record_group_reply(
                     decision.group_id,
-                    is_proactive=not decision.batch_mentioned,
+                    proactive=not decision.batch_mentioned,
+                    dry_run=self._is_dry_run(decision.group_id),
                 )
             if pending_injected_ids:
                 await self._session_store.record_injected_speakers(
@@ -3095,7 +3131,12 @@ class SpectraBot:
 
         started = self._clock_fn()
         session_key = f"group:{group_id}"
-        batch_mentioned = any(m.is_mentioned_bot for m in batch)
+        batch_mentioned = any(
+            m.is_mentioned_bot or bool(getattr(m, "is_direct_reply_to_bot", False))
+            for m in batch
+        )
+        if batch_mentioned:
+            self._gate.record_group_engagement(group_id)
         batch_ts = max(int(m.timestamp) for m in batch)
         batch_min_id = min(int(m.db_id) for m in batch)
         batch_id_set = {int(m.db_id) for m in batch}
@@ -3309,6 +3350,8 @@ class SpectraBot:
             if target_msg.user_id == target.user_id
             else await self._resolve_user_affinity(target_msg.user_id)
         )
+        if not dir_res.degraded and dir_res.decision.addressee == "to_self":
+            self._gate.record_group_engagement(group_id)
         if (
             guardrail_block := self._gate.check_director_guardrails(
                 group_id,

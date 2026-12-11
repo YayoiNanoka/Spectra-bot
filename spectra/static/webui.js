@@ -8447,6 +8447,8 @@ function getTracePillMeta(tr) {
     director_ignore: "场控忽略",
     speaker_no_reply: "发言阶段主动弃权 [NO_REPLY]",
     filtered_group_muted: "群禁言跳过",
+    filtered_unanswered_backoff: "连续无人理退避中",
+    filtered_group_silent: "该群已设静默仅回@",
   };
   const labelReason = reasonMap[skipReason] || reasonMap[reason] || reason || "skip";
   const parts = ["已过滤", labelReason];
@@ -9928,6 +9930,8 @@ const TRACE_REASON_ZH = {
   director_wait: "场控决定等待 (director_wait)",
   director_ignore: "场控决定忽略 (director_ignore)",
   filtered_group_muted: "群禁言跳过 (filtered_group_muted)",
+  filtered_unanswered_backoff: "连续无人理退避中",
+  filtered_group_silent: "该群已设静默仅回@",
 };
 
 function formatTraceReasonZh(reason) {

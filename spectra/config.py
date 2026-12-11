@@ -176,7 +176,9 @@ DEFAULT_DIRECTOR_SYSTEM_PROMPT = (
     "2. 行动选择：`reply`（真有价值才开口）、`wait`"
     "（说话人明显分段打字未说完，如“卧槽/你们猜怎么着”）、"
     "`ignore`（默认克制沉默）。参考 `active_topics` 中的 `self_participated` / "
-    "`msgs_since_self_reply` 与 `group_rhythm`，避免频繁刷屏。\n"
+    "`msgs_since_self_reply` 与 `group_rhythm`，避免频繁刷屏"
+    "；当 `group_rhythm` 显示 `hourly_remaining` 紧张或处于 "
+    "`in_unanswered_backoff` 时，把名额留给最高价值消息或保持潜水。\n"
     '3. 仅当 `action == "reply"` 时填写 `target_msg_id`、`should_quote`'
     "（刷屏快或跨话题回溯为 true，紧接上一条顺嘴接话为 false）、`effort`"
     "（日常闲聊/吐槽/安慰选 `low`，复杂排障/推理/查证选 `high`）与 `reply_brief`"
@@ -1471,6 +1473,31 @@ class GateConfig(BaseModel):
         title="每小时主动回复上限",
         description="单个群在滚动 1 小时内允许主动插话的最大次数。",
     )
+    group_hourly_cap_overrides: dict[str, int] = Field(
+        default_factory=dict,
+        title="按群每小时主动上限覆盖",
+        description=(
+            "按群号覆盖每小时主动插话上限（键为群号字符串，值为 >= 0 整数；"
+            "0 表示该群纯静默窥屏，仅响应直接 @/引用/拍一拍，不做主动插话）。"
+        ),
+    )
+    unanswered_backoff_threshold: int = Field(
+        default=2,
+        ge=0,
+        le=10,
+        title="连续无人理退避阈值",
+        description=(
+            "群聊中连续主动插话无人搭理达到该次数后自动进入退避冷静期"
+            "（0 表示关闭自动退避）。"
+        ),
+    )
+    unanswered_backoff_minutes: int = Field(
+        default=20,
+        ge=1,
+        le=240,
+        title="连续无人理退避时长（分钟）",
+        description="触发连续无人理自动退避后的暂停主动插话时长（分钟）。",
+    )
     hot_window_sec: float = Field(
         default=30.0,
         ge=0.0,
@@ -1569,6 +1596,23 @@ class GateConfig(BaseModel):
         title="主动回复回退设置",
         description="兼容 AstrBot 的主动回复群白名单与概率回退配置。",
     )
+
+    @field_validator("group_hourly_cap_overrides", mode="before")
+    @classmethod
+    def _validate_group_hourly_cap_overrides(cls, value: Any) -> Any:
+        if not isinstance(value, dict):
+            return value
+        cleaned: dict[str, int] = {}
+        for raw_key, raw_cap in value.items():
+            key = str(raw_key).strip()
+            if not key:
+                raise ValueError("group_hourly_cap_overrides keys must be non-empty.")
+            if isinstance(raw_cap, bool) or not isinstance(raw_cap, int) or raw_cap < 0:
+                raise ValueError(
+                    "group_hourly_cap_overrides values must be non-negative integers."
+                )
+            cleaned[key] = raw_cap
+        return cleaned
 
 
 class SessionConfig(BaseModel):
@@ -3612,6 +3656,14 @@ HOT_RELOAD_SLEEP_FIELDS: frozenset[str] = frozenset(
         "goodnight_lead_minutes",
     }
 )
+HOT_RELOAD_GATE_FIELDS: frozenset[str] = frozenset(
+    {
+        "proactive_max_per_hour",
+        "group_hourly_cap_overrides",
+        "unanswered_backoff_threshold",
+        "unanswered_backoff_minutes",
+    }
+)
 HOT_RELOAD_DIRECTOR_FIELDS: frozenset[str] = frozenset(
     {
         "reasoning_effort",
@@ -3631,6 +3683,7 @@ HOT_RELOAD_FIELDS_BY_SECTION: dict[str, frozenset[str]] = {
     "napcat": HOT_RELOAD_NAPCAT_FIELDS,
     "access": HOT_RELOAD_ACCESS_FIELDS,
     "affinity": HOT_RELOAD_AFFINITY_FIELDS,
+    "gate": HOT_RELOAD_GATE_FIELDS,
     "session": HOT_RELOAD_SESSION_FIELDS,
     "jev": HOT_RELOAD_JEV_FIELDS,
     "sleep": HOT_RELOAD_SLEEP_FIELDS,
