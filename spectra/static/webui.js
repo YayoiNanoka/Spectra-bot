@@ -5271,6 +5271,7 @@ export const USAGE_SCENE_LABELS = {
   jev_sticker: "Jev 表情包选图",
   jev_diary: "Jev 日记筛选",
   jev_still_fits: "Jev 发送前过时复核",
+  jev_post_draft: "Jev 发前双检",
   director: "群聊场控 (Director)",
   consolidate_topic: "话题沉淀",
   diary: "日记生成",
@@ -8407,6 +8408,11 @@ function getTracePillMeta(tr) {
     if (lat) parts.push(lat);
     return { label: parts.join(" · "), cls: "is-stale" };
   }
+  if (skipReason === "cancelled_low_value" || reason === "cancelled_low_value") {
+    const parts = ["发前质检拦截（空话/低价值）"];
+    if (lat) parts.push(lat);
+    return { label: parts.join(" · "), cls: "is-stale" };
+  }
   if (skipReason === "speaker_no_reply" || reason === "speaker_no_reply") {
     const parts = ["发言阶段主动弃权 [NO_REPLY]"];
     if (lat) parts.push(lat);
@@ -9903,6 +9909,7 @@ const DIRECTOR_TOPIC_OP_LABELS = {
 const TRACE_REASON_ZH = {
   filtered_sleep: "睡眠时段静默拦截 (filtered_sleep)",
   cancelled_stale: "发送前过时取消 (cancelled_stale)",
+  cancelled_low_value: "发前质检拦截（空话/低价值） (cancelled_low_value)",
   speaker_no_reply: "发言阶段主动弃权 [NO_REPLY] (speaker_no_reply)",
   director_mentioned: "直接唤醒/场控回复 (director_mentioned)",
   director_degraded: "场控降级忽略 (director_degraded)",
@@ -11089,21 +11096,25 @@ function renderChatTraceDrawer(summary, payloadRecord, loading = false) {
   const finalErr = deliv.error ?? sum.error;
   const delivSkipReason = deliv.skip_reason ?? sum.skip_reason ?? "";
   const isStaleCancelled = delivSkipReason === "cancelled_stale";
+  const isLowValueCancelled = delivSkipReason === "cancelled_low_value";
   const isSpeakerNoReply = delivSkipReason === "speaker_no_reply";
   const hasDeliv =
     Boolean(payload?.delivery) ||
     Boolean(finalErr) ||
     isStaleCancelled ||
+    isLowValueCancelled ||
     isSpeakerNoReply;
   const stage4Badge = finalErr
     ? "异常"
     : isStaleCancelled
       ? "过时取消"
-      : isSpeakerNoReply
-        ? "主动弃权"
-        : deliv.dry_run || sum.dry_run
-          ? "DRY-RUN"
-          : "";
+      : isLowValueCancelled
+        ? "低价值拦截"
+        : isSpeakerNoReply
+          ? "主动弃权"
+          : deliv.dry_run || sum.dry_run
+            ? "DRY-RUN"
+            : "";
   els.chatDrawerBody.appendChild(
     createTraceStage(
       "④ 表情包与出站结果（Sticker & Delivery）",
@@ -11141,21 +11152,63 @@ function renderChatTraceDrawer(summary, payloadRecord, loading = false) {
           staleBox.className = "trace-stale-box";
           const stTitle = document.createElement("div");
           stTitle.className = "trace-sub-label";
-          stTitle.textContent = sc.cancelled
-            ? "发送前过时检查（stale_check）· 已取消发送 (cancelled_stale)"
-            : "发送前过时检查（stale_check）· 校验通过";
+          const cancelCode = String(
+            sc.cancel_reason || (sc.cancelled ? "cancelled_stale" : "")
+          ).trim();
+          if (cancelCode === "cancelled_low_value") {
+            stTitle.textContent =
+              "发送前质检（stale_check）· 发前质检拦截（空话/低价值） (cancelled_low_value)";
+          } else if (sc.cancelled) {
+            stTitle.textContent =
+              "发送前质检（stale_check）· 已取消发送 (cancelled_stale)";
+          } else {
+            stTitle.textContent = "发送前质检（stale_check）· 校验通过";
+          }
           staleBox.appendChild(stTitle);
+          const sfProb =
+            typeof sc.still_fits_prob === "number"
+              ? sc.still_fits_prob
+              : sc.probability;
           const scKv = [
-            ["是否取消", sc.cancelled ? "是（cancelled_stale）" : "否"],
-            [
+            ["是否取消", sc.cancelled ? `是（${cancelCode || "cancelled_stale"}）` : "否"],
+          ];
+          if (
+            sc.check_stale !== false ||
+            typeof sfProb === "number" ||
+            typeof sc.threshold === "number"
+          ) {
+            scKv.push([
               "适配概率 / 阈值",
-              `${typeof sc.probability === "number" ? sc.probability.toFixed(4) : "—"} / ${
+              `${typeof sfProb === "number" ? sfProb.toFixed(4) : "—"} / ${
                 typeof sc.threshold === "number" ? sc.threshold.toFixed(2) : "—"
               }`,
-            ],
+            ]);
+          }
+          if (
+            typeof sc.meaningful_prob === "number" ||
+            typeof sc.meaningful_threshold === "number" ||
+            sc.check_low_value
+          ) {
+            scKv.push([
+              "价值概率 / 阈值",
+              `${
+                typeof sc.meaningful_prob === "number"
+                  ? sc.meaningful_prob.toFixed(4)
+                  : "—"
+              } / ${
+                typeof sc.meaningful_threshold === "number"
+                  ? sc.meaningful_threshold.toFixed(2)
+                  : "—"
+              }`,
+            ]);
+          }
+          scKv.push(
             ["期间新消息数", sc.new_message_count ?? "—"],
-            ["是否降级", sc.degraded ? "是（Fail-Open）" : "否"],
-          ];
+            ["是否降级", sc.degraded ? "是（Fail-Open）" : "否"]
+          );
+          if (sc.cancel_reason) {
+            scKv.push(["取消原因", formatTraceReasonZh(sc.cancel_reason)]);
+          }
           if (sc.poke_already_sent) {
             scKv.push(["拍一拍状态", "已先执行 send_poke"]);
           }

@@ -30,6 +30,9 @@ from spectra.config import (
     DEFAULT_JEV_EFFORT_DEFAULT_CRITERIA,
     DEFAULT_JEV_EFFORT_HIGH_CRITERIA,
     DEFAULT_JEV_EFFORT_INSTRUCTIONS,
+    DEFAULT_JEV_LOW_VALUE_FALSE,
+    DEFAULT_JEV_LOW_VALUE_PROMPT,
+    DEFAULT_JEV_LOW_VALUE_TRUE,
     DEFAULT_JEV_REPLY_FALSE_CRITERIA,
     DEFAULT_JEV_REPLY_INSTRUCTIONS,
     DEFAULT_JEV_REPLY_TRUE_CRITERIA,
@@ -71,6 +74,8 @@ _JEV_OPERATION_SCENES: dict[str, str] = {
     "rerank_memories": "jev_rerank",
     "select_sticker": "jev_sticker",
     "evaluate_diary_worth": "jev_diary",
+    "still_fits": "jev_still_fits",
+    "post_draft": "jev_post_draft",
 }
 
 _CODE_FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.IGNORECASE)
@@ -686,6 +691,22 @@ class StillFitsResult:
 
     still_fits: bool
     probability: float | None = None
+    model: str = ""
+    input_tokens: int = 0
+    degraded: bool = False
+    input_payload: dict[str, Any] | None = None
+    raw_response: dict[str, Any] | None = None
+    error: str | None = None
+
+
+@dataclass(slots=True, frozen=True)
+class PostDraftResult:
+    """Normalized outcome of a pre-send dual post-draft gate check."""
+
+    still_fits: bool = True
+    still_fits_prob: float | None = None
+    meaningful: bool = True
+    meaningful_prob: float | None = None
     model: str = ""
     input_tokens: int = 0
     degraded: bool = False
@@ -1649,4 +1670,205 @@ class JevClient:
             input_payload=normalized.input_payload,
             raw_response=normalized.raw_response,
             error=None,
+        )
+
+    async def evaluate_post_draft(
+        self,
+        *,
+        bot_name: str,
+        original_batch: Sequence[str],
+        draft_reply: str,
+        new_messages: Sequence[str] = (),
+        recent_messages: Sequence[str] | None = None,
+        check_stale: bool = True,
+        check_low_value: bool = True,
+        still_fits_threshold: float | None = None,
+        low_value_threshold: float | None = None,
+    ) -> PostDraftResult:
+        """Run pre-send stale and/or low-value checks in a single Jev request.
+
+        When both ``check_stale`` and ``check_low_value`` are ``True``, asks
+        both ``still_fits`` and ``meaningful`` in one HTTP round-trip. Always
+        uses Fail-Open semantics on network, timeout, or schema errors.
+        """
+        if not check_stale and not check_low_value:
+            return PostDraftResult()
+
+        sf_raw = (
+            self._config.still_fits_threshold
+            if still_fits_threshold is None
+            else still_fits_threshold
+        )
+        lv_raw = (
+            self._config.low_value_threshold
+            if low_value_threshold is None
+            else low_value_threshold
+        )
+        for label, val in (
+            ("still_fits_threshold", sf_raw),
+            ("low_value_threshold", lv_raw),
+        ):
+            if (
+                isinstance(val, bool)
+                or not isinstance(val, int | float)
+                or not math.isfinite(float(val))
+                or not (0.0 <= float(val) <= 1.0)
+            ):
+                raise ValueError(
+                    f"{label} must be a finite float in [0.0, 1.0], got {val!r}."
+                )
+        sf_threshold = float(sf_raw)
+        lv_threshold = float(lv_raw)
+
+        state: dict[str, Any] = {
+            "bot_name": bot_name.strip(),
+            "original_batch": [str(m) for m in original_batch if str(m).strip()],
+            "draft_reply": draft_reply.strip(),
+        }
+        cleaned_new = [str(m) for m in new_messages if str(m).strip()]
+        if check_stale or cleaned_new:
+            state["new_messages"] = cleaned_new
+        if recent_messages:
+            cleaned_recent = [str(m) for m in recent_messages if str(m).strip()]
+            if cleaned_recent:
+                state["recent_messages"] = cleaned_recent
+
+        questions: dict[str, dict[str, Any]] = {}
+        if check_stale:
+            questions["still_fits"] = {
+                "type": "noul",
+                "instructions": _prompt_or_default(
+                    self._config.still_fits_instructions,
+                    DEFAULT_JEV_STILL_FITS_INSTRUCTIONS,
+                ),
+                "criteria": {
+                    "true": _prompt_or_default(
+                        self._config.still_fits_true,
+                        DEFAULT_JEV_STILL_FITS_TRUE,
+                    ),
+                    "false": _prompt_or_default(
+                        self._config.still_fits_false,
+                        DEFAULT_JEV_STILL_FITS_FALSE,
+                    ),
+                },
+            }
+        if check_low_value:
+            questions["meaningful"] = {
+                "type": "noul",
+                "instructions": _prompt_or_default(
+                    self._config.low_value_prompt,
+                    DEFAULT_JEV_LOW_VALUE_PROMPT,
+                ),
+                "criteria": {
+                    "true": DEFAULT_JEV_LOW_VALUE_TRUE,
+                    "false": DEFAULT_JEV_LOW_VALUE_FALSE,
+                },
+            }
+
+        debug_out: dict[str, Any] = {}
+        try:
+            normalized = await self._post_decision(
+                state=state,
+                questions=questions,
+                operation="post_draft",
+                debug_out=debug_out,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning(
+                "Jev post_draft raised %s (%s); failing open.",
+                type(exc).__name__,
+                exc,
+            )
+            return PostDraftResult(
+                still_fits=True,
+                still_fits_prob=None,
+                meaningful=True,
+                meaningful_prob=None,
+                degraded=True,
+                input_payload=debug_out.get("input_payload"),
+                raw_response=debug_out.get("raw_response"),
+                error=f"{type(exc).__name__}: {exc}",
+            )
+
+        if normalized is None:
+            logger.warning("Jev post_draft returned no response; failing open.")
+            return PostDraftResult(
+                still_fits=True,
+                still_fits_prob=None,
+                meaningful=True,
+                meaningful_prob=None,
+                degraded=True,
+                input_payload=debug_out.get("input_payload"),
+                raw_response=debug_out.get("raw_response"),
+                error="jev_request_failed",
+            )
+
+        still_fits = True
+        still_fits_prob: float | None = None
+        meaningful = True
+        meaningful_prob: float | None = None
+        degraded = False
+        errors: list[str] = []
+
+        if check_stale:
+            if "still_fits" not in normalized.answers:
+                logger.warning(
+                    "Jev post_draft missing 'still_fits' answer; failing open."
+                )
+                degraded = True
+                errors.append("missing_still_fits_answer")
+            else:
+                raw_sf = normalized.answers["still_fits"]
+                prob_sf = _parse_predicate_answer(
+                    raw_sf,
+                    protocol=self._profile.protocol,
+                )
+                if prob_sf is None:
+                    logger.warning(
+                        "Jev post_draft invalid 'still_fits' value %r; failing open.",
+                        raw_sf,
+                    )
+                    degraded = True
+                    errors.append("invalid_still_fits_answer")
+                else:
+                    still_fits_prob = prob_sf
+                    still_fits = prob_sf >= sf_threshold
+
+        if check_low_value:
+            if "meaningful" not in normalized.answers:
+                logger.warning(
+                    "Jev post_draft missing 'meaningful' answer; failing open."
+                )
+                degraded = True
+                errors.append("missing_meaningful_answer")
+            else:
+                raw_lv = normalized.answers["meaningful"]
+                prob_lv = _parse_predicate_answer(
+                    raw_lv,
+                    protocol=self._profile.protocol,
+                )
+                if prob_lv is None:
+                    logger.warning(
+                        "Jev post_draft invalid 'meaningful' value %r; failing open.",
+                        raw_lv,
+                    )
+                    degraded = True
+                    errors.append("invalid_meaningful_answer")
+                else:
+                    meaningful_prob = prob_lv
+                    meaningful = prob_lv >= lv_threshold
+
+        return PostDraftResult(
+            still_fits=still_fits,
+            still_fits_prob=still_fits_prob,
+            meaningful=meaningful,
+            meaningful_prob=meaningful_prob,
+            model=normalized.model,
+            input_tokens=normalized.input_tokens,
+            degraded=degraded,
+            input_payload=normalized.input_payload,
+            raw_response=normalized.raw_response,
+            error="; ".join(errors) if errors else None,
         )

@@ -263,7 +263,7 @@ async def test_private_debounce_and_jev_state_building(
     assert state["bot_name"] == "Spectra"
     assert state["recent_messages"] == [
         "[Alice]: 上一句",
-        "[Spectra(Bot)]: 我收到了",
+        "[Spectra]: 我收到了",
     ]
     assert state["latest_batch"] == [
         "[Alice]: 帮我看个报错",

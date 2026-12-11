@@ -99,6 +99,7 @@ def _make_config(
     still_fits_skip_direct: bool = True,
     still_fits_min_new_messages: int = 1,
     still_fits_threshold: float = 0.50,
+    low_value_check_enabled: bool = False,
     dry_run: bool = False,
     stickers_enabled: bool = False,
     poke_enabled: bool = False,
@@ -125,6 +126,7 @@ def _make_config(
             still_fits_skip_direct=still_fits_skip_direct,
             still_fits_min_new_messages=still_fits_min_new_messages,
             still_fits_threshold=still_fits_threshold,
+            low_value_check_enabled=low_value_check_enabled,
         ),
         gate=GateConfig(
             proactive_mode="on",

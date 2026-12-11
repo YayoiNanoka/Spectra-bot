@@ -251,6 +251,7 @@ class MemoryConsolidator:
         session_store: SessionStore,
         memory_store: MemoryStore,
         llm_client: LLMClient,
+        persona_name: str | None = None,
         clock_fn: Callable[[], float] = time.monotonic,
         time_fn: Callable[[], float] = time.time,
     ) -> None:
@@ -259,6 +260,7 @@ class MemoryConsolidator:
         self._session_store = session_store
         self._memory_store = memory_store
         self._llm_client = llm_client
+        self._persona_name = (persona_name or "").strip()
         self._clock_fn = clock_fn
         self._time_fn = time_fn
         self._tz = ZoneInfo(config.session.timezone)
@@ -448,12 +450,13 @@ class MemoryConsolidator:
         is_group: bool,
     ) -> str:
         lines: list[str] = []
+        persona_name = self._resolve_persona_name()
         for rec in records:
             ts_str = datetime.fromtimestamp(rec.created_at, tz=self._tz).strftime(
                 "%Y-%m-%d %H:%M"
             )
             if rec.role == "assistant":
-                lines.append(f"[{ts_str}] Bot: {rec.content}")
+                lines.append(f"[{ts_str}] {persona_name}: {rec.content}")
             elif is_group:
                 lines.append(
                     f"[{ts_str}] {rec.sender_name}({rec.user_id}): {rec.content}"
@@ -494,6 +497,13 @@ class MemoryConsolidator:
         )
         return {"role": "system", "content": c}
 
+    def _resolve_persona_name(self) -> str:
+        """Return effective persona display name for memory extraction prompts."""
+        if self._persona_name:
+            return self._persona_name
+        bot_name = str(getattr(self._config.napcat, "bot_name", "") or "").strip()
+        return bot_name or "小鲸鱼"
+
     def _build_memory_extract_messages(
         self,
         *,
@@ -503,12 +513,13 @@ class MemoryConsolidator:
         existing_jargon: list[JargonEntry],
     ) -> list[dict[str, Any]]:
         p = self._config.memory.prompts
+        persona_name = self._resolve_persona_name()
         mems = [_serialize_memory_item(m) for m in existing_memories]
         if is_group:
             task = (
                 p.group_consolidation_prompt.strip()
                 or DEFAULT_GROUP_MEMORY_EXTRACT_PROMPT
-            )
+            ).replace("{persona_name}", persona_name)
             payload: dict[str, Any] = {
                 "existing_memories": mems,
                 "existing_group_jargon": [
@@ -520,7 +531,7 @@ class MemoryConsolidator:
             task = (
                 p.private_consolidation_prompt.strip()
                 or DEFAULT_PRIVATE_MEMORY_EXTRACT_PROMPT
-            )
+            ).replace("{persona_name}", persona_name)
             payload = {"existing_memories": mems}
             hdr = "已有活跃记忆（JSON）："
         body = json.dumps(payload, ensure_ascii=False, indent=2)

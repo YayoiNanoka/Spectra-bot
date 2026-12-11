@@ -345,7 +345,7 @@ async def test_group_episode_consolidation_full_pipeline_and_privacy_guardrails(
             prompt_text = llm_requests[0][0]["messages"][0]["content"]
             call1_user = llm_requests[0][0]["messages"][1]["content"]
             assert "[2026-05-04 20:00] 小明卡片(u1):" in prompt_text
-            assert "[2026-05-04 20:00] Bot: 美式提神呀！" in prompt_text
+            assert "[2026-05-04 20:00] Spectra: 美式提神呀！" in prompt_text
             assert "[2026-05-04 20:01] 小红(u2):" in prompt_text
             assert "绝密私聊心事_DO_NOT_LEAK" not in prompt_text
             assert "小明私聊秘密" not in prompt_text
@@ -1253,8 +1253,10 @@ async def test_consolidation_custom_prompts_fallback_and_privacy_guardrails() ->
             assert seen_sys_prompts == [
                 "自定义群聊整理系统提示词",
                 "自定义私聊整理系统提示词",
-                DEFAULT_GROUP_CONSOLIDATION_PROMPT,
-                DEFAULT_PRIVATE_CONSOLIDATION_PROMPT,
+                DEFAULT_GROUP_CONSOLIDATION_PROMPT.replace("{persona_name}", "Spectra"),
+                DEFAULT_PRIVATE_CONSOLIDATION_PROMPT.replace(
+                    "{persona_name}", "Spectra"
+                ),
             ]
     finally:
         await sdk_client.close()
