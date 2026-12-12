@@ -170,7 +170,11 @@ _DIRECTOR_HISTORY_MAX_MESSAGES = 60
 _DIRECTOR_HISTORY_KEEP_MESSAGES = 20
 
 _GROUP_SPEAKER_NO_EMPTY_TALK_PROMPT = (
-    "【群聊发言底线】\n"
+    "【群聊环境与发言底线】\n"
+    "你当前处于多人 QQ 群聊环境，上下文历史中会混杂大量群友互聊、`@他人` "
+    "以及此前已略过的无关消息，它们大多不是对你说的。"
+    "你只须紧扣交接单（`reply_brief`）聚焦回应目标消息，"
+    "绝不要把别人互 `@` 或引用第三方的对话揽到自己头上。\n"
     "只说有具体内容的话（真能帮上忙、有具体梗点或贴合细节的回应），"
     "绝不说空泛附和、无意义客套或硬挤出来的废话。"
     "如果你结合上下文与工具结果思考后，发现此刻确实没有有帮助、有趣或贴合细节的话可说，"
@@ -178,6 +182,16 @@ _GROUP_SPEAKER_NO_EMPTY_TALK_PROMPT = (
 )
 
 _NO_REPLY_STRIP_CHARS = " \t\r\n`\"'“”‘’.,。!！?？*"
+
+
+def _is_msg_at_other_only(msg: InboundMessage) -> bool:
+    """Return True iff ``msg`` starts with ``@other`` without mentioning/poking bot."""
+    return (
+        bool(msg.starts_with_at_other)
+        and not bool(msg.is_mentioned_bot)
+        and not bool(getattr(msg, "is_direct_reply_to_bot", False))
+        and not bool(getattr(msg, "is_poke", False))
+    )
 
 
 def _is_speaker_no_reply(text: str) -> bool:
@@ -3251,6 +3265,15 @@ class SpectraBot:
             )
             return
 
+        if batch and all(_is_msg_at_other_only(m) for m in batch):
+            lat = max(0.0, (self._clock_fn() - started) * 1000.0)
+            await self._emit_director_trace(
+                decision=_mk_dec(target, False, "filtered_at_other", latency_ms=lat),
+                director_payload=None,
+                skip_reason="filtered_at_other",
+            )
+            return
+
         cfg = self._config.director
         persona = await self._persona_store.resolve_effective_persona(
             group_id=group_id,
@@ -3336,6 +3359,7 @@ class SpectraBot:
                     "sender_name": m.sender_name,
                     "content": m.content,
                     "is_mentioned_bot": m.is_mentioned_bot,
+                    "starts_with_at_other": bool(m.starts_with_at_other),
                     "reply_to_message_id": m.reply_to_message_id,
                 }
             )
@@ -3415,6 +3439,37 @@ class SpectraBot:
             if target_msg.user_id == target.user_id
             else await self._resolve_user_affinity(target_msg.user_id)
         )
+        batch_direct_address = batch_mentioned or any(
+            bool(getattr(m, "is_poke", False)) for m in batch
+        )
+        if not dir_res.degraded and not batch_direct_address:
+            post_director_block: str | None = None
+            if _is_msg_at_other_only(target_msg) and (
+                dir_res.decision.addressee == "to_self"
+                or dir_res.decision.action == "reply"
+            ):
+                post_director_block = "filtered_at_other"
+            elif (
+                dir_res.decision.action == "reply"
+                and dir_res.decision.addressee == "pair_private"
+            ):
+                post_director_block = "filtered_pair_private"
+
+            if post_director_block is not None:
+                await self._emit_director_trace(
+                    decision=_mk_dec(
+                        target_msg,
+                        False,
+                        post_director_block,
+                        dir_res.decision.effort,
+                        dec_latency_ms,
+                    ),
+                    director_payload=director_payload,
+                    skip_reason=post_director_block,
+                    persona_id=persona.persona_id,
+                )
+                return
+
         if not dir_res.degraded and dir_res.decision.addressee == "to_self":
             self._gate.record_group_engagement(group_id)
         if (

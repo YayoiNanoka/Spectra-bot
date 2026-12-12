@@ -1092,6 +1092,7 @@ async def test_fullstack_e2e_four_act_lifecycle(tmp_path: Path) -> None:
             assert at_other_in is not None
             assert at_other_in.starts_with_at_other is True
             assert len(jev_requests) == 0  # Zero-cost local pre-filter!
+            assert len(dir_client.calls) == 0  # Zero-cost pre-Director filter!
             assert len(llm_chat_requests) == 0
 
             # Unmentioned ambient message from 阿哲 -> ignored by Director.
@@ -1110,7 +1111,7 @@ async def test_fullstack_e2e_four_act_lifecycle(tmp_path: Path) -> None:
                 )
             )
             assert azhe_leadin is not None
-            assert len(dir_client.calls) == 2
+            assert len(dir_client.calls) == 1
             assert len(llm_chat_requests) == 0
 
             # Within lead_in_gap_sec: 小夏 @Bot + 6-frame GIF + jargon + Tavily query.
@@ -1708,7 +1709,7 @@ async def test_fullstack_e2e_four_act_lifecycle(tmp_path: Path) -> None:
 
             expected_signatures = [
                 # Act 1
-                (f"group:{GROUP_ID}", False, "director_ignore", None, None, None, []),
+                (f"group:{GROUP_ID}", False, "filtered_at_other", None, None, None, []),
                 (f"group:{GROUP_ID}", False, "director_ignore", None, None, None, []),
                 (
                     f"group:{GROUP_ID}",
