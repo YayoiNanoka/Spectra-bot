@@ -61,6 +61,10 @@
           <span class="rail-nav-icon" aria-hidden="true">&#9673;</span>
           <span class="rail-nav-label">记忆库</span>
         </button>
+        <button id="mode-character-kb" class="rail-nav-item" type="button" role="tab" aria-selected="false" data-page="character-kb">
+          <span class="rail-nav-icon" aria-hidden="true">&#127917;</span>
+          <span class="rail-nav-label">角色知识库</span>
+        </button>
         <button id="mode-logs" class="rail-nav-item" type="button" role="tab" aria-selected="false">
           <span class="rail-nav-icon" aria-hidden="true">&#9776;</span>
           <span class="rail-nav-label">日志与遥测</span>
@@ -721,6 +725,57 @@
           </article>
         </section>
 
+        <section id="page-character-kb" class="editor-view hidden" data-page="character-kb">
+          <div class="persona-header">
+            <div>
+              <h2 class="section-heading">角色知识库</h2>
+              <p class="section-desc">
+                管理动漫角色符号特征卡片、WD-Tagger 初筛属性标签与 Checklist 防幻觉硬规则，支持审核侦探自动发现的新角色。
+              </p>
+            </div>
+            <div class="persona-header-actions">
+              <button id="btn-charkb-investigate" type="button" class="btn btn-secondary">测试识图 / 侦探查图</button>
+              <button id="btn-charkb-refresh" type="button" class="btn btn-secondary">刷新</button>
+              <button id="btn-charkb-create" type="button" class="btn btn-primary">+ 新建角色</button>
+            </div>
+          </div>
+
+          <div id="charkb-summary-bar" class="charkb-summary-bar">
+            <div id="charkb-kpi-grid" class="charkb-kpi-grid">
+              <div class="loading-state">正在加载角色知识库统计...</div>
+            </div>
+            <div id="charkb-pipeline-badges" class="charkb-pipeline-badges"></div>
+          </div>
+
+          <div class="charkb-toolbar">
+            <input
+              id="charkb-search"
+              class="text-input charkb-search-input"
+              type="search"
+              placeholder="搜索角色名、别名、所属作品、WD 角色 tag 或属性标签..."
+              autocomplete="off"
+              aria-label="搜索角色知识库"
+            />
+            <div id="charkb-status-tabs" class="view-toggle" role="tablist" aria-label="按状态筛选">
+              <button class="toggle-btn active" type="button" role="tab" aria-selected="true" data-charkb-status="">全部</button>
+              <button class="toggle-btn" type="button" role="tab" aria-selected="false" data-charkb-status="active">生效中</button>
+              <button class="toggle-btn" type="button" role="tab" aria-selected="false" data-charkb-status="pending_review">待审核</button>
+              <button class="toggle-btn" type="button" role="tab" aria-selected="false" data-charkb-status="disabled">已禁用</button>
+            </div>
+            <div id="charkb-source-tabs" class="view-toggle" role="tablist" aria-label="按来源筛选">
+              <button class="toggle-btn active" type="button" role="tab" aria-selected="true" data-charkb-source="">全部来源</button>
+              <button class="toggle-btn" type="button" role="tab" aria-selected="false" data-charkb-source="manual">手动</button>
+              <button class="toggle-btn" type="button" role="tab" aria-selected="false" data-charkb-source="detective_auto">侦探发现</button>
+              <button class="toggle-btn" type="button" role="tab" aria-selected="false" data-charkb-source="seed">预置</button>
+            </div>
+            <span id="charkb-result-count" class="pill mono">0 条</span>
+          </div>
+
+          <div id="charkb-grid" class="charkb-grid">
+            <div class="loading-state">正在加载角色知识库...</div>
+          </div>
+        </section>
+
         <section id="settings-view" class="editor-view settings-view hidden">
           <div class="settings-topbar">
             <div class="settings-topbar-left">
@@ -993,6 +1048,163 @@
       <button id="chat-lightbox-close" class="icon-btn chat-lightbox-close" type="button" title="关闭预览 (Esc)" aria-label="关闭预览">&times;</button>
       <img id="chat-lightbox-img" class="chat-lightbox-img" alt="" />
       <div id="chat-lightbox-meta" class="chat-lightbox-meta"></div>
+    </div>
+  </div>
+
+  <div id="charkb-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="charkb-modal-title">
+    <div class="modal-card modal-card-wide charkb-modal-card">
+      <div class="charkb-modal-head">
+        <div id="charkb-modal-avatar" class="charkb-modal-avatar"></div>
+        <div>
+          <h2 id="charkb-modal-title" class="modal-title">新建角色卡片</h2>
+          <p class="modal-desc">维护角色的 WD 初筛属性标签、外貌特征摘要与 Checklist 必中/防混淆规则。</p>
+        </div>
+      </div>
+      <form id="charkb-form" class="persona-modal-form" novalidate>
+        <div class="persona-modal-scroll">
+          <div class="charkb-form-row">
+            <div class="persona-form-field">
+              <label class="field-label" for="charkb-field-name">角色名称 *</label>
+              <input id="charkb-field-name" class="text-input" type="text" placeholder="例如：白子、芙莉莲" required />
+            </div>
+            <div class="persona-form-field">
+              <label class="field-label" for="charkb-field-work">所属作品</label>
+              <input id="charkb-field-work" class="text-input" type="text" placeholder="例如：蔚蓝档案、葬送的芙莉莲" />
+            </div>
+          </div>
+          <div class="charkb-form-row">
+            <div class="persona-form-field">
+              <label class="field-label" for="charkb-field-id">角色 ID（可选 Slug）</label>
+              <input id="charkb-field-id" class="text-input mono" type="text" placeholder="留空自动生成，如 shiroko_blue_archive" />
+            </div>
+            <div class="persona-form-field">
+              <label class="field-label" for="charkb-field-wd-tag">WD 角色直出 Tag（可选）</label>
+              <input id="charkb-field-wd-tag" class="text-input mono" type="text" placeholder="例如：shiroko_(blue_archive)" />
+            </div>
+          </div>
+          <div class="charkb-form-row">
+            <div class="persona-form-field">
+              <label class="field-label" for="charkb-field-status">状态</label>
+              <select id="charkb-field-status" class="select-input">
+                <option value="active">生效中 (active)</option>
+                <option value="pending_review">待审核 (pending_review)</option>
+                <option value="disabled">已禁用 (disabled)</option>
+              </select>
+            </div>
+            <div class="persona-form-field">
+              <label class="field-label" for="charkb-field-source">来源</label>
+              <select id="charkb-field-source" class="select-input">
+                <option value="manual">手动录入 (manual)</option>
+                <option value="detective_auto">侦探发现 (detective_auto)</option>
+                <option value="seed">预置词条 (seed)</option>
+              </select>
+            </div>
+          </div>
+          <div class="persona-form-field">
+            <label class="field-label" for="charkb-field-aliases">别名 / 外号（逗号、顿号或换行分隔）</label>
+            <input id="charkb-field-aliases" class="text-input" type="text" placeholder="例如：砂狼白子、劫匪、Shiroko" />
+          </div>
+          <div class="persona-form-field">
+            <label class="field-label" for="charkb-field-core-tags">WD 初筛核心标签 core_wd_tags（逗号或换行分隔）</label>
+            <textarea id="charkb-field-core-tags" class="textarea-input mono" rows="2" placeholder="例如：grey_hair, wolf_ears, halo, blue_eyes, scarf"></textarea>
+          </div>
+          <div class="persona-form-field">
+            <label class="field-label" for="charkb-field-sha256">参考图缓存 SHA-256（可选，64 位小写十六进制）</label>
+            <input id="charkb-field-sha256" class="text-input mono" type="text" maxlength="64" placeholder="粘贴媒体缓存 64 位 sha256 可实时预览缩略图..." />
+          </div>
+
+          <div class="charkb-form-section-title">外貌特征摘要</div>
+          <div class="charkb-form-row">
+            <div class="persona-form-field">
+              <label class="field-label" for="charkb-field-hair">发色 / 发型</label>
+              <input id="charkb-field-hair" class="text-input" type="text" placeholder="如：银灰短发、双马尾" />
+            </div>
+            <div class="persona-form-field">
+              <label class="field-label" for="charkb-field-eyes">瞳色 / 眼神</label>
+              <input id="charkb-field-eyes" class="text-input" type="text" placeholder="如：浅蓝瞳、异色瞳" />
+            </div>
+          </div>
+          <div class="charkb-form-row">
+            <div class="persona-form-field">
+              <label class="field-label" for="charkb-field-ears">耳朵 / 角 / 光环</label>
+              <input id="charkb-field-ears" class="text-input" type="text" placeholder="如：灰色狼耳 + 浅蓝双环光环" />
+            </div>
+            <div class="persona-form-field">
+              <label class="field-label" for="charkb-field-headwear">头饰 / 帽子</label>
+              <input id="charkb-field-headwear" class="text-input" type="text" placeholder="如：贝雷帽、红色发带" />
+            </div>
+          </div>
+          <div class="charkb-form-row">
+            <div class="persona-form-field">
+              <label class="field-label" for="charkb-field-outfit">标志服饰</label>
+              <input id="charkb-field-outfit" class="text-input" type="text" placeholder="如：阿拜多斯校服 + 浅蓝围巾" />
+            </div>
+            <div class="persona-form-field">
+              <label class="field-label" for="charkb-field-distinguishing">辨识特征</label>
+              <input id="charkb-field-distinguishing" class="text-input" type="text" placeholder="如：右眼下泪痣、骑行头套" />
+            </div>
+          </div>
+
+          <div class="charkb-form-section-title">Checklist 裁定硬规则</div>
+          <div class="charkb-form-row">
+            <div class="persona-form-field">
+              <label class="field-label" for="charkb-field-must-match">必中硬特征 must_match（每行一条）</label>
+              <textarea id="charkb-field-must-match" class="textarea-input" rows="4" placeholder="每行填写一条必须吻合的核心视觉特征..."></textarea>
+            </div>
+            <div class="persona-form-field">
+              <label class="field-label" for="charkb-field-anti-confusion">一票否决防混淆 anti_confusion（每行一条）</label>
+              <textarea id="charkb-field-anti-confusion" class="textarea-input" rows="4" placeholder="每行填写一条易混淆角色或排除条件..."></textarea>
+            </div>
+          </div>
+
+          <div class="persona-form-field">
+            <label class="field-label" for="charkb-field-lore">角色设定与群梗 lore_and_memes</label>
+            <textarea id="charkb-field-lore" class="textarea-input" rows="2" placeholder="简短背景设定、性格或群聊常见梗..."></textarea>
+          </div>
+        </div>
+        <div id="charkb-modal-error" class="inline-error hidden" role="alert"></div>
+        <div class="modal-actions persona-modal-footer">
+          <button id="charkb-modal-cancel" class="btn btn-secondary" type="button">取消</button>
+          <button id="charkb-modal-save" class="btn btn-primary" type="submit">保存角色</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div id="charkb-investigate-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="charkb-inv-title">
+    <div class="modal-card modal-card-wide charkb-modal-card">
+      <div class="charkb-modal-head">
+        <div id="charkb-inv-avatar" class="charkb-modal-avatar"></div>
+        <div>
+          <h2 id="charkb-inv-title" class="modal-title">测试识图 / 侦探现场查图</h2>
+          <p class="modal-desc">输入媒体缓存中的图片 SHA-256，预览 WD-Tagger 标签与符号初筛结果，或调用侦探联网核验入库。</p>
+        </div>
+      </div>
+      <div class="persona-modal-scroll">
+        <div class="persona-form-field">
+          <label class="field-label" for="charkb-inv-sha256">缓存图片 SHA-256 *</label>
+          <input id="charkb-inv-sha256" class="text-input mono" type="text" maxlength="64" placeholder="输入 64 位小写十六进制 SHA-256..." />
+        </div>
+        <div class="charkb-form-row">
+          <div class="persona-form-field">
+            <label class="field-label" for="charkb-inv-works">近期作品提示（可选，逗号分隔）</label>
+            <input id="charkb-inv-works" class="text-input" type="text" placeholder="例如：蔚蓝档案, 原神" />
+          </div>
+          <div class="persona-form-field">
+            <label class="field-label" for="charkb-inv-hint">额外线索 / OCR（可选）</label>
+            <input id="charkb-inv-hint" class="text-input" type="text" placeholder="例如：图中文字或背景线索" />
+          </div>
+        </div>
+        <div id="charkb-inv-error" class="inline-error hidden" role="alert"></div>
+        <div class="charkb-inv-actions">
+          <button id="charkb-inv-btn-preview" class="btn btn-secondary" type="button">预览 WD 标签与初筛候选</button>
+          <button id="charkb-inv-btn-detective" class="btn btn-primary" type="button">立即侦探联网查证</button>
+        </div>
+        <div id="charkb-inv-result" class="charkb-inv-result hidden"></div>
+      </div>
+      <div class="modal-actions persona-modal-footer">
+        <button id="charkb-inv-close" class="btn btn-secondary" type="button">关闭</button>
+      </div>
     </div>
   </div>
 

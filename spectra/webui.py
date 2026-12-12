@@ -31,6 +31,12 @@ from pydantic import ValidationError
 from quart import Quart, Response, jsonify, request
 
 from spectra.affinity import make_affinity_snapshot
+from spectra.character_detective import CharacterDetective, DetectiveRequest
+from spectra.character_kb import (
+    CharacterKB,
+    CharacterRecord,
+    normalize_wd_tag,
+)
 from spectra.config import (
     HOT_RELOAD_FIELDS_BY_SECTION,
     AppConfig,
@@ -77,6 +83,7 @@ from spectra.vision import (
     find_cached_media_file,
     resolve_media_cache_dir,
 )
+from spectra.wd_tagger import WdTaggerEngine
 
 if TYPE_CHECKING:
     from spectra.napcat import NapCatAdapter
@@ -130,6 +137,201 @@ _STATIC_ASSETS: dict[str, tuple[str, str]] = {
     "webui.js": ("webui.js", "text/javascript; charset=utf-8"),
 }
 _AVATAR_CACHE_MAX_SIZE = 256
+_CHAR_KB_VALID_STATUSES: frozenset[str] = frozenset(
+    {"active", "pending_review", "disabled"}
+)
+_CHAR_KB_VALID_SOURCES: frozenset[str] = frozenset({"manual", "detective_auto", "seed"})
+_SHA256_LOWER_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+_CHAR_KB_TRAIT_TEXT_KEYS: tuple[str, ...] = (
+    "hair",
+    "eyes",
+    "ears_or_horns",
+    "headwear",
+    "outfit",
+    "distinguishing",
+)
+_CHAR_KB_TRAIT_LIST_KEYS: tuple[str, ...] = ("must_match", "anti_confusion")
+
+
+def _normalize_str_list_field(
+    raw: Any,
+    *,
+    field_name: str,
+    normalize_tag: bool = False,
+) -> tuple[list[str] | None, str | None]:
+    if raw is None:
+        return [], None
+    if isinstance(raw, str):
+        items_raw = re.split(r"[,，、\n\r]+", raw)
+    elif isinstance(raw, list | tuple):
+        items_raw = list(raw)
+    else:
+        return None, f"字段 {field_name} 必须为字符串数组。"
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in items_raw:
+        if not isinstance(item, str):
+            return None, f"字段 {field_name} 的每一项都必须为字符串。"
+        cleaned = normalize_wd_tag(item) if normalize_tag else item.strip()
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            out.append(cleaned)
+    return out, None
+
+
+def _validate_character_kb_payload(
+    payload: dict[str, Any],
+    *,
+    existing: CharacterRecord | None = None,
+) -> tuple[dict[str, Any] | None, str | None]:
+    if "name" in payload:
+        raw_name = payload.get("name")
+        if not isinstance(raw_name, str) or not raw_name.strip():
+            return None, "角色名称 name 必须为非空字符串。"
+        name = raw_name.strip()
+    elif existing is not None:
+        name = existing.name
+    else:
+        return None, "角色名称 name 不能为空。"
+
+    char_id: str | None = None
+    if existing is not None:
+        char_id = existing.id
+    elif "id" in payload and payload.get("id") is not None:
+        raw_id = payload.get("id")
+        if not isinstance(raw_id, str):
+            return None, "字段 id 必须为字符串。"
+        char_id = raw_id.strip() or None
+
+    raw_status = payload.get("status", existing.status if existing else "active")
+    if not isinstance(raw_status, str):
+        return None, "字段 status 必须为字符串。"
+    status = raw_status.strip().lower()
+    if status not in _CHAR_KB_VALID_STATUSES:
+        return (
+            None,
+            "无效的 status，必须是 active、pending_review 或 disabled。",
+        )
+
+    raw_source = payload.get("source", existing.source if existing else "manual")
+    if not isinstance(raw_source, str):
+        return None, "字段 source 必须为字符串。"
+    source = raw_source.strip().lower()
+    if source not in _CHAR_KB_VALID_SOURCES:
+        return (
+            None,
+            "无效的 source，必须是 manual、detective_auto 或 seed。",
+        )
+
+    sample_sha256_provided = "sample_sha256" in payload
+    raw_sha = payload.get("sample_sha256", existing.sample_sha256 if existing else "")
+    if raw_sha is None:
+        sample_sha256 = ""
+    elif not isinstance(raw_sha, str):
+        return None, "字段 sample_sha256 必须为字符串。"
+    else:
+        sample_sha256 = raw_sha.strip()
+        if sample_sha256 and not _SHA256_LOWER_HEX_RE.fullmatch(sample_sha256):
+            return (
+                None,
+                "字段 sample_sha256 必须为空或 64 位小写十六进制 SHA-256。",
+            )
+
+    raw_work = payload.get("work", existing.work if existing else "")
+    if raw_work is None:
+        work = ""
+    elif not isinstance(raw_work, str):
+        return None, "字段 work 必须为字符串。"
+    else:
+        work = raw_work.strip()
+
+    raw_wd_tag = payload.get("wd_tag", existing.wd_tag if existing else "")
+    if raw_wd_tag is None:
+        wd_tag = ""
+    elif not isinstance(raw_wd_tag, str):
+        return None, "字段 wd_tag 必须为字符串。"
+    else:
+        wd_tag = normalize_wd_tag(raw_wd_tag)
+
+    raw_lore = payload.get(
+        "lore_and_memes", existing.lore_and_memes if existing else ""
+    )
+    if raw_lore is None:
+        lore_and_memes = ""
+    elif not isinstance(raw_lore, str):
+        return None, "字段 lore_and_memes 必须为字符串。"
+    else:
+        lore_and_memes = raw_lore.strip()
+
+    if "aliases" in payload:
+        aliases, err = _normalize_str_list_field(
+            payload.get("aliases"), field_name="aliases"
+        )
+        if err is not None:
+            return None, err
+    else:
+        aliases = list(existing.aliases) if existing else []
+
+    if "core_wd_tags" in payload:
+        core_wd_tags, err = _normalize_str_list_field(
+            payload.get("core_wd_tags"),
+            field_name="core_wd_tags",
+            normalize_tag=True,
+        )
+        if err is not None:
+            return None, err
+    else:
+        core_wd_tags = list(existing.core_wd_tags) if existing else []
+
+    if "traits" in payload:
+        raw_traits = payload.get("traits")
+        if raw_traits is None:
+            traits: dict[str, Any] = {}
+        elif not isinstance(raw_traits, dict):
+            return None, "字段 traits 必须为 JSON 对象。"
+        else:
+            traits = {}
+            for key in _CHAR_KB_TRAIT_TEXT_KEYS:
+                val = raw_traits.get(key)
+                if val is None:
+                    continue
+                if not isinstance(val, str):
+                    return None, f"traits.{key} 必须为字符串。"
+                cleaned = val.strip()
+                if cleaned:
+                    traits[key] = cleaned
+            for key in _CHAR_KB_TRAIT_LIST_KEYS:
+                if key not in raw_traits:
+                    continue
+                items, err = _normalize_str_list_field(
+                    raw_traits.get(key), field_name=f"traits.{key}"
+                )
+                if err is not None:
+                    return None, err
+                if items:
+                    traits[key] = items
+    else:
+        traits = dict(existing.traits) if existing else {}
+
+    return (
+        {
+            "char_id": char_id,
+            "name": name,
+            "aliases": aliases or [],
+            "work": work,
+            "wd_tag": wd_tag,
+            "core_wd_tags": core_wd_tags or [],
+            "traits": traits,
+            "lore_and_memes": lore_and_memes,
+            "source": source,
+            "sample_sha256": sample_sha256,
+            "sample_sha256_provided": sample_sha256_provided,
+            "status": status,
+        },
+        None,
+    )
+
+
 _AVATAR_PALETTE: tuple[tuple[str, str], ...] = (
     ("#3B82F6", "#EFF6FF"),
     ("#10B981", "#ECFDF5"),
@@ -1044,6 +1246,9 @@ def create_webui_app(
     trace_payload_store: TracePayloadStore | None = None,
     model_call_store: ModelCallStore | None = None,
     usage_store: UsageStore | None = None,
+    character_kb: CharacterKB | None = None,
+    wd_tagger: WdTaggerEngine | None = None,
+    character_detective: CharacterDetective | None = None,
     uptime_provider: Callable[[], tuple[float | None, float | None]] | None = None,
     adapter: NapCatAdapter | None = None,
     napcat_webui: NapCatWebUIClient | None = None,
@@ -1095,6 +1300,7 @@ def create_webui_app(
     owned_trace_payload_store: TracePayloadStore | None = None
     owned_model_call_store: ModelCallStore | None = None
     owned_usage_store: UsageStore | None = None
+    owned_character_kb: CharacterKB | None = None
     owned_avatar_client: httpx.AsyncClient | None = None
     owned_napcat_webui: NapCatWebUIClient | None = None
     owned_napcat_webui_sig: tuple[str, str, float] | None = None
@@ -1269,7 +1475,13 @@ def create_webui_app(
     async def _resolve_media_cache_dir() -> Path | None:
         if media_cache_dir is not None:
             return media_cache_dir
-        for st in (message_store, session_store, owned_message_store):
+        for st in (
+            message_store,
+            session_store,
+            character_kb,
+            owned_message_store,
+            owned_character_kb,
+        ):
             st_db = getattr(st, "_db", None)
             st_path = getattr(st_db, "db_path", None)
             resolved = resolve_media_cache_dir(st_path)
@@ -1381,6 +1593,47 @@ def create_webui_app(
             owned_usage_store = store
             return store
 
+    async def _get_character_kb() -> CharacterKB:
+        nonlocal owned_character_kb
+        if character_kb is not None:
+            return character_kb
+        if owned_character_kb is not None:
+            return owned_character_kb
+        async with store_lock:
+            if owned_character_kb is not None:
+                return owned_character_kb
+            shared_db: Database | None = None
+            for candidate in (
+                persona_store,
+                sticker_store,
+                diary_store,
+                memory_store,
+                message_store,
+                session_store,
+                trace_payload_store,
+                usage_store,
+            ):
+                cand_db = getattr(candidate, "_db", None)
+                if isinstance(cand_db, Database):
+                    shared_db = cand_db
+                    break
+            if shared_db is not None:
+                db = shared_db
+            else:
+                cfg = await asyncio.to_thread(
+                    _load_standalone_app_config,
+                    resolved_config_path,
+                )
+                db_path = _resolve_relative_path(
+                    cfg.db.path,
+                    resolved_config_path.parent,
+                )
+                db = await _ensure_owned_db(db_path)
+            kb = CharacterKB(db)
+            await kb.init()
+            owned_character_kb = kb
+            return kb
+
     def _get_uptime_info() -> tuple[float | None, float | None]:
         if uptime_provider is None:
             return None, None
@@ -1468,7 +1721,7 @@ def create_webui_app(
         nonlocal owned_embedding_client, owned_sticker_store, owned_diary_store
         nonlocal owned_memory_store, owned_message_store, owned_session_store
         nonlocal owned_trace_payload_store, owned_usage_store, owned_avatar_client
-        nonlocal owned_model_call_store
+        nonlocal owned_model_call_store, owned_character_kb
         nonlocal import_task, owned_napcat_webui, owned_napcat_webui_sig
         task = import_task
         import_task = None
@@ -1495,6 +1748,7 @@ def create_webui_app(
             mc_store = owned_model_call_store
             owned_model_call_store = None
             owned_usage_store = None
+            owned_character_kb = None
             owned_persona_store = None
             owned_db = None
             avatar_cache.clear()
@@ -4126,6 +4380,444 @@ def create_webui_app(
             200,
         )
 
+    @app.get("/api/character-kb")
+    async def _list_character_kb() -> Response | tuple[Response, int]:
+        if (denied := _check_auth()) is not None:
+            return denied
+        status_raw = request.args.get("status", "").strip().lower()
+        if status_raw and status_raw not in _CHAR_KB_VALID_STATUSES:
+            return _json_err(
+                400,
+                "Bad Request",
+                "无效的 status 参数，必须是 active、pending_review 或 disabled。",
+            )
+        source_raw = request.args.get("source", "").strip().lower()
+        if source_raw and source_raw not in _CHAR_KB_VALID_SOURCES:
+            return _json_err(
+                400,
+                "Bad Request",
+                "无效的 source 参数，必须是 manual、detective_auto 或 seed。",
+            )
+        query_raw = request.args.get("q", "").strip()
+        try:
+            limit = int(request.args.get("limit", "100"))
+        except ValueError:
+            return _json_err(400, "Bad Request", "limit 必须为整数。")
+        try:
+            offset = int(request.args.get("offset", "0"))
+        except ValueError:
+            return _json_err(400, "Bad Request", "offset 必须为整数。")
+        if offset < 0:
+            return _json_err(400, "Bad Request", "offset 不能为负数。")
+        limit = max(1, min(500, limit))
+
+        kb = await _get_character_kb()
+        items = await kb.list_characters(
+            status=status_raw or None,
+            source=source_raw or None,
+            query=query_raw,
+            limit=limit,
+            offset=offset,
+        )
+        clauses: list[str] = []
+        params: list[Any] = []
+        if status_raw:
+            clauses.append("status = ?")
+            params.append(status_raw)
+        if source_raw:
+            clauses.append("source = ?")
+            params.append(source_raw)
+        if query_raw:
+            like = f"%{query_raw}%"
+            clauses.append(
+                "(id LIKE ? OR name LIKE ? OR aliases_json LIKE ? "
+                "OR work LIKE ? OR wd_tag LIKE ? OR core_wd_tags_json LIKE ?)"
+            )
+            params.extend([like, like, like, like, like, like])
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        count_row = await kb._db.fetchone(
+            f"SELECT COUNT(*) AS cnt FROM anime_characters {where_sql}",
+            tuple(params),
+        )
+        total = int(count_row["cnt"]) if count_row is not None else len(items)
+        stats = await kb.stats()
+
+        cfg = await asyncio.to_thread(
+            _load_standalone_app_config,
+            resolved_config_path,
+        )
+        pipeline = {
+            "wd_tagger_enabled": bool(cfg.vision.wd_tagger_enabled),
+            "wd_model_repo": str(cfg.vision.wd_model_repo or ""),
+            "wd_char_threshold": float(cfg.vision.wd_char_threshold),
+            "character_kb_enabled": bool(cfg.vision.character_kb_enabled),
+            "detective_enabled": bool(cfg.vision.detective_enabled),
+            "detective_auto_enqueue": bool(cfg.vision.detective_auto_enqueue),
+            "detective_daily_limit": int(cfg.vision.detective_daily_limit),
+        }
+        return (
+            jsonify(
+                {
+                    "characters": [item.to_dict() for item in items],
+                    "total": total,
+                    "stats": stats,
+                    "pipeline": pipeline,
+                }
+            ),
+            200,
+        )
+
+    @app.get("/api/character-kb/<char_id>")
+    async def _get_character_kb_item(char_id: str) -> Response | tuple[Response, int]:
+        if (denied := _check_auth()) is not None:
+            return denied
+        kb = await _get_character_kb()
+        rec = await kb.get_character(char_id)
+        if rec is None:
+            return _json_err(404, "Not Found", "未找到对应的角色记录。")
+        return jsonify(rec.to_dict()), 200
+
+    @app.post("/api/character-kb")
+    async def _create_character_kb_item() -> Response | tuple[Response, int]:
+        if (denied := _check_auth()) is not None:
+            return denied
+        if (csrf_denied := _check_same_origin()) is not None:
+            return csrf_denied
+        payload, err_resp, err_status = await _parse_json_object()
+        if err_resp is not None or payload is None:
+            return err_resp, err_status  # type: ignore[return-value]
+        validated, err_msg = _validate_character_kb_payload(payload)
+        if err_msg is not None or validated is None:
+            return _json_err(400, "Bad Request", err_msg or "参数无效。")
+        kb = await _get_character_kb()
+        try:
+            rec = await kb.upsert_character(
+                char_id=validated["char_id"],
+                name=validated["name"],
+                aliases=validated["aliases"],
+                work=validated["work"],
+                wd_tag=validated["wd_tag"],
+                core_wd_tags=validated["core_wd_tags"],
+                traits=validated["traits"],
+                lore_and_memes=validated["lore_and_memes"],
+                source=validated["source"],
+                sample_sha256=validated["sample_sha256"],
+                status=validated["status"],
+            )
+        except ValueError as exc:
+            return _json_err(400, "Bad Request", str(exc))
+        return jsonify(rec.to_dict()), 201
+
+    @app.put("/api/character-kb/<char_id>")
+    async def _update_character_kb_item(
+        char_id: str,
+    ) -> Response | tuple[Response, int]:
+        if (denied := _check_auth()) is not None:
+            return denied
+        if (csrf_denied := _check_same_origin()) is not None:
+            return csrf_denied
+        kb = await _get_character_kb()
+        existing = await kb.get_character(char_id)
+        if existing is None:
+            return _json_err(404, "Not Found", "未找到对应的角色记录。")
+        payload, err_resp, err_status = await _parse_json_object()
+        if err_resp is not None or payload is None:
+            return err_resp, err_status  # type: ignore[return-value]
+        validated, err_msg = _validate_character_kb_payload(payload, existing=existing)
+        if err_msg is not None or validated is None:
+            return _json_err(400, "Bad Request", err_msg or "参数无效。")
+        try:
+            rec = await kb.upsert_character(
+                char_id=existing.id,
+                name=validated["name"],
+                aliases=validated["aliases"],
+                work=validated["work"],
+                wd_tag=validated["wd_tag"],
+                core_wd_tags=validated["core_wd_tags"],
+                traits=validated["traits"],
+                lore_and_memes=validated["lore_and_memes"],
+                source=validated["source"],
+                sample_sha256=validated["sample_sha256"],
+                status=validated["status"],
+            )
+        except ValueError as exc:
+            return _json_err(400, "Bad Request", str(exc))
+        if (
+            validated["sample_sha256_provided"]
+            and validated["sample_sha256"] == ""
+            and rec.sample_sha256 != ""
+        ):
+            await kb._db.execute(
+                "UPDATE anime_characters SET sample_sha256 = '' WHERE id = ?",
+                (existing.id,),
+            )
+            refreshed = await kb.get_character(existing.id)
+            if refreshed is not None:
+                rec = refreshed
+        return jsonify(rec.to_dict()), 200
+
+    @app.post("/api/character-kb/<char_id>/status")
+    async def _set_character_kb_status(
+        char_id: str,
+    ) -> Response | tuple[Response, int]:
+        if (denied := _check_auth()) is not None:
+            return denied
+        if (csrf_denied := _check_same_origin()) is not None:
+            return csrf_denied
+        payload, err_resp, err_status = await _parse_json_object()
+        if err_resp is not None or payload is None:
+            return err_resp, err_status  # type: ignore[return-value]
+        raw_status = payload.get("status")
+        if not isinstance(raw_status, str):
+            return _json_err(400, "Bad Request", "字段 status 必须为字符串。")
+        norm_status = raw_status.strip().lower()
+        if norm_status not in _CHAR_KB_VALID_STATUSES:
+            return _json_err(
+                400,
+                "Bad Request",
+                "无效的 status，必须是 active、pending_review 或 disabled。",
+            )
+        kb = await _get_character_kb()
+        updated = await kb.set_status(char_id, norm_status)
+        if not updated:
+            return _json_err(404, "Not Found", "未找到对应的角色记录。")
+        rec = await kb.get_character(char_id)
+        if rec is None:
+            return _json_err(404, "Not Found", "未找到对应的角色记录。")
+        return jsonify(rec.to_dict()), 200
+
+    @app.delete("/api/character-kb/<char_id>")
+    async def _delete_character_kb_item(
+        char_id: str,
+    ) -> Response | tuple[Response, int]:
+        if (denied := _check_auth()) is not None:
+            return denied
+        if (csrf_denied := _check_same_origin()) is not None:
+            return csrf_denied
+        kb = await _get_character_kb()
+        deleted = await kb.delete_character(char_id)
+        if not deleted:
+            return _json_err(404, "Not Found", "未找到对应的角色记录。")
+        return jsonify({"deleted": True, "id": char_id}), 200
+
+    @app.post("/api/character-kb/investigate")
+    async def _investigate_character_kb() -> Response | tuple[Response, int]:
+        if (denied := _check_auth()) is not None:
+            return denied
+        if (csrf_denied := _check_same_origin()) is not None:
+            return csrf_denied
+        payload, err_resp, err_status = await _parse_json_object()
+        if err_resp is not None or payload is None:
+            return err_resp, err_status  # type: ignore[return-value]
+
+        raw_sha = payload.get("sha256")
+        if not isinstance(raw_sha, str) or not _SHA256_LOWER_HEX_RE.fullmatch(
+            raw_sha.strip()
+        ):
+            return _json_err(
+                400,
+                "Bad Request",
+                "无效的 sha256，必须为 64 位小写十六进制哈希。",
+            )
+        sha256 = raw_sha.strip()
+
+        raw_mode = payload.get("mode", "preview")
+        if not isinstance(raw_mode, str):
+            return _json_err(400, "Bad Request", "字段 mode 必须为字符串。")
+        mode = raw_mode.strip().lower() or "preview"
+        if mode not in {"preview", "detective"}:
+            return _json_err(
+                400,
+                "Bad Request",
+                "无效的 mode，必须是 preview 或 detective。",
+            )
+
+        recent_works, rw_err = _normalize_str_list_field(
+            payload.get("recent_works"), field_name="recent_works"
+        )
+        if rw_err is not None or recent_works is None:
+            return _json_err(400, "Bad Request", rw_err or "recent_works 无效。")
+
+        raw_ocr = payload.get("ocr_text", "")
+        if raw_ocr is None:
+            ocr_text = ""
+        elif not isinstance(raw_ocr, str):
+            return _json_err(400, "Bad Request", "字段 ocr_text 必须为字符串。")
+        else:
+            ocr_text = raw_ocr.strip()
+
+        raw_hint = payload.get("hint", "")
+        if raw_hint is None:
+            hint = ""
+        elif not isinstance(raw_hint, str):
+            return _json_err(400, "Bad Request", "字段 hint 必须为字符串。")
+        else:
+            hint = raw_hint.strip()
+
+        cache_dir = await _resolve_media_cache_dir()
+        found = await asyncio.to_thread(find_cached_media_file, cache_dir, sha256)
+        if found is None:
+            return _json_err(404, "Not Found", "未找到对应的缓存媒体文件。")
+        file_path, _mime_type = found
+        try:
+            raw_bytes = await asyncio.to_thread(file_path.read_bytes)
+        except OSError:
+            return _json_err(404, "Not Found", "缓存媒体文件无法读取。")
+
+        cfg = await asyncio.to_thread(
+            _load_standalone_app_config,
+            resolved_config_path,
+        )
+        kb = await _get_character_kb()
+
+        if mode == "preview":
+            if wd_tagger is None:
+                return (
+                    jsonify(
+                        {
+                            "mode": "preview",
+                            "sha256": sha256,
+                            "wd_available": False,
+                            "message": (
+                                "本地 WD-Tagger 未启用或当前为独立 WebUI 模式"
+                                "（无实时推理引擎）。"
+                            ),
+                            "wd_result": None,
+                            "direct_match": None,
+                            "kb_candidates": [],
+                        }
+                    ),
+                    200,
+                )
+            wd_res = await wd_tagger.predict(raw_bytes)
+            if wd_res is None:
+                return (
+                    jsonify(
+                        {
+                            "mode": "preview",
+                            "sha256": sha256,
+                            "wd_available": False,
+                            "message": (
+                                "WD-Tagger 当前未启用或模型未就绪，未能输出标签。"
+                            ),
+                            "wd_result": None,
+                            "direct_match": None,
+                            "kb_candidates": [],
+                        }
+                    ),
+                    200,
+                )
+            candidates = await kb.recall_candidates(
+                wd_res.general_tags,
+                ocr_text=ocr_text,
+                recent_works=recent_works,
+                top_k=cfg.vision.character_kb_top_k,
+                min_matched_tags=cfg.vision.character_kb_min_matched_tags,
+                min_score=cfg.vision.character_kb_min_score,
+            )
+            direct_match = (
+                await kb.find_by_wd_tag(wd_res.top_character)
+                if wd_res.top_character
+                else None
+            )
+            return (
+                jsonify(
+                    {
+                        "mode": "preview",
+                        "sha256": sha256,
+                        "wd_available": True,
+                        "message": "",
+                        "wd_result": {
+                            "is_anime_character": bool(wd_res.is_anime_character),
+                            "top_character": wd_res.top_character,
+                            "top_character_prob": round(
+                                float(wd_res.top_character_prob), 4
+                            ),
+                            "top_characters": [
+                                {"tag": t, "prob": round(float(p), 4)}
+                                for t, p in wd_res.top_characters
+                            ],
+                            "general_tags": {
+                                k: round(float(v), 4)
+                                for k, v in list(wd_res.general_tags.items())[:40]
+                            },
+                            "infer_ms": round(float(wd_res.infer_ms), 1),
+                        },
+                        "direct_match": (
+                            direct_match.to_dict() if direct_match is not None else None
+                        ),
+                        "kb_candidates": [
+                            {
+                                "character": c.character.to_dict(),
+                                "score": round(float(c.score), 4),
+                                "matched_tags": list(c.matched_tags),
+                                "matched_count": int(c.matched_count),
+                                "context_bonus": round(float(c.context_bonus), 4),
+                                "context_matched": bool(c.context_matched),
+                            }
+                            for c in candidates
+                        ],
+                    }
+                ),
+                200,
+            )
+
+        # mode == "detective"
+        if character_detective is None:
+            return _json_err(
+                400,
+                "Bad Request",
+                "角色侦探未启用或当前为独立 WebUI 模式，无法执行现场联网查证。",
+            )
+        wd_general_tags: dict[str, float] = {}
+        if wd_tagger is not None:
+            try:
+                wd_res = await wd_tagger.predict(raw_bytes)
+                if wd_res is not None:
+                    wd_general_tags = dict(wd_res.general_tags)
+            except Exception:
+                logger.warning(
+                    "WD-Tagger preview failed prior to detective run.",
+                    exc_info=True,
+                )
+        detective_req = DetectiveRequest(
+            sha256=sha256,
+            raw_bytes=raw_bytes,
+            wd_general_tags=wd_general_tags,
+            recent_works=tuple(recent_works),
+            ocr_text=ocr_text,
+            hint=hint,
+        )
+        outcome = await character_detective.investigate(detective_req, force=False)
+        if outcome.status == "skipped" and outcome.reason == "detective_disabled":
+            return _json_err(
+                400,
+                "Bad Request",
+                "角色侦探未启用（vision.detective_enabled = false）。",
+            )
+        return (
+            jsonify(
+                {
+                    "mode": "detective",
+                    "sha256": sha256,
+                    "outcome": {
+                        "status": outcome.status,
+                        "reason": outcome.reason,
+                        "extracted_features": outcome.extracted_features,
+                        "search_queries": list(outcome.search_queries),
+                        "search_hits": int(outcome.search_hits),
+                        "verified_evidence": list(outcome.verified_evidence),
+                    },
+                    "character": (
+                        outcome.character.to_dict()
+                        if outcome.character is not None
+                        else None
+                    ),
+                }
+            ),
+            200,
+        )
+
     return app
 
 
@@ -4162,6 +4854,9 @@ class WebUIServer:
         trace_payload_store: TracePayloadStore | None = None,
         model_call_store: ModelCallStore | None = None,
         usage_store: UsageStore | None = None,
+        character_kb: CharacterKB | None = None,
+        wd_tagger: WdTaggerEngine | None = None,
+        character_detective: CharacterDetective | None = None,
         uptime_provider: Callable[[], tuple[float | None, float | None]] | None = None,
         adapter: NapCatAdapter | None = None,
         napcat_webui: NapCatWebUIClient | None = None,
@@ -4195,6 +4890,9 @@ class WebUIServer:
             trace_payload_store=trace_payload_store,
             model_call_store=model_call_store,
             usage_store=usage_store,
+            character_kb=character_kb,
+            wd_tagger=wd_tagger,
+            character_detective=character_detective,
             uptime_provider=uptime_provider,
             adapter=adapter,
             napcat_webui=napcat_webui,
