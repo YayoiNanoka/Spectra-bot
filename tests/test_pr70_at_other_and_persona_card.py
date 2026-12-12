@@ -23,7 +23,12 @@ from spectra.config import (
     DEFAULT_DIRECTOR_SYSTEM_PROMPT,
     AppConfig,
 )
-from spectra.director import DirectorDecision, DirectorResult, ReplyBrief
+from spectra.director import (
+    DirectorDecision,
+    DirectorMessageUpdate,
+    DirectorResult,
+    ReplyBrief,
+)
 from spectra.jev import JevDecision
 from spectra.llm import AgentResult, TokenUsage
 from spectra.messages import MessageStore
@@ -198,9 +203,10 @@ def _dir_decision(
     action: str,
     addressee: str,
     target_msg_id: int | None = None,
+    message_updates: list[DirectorMessageUpdate] | None = None,
 ) -> DirectorResult:
     return DirectorResult(
-        message_updates=[],
+        message_updates=list(message_updates or []),
         decision=DirectorDecision(
             action=action,  # type: ignore[arg-type]
             addressee=addressee,  # type: ignore[arg-type]
@@ -448,12 +454,20 @@ async def test_mixed_batch_post_director_fallbacks_and_passthrough(
         # Crucial: unanswered backoff MUST NOT have been reset!
         assert bot._gate.get_group_rate_snapshot("g70")["in_unanswered_backoff"] is True
 
-        # Case 2: Director picks @other with addressee="to_self" + action="ignore"
+        # Case 2 (real parse_director_response shape: target_msg_id=None on ignore):
+        # (m_at, m_norm) where m_at is misclassified to_self in message_updates ->
+        # blocked as filtered_at_other and MUST NOT reset unanswered backoff.
         next_decision.append(
             _dir_decision(
                 action="ignore",
                 addressee="to_self",
-                target_msg_id=m_at.db_id,
+                target_msg_id=None,
+                message_updates=[
+                    DirectorMessageUpdate(msg_id=m_at.db_id, addressee="to_self"),
+                    DirectorMessageUpdate(
+                        msg_id=m_norm.db_id, addressee="open_to_group"
+                    ),
+                ],
             )
         )
         await bot._process_director_batch_body(
@@ -476,28 +490,80 @@ async def test_mixed_batch_post_director_fallbacks_and_passthrough(
         assert len(llm.calls) == 0
         assert len(adapter.sent) == 0
 
-        # Clear backoff and verify Case 4: valid reply targeting normal msg succeeds
-        bot._gate.record_group_engagement("g70")
+        # Case 4: Reverse mixed batch (m_norm, m_at) where m_norm is genuinely to_self
+        # with action="wait", target_msg_id=None -> MUST pass as director_wait and
+        # reset unanswered backoff (not falsely killed by trailing m_at).
+        next_decision.append(
+            _dir_decision(
+                action="wait",
+                addressee="to_self",
+                target_msg_id=None,
+                message_updates=[
+                    DirectorMessageUpdate(msg_id=m_norm.db_id, addressee="to_self"),
+                    DirectorMessageUpdate(msg_id=m_at.db_id, addressee="pair_private"),
+                ],
+            )
+        )
+        await bot._process_director_batch_body(
+            "g70", (m_norm, m_at), trace_id="tr-reverse-wait-to-self"
+        )
+        assert len(llm.calls) == 0
+        assert (
+            bot._gate.get_group_rate_snapshot("g70")["in_unanswered_backoff"] is False
+        )
+
+        # Case 5: Reverse mixed batch (m_norm, m_at) with action="reply" and omitted
+        # target_msg_id=None -> falls back to m_norm and replies normally.
         next_decision.append(
             _dir_decision(
                 action="reply",
                 addressee="open_to_group",
-                target_msg_id=m_norm.db_id,
+                target_msg_id=None,
             )
         )
         await bot._process_director_batch_body(
-            "g70", (m_at, m_norm), trace_id="tr-valid-normal"
+            "g70", (m_norm, m_at), trace_id="tr-reverse-reply-none-target"
         )
         assert len(llm.calls) == 1
         assert len(adapter.sent) == 1
+        assert adapter.sent[-1]["reply_to_msg_id"] == m_norm.message_id
+
+        # Case 6: (m_at, m_at_bot) with batch_mentioned=True where Director mistakenly
+        # sets target_msg_id=m_at.db_id -> anchor auto-corrects to m_at_bot.
+        m_at_bot = await _persist_msg(
+            bot,
+            group_id="g70",
+            user_id="u3",
+            content="@Bot 帮我看下这个问题",
+            ts=1_700_000_032,
+            msg_id="m_at_bot",
+            is_mentioned_bot=True,
+            starts_with_at_other=False,
+        )
+        next_decision.append(
+            _dir_decision(
+                action="reply",
+                addressee="to_self",
+                target_msg_id=m_at.db_id,
+            )
+        )
+        await bot._process_director_batch_body(
+            "g70", (m_at, m_at_bot), trace_id="tr-mentioned-anchor-fix"
+        )
+        assert len(llm.calls) == 2
+        assert len(adapter.sent) == 2
+        assert adapter.sent[-1]["reply_to_msg_id"] == m_at_bot.message_id
 
     traces = {t["trace_id"]: t for t in _read_traces(tmp_path)}
     assert traces["tr-bad-to-self"]["reason"] == "filtered_at_other"
     assert traces["tr-bad-to-self"]["skip_reason"] == "filtered_at_other"
     assert traces["tr-bad-to-self-ignore"]["reason"] == "filtered_at_other"
+    assert traces["tr-bad-to-self-ignore"]["skip_reason"] == "filtered_at_other"
     assert traces["tr-bad-pair-private"]["reason"] == "filtered_pair_private"
     assert traces["tr-bad-pair-private"]["skip_reason"] == "filtered_pair_private"
-    assert traces["tr-valid-normal"]["reply_sent"] is True
+    assert traces["tr-reverse-wait-to-self"]["reason"] == "director_wait"
+    assert traces["tr-reverse-reply-none-target"]["reply_sent"] is True
+    assert traces["tr-mentioned-anchor-fix"]["reply_sent"] is True
 
 
 @pytest.mark.asyncio

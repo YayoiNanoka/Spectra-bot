@@ -445,11 +445,15 @@ class EntryGate:
         if group_id is None:
             target = batch[-1]
             return target, await self._resolve_affinity(target.user_id)
-        candidates = (
-            [m for m in reversed(batch) if m.is_mentioned_bot]
-            if batch_mentioned
-            else list(reversed(batch))
-        )
+        if batch_mentioned:
+            candidates = [m for m in reversed(batch) if m.is_mentioned_bot]
+        else:
+            non_at_other = [
+                m
+                for m in reversed(batch)
+                if not (m.starts_with_at_other and not m.is_mentioned_bot)
+            ]
+            candidates = non_at_other or list(reversed(batch))
         if len(candidates) == 1:
             target = candidates[0]
             return target, await self._resolve_affinity(target.user_id)

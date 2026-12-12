@@ -185,13 +185,8 @@ _NO_REPLY_STRIP_CHARS = " \t\r\n`\"'“”‘’.,。!！?？*"
 
 
 def _is_msg_at_other_only(msg: InboundMessage) -> bool:
-    """Return True iff ``msg`` starts with ``@other`` without mentioning/poking bot."""
-    return (
-        bool(msg.starts_with_at_other)
-        and not bool(msg.is_mentioned_bot)
-        and not bool(getattr(msg, "is_direct_reply_to_bot", False))
-        and not bool(getattr(msg, "is_poke", False))
-    )
+    """Return True iff ``msg`` starts with ``@other`` without mentioning bot."""
+    return bool(msg.starts_with_at_other) and not bool(msg.is_mentioned_bot)
 
 
 def _is_speaker_no_reply(text: str) -> bool:
@@ -3210,10 +3205,7 @@ class SpectraBot:
 
         started = self._clock_fn()
         session_key = f"group:{group_id}"
-        batch_mentioned = any(
-            m.is_mentioned_bot or bool(getattr(m, "is_direct_reply_to_bot", False))
-            for m in batch
-        )
+        batch_mentioned = any(m.is_mentioned_bot for m in batch)
         if batch_mentioned:
             self._gate.record_group_engagement(group_id)
         batch_ts = max(int(m.timestamp) for m in batch)
@@ -3430,30 +3422,50 @@ class SpectraBot:
             dir_res, crud_res=crud_res, recalled_memories=recalled_memories
         )
         dec_latency_ms = max(0.0, (self._clock_fn() - started) * 1000.0)
-        target_msg = next(
-            (m for m in batch if m.db_id == dir_res.decision.target_msg_id),
-            target,
+        batch_by_id = {m.db_id: m for m in batch}
+        explicit_target = (
+            batch_by_id.get(dir_res.decision.target_msg_id)
+            if dir_res.decision.target_msg_id is not None
+            else None
         )
+        if (
+            batch_mentioned
+            and explicit_target is not None
+            and _is_msg_at_other_only(explicit_target)
+        ):
+            target_msg = target
+        else:
+            target_msg = explicit_target or target
+
         target_aff = (
             affinity
             if target_msg.user_id == target.user_id
             else await self._resolve_user_affinity(target_msg.user_id)
         )
-        batch_direct_address = batch_mentioned or any(
-            bool(getattr(m, "is_poke", False)) for m in batch
-        )
-        if not dir_res.degraded and not batch_direct_address:
+        if not dir_res.degraded and not batch_mentioned:
             post_director_block: str | None = None
-            if _is_msg_at_other_only(target_msg) and (
-                dir_res.decision.addressee == "to_self"
-                or dir_res.decision.action == "reply"
-            ):
-                post_director_block = "filtered_at_other"
-            elif (
-                dir_res.decision.action == "reply"
-                and dir_res.decision.addressee == "pair_private"
-            ):
-                post_director_block = "filtered_pair_private"
+            if dir_res.decision.action == "reply":
+                if _is_msg_at_other_only(target_msg):
+                    post_director_block = "filtered_at_other"
+                elif dir_res.decision.addressee == "pair_private":
+                    post_director_block = "filtered_pair_private"
+
+            if post_director_block is None and dir_res.decision.addressee == "to_self":
+                if explicit_target is not None:
+                    if _is_msg_at_other_only(explicit_target):
+                        post_director_block = "filtered_at_other"
+                else:
+                    to_self_msgs = [
+                        batch_by_id[u.msg_id]
+                        for u in dir_res.message_updates
+                        if u.addressee == "to_self" and u.msg_id in batch_by_id
+                    ]
+                    if to_self_msgs:
+                        if all(_is_msg_at_other_only(m) for m in to_self_msgs):
+                            target_msg = to_self_msgs[-1]
+                            post_director_block = "filtered_at_other"
+                    elif _is_msg_at_other_only(target_msg):
+                        post_director_block = "filtered_at_other"
 
             if post_director_block is not None:
                 await self._emit_director_trace(
