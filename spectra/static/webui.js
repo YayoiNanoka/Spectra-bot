@@ -951,12 +951,15 @@ const state = {
   charKbStatus: "",
   charKbSource: "",
   charKbLoading: false,
+  charKbError: "",
   charKbReqSeq: 0,
   charKbSearchTimer: null,
   charKbModal: null, // null | { mode: "create" | "edit", charId: string }
   charKbSaving: false,
   charKbInvestigateOpen: false,
   charKbInvestigating: false,
+  charKbInvReqSeq: 0,
+  charKbLastFocusEl: null,
   rawErrors: [],
   saving: false,
   restartRequired: false,
@@ -11395,7 +11398,11 @@ function renderCharKbAvatarBox(container, sha256, labelText) {
     img,
     `charkb:${cleanedSha}`,
     `/api/media/${encodeURIComponent(cleanedSha)}`,
-    renderFallback
+    () => {
+      if (img.isConnected && container.contains(img)) {
+        renderFallback();
+      }
+    }
   );
 }
 
@@ -11652,7 +11659,12 @@ function buildCharKbCard(item) {
     approveBtn.className = "btn btn-sm charkb-btn-approve";
     approveBtn.textContent = "通过审核";
     approveBtn.addEventListener("click", () => {
-      void handleCharKbSetStatus(item.id, "active", `已通过「${item.name}」审核并启用。`);
+      void handleCharKbSetStatus(
+        item.id,
+        "active",
+        `已通过「${item.name}」审核并启用。`,
+        approveBtn
+      );
     });
     actions.appendChild(approveBtn);
   }
@@ -11675,7 +11687,8 @@ function buildCharKbCard(item) {
       nextStatus,
       nextStatus === "active"
         ? `已启用「${item.name}」。`
-        : `已禁用「${item.name}」。`
+        : `已禁用「${item.name}」。`,
+      toggleBtn
     );
   });
   actions.appendChild(toggleBtn);
@@ -11685,7 +11698,7 @@ function buildCharKbCard(item) {
   delBtn.className = "btn btn-danger btn-sm";
   delBtn.textContent = "删除";
   delBtn.addEventListener("click", () => {
-    void handleCharKbDelete(item);
+    void handleCharKbDelete(item, delBtn);
   });
   actions.appendChild(delBtn);
 
@@ -11706,6 +11719,13 @@ function renderCharKbGrid() {
     els.charKbGrid.appendChild(loading);
     return;
   }
+  if (state.charKbError && state.charKbItems.length === 0) {
+    const errBox = document.createElement("div");
+    errBox.className = "loading-state";
+    errBox.textContent = state.charKbError;
+    els.charKbGrid.appendChild(errBox);
+    return;
+  }
   if (!state.charKbItems.length) {
     const empty = document.createElement("div");
     empty.className = "loading-state";
@@ -11724,6 +11744,7 @@ function renderCharKbGrid() {
 async function loadCharacterKb() {
   const seq = ++state.charKbReqSeq;
   state.charKbLoading = true;
+  state.charKbError = "";
   if (state.charKbItems.length === 0 && els.charKbGrid) {
     renderCharKbGrid();
   }
@@ -11736,16 +11757,28 @@ async function loadCharacterKb() {
     const res = await apiFetch(`/api/character-kb?${params.toString()}`);
     if (seq !== state.charKbReqSeq) return;
     if (res.status === 401) {
+      state.charKbLoading = false;
+      state.charKbError = "需要身份验证后才能查看角色知识库，请先登录。";
+      if (state.charKbStats === null) {
+        renderCharKbSummary();
+      }
+      renderCharKbGrid();
       openAuthModal();
       return;
     }
     if (!res.ok || !res.data) {
-      showToast(
-        (res.data && res.data.detail) || "加载角色知识库失败。",
-        "danger"
-      );
+      const msg = (res.data && res.data.detail) || "加载角色知识库失败。";
+      state.charKbLoading = false;
+      state.charKbError = msg;
+      if (state.charKbStats === null) {
+        renderCharKbSummary();
+      }
+      renderCharKbGrid();
+      showToast(msg, "danger");
       return;
     }
+    state.charKbLoading = false;
+    state.charKbError = "";
     state.charKbItems = Array.isArray(res.data.characters)
       ? res.data.characters
       : [];
@@ -11756,7 +11789,14 @@ async function loadCharacterKb() {
     renderCharKbGrid();
   } catch (err) {
     if (seq !== state.charKbReqSeq) return;
-    showToast(`加载角色知识库失败：${err.message || err}`, "danger");
+    const msg = `加载角色知识库失败：${err.message || err}`;
+    state.charKbLoading = false;
+    state.charKbError = msg;
+    if (state.charKbStats === null) {
+      renderCharKbSummary();
+    }
+    renderCharKbGrid();
+    showToast(msg, "danger");
   } finally {
     if (seq === state.charKbReqSeq) {
       state.charKbLoading = false;
@@ -11764,7 +11804,11 @@ async function loadCharacterKb() {
   }
 }
 
-async function handleCharKbSetStatus(charId, newStatus, successMsg) {
+async function handleCharKbSetStatus(charId, newStatus, successMsg, triggerBtn = null) {
+  if (triggerBtn) {
+    if (triggerBtn.disabled) return;
+    triggerBtn.disabled = true;
+  }
   try {
     const res = await apiFetch(
       `/api/character-kb/${encodeURIComponent(charId)}/status`,
@@ -11785,13 +11829,19 @@ async function handleCharKbSetStatus(charId, newStatus, successMsg) {
     await loadCharacterKb();
   } catch (err) {
     showToast(`更新状态失败：${err.message || err}`, "danger");
+  } finally {
+    if (triggerBtn && triggerBtn.isConnected) {
+      triggerBtn.disabled = false;
+    }
   }
 }
 
-async function handleCharKbDelete(item) {
+async function handleCharKbDelete(item, triggerBtn = null) {
+  if (triggerBtn && triggerBtn.disabled) return;
   if (!window.confirm(`确定要删除角色「${item.name}」(${item.id}) 吗？此操作不可撤销。`)) {
     return;
   }
+  if (triggerBtn) triggerBtn.disabled = true;
   try {
     const res = await apiFetch(
       `/api/character-kb/${encodeURIComponent(item.id)}`,
@@ -11809,6 +11859,10 @@ async function handleCharKbDelete(item) {
     await loadCharacterKb();
   } catch (err) {
     showToast(`删除角色失败：${err.message || err}`, "danger");
+  } finally {
+    if (triggerBtn && triggerBtn.isConnected) {
+      triggerBtn.disabled = false;
+    }
   }
 }
 
@@ -11823,8 +11877,18 @@ function setCharKbModalError(msg) {
   }
 }
 
+function restoreCharKbFocus() {
+  const target = state.charKbLastFocusEl;
+  state.charKbLastFocusEl = null;
+  if (target && target.isConnected && typeof target.focus === "function") {
+    target.focus();
+  }
+}
+
 function openCharKbModal(mode, item = null) {
   if (!els.charKbModal) return;
+  state.charKbLastFocusEl =
+    document.activeElement instanceof HTMLElement ? document.activeElement : null;
   state.charKbModal = {
     mode,
     charId: mode === "edit" && item ? item.id : "",
@@ -11873,12 +11937,14 @@ function openCharKbModal(mode, item = null) {
   els.charKbFieldName.focus();
 }
 
-function closeCharKbModal() {
+function closeCharKbModal(force = false) {
+  if (!force && state.charKbSaving) return;
   state.charKbModal = null;
   if (els.charKbModal) {
     els.charKbModal.classList.add("hidden");
   }
   setCharKbModalError("");
+  restoreCharKbFocus();
 }
 
 async function handleCharKbSave(ev) {
@@ -11952,7 +12018,7 @@ async function handleCharKbSave(ev) {
       setCharKbModalError((res.data && res.data.detail) || "保存角色失败。");
       return;
     }
-    closeCharKbModal();
+    closeCharKbModal(true);
     showToast(isEdit ? `已更新角色「${name}」。` : `已新建角色「${name}」。`, "success");
     await loadCharacterKb();
   } catch (err) {
@@ -11976,7 +12042,10 @@ function setCharKbInvError(msg) {
 
 function openCharKbInvestigateModal() {
   if (!els.charKbInvModal) return;
+  state.charKbLastFocusEl =
+    document.activeElement instanceof HTMLElement ? document.activeElement : null;
   state.charKbInvestigateOpen = true;
+  state.charKbInvReqSeq += 1;
   setCharKbInvError("");
   if (els.charKbInvResult) {
     els.charKbInvResult.replaceChildren();
@@ -11993,10 +12062,12 @@ function openCharKbInvestigateModal() {
 
 function closeCharKbInvestigateModal() {
   state.charKbInvestigateOpen = false;
+  state.charKbInvReqSeq += 1;
   if (els.charKbInvModal) {
     els.charKbInvModal.classList.add("hidden");
   }
   setCharKbInvError("");
+  restoreCharKbFocus();
 }
 
 function renderCharKbInvestigateResult(data) {
@@ -12134,6 +12205,7 @@ async function runCharKbInvestigate(mode) {
   );
   const hint = (els.charKbInvHint ? els.charKbInvHint.value : "").trim();
 
+  const reqSeq = ++state.charKbInvReqSeq;
   state.charKbInvestigating = true;
   setCharKbInvError("");
   if (els.charKbInvBtnPreview) els.charKbInvBtnPreview.disabled = true;
@@ -12160,6 +12232,9 @@ async function runCharKbInvestigate(mode) {
         hint,
       }),
     });
+    if (reqSeq !== state.charKbInvReqSeq || !state.charKbInvestigateOpen) {
+      return;
+    }
     if (res.status === 401) {
       openAuthModal();
       return;
@@ -12179,6 +12254,9 @@ async function runCharKbInvestigate(mode) {
       await loadCharacterKb();
     }
   } catch (err) {
+    if (reqSeq !== state.charKbInvReqSeq || !state.charKbInvestigateOpen) {
+      return;
+    }
     if (els.charKbInvResult) els.charKbInvResult.classList.add("hidden");
     setCharKbInvError(`查图失败：${err.message || err}`);
   } finally {

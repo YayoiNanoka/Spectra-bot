@@ -4380,6 +4380,16 @@ def create_webui_app(
             200,
         )
 
+    def _resolve_vision_runtime_cfg(cfg: AppConfig) -> Any:
+        live_cfg = (
+            getattr(wd_tagger, "_config", None) if wd_tagger is not None else None
+        )
+        if live_cfg is not None:
+            return live_cfg
+        if bot_running and runtime_baseline_cfg is not None:
+            return runtime_baseline_cfg.vision
+        return cfg.vision
+
     @app.get("/api/character-kb")
     async def _list_character_kb() -> Response | tuple[Response, int]:
         if (denied := _check_auth()) is not None:
@@ -4419,41 +4429,26 @@ def create_webui_app(
             limit=limit,
             offset=offset,
         )
-        clauses: list[str] = []
-        params: list[Any] = []
-        if status_raw:
-            clauses.append("status = ?")
-            params.append(status_raw)
-        if source_raw:
-            clauses.append("source = ?")
-            params.append(source_raw)
-        if query_raw:
-            like = f"%{query_raw}%"
-            clauses.append(
-                "(id LIKE ? OR name LIKE ? OR aliases_json LIKE ? "
-                "OR work LIKE ? OR wd_tag LIKE ? OR core_wd_tags_json LIKE ?)"
-            )
-            params.extend([like, like, like, like, like, like])
-        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        count_row = await kb._db.fetchone(
-            f"SELECT COUNT(*) AS cnt FROM anime_characters {where_sql}",
-            tuple(params),
+        total = await kb.count_characters(
+            status=status_raw or None,
+            source=source_raw or None,
+            query=query_raw,
         )
-        total = int(count_row["cnt"]) if count_row is not None else len(items)
         stats = await kb.stats()
 
         cfg = await asyncio.to_thread(
             _load_standalone_app_config,
             resolved_config_path,
         )
+        vision_cfg = _resolve_vision_runtime_cfg(cfg)
         pipeline = {
-            "wd_tagger_enabled": bool(cfg.vision.wd_tagger_enabled),
-            "wd_model_repo": str(cfg.vision.wd_model_repo or ""),
-            "wd_char_threshold": float(cfg.vision.wd_char_threshold),
-            "character_kb_enabled": bool(cfg.vision.character_kb_enabled),
-            "detective_enabled": bool(cfg.vision.detective_enabled),
-            "detective_auto_enqueue": bool(cfg.vision.detective_auto_enqueue),
-            "detective_daily_limit": int(cfg.vision.detective_daily_limit),
+            "wd_tagger_enabled": bool(vision_cfg.wd_tagger_enabled),
+            "wd_model_repo": str(vision_cfg.wd_model_repo or ""),
+            "wd_char_threshold": float(vision_cfg.wd_char_threshold),
+            "character_kb_enabled": bool(vision_cfg.character_kb_enabled),
+            "detective_enabled": bool(vision_cfg.detective_enabled),
+            "detective_auto_enqueue": bool(vision_cfg.detective_auto_enqueue),
+            "detective_daily_limit": int(vision_cfg.detective_daily_limit),
         }
         return (
             jsonify(
@@ -4538,22 +4533,14 @@ def create_webui_app(
                 lore_and_memes=validated["lore_and_memes"],
                 source=validated["source"],
                 sample_sha256=validated["sample_sha256"],
+                clear_sample_sha256=(
+                    validated["sample_sha256_provided"]
+                    and validated["sample_sha256"] == ""
+                ),
                 status=validated["status"],
             )
         except ValueError as exc:
             return _json_err(400, "Bad Request", str(exc))
-        if (
-            validated["sample_sha256_provided"]
-            and validated["sample_sha256"] == ""
-            and rec.sample_sha256 != ""
-        ):
-            await kb._db.execute(
-                "UPDATE anime_characters SET sample_sha256 = '' WHERE id = ?",
-                (existing.id,),
-            )
-            refreshed = await kb.get_character(existing.id)
-            if refreshed is not None:
-                rec = refreshed
         return jsonify(rec.to_dict()), 200
 
     @app.post("/api/character-kb/<char_id>/status")
@@ -4707,19 +4694,28 @@ def create_webui_app(
                     ),
                     200,
                 )
-            candidates = await kb.recall_candidates(
-                wd_res.general_tags,
-                ocr_text=ocr_text,
-                recent_works=recent_works,
-                top_k=cfg.vision.character_kb_top_k,
-                min_matched_tags=cfg.vision.character_kb_min_matched_tags,
-                min_score=cfg.vision.character_kb_min_score,
-            )
-            direct_match = (
-                await kb.find_by_wd_tag(wd_res.top_character)
-                if wd_res.top_character
-                else None
-            )
+            vision_cfg = _resolve_vision_runtime_cfg(cfg)
+            effective_char_threshold = float(vision_cfg.wd_char_threshold)
+            if wd_res.is_anime_character:
+                candidates = await kb.recall_candidates(
+                    wd_res.general_tags,
+                    ocr_text=ocr_text,
+                    recent_works=recent_works,
+                    top_k=int(vision_cfg.character_kb_top_k),
+                    min_matched_tags=int(vision_cfg.character_kb_min_matched_tags),
+                    min_score=float(vision_cfg.character_kb_min_score),
+                )
+                direct_match = (
+                    await kb.find_by_wd_tag(wd_res.top_character)
+                    if (
+                        wd_res.top_character
+                        and float(wd_res.top_character_prob) > effective_char_threshold
+                    )
+                    else None
+                )
+            else:
+                candidates = []
+                direct_match = None
             return (
                 jsonify(
                     {

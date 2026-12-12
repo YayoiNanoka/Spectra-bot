@@ -649,6 +649,7 @@ class CharacterKB:
         lore_and_memes: str = "",
         source: str = "manual",
         sample_sha256: str = "",
+        clear_sample_sha256: bool = False,
         status: str = "active",
     ) -> CharacterRecord:
         """Insert or update a character feature card."""
@@ -687,8 +688,16 @@ class CharacterKB:
         created_at = existing.created_at if existing is not None else now
         hit_count = existing.hit_count if existing is not None else 0
 
+        sample_update_sql = (
+            "excluded.sample_sha256"
+            if clear_sample_sha256
+            else (
+                "CASE WHEN excluded.sample_sha256 != '' THEN excluded.sample_sha256 "
+                "ELSE anime_characters.sample_sha256 END"
+            )
+        )
         await self._db.execute(
-            """
+            f"""
             INSERT INTO anime_characters (
                 id, name, aliases_json, work, wd_tag, core_wd_tags_json,
                 traits_json, lore_and_memes, source, sample_sha256,
@@ -704,10 +713,7 @@ class CharacterKB:
                 traits_json = excluded.traits_json,
                 lore_and_memes = excluded.lore_and_memes,
                 source = excluded.source,
-                sample_sha256 = CASE
-                    WHEN excluded.sample_sha256 != '' THEN excluded.sample_sha256
-                    ELSE anime_characters.sample_sha256
-                END,
+                sample_sha256 = {sample_update_sql},
                 status = excluded.status,
                 updated_at = excluded.updated_at
             """,
@@ -805,16 +811,13 @@ class CharacterKB:
                 return rec
         return None
 
-    async def list_characters(
-        self,
+    @staticmethod
+    def _build_filter_where(
         *,
         status: str | None = None,
         source: str | None = None,
         query: str = "",
-        limit: int = 100,
-        offset: int = 0,
-    ) -> list[CharacterRecord]:
-        """List character cards with optional status, source, and text filters."""
+    ) -> tuple[str, tuple[Any, ...]]:
         clauses: list[str] = []
         params: list[Any] = []
         if status is not None and status.strip():
@@ -832,6 +835,42 @@ class CharacterKB:
             )
             params.extend([like, like, like, like, like, like])
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        return where_sql, tuple(params)
+
+    async def count_characters(
+        self,
+        *,
+        status: str | None = None,
+        source: str | None = None,
+        query: str = "",
+    ) -> int:
+        """Count character cards matching optional status, source, and text filters."""
+        where_sql, params = self._build_filter_where(
+            status=status,
+            source=source,
+            query=query,
+        )
+        row = await self._db.fetchone(
+            f"SELECT COUNT(*) AS cnt FROM anime_characters {where_sql}",
+            params,
+        )
+        return int(row["cnt"]) if row is not None else 0
+
+    async def list_characters(
+        self,
+        *,
+        status: str | None = None,
+        source: str | None = None,
+        query: str = "",
+        limit: int = 100,
+        offset: int = 0,
+    ) -> list[CharacterRecord]:
+        """List character cards with optional status, source, and text filters."""
+        where_sql, params = self._build_filter_where(
+            status=status,
+            source=source,
+            query=query,
+        )
         lim = max(1, min(1000, int(limit)))
         off = max(0, int(offset))
         rows = await self._db.fetchall(

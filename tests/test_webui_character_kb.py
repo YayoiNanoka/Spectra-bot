@@ -496,3 +496,124 @@ async def test_static_assets_csp_and_security_regressions(tmp_path: Path) -> Non
         assert not re.search(r"\bres\.json\s*\(", js_text)
         assert "loadCharacterKb" in js_text
         assert "bindMediaImgSrc" in js_text
+        assert "img.isConnected && container.contains(img)" in js_text
+        assert "state.charKbError" in js_text
+
+
+def test_webui_does_not_access_character_kb_private_db() -> None:
+    webui_py = Path(__file__).resolve().parents[1] / "spectra" / "webui.py"
+    assert "kb._db" not in webui_py.read_text(encoding="utf-8")
+
+
+@pytest.mark.asyncio
+async def test_preview_gating_threshold_and_non_anime_and_put_cache_sync(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "spectra.db"
+    cfg_path = _write_test_config(tmp_path, db_path=db_path)
+    media_dir = tmp_path / "media_cache"
+    media_dir.mkdir(parents=True, exist_ok=True)
+    img_bytes = b"\x89PNG\r\n\x1a\ngatingtest"
+    sha = hashlib.sha256(img_bytes).hexdigest()
+    (media_dir / f"{sha}.png").write_bytes(img_bytes)
+
+    db = Database(db_path)
+    await db.connect()
+    try:
+        kb = CharacterKB(db)
+        await kb.init()
+        await kb.upsert_character(
+            char_id="shiroko",
+            name="白子",
+            work="蔚蓝档案",
+            wd_tag="shiroko_(blue_archive)",
+            core_wd_tags=["grey_hair", "wolf_ears", "halo"],
+            sample_sha256=sha,
+            status="active",
+        )
+
+        # 1) Low-confidence top_character (<= wd_char_threshold=0.85) must NOT
+        #    report direct_match, while still returning recall kb_candidates.
+        low_conf_wd = _MockWdTagger(
+            WdTagResult(
+                is_anime_character=True,
+                top_character="shiroko_(blue_archive)",
+                top_character_prob=0.85,
+                top_characters=[("shiroko_(blue_archive)", 0.85)],
+                general_tags={
+                    "1girl": 0.99,
+                    "grey_hair": 0.95,
+                    "wolf_ears": 0.91,
+                    "halo": 0.88,
+                },
+                infer_ms=11.0,
+            )
+        )
+        app_low = create_webui_app(
+            WebUIConfig(),
+            config_path=cfg_path,
+            character_kb=kb,
+            wd_tagger=low_conf_wd,  # type: ignore[arg-type]
+            media_cache_dir=media_dir,
+        )
+        async with app_low.test_app():
+            client = app_low.test_client()
+            res = await client.post(
+                "/api/character-kb/investigate",
+                json={"sha256": sha, "mode": "preview"},
+            )
+            assert res.status_code == 200
+            body = await res.get_json()
+            assert body["direct_match"] is None
+            assert len(body["kb_candidates"]) == 1
+            assert body["kb_candidates"][0]["character"]["id"] == "shiroko"
+
+            # PUT clearing sample_sha256 must refresh CharacterKB._active_cache
+            put_res = await client.put(
+                "/api/character-kb/shiroko",
+                json={"sample_sha256": ""},
+            )
+            assert put_res.status_code == 200
+            assert (await put_res.get_json())["sample_sha256"] == ""
+            recalled = await kb.recall_candidates(
+                {"grey_hair": 0.95, "wolf_ears": 0.91, "halo": 0.88}
+            )
+            assert len(recalled) == 1
+            assert recalled[0].character.sample_sha256 == ""
+
+        # 2) Non-anime image (is_anime_character=False) must skip direct_match
+        #    AND skip recall_candidates.
+        non_anime_wd = _MockWdTagger(
+            WdTagResult(
+                is_anime_character=False,
+                top_character="shiroko_(blue_archive)",
+                top_character_prob=0.99,
+                top_characters=[("shiroko_(blue_archive)", 0.99)],
+                general_tags={
+                    "no_humans": 0.95,
+                    "grey_hair": 0.95,
+                    "wolf_ears": 0.91,
+                    "halo": 0.88,
+                },
+                infer_ms=9.5,
+            )
+        )
+        app_non_anime = create_webui_app(
+            WebUIConfig(),
+            config_path=cfg_path,
+            character_kb=kb,
+            wd_tagger=non_anime_wd,  # type: ignore[arg-type]
+            media_cache_dir=media_dir,
+        )
+        async with app_non_anime.test_app():
+            client = app_non_anime.test_client()
+            res = await client.post(
+                "/api/character-kb/investigate",
+                json={"sha256": sha, "mode": "preview"},
+            )
+            assert res.status_code == 200
+            body = await res.get_json()
+            assert body["direct_match"] is None
+            assert body["kb_candidates"] == []
+    finally:
+        await db.close()
