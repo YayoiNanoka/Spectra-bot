@@ -10,6 +10,7 @@ from spectra.character_kb import (
     CharacterRecord,
     adjudicate_checklist,
     make_character_slug,
+    parse_bool,
 )
 from spectra.db import Database
 
@@ -99,7 +100,12 @@ async def test_character_kb_crud_and_revision() -> None:
 
         assert await kb.delete_character("sakuraba_ema") is True
         assert await kb.get_character("sakuraba_ema") is None
+        # Deleting a pending_review row must not invalidate active revision.
+        assert kb.revision() == rev2
+
+        assert await kb.delete_character("shiki_eiki") is True
         assert kb.revision() != rev2
+        assert kb.revision() == "empty"
     finally:
         await db.close()
 
@@ -353,3 +359,89 @@ def test_make_character_slug_non_ascii_fallback() -> None:
     assert slug.startswith("char_")
     assert len(slug) == 17
     assert make_character_slug("樱羽艾玛", wd_tag="sakuraba_ema") == "sakuraba_ema"
+
+
+@pytest.mark.asyncio
+async def test_revision_deterministic_across_restart_and_ignores_inactive() -> None:
+    db, kb = await _make_kb()
+    try:
+        await kb.upsert_character(
+            char_id="ema",
+            name="樱羽艾玛",
+            work="魔法少女的魔女审判",
+            core_wd_tags=["white_hair", "pink_eyes", "beret"],
+            traits={"hair": "白发"},
+            status="active",
+        )
+        rev_active = kb.revision()
+
+        # Adding/modifying pending_review or disabled rows must NOT change revision.
+        await kb.upsert_character(
+            char_id="pending_one",
+            name="待审角色",
+            core_wd_tags=["blue_hair", "glasses"],
+            status="pending_review",
+        )
+        assert kb.revision() == rev_active
+        await kb.set_status("pending_one", "disabled")
+        assert kb.revision() == rev_active
+        await kb.delete_character("pending_one")
+        assert kb.revision() == rev_active
+
+        # Simulated restart: fresh CharacterKB on same DB yields identical revision.
+        kb_restarted = CharacterKB(db)
+        await kb_restarted.init()
+        assert kb_restarted.revision() == rev_active
+
+        # Editing traits/lore of an active character MUST change revision immediately.
+        await kb.upsert_character(
+            char_id="ema",
+            name="樱羽艾玛",
+            work="魔法少女的魔女审判",
+            core_wd_tags=["white_hair", "pink_eyes", "beret"],
+            traits={"hair": "银白色长发"},
+            status="active",
+        )
+        assert kb.revision() != rev_active
+    finally:
+        await db.close()
+
+
+def test_parse_bool_and_checklist_string_false_and_float_gap() -> None:
+    assert parse_bool(True) is True
+    assert parse_bool(False) is False
+    assert parse_bool("false") is False
+    assert parse_bool("FALSE") is False
+    assert parse_bool("0") is False
+    assert parse_bool("no") is False
+    assert parse_bool("true") is True
+    assert parse_bool("1") is True
+
+    # String "false" for anti_confusion_triggered must NOT veto a valid match.
+    c1 = _cand("ema", "樱羽艾玛", 0.70, matched_count=3)
+    c2 = _cand("other", "撞脸角色", 0.55, matched_count=3)
+    res = adjudicate_checklist(
+        [c1, c2],
+        [
+            {
+                "candidate_id": "ema",
+                "checks": [
+                    {"trait": "白发", "verdict": "match"},
+                    {"trait": "粉瞳", "verdict": "match"},
+                ],
+                "anti_confusion_triggered": "false",
+            },
+            {
+                "candidate_id": "other",
+                "checks": [
+                    {"trait": "白发", "verdict": "match"},
+                    {"trait": "粉瞳", "verdict": "match"},
+                ],
+                "anti_confusion_triggered": "false",
+            },
+        ],
+    )
+    # 0.70 - 0.55 == 0.1499999999999999 in IEEE-754 -> must still pass >= 0.15 - 1e-9.
+    assert res.status == "matched"
+    assert res.matched_character is not None
+    assert res.matched_character.id == "ema"

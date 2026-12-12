@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 from PIL import Image
@@ -173,3 +174,92 @@ async def test_wd_tagger_graceful_degradation_and_idle_unload(tmp_path: Path) ->
     now[0] = 161.0
     assert await eng.maybe_unload_idle() is True
     assert eng.is_loaded is False
+
+
+@pytest.mark.asyncio
+async def test_wd_tagger_auto_idle_timer_and_load_failure_backoff(
+    tmp_path: Path,
+) -> None:
+    import asyncio
+
+    (tmp_path / "model.onnx").write_bytes(b"fake-onnx")
+    (tmp_path / "selected_tags.csv").write_text(
+        "tag_id,name,category,count\n1,1girl,0,100\n",
+        encoding="utf-8",
+    )
+
+    class _FakeSession:
+        def get_inputs(self):
+            return [SimpleNamespace(name="input_1", shape=[1, 64, 64, 3])]
+
+        def run(self, _out, _feed):
+            return [[[0.95]]]
+
+    # 1. Auto idle timer unloads without manual maybe_unload_idle() calls.
+    eng_auto = WdTaggerEngine(
+        VisionConfig(
+            wd_tagger_enabled=True,
+            wd_model_dir=str(tmp_path),
+            wd_idle_unload_sec=0.05,
+        ),
+        session_factory=lambda _p: _FakeSession(),
+    )
+    assert await eng_auto._ensure_loaded() is True
+    assert eng_auto.is_loaded is True
+    await asyncio.sleep(0.12)
+    assert eng_auto.is_loaded is False
+    await eng_auto.unload()
+
+    # 2. Transient load failure backs off for load_failure_backoff_sec.
+    now = [1000.0]
+    attempts = [0]
+
+    def _flaky_factory(_p: Path) -> Any:
+        attempts[0] += 1
+        if attempts[0] == 1:
+            raise RuntimeError("transient io error")
+        return _FakeSession()
+
+    eng_backoff = WdTaggerEngine(
+        VisionConfig(
+            wd_tagger_enabled=True,
+            wd_model_dir=str(tmp_path),
+            wd_idle_unload_sec=0.0,
+        ),
+        clock_fn=lambda: now[0],
+        session_factory=_flaky_factory,
+        load_failure_backoff_sec=60.0,
+    )
+    assert await eng_backoff._ensure_loaded() is False
+    assert attempts[0] == 1
+    # Within backoff window -> short-circuited, no retry
+    now[0] = 1030.0
+    assert await eng_backoff._ensure_loaded() is False
+    assert attempts[0] == 1
+    # Past backoff window -> retries and succeeds
+    now[0] = 1061.0
+    assert await eng_backoff._ensure_loaded() is True
+    assert attempts[0] == 2
+    await eng_backoff.unload()
+
+    # 3. ImportError permanently short-circuits for the process lifetime.
+    import_attempts = [0]
+
+    def _missing_dep(_p: Path) -> Any:
+        import_attempts[0] += 1
+        raise ImportError("onnxruntime missing")
+
+    eng_imp = WdTaggerEngine(
+        VisionConfig(
+            wd_tagger_enabled=True,
+            wd_model_dir=str(tmp_path),
+            wd_idle_unload_sec=0.0,
+        ),
+        clock_fn=lambda: now[0],
+        session_factory=_missing_dep,
+        load_failure_backoff_sec=1.0,
+    )
+    assert await eng_imp._ensure_loaded() is False
+    now[0] = 9999.0
+    assert await eng_imp._ensure_loaded() is False
+    assert import_attempts[0] == 1

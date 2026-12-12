@@ -212,10 +212,12 @@ class WdTaggerEngine:
         *,
         clock_fn: Callable[[], float] = time.monotonic,
         session_factory: Callable[[Path], Any] | None = None,
+        load_failure_backoff_sec: float = 60.0,
     ) -> None:
         self._config = config
         self._clock_fn = clock_fn
         self._session_factory = session_factory
+        self._load_failure_backoff_sec = max(0.0, float(load_failure_backoff_sec))
         self._lock = asyncio.Lock()
         self._session: Any | None = None
         self._input_name: str = ""
@@ -223,11 +225,50 @@ class WdTaggerEngine:
         self._tags: list[tuple[str, int]] = []
         self._last_used_at: float | None = None
         self._load_failed_logged: bool = False
+        self._permanent_load_failure: bool = False
+        self._next_load_retry_at: float | None = None
+        self._idle_task: asyncio.Task[None] | None = None
 
     @property
     def is_loaded(self) -> bool:
         """Return whether the ONNX session is currently resident in memory."""
         return self._session is not None
+
+    def _cancel_idle_timer(self) -> asyncio.Task[None] | None:
+        task = self._idle_task
+        self._idle_task = None
+        if task is None:
+            return None
+        try:
+            current = asyncio.current_task()
+        except RuntimeError:
+            current = None
+        if task is current:
+            return None
+        if not task.done():
+            task.cancel()
+        return task
+
+    def _schedule_idle_unload(self) -> None:
+        idle_sec = float(self._config.wd_idle_unload_sec)
+        self._cancel_idle_timer()
+        if idle_sec <= 0.0 or self._session is None:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        async def _idle_waiter() -> None:
+            try:
+                await asyncio.sleep(idle_sec)
+                await self.maybe_unload_idle()
+            except asyncio.CancelledError:
+                return
+
+        self._idle_task = loop.create_task(
+            _idle_waiter(), name="spectra-wd-idle-unload"
+        )
 
     def _resolve_model_files_sync(self) -> tuple[Path, Path]:
         model_dir = self._config.wd_model_dir.strip()
@@ -284,20 +325,47 @@ class WdTaggerEngine:
     async def _ensure_loaded(self) -> bool:
         if self._session is not None:
             return True
+        if self._permanent_load_failure:
+            return False
+        if (
+            self._next_load_retry_at is not None
+            and float(self._clock_fn()) < self._next_load_retry_at
+        ):
+            return False
         async with self._lock:
             if self._session is not None:
                 return True
+            if self._permanent_load_failure:
+                return False
+            now = float(self._clock_fn())
+            if self._next_load_retry_at is not None and now < self._next_load_retry_at:
+                return False
             try:
                 session, input_name, target_size, tags = await asyncio.to_thread(
                     self._load_sync
                 )
+            except ImportError as exc:
+                self._permanent_load_failure = True
+                if not self._load_failed_logged:
+                    logger.warning(
+                        "WD-Tagger optional dependency missing (%s): %s; "
+                        "disabling WD-Tagger for this process.",
+                        type(exc).__name__,
+                        exc,
+                    )
+                    self._load_failed_logged = True
+                return False
             except Exception as exc:
+                self._next_load_retry_at = (
+                    float(self._clock_fn()) + self._load_failure_backoff_sec
+                )
                 if not self._load_failed_logged:
                     logger.warning(
                         "WD-Tagger unavailable (%s): %s; "
-                        "falling back to VLM-only vision.",
+                        "backing off %.0fs and falling back to VLM-only vision.",
                         type(exc).__name__,
                         exc,
+                        self._load_failure_backoff_sec,
                     )
                     self._load_failed_logged = True
                 return False
@@ -307,6 +375,8 @@ class WdTaggerEngine:
             self._tags = tags
             self._last_used_at = float(self._clock_fn())
             self._load_failed_logged = False
+            self._next_load_retry_at = None
+            self._schedule_idle_unload()
             logger.info(
                 "Loaded WD-Tagger ONNX model (%d tags, input=%s, size=%d).",
                 len(tags),
@@ -370,6 +440,7 @@ class WdTaggerEngine:
                 )
                 return None
             self._last_used_at = float(self._clock_fn())
+            self._schedule_idle_unload()
             return result
 
     async def maybe_unload_idle(self) -> bool:
@@ -380,6 +451,7 @@ class WdTaggerEngine:
         now = float(self._clock_fn())
         if (now - self._last_used_at) < idle_sec:
             return False
+        cancelled: asyncio.Task[None] | None = None
         async with self._lock:
             if self._session is None or self._last_used_at is None:
                 return False
@@ -388,12 +460,19 @@ class WdTaggerEngine:
             self._session = None
             self._tags = []
             self._last_used_at = None
+            cancelled = self._cancel_idle_timer()
             logger.info("Unloaded idle WD-Tagger ONNX session.")
-            return True
+        if cancelled is not None:
+            await asyncio.gather(cancelled, return_exceptions=True)
+        return True
 
     async def unload(self) -> None:
-        """Explicitly release the ONNX session and tag table."""
+        """Explicitly release the ONNX session, tag table, and idle timer."""
+        cancelled: asyncio.Task[None] | None = None
         async with self._lock:
             self._session = None
             self._tags = []
             self._last_used_at = None
+            cancelled = self._cancel_idle_timer()
+        if cancelled is not None:
+            await asyncio.gather(cancelled, return_exceptions=True)

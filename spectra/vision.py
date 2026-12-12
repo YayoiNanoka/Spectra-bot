@@ -915,7 +915,8 @@ def _build_checklist_prompt_suffix(
         '"evidence": "画面依据"}], '
         '"anti_confusion_triggered": false, "anti_confusion_reason": ""}]\n'
         "注意：若画面中看不清某特征标 `not_visible`，若明显矛盾标 `mismatch`；"
-        "summary 中仅在完全确认时提及角色名，不确定时严禁杜撰角色名。"
+        "summary 中严禁写入任何候选角色名或作品名，"
+        "仅客观描述人物外貌、表情动作与图中文字（角色名由系统硬规则裁定通过后自动标注）。"
     )
     return "\n".join(lines)
 
@@ -1134,7 +1135,10 @@ class ImageCaptioner:
         return (
             f"wd=1:ct={self._config.wd_char_threshold:.2f}:"
             f"gt={self._config.wd_general_threshold:.2f}:"
-            f"kb={int(kb_active)}:{kb_rev}"
+            f"kb={int(kb_active)}:{kb_rev}:"
+            f"k={self._config.character_kb_top_k}:"
+            f"m={self._config.character_kb_min_matched_tags}:"
+            f"s={self._config.character_kb_min_score:.2f}"
         )
 
     def _typed_prompt_hash(self) -> str:
@@ -1871,7 +1875,12 @@ class ImageCaptioner:
             )
             if res is None:
                 return None, media_sha, media_mime
-            label = res.summary or res.ocr_text
+            summary = _normalize_caption(res.summary)
+            ocr = _normalize_caption(res.ocr_text)
+            if summary and ocr and ocr not in summary:
+                label = f"{summary}（配字：{ocr}）"
+            else:
+                label = summary or ocr
             if res.character_name:
                 char_prefix = res._character_prefix_label().strip("()")
                 if label and res.character_name not in label:

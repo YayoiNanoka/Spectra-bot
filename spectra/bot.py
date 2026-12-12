@@ -758,7 +758,10 @@ class SpectraBot:
             await self._character_kb.init()
 
             if self._wd_tagger is None:
-                self._wd_tagger = WdTaggerEngine(self._config.vision)
+                self._wd_tagger = WdTaggerEngine(
+                    self._config.vision,
+                    clock_fn=self._clock_fn,
+                )
 
             if self._character_detective is None:
                 self._character_detective = CharacterDetective(
@@ -896,8 +899,6 @@ class SpectraBot:
                     sleep_fn=asyncio.sleep,
                 )
                 self._profile_synthesizer.start()
-            if self._web_search is None and self._config.web_search.enabled:
-                self._web_search = WebSearchToolkit(self._config.web_search)
             self._tools = _merge_tools(
                 self._base_tools,
                 self._web_search.build_tools() if self._web_search is not None else (),
@@ -4169,16 +4170,16 @@ class SpectraBot:
             steps.append(("profile_synthesizer", self._profile_synthesizer.close))
         if self._owns_consolidator and self._consolidator is not None:
             steps.append(("consolidator", self._consolidator.close))
-        if self._owns_web_search and self._web_search is not None:
-            steps.append(("web_search", self._web_search.close))
+        if self._owns_captioner and self._captioner is not None:
+            steps.append(("captioner", self._captioner.close))
         if self._owns_character_detective and self._character_detective is not None:
             steps.append(("character_detective", self._character_detective.stop))
         if self._owns_wd_tagger and self._wd_tagger is not None:
             steps.append(("wd_tagger", self._wd_tagger.unload))
+        if self._owns_web_search and self._web_search is not None:
+            steps.append(("web_search", self._web_search.close))
         if self._owns_embedding_client and self._embedding_client is not None:
             steps.append(("embedding_client", self._embedding_client.close))
-        if self._owns_captioner and self._captioner is not None:
-            steps.append(("captioner", self._captioner.close))
         if self._owns_jev_client and self._jev_client is not None:
             steps.append(("jev_client", self._jev_client.close))
         if self._owns_director_client and self._director_client is not None:

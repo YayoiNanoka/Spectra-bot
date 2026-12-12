@@ -897,9 +897,10 @@ class NapCatAdapter:
             works = await _get_recent_works()
             if works:
                 try:
-                    return await _call_vision(fn(src, recent_works=works))
+                    coro = fn(src, recent_works=works)
                 except TypeError:
-                    pass
+                    coro = fn(src)
+                return await _call_vision(coro)
             return await _call_vision(fn(src))
 
         for seg in raw_segments:

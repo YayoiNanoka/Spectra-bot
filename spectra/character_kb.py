@@ -366,6 +366,21 @@ def _context_matches_character(
     return False
 
 
+def parse_bool(raw: Any, *, default: bool = False) -> bool:
+    """Strictly parse a boolean from JSON/LLM output without ``bool('false')`` traps."""
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, int | float):
+        return raw != 0
+    if isinstance(raw, str):
+        low = raw.strip().lower()
+        if low in {"true", "1", "yes", "y", "on"}:
+            return True
+        if low in {"false", "0", "no", "n", "off", ""}:
+            return False
+    return default
+
+
 def _normalize_verdict(raw: Any) -> str:
     text = str(raw or "").strip().lower().replace("-", "_").replace(" ", "_")
     if text in _VALID_VERDICTS:
@@ -430,7 +445,7 @@ def adjudicate_checklist(
         seen_ids.add(cid)
         valid_items += 1
 
-        anti_triggered = bool(item.get("anti_confusion_triggered", False))
+        anti_triggered = parse_bool(item.get("anti_confusion_triggered"), default=False)
         anti_reason = str(item.get("anti_confusion_reason") or "").strip()
         raw_checks = item.get("checks")
         checks_list: list[dict[str, str]] = []
@@ -541,7 +556,7 @@ def adjudicate_checklist(
     second_cand, second_match, _ = passed[1]
     score_gap = first_cand.score - second_cand.score
     if first_match > second_match or (
-        first_match == second_match and score_gap >= _AMBIGUOUS_SCORE_GAP
+        first_match == second_match and score_gap >= _AMBIGUOUS_SCORE_GAP - 1e-9
     ):
         return ChecklistAdjudication(
             matched_character=first_cand.character,
@@ -573,7 +588,6 @@ class CharacterKB:
 
     def __init__(self, db: Database) -> None:
         self._db = db
-        self._revision_seq: int = 0
         self._revision_hash: str = "empty"
         self._active_cache: list[CharacterRecord] | None = None
 
@@ -593,22 +607,33 @@ class CharacterKB:
         )
         records = [_row_to_record(row) for row in rows]
         self._active_cache = records
+        if not records:
+            self._revision_hash = "empty"
+            return records
         digest = hashlib.sha256()
         for rec in records:
-            digest.update(
-                f"{rec.id}:{rec.updated_at}:{rec.wd_tag}:{','.join(rec.core_wd_tags)}".encode()
+            canonical = json.dumps(
+                {
+                    "id": rec.id,
+                    "name": rec.name,
+                    "aliases": list(rec.aliases),
+                    "work": rec.work,
+                    "wd_tag": rec.wd_tag,
+                    "core_wd_tags": list(rec.core_wd_tags),
+                    "traits": rec.traits,
+                    "lore_and_memes": rec.lore_and_memes,
+                },
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
             )
+            digest.update(canonical.encode("utf-8"))
             digest.update(b"\x00")
-        self._revision_hash = f"{self._revision_seq}:{digest.hexdigest()[:12]}"
+        self._revision_hash = digest.hexdigest()[:16]
         return records
 
-    def _bump_revision(self) -> None:
-        self._revision_seq += 1
-        self._active_cache = None
-        self._revision_hash = f"{self._revision_seq}:{int(time.time_ns())}"
-
     def revision(self) -> str:
-        """Return a version fingerprint changing whenever active characters change."""
+        """Return a deterministic content hash of all ``active`` character cards."""
         return self._revision_hash
 
     async def upsert_character(
@@ -703,7 +728,6 @@ class CharacterKB:
                 now,
             ),
         )
-        self._bump_revision()
         await self._refresh_active_cache()
         rec = await self.get_character(slug)
         assert rec is not None
@@ -838,7 +862,6 @@ class CharacterKB:
             (norm_status, int(time.time()), cid),
         )
         if res.rowcount > 0:
-            self._bump_revision()
             await self._refresh_active_cache()
             return True
         return False
@@ -853,10 +876,27 @@ class CharacterKB:
             (cid,),
         )
         if res.rowcount > 0:
-            self._bump_revision()
             await self._refresh_active_cache()
             return True
         return False
+
+    async def fill_sample_sha256_if_empty(
+        self, char_id: str, sample_sha256: str
+    ) -> bool:
+        """Backfill ``sample_sha256`` only when empty (no status/trait change)."""
+        cid = str(char_id or "").strip()
+        sha = str(sample_sha256 or "").strip().lower()
+        if not cid or not sha:
+            return False
+        res = await self._db.execute(
+            """
+            UPDATE anime_characters
+            SET sample_sha256 = ?
+            WHERE id = ? AND sample_sha256 = ''
+            """,
+            (sha, cid),
+        )
+        return res.rowcount > 0
 
     async def record_hit(self, char_id: str) -> bool:
         """Increment hit_count for a matched character without bumping revision."""

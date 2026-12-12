@@ -26,9 +26,12 @@ import httpx
 
 from spectra.character_kb import (
     _GENERIC_NON_IDENTITY_TAGS,
+    _SLUG_NON_ALNUM_RE,
     CharacterKB,
     CharacterRecord,
+    make_character_slug,
     normalize_wd_tag,
+    parse_bool,
 )
 from spectra.config import VisionConfig
 from spectra.model_transport import (
@@ -232,7 +235,7 @@ class CharacterDetective:
         ts = float(self._wall_clock_fn())
         return datetime.fromtimestamp(ts, tz=UTC).strftime("%Y-%m-%d")
 
-    def _check_and_reserve_daily_quota(self) -> bool:
+    def _has_daily_quota(self) -> bool:
         limit = int(self._config.detective_daily_limit)
         if limit <= 0:
             return True
@@ -240,21 +243,22 @@ class CharacterDetective:
         if today != self._daily_date:
             self._daily_date = today
             self._daily_count = 0
-        if self._daily_count >= limit:
-            return False
-        self._daily_count += 1
-        return True
+        return self._daily_count < limit
 
-    def _mark_seen(self, sha256: str) -> bool:
-        digest = sha256.strip().lower()
-        if not digest:
-            return False
-        if digest in self._seen_sha256:
-            return False
+    def _consume_daily_quota(self) -> None:
+        limit = int(self._config.detective_daily_limit)
+        if limit <= 0:
+            return
+        today = self._today_key()
+        if today != self._daily_date:
+            self._daily_date = today
+            self._daily_count = 0
+        self._daily_count += 1
+
+    def _record_seen(self, digest: str) -> None:
         self._seen_sha256[digest] = None
         while len(self._seen_sha256) > _MAX_SEEN_SHA256:
             self._seen_sha256.popitem(last=False)
-        return True
 
     def start(self) -> None:
         """Start the background detective consumer task if not already running."""
@@ -282,20 +286,28 @@ class CharacterDetective:
     def enqueue(self, request: DetectiveRequest) -> bool:
         """Non-blocking enqueue for background investigation.
 
-        Returns ``True`` if accepted into the bounded queue, ``False`` if
-        disabled, duplicate, over daily quota, or queue is full.
+        Checks queue capacity, deduplication, and daily quota BEFORE mutating
+        internal state so rejected requests never leak quota or blacklist sha256.
         """
         if self._closed or not self._config.detective_enabled:
             return False
         if not self._effective_api_key() or not request.raw_bytes:
             return False
-        if not self._mark_seen(request.sha256):
+        digest = request.sha256.strip().lower()
+        if not digest or digest in self._seen_sha256:
             return False
-        if not self._check_and_reserve_daily_quota():
+        if self._queue.full():
+            logger.info(
+                "CharacterDetective queue full (%d); dropping %s.",
+                self._queue.maxsize,
+                digest[:12],
+            )
+            return False
+        if not self._has_daily_quota():
             logger.info(
                 "CharacterDetective daily limit (%d) reached; skipping %s.",
                 self._config.detective_daily_limit,
-                request.sha256[:12],
+                digest[:12],
             )
             return False
         try:
@@ -304,9 +316,11 @@ class CharacterDetective:
             logger.info(
                 "CharacterDetective queue full (%d); dropping %s.",
                 self._queue.maxsize,
-                request.sha256[:12],
+                digest[:12],
             )
             return False
+        self._record_seen(digest)
+        self._consume_daily_quota()
         try:
             self.start()
         except RuntimeError:
@@ -498,7 +512,7 @@ class CharacterDetective:
                 )
 
         # Deterministic code-side gate: never pollute KB on weak/contradicted evidence.
-        verified_flag = bool(verdict_obj.get("verified", False))
+        verified_flag = parse_bool(verdict_obj.get("verified"), default=False)
         reason = str(verdict_obj.get("reason") or "").strip()
         raw_evidence = verdict_obj.get("matched_visual_evidence")
         evidence = tuple(
@@ -597,15 +611,53 @@ class CharacterDetective:
         if not traits.get("must_match") and evidence:
             traits["must_match"] = list(evidence[:4])
 
+        raw_char_id = str(char_payload.get("id") or "").strip()
+        char_work = str(char_payload.get("work") or "").strip()
+        char_wd_tag = normalize_wd_tag(str(char_payload.get("wd_tag") or ""))
+        if raw_char_id:
+            candidate_slug = _SLUG_NON_ALNUM_RE.sub("_", raw_char_id.lower()).strip(
+                "_"
+            ) or make_character_slug(char_name, work=char_work, wd_tag=char_wd_tag)
+        else:
+            candidate_slug = make_character_slug(
+                char_name, work=char_work, wd_tag=char_wd_tag
+            )
+
+        # Protect existing active or manual/seed cards from overwrite/downgrade.
+        existing = await self._kb.get_character(candidate_slug)
+        if existing is None and char_wd_tag:
+            existing = await self._kb.find_by_wd_tag(char_wd_tag, active_only=False)
+        if existing is None:
+            existing = await self._kb.find_by_name_or_alias(
+                char_name, active_only=False
+            )
+        if existing is not None and (
+            existing.status == "active" or existing.source in ("manual", "seed")
+        ):
+            if not existing.sample_sha256 and request.sha256:
+                await self._kb.fill_sample_sha256_if_empty(existing.id, request.sha256)
+                refreshed = await self._kb.get_character(existing.id)
+                if refreshed is not None:
+                    existing = refreshed
+            return DetectiveOutcome(
+                status="skipped",
+                reason=f"already_exists:{existing.id}",
+                character=existing,
+                extracted_features=extracted,
+                search_queries=tuple(queries),
+                search_hits=search_hits,
+                verified_evidence=evidence,
+            )
+
         target_status = (
             "active" if self._config.detective_auto_approve else "pending_review"
         )
         saved = await self._kb.upsert_character(
-            char_id=str(char_payload.get("id") or "").strip() or None,
+            char_id=candidate_slug,
             name=char_name,
             aliases=aliases,
-            work=str(char_payload.get("work") or "").strip(),
-            wd_tag=str(char_payload.get("wd_tag") or "").strip(),
+            work=char_work,
+            wd_tag=char_wd_tag,
             core_wd_tags=core_tags,
             traits=traits,
             lore_and_memes=str(char_payload.get("lore_and_memes") or "").strip(),

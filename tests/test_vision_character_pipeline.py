@@ -296,6 +296,8 @@ async def test_vision_pipeline_branch_c_checklist_match_and_veto_and_detective()
         assert res1.checklist_debug is not None
         assert res1.checklist_debug["status"] == "matched"
         assert len(oai_match.prompts) == 1
+        # P1-3: Branch C prompt must strictly forbid writing candidate names in summary
+        assert "summary 中严禁写入任何候选角色名或作品名" in oai_match.prompts[0]
 
         # Case 2: Checklist has 1 hard mismatch -> vetoed & detective enqueued!
         enqueued: list[DetectiveRequest] = []
@@ -542,3 +544,197 @@ async def test_web_search_toolkit_search_and_character_detective() -> None:
     finally:
         await ws_client.aclose()
         await db.close()
+
+
+@pytest.mark.asyncio
+async def test_detective_protects_manual_card_string_false_and_quota() -> None:
+    db = Database(":memory:")
+    await db.connect()
+    try:
+        kb = CharacterKB(db)
+        await kb.init()
+        # Existing active manual card (with empty sample_sha256)
+        await kb.upsert_character(
+            char_id="sakuraba_ema",
+            name="樱羽艾玛",
+            work="魔法少女的魔女审判",
+            core_wd_tags=["white_hair", "pink_eyes", "beret"],
+            traits={"hair": "手工维护白发描述"},
+            lore_and_memes="手工维护群梗",
+            source="manual",
+            status="active",
+        )
+
+        step_responses = [
+            # Investigation 1: existing manual character -> must NOT overwrite
+            json.dumps({"hair": "白发", "search_queries": ["樱羽艾玛"]}),
+            json.dumps(
+                {
+                    "verified": True,
+                    "reason": "三项特征吻合",
+                    "matched_visual_evidence": ["白发", "粉瞳", "贝雷帽"],
+                    "contradictions": [],
+                    "character": {
+                        "id": "sakuraba_ema",
+                        "name": "樱羽艾玛",
+                        "work": "错误作品名",
+                        "core_wd_tags": ["white_hair"],
+                        "traits": {"hair": "自动覆盖"},
+                        "lore_and_memes": "自动覆盖",
+                    },
+                },
+                ensure_ascii=False,
+            ),
+            # Investigation 2: string "false" for verified must NOT bypass gate!
+            json.dumps({"hair": "绿发", "search_queries": ["绿发角色"]}),
+            json.dumps(
+                {
+                    "verified": "false",
+                    "reason": "无法确认",
+                    "matched_visual_evidence": ["a", "b", "c"],
+                    "contradictions": [],
+                    "character": {"id": "ghost", "name": "幻觉角色"},
+                },
+                ensure_ascii=False,
+            ),
+        ]
+
+        def _llm_handler(request: httpx.Request) -> httpx.Response:
+            content = step_responses.pop(0)
+            return httpx.Response(
+                200,
+                json={
+                    "model": "detective-vlm",
+                    "choices": [
+                        {"message": {"content": content}, "finish_reason": "stop"}
+                    ],
+                },
+            )
+
+        llm_client = httpx.AsyncClient(transport=httpx.MockTransport(_llm_handler))
+        wall_now = [1_700_000_000.0]
+        vcfg = VisionConfig(
+            enabled=True,
+            api_key="sk-test",
+            base_url="https://api.example.com/v1",
+            model="detective-vlm",
+            detective_enabled=True,
+            detective_auto_approve=False,
+            detective_daily_limit=1,
+        )
+        transport = OpenAIChatTransport(
+            profile=resolve_openai_compat(base_url=vcfg.base_url, model=vcfg.model),
+            model=vcfg.model,
+            api_key=vcfg.api_key,
+            http_client=llm_client,
+        )
+        detective = CharacterDetective(
+            vcfg,
+            kb,
+            transport=transport,
+            wall_clock_fn=lambda: wall_now[0],
+            max_queue_size=1,
+        )
+        raw = _sample_image_bytes()
+        sha = hashlib.sha256(raw).hexdigest()
+
+        # P1-2: existing manual active card preserved & sample_sha256 backfilled
+        out_existing = await detective.investigate(
+            DetectiveRequest(sha256=sha, raw_bytes=raw)
+        )
+        assert out_existing.status == "skipped"
+        assert out_existing.reason == "already_exists:sakuraba_ema"
+        kept = await kb.get_character("sakuraba_ema")
+        assert kept is not None
+        assert kept.status == "active"
+        assert kept.source == "manual"
+        assert kept.traits["hair"] == "手工维护白发描述"
+        assert kept.lore_and_memes == "手工维护群梗"
+        assert kept.sample_sha256 == sha
+
+        # P1-5: "verified": "false" must be rejected
+        out_str_false = await detective.investigate(
+            DetectiveRequest(sha256="9" * 64, raw_bytes=raw)
+        )
+        assert out_str_false.status == "rejected"
+        assert await kb.get_character("ghost") is None
+
+        # P1-6: full queue & daily limit must NOT leak quota or blacklist sha256
+        detective._queue.put_nowait(DetectiveRequest(sha256="0" * 64, raw_bytes=raw))
+        # Queue is full -> rejected, quota still 0, sha "1"*64 NOT blacklisted
+        assert (
+            detective.enqueue(DetectiveRequest(sha256="1" * 64, raw_bytes=raw)) is False
+        )
+        assert detective._daily_count == 0
+        assert ("1" * 64) not in detective._seen_sha256
+
+        # Drain queue, now "1"*64 succeeds (consumes daily limit 1/1)
+        detective._queue.get_nowait()
+        assert (
+            detective.enqueue(DetectiveRequest(sha256="1" * 64, raw_bytes=raw)) is True
+        )
+        # Cancel worker so queue/test stays deterministic
+        if detective._worker_task is not None:
+            detective._worker_task.cancel()
+            detective._worker_task = None
+        detective._queue.get_nowait()
+
+        # Over daily limit -> "2"*64 rejected and NOT blacklisted
+        assert (
+            detective.enqueue(DetectiveRequest(sha256="2" * 64, raw_bytes=raw)) is False
+        )
+        assert ("2" * 64) not in detective._seen_sha256
+
+        # Next day -> quota resets and "2"*64 is accepted!
+        wall_now[0] += 86400.0
+        assert (
+            detective.enqueue(DetectiveRequest(sha256="2" * 64, raw_bytes=raw)) is True
+        )
+
+        await detective.stop()
+        await llm_client.aclose()
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_bot_close_order_captioner_detective_wd_web_search_db() -> None:
+    from spectra.bot import SpectraBot
+    from spectra.config import AppConfig, DatabaseConfig
+
+    close_order: list[str] = []
+
+    class _Recorder:
+        def __init__(self, label: str) -> None:
+            self._label = label
+
+        async def close(self) -> None:
+            close_order.append(self._label)
+
+        async def stop(self) -> None:
+            close_order.append(self._label)
+
+        async def unload(self) -> None:
+            close_order.append(self._label)
+
+    cfg = AppConfig(db=DatabaseConfig(path=":memory:"))
+    bot = SpectraBot(cfg)
+    bot._captioner = _Recorder("captioner")  # type: ignore[assignment]
+    bot._owns_captioner = True
+    bot._character_detective = _Recorder("character_detective")  # type: ignore[assignment]
+    bot._owns_character_detective = True
+    bot._wd_tagger = _Recorder("wd_tagger")  # type: ignore[assignment]
+    bot._owns_wd_tagger = True
+    bot._web_search = _Recorder("web_search")  # type: ignore[assignment]
+    bot._owns_web_search = True
+    bot._db = _Recorder("db")  # type: ignore[assignment]
+    bot._owns_db = True
+
+    await bot.close()
+    assert close_order == [
+        "captioner",
+        "character_detective",
+        "wd_tagger",
+        "web_search",
+        "db",
+    ]
