@@ -943,6 +943,23 @@ const state = {
   mcPageLoading: false,
   mcPageReqSeq: 0,
   mcPageFilterTimer: null,
+  charKbItems: [],
+  charKbTotal: 0,
+  charKbStats: null,
+  charKbPipeline: null,
+  charKbQuery: "",
+  charKbStatus: "",
+  charKbSource: "",
+  charKbLoading: false,
+  charKbError: "",
+  charKbReqSeq: 0,
+  charKbSearchTimer: null,
+  charKbModal: null, // null | { mode: "create" | "edit", charId: string }
+  charKbSaving: false,
+  charKbInvestigateOpen: false,
+  charKbInvestigating: false,
+  charKbInvReqSeq: 0,
+  charKbLastFocusEl: null,
   rawErrors: [],
   saving: false,
   restartRequired: false,
@@ -971,6 +988,7 @@ function initElements() {
     modeStickers: document.getElementById("mode-stickers"),
     modeDiaries: document.getElementById("mode-diaries"),
     modeMemories: document.getElementById("mode-memories"),
+    modeCharacterKb: document.getElementById("mode-character-kb"),
     modeLogs: document.getElementById("mode-logs"),
     modeUsage: document.getElementById("mode-usage"),
     modeModelCalls: document.getElementById("mode-model-calls"),
@@ -997,6 +1015,7 @@ function initElements() {
     logsView: document.getElementById("logs-view"),
     usageView: document.getElementById("page-usage"),
     modelCallsView: document.getElementById("page-model-calls"),
+    characterKbView: document.getElementById("page-character-kb"),
     settingsView: document.getElementById("settings-view"),
     visualView: document.getElementById("visual-view"),
     rawView: document.getElementById("raw-view"),
@@ -1183,6 +1202,51 @@ function initElements() {
     promptModalReset: document.getElementById("prompt-modal-reset"),
     promptModalCancel: document.getElementById("prompt-modal-cancel"),
     promptModalConfirm: document.getElementById("prompt-modal-confirm"),
+    btnCharKbInvestigate: document.getElementById("btn-charkb-investigate"),
+    btnCharKbRefresh: document.getElementById("btn-charkb-refresh"),
+    btnCharKbCreate: document.getElementById("btn-charkb-create"),
+    charKbKpiGrid: document.getElementById("charkb-kpi-grid"),
+    charKbPipelineBadges: document.getElementById("charkb-pipeline-badges"),
+    charKbSearch: document.getElementById("charkb-search"),
+    charKbStatusTabs: document.getElementById("charkb-status-tabs"),
+    charKbSourceTabs: document.getElementById("charkb-source-tabs"),
+    charKbResultCount: document.getElementById("charkb-result-count"),
+    charKbGrid: document.getElementById("charkb-grid"),
+    charKbModal: document.getElementById("charkb-modal"),
+    charKbModalAvatar: document.getElementById("charkb-modal-avatar"),
+    charKbModalTitle: document.getElementById("charkb-modal-title"),
+    charKbForm: document.getElementById("charkb-form"),
+    charKbFieldName: document.getElementById("charkb-field-name"),
+    charKbFieldWork: document.getElementById("charkb-field-work"),
+    charKbFieldId: document.getElementById("charkb-field-id"),
+    charKbFieldWdTag: document.getElementById("charkb-field-wd-tag"),
+    charKbFieldStatus: document.getElementById("charkb-field-status"),
+    charKbFieldSource: document.getElementById("charkb-field-source"),
+    charKbFieldAliases: document.getElementById("charkb-field-aliases"),
+    charKbFieldCoreTags: document.getElementById("charkb-field-core-tags"),
+    charKbFieldSha256: document.getElementById("charkb-field-sha256"),
+    charKbFieldHair: document.getElementById("charkb-field-hair"),
+    charKbFieldEyes: document.getElementById("charkb-field-eyes"),
+    charKbFieldEars: document.getElementById("charkb-field-ears"),
+    charKbFieldHeadwear: document.getElementById("charkb-field-headwear"),
+    charKbFieldOutfit: document.getElementById("charkb-field-outfit"),
+    charKbFieldDistinguishing: document.getElementById("charkb-field-distinguishing"),
+    charKbFieldMustMatch: document.getElementById("charkb-field-must-match"),
+    charKbFieldAntiConfusion: document.getElementById("charkb-field-anti-confusion"),
+    charKbFieldLore: document.getElementById("charkb-field-lore"),
+    charKbModalError: document.getElementById("charkb-modal-error"),
+    charKbModalCancel: document.getElementById("charkb-modal-cancel"),
+    charKbModalSave: document.getElementById("charkb-modal-save"),
+    charKbInvModal: document.getElementById("charkb-investigate-modal"),
+    charKbInvAvatar: document.getElementById("charkb-inv-avatar"),
+    charKbInvSha256: document.getElementById("charkb-inv-sha256"),
+    charKbInvWorks: document.getElementById("charkb-inv-works"),
+    charKbInvHint: document.getElementById("charkb-inv-hint"),
+    charKbInvError: document.getElementById("charkb-inv-error"),
+    charKbInvBtnPreview: document.getElementById("charkb-inv-btn-preview"),
+    charKbInvBtnDetective: document.getElementById("charkb-inv-btn-detective"),
+    charKbInvResult: document.getElementById("charkb-inv-result"),
+    charKbInvClose: document.getElementById("charkb-inv-close"),
     toastContainer: document.getElementById("toast-container"),
   };
 }
@@ -3043,6 +3107,7 @@ function applyPageDom() {
     ["stickers", els.modeStickers, els.stickersView],
     ["diaries", els.modeDiaries, els.diariesView],
     ["memories", els.modeMemories, els.memoriesView],
+    ["character-kb", els.modeCharacterKb, els.characterKbView],
     ["logs", els.modeLogs, els.logsView],
     ["usage", els.modeUsage, els.usageView],
     ["model-calls", els.modeModelCalls, els.modelCallsView],
@@ -3192,6 +3257,8 @@ function switchPage(targetPage) {
     void loadUsage();
   } else if (targetPage === "model-calls") {
     void loadModelCallsPage({ reset: true });
+  } else if (targetPage === "character-kb") {
+    void loadCharacterKb();
   }
 }
 
@@ -11269,6 +11336,936 @@ function renderChatTraceDrawer(summary, payloadRecord, loading = false) {
   );
 }
 
+/* ---------- Character KB Page ---------- */
+
+const CHARKB_SHA256_RE = /^[0-9a-f]{64}$/;
+const CHARKB_STATUS_META = {
+  active: { label: "生效中", cls: "charkb-badge-active" },
+  pending_review: { label: "待审核", cls: "charkb-badge-pending" },
+  disabled: { label: "已禁用", cls: "charkb-badge-disabled" },
+};
+const CHARKB_SOURCE_LABELS = {
+  manual: "手动录入",
+  detective_auto: "侦探发现",
+  seed: "预置词条",
+};
+const CHARKB_TRAIT_FIELDS = [
+  ["hair", "发色/发型"],
+  ["eyes", "瞳色"],
+  ["ears_or_horns", "耳朵/角"],
+  ["headwear", "头饰"],
+  ["outfit", "服饰"],
+  ["distinguishing", "标志特征"],
+];
+
+function splitCommaOrLineList(text) {
+  return String(text || "")
+    .split(/[,，、\n\r]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function splitLineList(text) {
+  return String(text || "")
+    .split(/[\n\r]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function renderCharKbAvatarBox(container, sha256, labelText) {
+  if (!container) return;
+  container.replaceChildren();
+  const initial = (String(labelText || "").trim().slice(0, 1) || "?").toUpperCase();
+
+  const renderFallback = () => {
+    container.replaceChildren();
+    const fb = document.createElement("div");
+    fb.className = "charkb-avatar-fallback";
+    fb.textContent = initial;
+    container.appendChild(fb);
+  };
+
+  const cleanedSha = String(sha256 || "").trim();
+  if (!CHARKB_SHA256_RE.test(cleanedSha)) {
+    renderFallback();
+    return;
+  }
+  const img = document.createElement("img");
+  img.className = "charkb-thumb-img";
+  img.alt = labelText ? `${labelText} 参考图` : "角色参考图";
+  container.appendChild(img);
+  bindMediaImgSrc(
+    img,
+    `charkb:${cleanedSha}`,
+    `/api/media/${encodeURIComponent(cleanedSha)}`,
+    () => {
+      if (img.isConnected && container.contains(img)) {
+        renderFallback();
+      }
+    }
+  );
+}
+
+function renderCharKbSummary() {
+  if (!els.charKbKpiGrid) return;
+  const stats = state.charKbStats || {};
+  const byStatus = stats.by_status || {};
+  const bySource = stats.by_source || {};
+
+  const kpis = [
+    {
+      label: "总角色数",
+      value: String(stats.total ?? 0),
+      sub: `手动 ${bySource.manual ?? 0} · 预置 ${bySource.seed ?? 0}`,
+      cls: "",
+    },
+    {
+      label: "生效中",
+      value: String(byStatus.active ?? 0),
+      sub: "参与 Step 2 符号初筛与裁定",
+      cls: "is-success",
+    },
+    {
+      label: "待审核（侦探发现）",
+      value: String(byStatus.pending_review ?? 0),
+      sub: `侦探累计发现 ${bySource.detective_auto ?? 0} 条`,
+      cls: (byStatus.pending_review ?? 0) > 0 ? "is-warning" : "",
+    },
+    {
+      label: "累计命中数",
+      value: String(stats.total_hits ?? 0),
+      sub: `已禁用 ${byStatus.disabled ?? 0} 条`,
+      cls: "",
+    },
+  ];
+
+  els.charKbKpiGrid.replaceChildren();
+  for (const item of kpis) {
+    const card = document.createElement("div");
+    card.className = `charkb-kpi-card${item.cls ? ` ${item.cls}` : ""}`;
+    const lbl = document.createElement("div");
+    lbl.className = "charkb-kpi-label";
+    lbl.textContent = item.label;
+    const val = document.createElement("div");
+    val.className = "charkb-kpi-value mono";
+    val.textContent = item.value;
+    const sub = document.createElement("div");
+    sub.className = "charkb-kpi-sub";
+    sub.textContent = item.sub;
+    card.append(lbl, val, sub);
+    els.charKbKpiGrid.appendChild(card);
+  }
+
+  if (els.charKbPipelineBadges) {
+    els.charKbPipelineBadges.replaceChildren();
+    const pipe = state.charKbPipeline || {};
+    const badges = [
+      {
+        on: Boolean(pipe.wd_tagger_enabled),
+        text: pipe.wd_tagger_enabled
+          ? `WD-Tagger 已开启（直出阈值 ${pipe.wd_char_threshold ?? 0.85}）`
+          : "WD-Tagger 未开启",
+      },
+      {
+        on: Boolean(pipe.character_kb_enabled),
+        text: pipe.character_kb_enabled ? "角色库初筛 已开启" : "角色库初筛 未开启",
+      },
+      {
+        on: Boolean(pipe.detective_enabled),
+        text: pipe.detective_enabled
+          ? `异步侦探 已开启（每日上限 ${pipe.detective_daily_limit ?? 20}）`
+          : "异步侦探 未开启",
+      },
+    ];
+    for (const b of badges) {
+      const span = document.createElement("span");
+      span.className = `charkb-pipe-badge ${b.on ? "is-on" : "is-off"}`;
+      const dot = document.createElement("span");
+      dot.className = "charkb-pipe-dot";
+      dot.setAttribute("aria-hidden", "true");
+      const txt = document.createElement("span");
+      txt.textContent = b.text;
+      span.append(dot, txt);
+      els.charKbPipelineBadges.appendChild(span);
+    }
+  }
+}
+
+function buildCharKbCard(item) {
+  const card = document.createElement("article");
+  const statusCls =
+    item.status === "pending_review"
+      ? " is-pending"
+      : item.status === "disabled"
+        ? " is-disabled"
+        : "";
+  card.className = `charkb-card${statusCls}`;
+
+  const head = document.createElement("div");
+  head.className = "charkb-card-head";
+
+  const thumbWrap = document.createElement("div");
+  thumbWrap.className = "charkb-thumb-wrap";
+  renderCharKbAvatarBox(thumbWrap, item.sample_sha256, item.name);
+
+  const info = document.createElement("div");
+  info.className = "charkb-head-info";
+
+  const nameRow = document.createElement("div");
+  nameRow.className = "charkb-name-row";
+  const nameEl = document.createElement("span");
+  nameEl.className = "charkb-name";
+  nameEl.textContent = item.name || item.id;
+  nameRow.appendChild(nameEl);
+  if (item.work) {
+    const workBadge = document.createElement("span");
+    workBadge.className = "charkb-work-badge";
+    workBadge.textContent = item.work;
+    nameRow.appendChild(workBadge);
+  }
+  info.appendChild(nameRow);
+
+  if (Array.isArray(item.aliases) && item.aliases.length > 0) {
+    const aliasEl = document.createElement("div");
+    aliasEl.className = "charkb-aliases";
+    aliasEl.textContent = `别名：${item.aliases.join(" / ")}`;
+    info.appendChild(aliasEl);
+  }
+
+  const metaRow = document.createElement("div");
+  metaRow.className = "charkb-meta-row";
+
+  const stMeta = CHARKB_STATUS_META[item.status] || {
+    label: item.status || "未知",
+    cls: "charkb-badge-disabled",
+  };
+  const stBadge = document.createElement("span");
+  stBadge.className = `charkb-badge ${stMeta.cls}`;
+  stBadge.textContent = stMeta.label;
+  metaRow.appendChild(stBadge);
+
+  const srcBadge = document.createElement("span");
+  srcBadge.className = "charkb-badge charkb-badge-source";
+  srcBadge.textContent = CHARKB_SOURCE_LABELS[item.source] || item.source || "manual";
+  metaRow.appendChild(srcBadge);
+
+  const hitsBadge = document.createElement("span");
+  hitsBadge.className = "charkb-badge charkb-badge-hits mono";
+  hitsBadge.textContent = `命中 ${item.hit_count ?? 0}`;
+  metaRow.appendChild(hitsBadge);
+
+  if (item.wd_tag) {
+    const wdBadge = document.createElement("span");
+    wdBadge.className = "charkb-badge charkb-badge-wdtag mono";
+    wdBadge.title = "WD-Tagger 词表直出绑定";
+    wdBadge.textContent = `wd:${item.wd_tag}`;
+    metaRow.appendChild(wdBadge);
+  }
+  info.appendChild(metaRow);
+  head.append(thumbWrap, info);
+  card.appendChild(head);
+
+  if (Array.isArray(item.core_wd_tags) && item.core_wd_tags.length > 0) {
+    const tagsWrap = document.createElement("div");
+    tagsWrap.className = "charkb-tags-wrap";
+    for (const tag of item.core_wd_tags) {
+      const pill = document.createElement("span");
+      pill.className = "charkb-tag-pill mono";
+      pill.textContent = tag;
+      tagsWrap.appendChild(pill);
+    }
+    card.appendChild(tagsWrap);
+  }
+
+  const traits = item.traits && typeof item.traits === "object" ? item.traits : {};
+  const visibleTraits = CHARKB_TRAIT_FIELDS.filter(
+    ([k]) => typeof traits[k] === "string" && traits[k].trim()
+  );
+  if (visibleTraits.length > 0) {
+    const tGrid = document.createElement("div");
+    tGrid.className = "charkb-traits-grid";
+    for (const [k, label] of visibleTraits) {
+      const tItem = document.createElement("div");
+      tItem.className = "charkb-trait-item";
+      const tLbl = document.createElement("span");
+      tLbl.className = "charkb-trait-label";
+      tLbl.textContent = label;
+      const tVal = document.createElement("span");
+      tVal.className = "charkb-trait-val";
+      tVal.textContent = traits[k].trim();
+      tItem.append(tLbl, tVal);
+      tGrid.appendChild(tItem);
+    }
+    card.appendChild(tGrid);
+  }
+
+  const mustList = Array.isArray(traits.must_match)
+    ? traits.must_match.filter((x) => typeof x === "string" && x.trim())
+    : [];
+  const antiList = Array.isArray(traits.anti_confusion)
+    ? traits.anti_confusion.filter((x) => typeof x === "string" && x.trim())
+    : [];
+  if (mustList.length > 0 || antiList.length > 0) {
+    const rulesStack = document.createElement("div");
+    rulesStack.className = "charkb-rules-stack";
+    if (mustList.length > 0) {
+      const box = document.createElement("div");
+      box.className = "charkb-rule-box is-must";
+      const title = document.createElement("div");
+      title.className = "charkb-rule-title";
+      title.textContent = `必中硬特征 (${mustList.length})`;
+      const ul = document.createElement("ul");
+      ul.className = "charkb-rule-list";
+      for (const rule of mustList) {
+        const li = document.createElement("li");
+        li.textContent = rule;
+        ul.appendChild(li);
+      }
+      box.append(title, ul);
+      rulesStack.appendChild(box);
+    }
+    if (antiList.length > 0) {
+      const box = document.createElement("div");
+      box.className = "charkb-rule-box is-anti";
+      const title = document.createElement("div");
+      title.className = "charkb-rule-title";
+      title.textContent = `一票否决防混淆 (${antiList.length})`;
+      const ul = document.createElement("ul");
+      ul.className = "charkb-rule-list";
+      for (const rule of antiList) {
+        const li = document.createElement("li");
+        li.textContent = rule;
+        ul.appendChild(li);
+      }
+      box.append(title, ul);
+      rulesStack.appendChild(box);
+    }
+    card.appendChild(rulesStack);
+  }
+
+  if (item.lore_and_memes) {
+    const lore = document.createElement("div");
+    lore.className = "charkb-lore";
+    lore.textContent = item.lore_and_memes;
+    card.appendChild(lore);
+  }
+
+  const actions = document.createElement("div");
+  actions.className = "charkb-card-actions";
+
+  if (item.status === "pending_review") {
+    const approveBtn = document.createElement("button");
+    approveBtn.type = "button";
+    approveBtn.className = "btn btn-sm charkb-btn-approve";
+    approveBtn.textContent = "通过审核";
+    approveBtn.addEventListener("click", () => {
+      void handleCharKbSetStatus(
+        item.id,
+        "active",
+        `已通过「${item.name}」审核并启用。`,
+        approveBtn
+      );
+    });
+    actions.appendChild(approveBtn);
+  }
+
+  const editBtn = document.createElement("button");
+  editBtn.type = "button";
+  editBtn.className = "btn btn-secondary btn-sm";
+  editBtn.textContent = "编辑";
+  editBtn.addEventListener("click", () => openCharKbModal("edit", item));
+  actions.appendChild(editBtn);
+
+  const toggleBtn = document.createElement("button");
+  toggleBtn.type = "button";
+  toggleBtn.className = "btn btn-secondary btn-sm";
+  const nextStatus = item.status === "disabled" ? "active" : "disabled";
+  toggleBtn.textContent = item.status === "disabled" ? "启用" : "禁用";
+  toggleBtn.addEventListener("click", () => {
+    void handleCharKbSetStatus(
+      item.id,
+      nextStatus,
+      nextStatus === "active"
+        ? `已启用「${item.name}」。`
+        : `已禁用「${item.name}」。`,
+      toggleBtn
+    );
+  });
+  actions.appendChild(toggleBtn);
+
+  const delBtn = document.createElement("button");
+  delBtn.type = "button";
+  delBtn.className = "btn btn-danger btn-sm";
+  delBtn.textContent = "删除";
+  delBtn.addEventListener("click", () => {
+    void handleCharKbDelete(item, delBtn);
+  });
+  actions.appendChild(delBtn);
+
+  card.appendChild(actions);
+  return card;
+}
+
+function renderCharKbGrid() {
+  if (!els.charKbGrid) return;
+  els.charKbGrid.replaceChildren();
+  if (els.charKbResultCount) {
+    els.charKbResultCount.textContent = `${state.charKbTotal} 条`;
+  }
+  if (state.charKbLoading && state.charKbItems.length === 0) {
+    const loading = document.createElement("div");
+    loading.className = "loading-state";
+    loading.textContent = "正在加载角色知识库...";
+    els.charKbGrid.appendChild(loading);
+    return;
+  }
+  if (state.charKbError && state.charKbItems.length === 0) {
+    const errBox = document.createElement("div");
+    errBox.className = "loading-state";
+    errBox.textContent = state.charKbError;
+    els.charKbGrid.appendChild(errBox);
+    return;
+  }
+  if (!state.charKbItems.length) {
+    const empty = document.createElement("div");
+    empty.className = "loading-state";
+    empty.textContent =
+      state.charKbQuery || state.charKbStatus || state.charKbSource
+        ? "当前筛选条件下没有匹配的角色卡片。"
+        : "角色知识库暂无条目，点击右上角「+ 新建角色」开始录入。";
+    els.charKbGrid.appendChild(empty);
+    return;
+  }
+  for (const item of state.charKbItems) {
+    els.charKbGrid.appendChild(buildCharKbCard(item));
+  }
+}
+
+async function loadCharacterKb() {
+  const seq = ++state.charKbReqSeq;
+  state.charKbLoading = true;
+  state.charKbError = "";
+  if (state.charKbItems.length === 0 && els.charKbGrid) {
+    renderCharKbGrid();
+  }
+  const params = new URLSearchParams();
+  if (state.charKbStatus) params.set("status", state.charKbStatus);
+  if (state.charKbSource) params.set("source", state.charKbSource);
+  if (state.charKbQuery) params.set("q", state.charKbQuery);
+  params.set("limit", "200");
+  try {
+    const res = await apiFetch(`/api/character-kb?${params.toString()}`);
+    if (seq !== state.charKbReqSeq) return;
+    if (res.status === 401) {
+      state.charKbLoading = false;
+      state.charKbError = "需要身份验证后才能查看角色知识库，请先登录。";
+      if (state.charKbStats === null) {
+        renderCharKbSummary();
+      }
+      renderCharKbGrid();
+      openAuthModal();
+      return;
+    }
+    if (!res.ok || !res.data) {
+      const msg = (res.data && res.data.detail) || "加载角色知识库失败。";
+      state.charKbLoading = false;
+      state.charKbError = msg;
+      if (state.charKbStats === null) {
+        renderCharKbSummary();
+      }
+      renderCharKbGrid();
+      showToast(msg, "danger");
+      return;
+    }
+    state.charKbLoading = false;
+    state.charKbError = "";
+    state.charKbItems = Array.isArray(res.data.characters)
+      ? res.data.characters
+      : [];
+    state.charKbTotal = Number(res.data.total ?? state.charKbItems.length);
+    state.charKbStats = res.data.stats || null;
+    state.charKbPipeline = res.data.pipeline || null;
+    renderCharKbSummary();
+    renderCharKbGrid();
+  } catch (err) {
+    if (seq !== state.charKbReqSeq) return;
+    const msg = `加载角色知识库失败：${err.message || err}`;
+    state.charKbLoading = false;
+    state.charKbError = msg;
+    if (state.charKbStats === null) {
+      renderCharKbSummary();
+    }
+    renderCharKbGrid();
+    showToast(msg, "danger");
+  } finally {
+    if (seq === state.charKbReqSeq) {
+      state.charKbLoading = false;
+    }
+  }
+}
+
+async function handleCharKbSetStatus(charId, newStatus, successMsg, triggerBtn = null) {
+  if (triggerBtn) {
+    if (triggerBtn.disabled) return;
+    triggerBtn.disabled = true;
+  }
+  try {
+    const res = await apiFetch(
+      `/api/character-kb/${encodeURIComponent(charId)}/status`,
+      {
+        method: "POST",
+        body: JSON.stringify({ status: newStatus }),
+      }
+    );
+    if (res.status === 401) {
+      openAuthModal();
+      return;
+    }
+    if (!res.ok) {
+      showToast((res.data && res.data.detail) || "更新角色状态失败。", "danger");
+      return;
+    }
+    showToast(successMsg || "已更新角色状态。", "success");
+    await loadCharacterKb();
+  } catch (err) {
+    showToast(`更新状态失败：${err.message || err}`, "danger");
+  } finally {
+    if (triggerBtn && triggerBtn.isConnected) {
+      triggerBtn.disabled = false;
+    }
+  }
+}
+
+async function handleCharKbDelete(item, triggerBtn = null) {
+  if (triggerBtn && triggerBtn.disabled) return;
+  if (!window.confirm(`确定要删除角色「${item.name}」(${item.id}) 吗？此操作不可撤销。`)) {
+    return;
+  }
+  if (triggerBtn) triggerBtn.disabled = true;
+  try {
+    const res = await apiFetch(
+      `/api/character-kb/${encodeURIComponent(item.id)}`,
+      { method: "DELETE" }
+    );
+    if (res.status === 401) {
+      openAuthModal();
+      return;
+    }
+    if (!res.ok) {
+      showToast((res.data && res.data.detail) || "删除角色失败。", "danger");
+      return;
+    }
+    showToast(`已删除角色「${item.name}」。`, "success");
+    await loadCharacterKb();
+  } catch (err) {
+    showToast(`删除角色失败：${err.message || err}`, "danger");
+  } finally {
+    if (triggerBtn && triggerBtn.isConnected) {
+      triggerBtn.disabled = false;
+    }
+  }
+}
+
+function setCharKbModalError(msg) {
+  if (!els.charKbModalError) return;
+  if (msg) {
+    els.charKbModalError.textContent = msg;
+    els.charKbModalError.classList.remove("hidden");
+  } else {
+    els.charKbModalError.textContent = "";
+    els.charKbModalError.classList.add("hidden");
+  }
+}
+
+function restoreCharKbFocus() {
+  const target = state.charKbLastFocusEl;
+  state.charKbLastFocusEl = null;
+  if (target && target.isConnected && typeof target.focus === "function") {
+    target.focus();
+  }
+}
+
+function openCharKbModal(mode, item = null) {
+  if (!els.charKbModal) return;
+  state.charKbLastFocusEl =
+    document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  state.charKbModal = {
+    mode,
+    charId: mode === "edit" && item ? item.id : "",
+  };
+  setCharKbModalError("");
+  const isEdit = mode === "edit" && item !== null;
+  els.charKbModalTitle.textContent = isEdit
+    ? `编辑角色：${item.name}`
+    : "新建角色卡片";
+  els.charKbFieldName.value = isEdit ? item.name || "" : "";
+  els.charKbFieldWork.value = isEdit ? item.work || "" : "";
+  els.charKbFieldId.value = isEdit ? item.id || "" : "";
+  els.charKbFieldId.readOnly = isEdit;
+  els.charKbFieldWdTag.value = isEdit ? item.wd_tag || "" : "";
+  els.charKbFieldStatus.value = isEdit ? item.status || "active" : "active";
+  els.charKbFieldSource.value = isEdit ? item.source || "manual" : "manual";
+  els.charKbFieldAliases.value =
+    isEdit && Array.isArray(item.aliases) ? item.aliases.join(", ") : "";
+  els.charKbFieldCoreTags.value =
+    isEdit && Array.isArray(item.core_wd_tags)
+      ? item.core_wd_tags.join(", ")
+      : "";
+  els.charKbFieldSha256.value = isEdit ? item.sample_sha256 || "" : "";
+
+  const traits = isEdit && item.traits && typeof item.traits === "object" ? item.traits : {};
+  els.charKbFieldHair.value = traits.hair || "";
+  els.charKbFieldEyes.value = traits.eyes || "";
+  els.charKbFieldEars.value = traits.ears_or_horns || "";
+  els.charKbFieldHeadwear.value = traits.headwear || "";
+  els.charKbFieldOutfit.value = traits.outfit || "";
+  els.charKbFieldDistinguishing.value = traits.distinguishing || "";
+  els.charKbFieldMustMatch.value = Array.isArray(traits.must_match)
+    ? traits.must_match.join("\n")
+    : "";
+  els.charKbFieldAntiConfusion.value = Array.isArray(traits.anti_confusion)
+    ? traits.anti_confusion.join("\n")
+    : "";
+  els.charKbFieldLore.value = isEdit ? item.lore_and_memes || "" : "";
+
+  renderCharKbAvatarBox(
+    els.charKbModalAvatar,
+    els.charKbFieldSha256.value,
+    els.charKbFieldName.value || "角"
+  );
+  els.charKbModal.classList.remove("hidden");
+  els.charKbFieldName.focus();
+}
+
+function closeCharKbModal(force = false) {
+  if (!force && state.charKbSaving) return;
+  state.charKbModal = null;
+  if (els.charKbModal) {
+    els.charKbModal.classList.add("hidden");
+  }
+  setCharKbModalError("");
+  restoreCharKbFocus();
+}
+
+async function handleCharKbSave(ev) {
+  ev.preventDefault();
+  if (!state.charKbModal || state.charKbSaving) return;
+  const name = els.charKbFieldName.value.trim();
+  if (!name) {
+    setCharKbModalError("请填写角色名称。");
+    els.charKbFieldName.focus();
+    return;
+  }
+  const sha256 = els.charKbFieldSha256.value.trim();
+  if (sha256 && !CHARKB_SHA256_RE.test(sha256)) {
+    setCharKbModalError("参考图 SHA-256 必须为空或 64 位小写十六进制哈希。");
+    els.charKbFieldSha256.focus();
+    return;
+  }
+
+  const traits = {};
+  const traitInputs = [
+    ["hair", els.charKbFieldHair],
+    ["eyes", els.charKbFieldEyes],
+    ["ears_or_horns", els.charKbFieldEars],
+    ["headwear", els.charKbFieldHeadwear],
+    ["outfit", els.charKbFieldOutfit],
+    ["distinguishing", els.charKbFieldDistinguishing],
+  ];
+  for (const [k, inputEl] of traitInputs) {
+    const val = inputEl.value.trim();
+    if (val) traits[k] = val;
+  }
+  const mustMatch = splitLineList(els.charKbFieldMustMatch.value);
+  if (mustMatch.length > 0) traits.must_match = mustMatch;
+  const antiConfusion = splitLineList(els.charKbFieldAntiConfusion.value);
+  if (antiConfusion.length > 0) traits.anti_confusion = antiConfusion;
+
+  const payload = {
+    name,
+    work: els.charKbFieldWork.value.trim(),
+    wd_tag: els.charKbFieldWdTag.value.trim(),
+    status: els.charKbFieldStatus.value,
+    source: els.charKbFieldSource.value,
+    aliases: splitCommaOrLineList(els.charKbFieldAliases.value),
+    core_wd_tags: splitCommaOrLineList(els.charKbFieldCoreTags.value),
+    sample_sha256: sha256,
+    traits,
+    lore_and_memes: els.charKbFieldLore.value.trim(),
+  };
+  if (state.charKbModal.mode === "create") {
+    const customId = els.charKbFieldId.value.trim();
+    if (customId) payload.id = customId;
+  }
+
+  state.charKbSaving = true;
+  els.charKbModalSave.disabled = true;
+  setCharKbModalError("");
+  try {
+    const isEdit = state.charKbModal.mode === "edit";
+    const url = isEdit
+      ? `/api/character-kb/${encodeURIComponent(state.charKbModal.charId)}`
+      : "/api/character-kb";
+    const res = await apiFetch(url, {
+      method: isEdit ? "PUT" : "POST",
+      body: JSON.stringify(payload),
+    });
+    if (res.status === 401) {
+      openAuthModal();
+      return;
+    }
+    if (!res.ok) {
+      setCharKbModalError((res.data && res.data.detail) || "保存角色失败。");
+      return;
+    }
+    closeCharKbModal(true);
+    showToast(isEdit ? `已更新角色「${name}」。` : `已新建角色「${name}」。`, "success");
+    await loadCharacterKb();
+  } catch (err) {
+    setCharKbModalError(`保存失败：${err.message || err}`);
+  } finally {
+    state.charKbSaving = false;
+    els.charKbModalSave.disabled = false;
+  }
+}
+
+function setCharKbInvError(msg) {
+  if (!els.charKbInvError) return;
+  if (msg) {
+    els.charKbInvError.textContent = msg;
+    els.charKbInvError.classList.remove("hidden");
+  } else {
+    els.charKbInvError.textContent = "";
+    els.charKbInvError.classList.add("hidden");
+  }
+}
+
+function openCharKbInvestigateModal() {
+  if (!els.charKbInvModal) return;
+  state.charKbLastFocusEl =
+    document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  state.charKbInvestigateOpen = true;
+  state.charKbInvReqSeq += 1;
+  setCharKbInvError("");
+  if (els.charKbInvResult) {
+    els.charKbInvResult.replaceChildren();
+    els.charKbInvResult.classList.add("hidden");
+  }
+  renderCharKbAvatarBox(
+    els.charKbInvAvatar,
+    els.charKbInvSha256 ? els.charKbInvSha256.value : "",
+    "查"
+  );
+  els.charKbInvModal.classList.remove("hidden");
+  if (els.charKbInvSha256) els.charKbInvSha256.focus();
+}
+
+function closeCharKbInvestigateModal() {
+  state.charKbInvestigateOpen = false;
+  state.charKbInvReqSeq += 1;
+  if (els.charKbInvModal) {
+    els.charKbInvModal.classList.add("hidden");
+  }
+  setCharKbInvError("");
+  restoreCharKbFocus();
+}
+
+function renderCharKbInvestigateResult(data) {
+  if (!els.charKbInvResult) return;
+  els.charKbInvResult.replaceChildren();
+  els.charKbInvResult.classList.remove("hidden");
+
+  if (data.mode === "preview") {
+    if (!data.wd_available) {
+      const msg = document.createElement("div");
+      msg.textContent = data.message || "WD-Tagger 当前不可用。";
+      els.charKbInvResult.appendChild(msg);
+      return;
+    }
+    const wd = data.wd_result || {};
+    const sec1 = document.createElement("div");
+    sec1.className = "charkb-inv-section";
+    const t1 = document.createElement("div");
+    t1.className = "charkb-inv-section-title";
+    t1.textContent = `WD-Tagger 推理结果（${wd.infer_ms ?? 0} ms · 动漫角色：${wd.is_anime_character ? "是" : "否"}）`;
+    sec1.appendChild(t1);
+
+    if (wd.top_character) {
+      const topRow = document.createElement("div");
+      topRow.className = "mono";
+      topRow.textContent = `Top Character: ${wd.top_character} (${Number(wd.top_character_prob || 0).toFixed(3)})`;
+      sec1.appendChild(topRow);
+    }
+    if (data.direct_match) {
+      const dm = document.createElement("div");
+      dm.textContent = `词表直出命中知识库：${data.direct_match.name} (${data.direct_match.work || "未知作品"})`;
+      sec1.appendChild(dm);
+    }
+    const tags = wd.general_tags && typeof wd.general_tags === "object"
+      ? Object.entries(wd.general_tags)
+      : [];
+    if (tags.length > 0) {
+      const pills = document.createElement("div");
+      pills.className = "charkb-tags-wrap";
+      for (const [k, v] of tags.slice(0, 24)) {
+        const p = document.createElement("span");
+        p.className = "charkb-tag-pill mono";
+        p.textContent = `${k} ${Number(v).toFixed(2)}`;
+        pills.appendChild(p);
+      }
+      sec1.appendChild(pills);
+    }
+    els.charKbInvResult.appendChild(sec1);
+
+    const sec2 = document.createElement("div");
+    sec2.className = "charkb-inv-section";
+    const cands = Array.isArray(data.kb_candidates) ? data.kb_candidates : [];
+    const t2 = document.createElement("div");
+    t2.className = "charkb-inv-section-title";
+    t2.textContent = `Step 2 符号初筛候选（${cands.length} 条）`;
+    sec2.appendChild(t2);
+
+    if (cands.length === 0) {
+      const none = document.createElement("div");
+      none.textContent = "未命中任何活跃角色卡片。";
+      sec2.appendChild(none);
+    } else {
+      for (const c of cands) {
+        const row = document.createElement("div");
+        row.className = "charkb-inv-cand";
+        const ch = c.character || {};
+        const head = document.createElement("div");
+        head.textContent = `${ch.name || ch.id} (${ch.work || "未知作品"}) — 分数 ${Number(c.score || 0).toFixed(3)} · 命中 ${c.matched_count || 0} 标签`;
+        row.appendChild(head);
+        if (Array.isArray(c.matched_tags) && c.matched_tags.length > 0) {
+          const mp = document.createElement("div");
+          mp.className = "charkb-tags-wrap";
+          for (const mt of c.matched_tags) {
+            const pill = document.createElement("span");
+            pill.className = "charkb-tag-pill mono";
+            pill.textContent = mt;
+            mp.appendChild(pill);
+          }
+          row.appendChild(mp);
+        }
+        sec2.appendChild(row);
+      }
+    }
+    els.charKbInvResult.appendChild(sec2);
+    return;
+  }
+
+  const outcome = data.outcome || {};
+  const sec = document.createElement("div");
+  sec.className = "charkb-inv-section";
+  const title = document.createElement("div");
+  title.className = "charkb-inv-section-title";
+  title.textContent = `侦探查证结果：${outcome.status || "unknown"}`;
+  sec.appendChild(title);
+
+  if (outcome.reason) {
+    const r = document.createElement("div");
+    r.textContent = `结论说明：${outcome.reason}`;
+    sec.appendChild(r);
+  }
+  if (Array.isArray(outcome.search_queries) && outcome.search_queries.length > 0) {
+    const q = document.createElement("div");
+    q.textContent = `检索词：${outcome.search_queries.join(" / ")}（命中 ${outcome.search_hits ?? 0} 次）`;
+    sec.appendChild(q);
+  }
+  if (Array.isArray(outcome.verified_evidence) && outcome.verified_evidence.length > 0) {
+    const ul = document.createElement("ul");
+    ul.className = "charkb-rule-list";
+    for (const ev of outcome.verified_evidence) {
+      const li = document.createElement("li");
+      li.textContent = ev;
+      ul.appendChild(li);
+    }
+    sec.appendChild(ul);
+  }
+  if (data.character) {
+    const saved = document.createElement("div");
+    saved.className = "charkb-inv-cand";
+    const ch = data.character;
+    saved.textContent = `关联角色卡片：${ch.name}（${ch.work || "未知作品"} · 状态 ${ch.status}）`;
+    sec.appendChild(saved);
+  }
+  els.charKbInvResult.appendChild(sec);
+}
+
+async function runCharKbInvestigate(mode) {
+  if (state.charKbInvestigating) return;
+  const sha256 = (els.charKbInvSha256 ? els.charKbInvSha256.value : "").trim();
+  if (!CHARKB_SHA256_RE.test(sha256)) {
+    setCharKbInvError("请输入合法的 64 位小写十六进制 SHA-256。");
+    return;
+  }
+  const recentWorks = splitCommaOrLineList(
+    els.charKbInvWorks ? els.charKbInvWorks.value : ""
+  );
+  const hint = (els.charKbInvHint ? els.charKbInvHint.value : "").trim();
+
+  const reqSeq = ++state.charKbInvReqSeq;
+  state.charKbInvestigating = true;
+  setCharKbInvError("");
+  if (els.charKbInvBtnPreview) els.charKbInvBtnPreview.disabled = true;
+  if (els.charKbInvBtnDetective) els.charKbInvBtnDetective.disabled = true;
+  if (els.charKbInvResult) {
+    els.charKbInvResult.replaceChildren();
+    els.charKbInvResult.classList.remove("hidden");
+    const loading = document.createElement("div");
+    loading.className = "loading-state";
+    loading.textContent =
+      mode === "detective"
+        ? "正在执行多模态特征提取、联网检索与反证核验，请稍候..."
+        : "正在运行 WD-Tagger 推理与符号初筛...";
+    els.charKbInvResult.appendChild(loading);
+  }
+
+  try {
+    const res = await apiFetch("/api/character-kb/investigate", {
+      method: "POST",
+      body: JSON.stringify({
+        sha256,
+        mode,
+        recent_works: recentWorks,
+        hint,
+      }),
+    });
+    if (reqSeq !== state.charKbInvReqSeq || !state.charKbInvestigateOpen) {
+      return;
+    }
+    if (res.status === 401) {
+      openAuthModal();
+      return;
+    }
+    if (!res.ok || !res.data) {
+      if (els.charKbInvResult) els.charKbInvResult.classList.add("hidden");
+      setCharKbInvError((res.data && res.data.detail) || "查图请求失败。");
+      return;
+    }
+    renderCharKbInvestigateResult(res.data);
+    if (
+      mode === "detective" &&
+      res.data.outcome &&
+      res.data.outcome.status === "saved"
+    ) {
+      showToast("侦探查证通过并已写入角色知识库！", "success");
+      await loadCharacterKb();
+    }
+  } catch (err) {
+    if (reqSeq !== state.charKbInvReqSeq || !state.charKbInvestigateOpen) {
+      return;
+    }
+    if (els.charKbInvResult) els.charKbInvResult.classList.add("hidden");
+    setCharKbInvError(`查图失败：${err.message || err}`);
+  } finally {
+    state.charKbInvestigating = false;
+    if (els.charKbInvBtnPreview) els.charKbInvBtnPreview.disabled = false;
+    if (els.charKbInvBtnDetective) els.charKbInvBtnDetective.disabled = false;
+  }
+}
+
 /* ---------- Event Listeners ---------- */
 
 function bindEvents() {
@@ -11324,6 +12321,135 @@ function bindEvents() {
   }
   if (els.modeMemories) {
     els.modeMemories.addEventListener("click", () => switchPage("memories"));
+  }
+  if (els.modeCharacterKb) {
+    els.modeCharacterKb.addEventListener("click", () => switchPage("character-kb"));
+  }
+  if (els.btnCharKbRefresh) {
+    els.btnCharKbRefresh.addEventListener("click", () => {
+      void loadCharacterKb();
+    });
+  }
+  if (els.btnCharKbCreate) {
+    els.btnCharKbCreate.addEventListener("click", () => {
+      openCharKbModal("create");
+    });
+  }
+  if (els.btnCharKbInvestigate) {
+    els.btnCharKbInvestigate.addEventListener("click", () => {
+      openCharKbInvestigateModal();
+    });
+  }
+  if (els.charKbSearch) {
+    els.charKbSearch.addEventListener("input", () => {
+      state.charKbQuery = els.charKbSearch.value.trim();
+      if (state.charKbSearchTimer) {
+        window.clearTimeout(state.charKbSearchTimer);
+      }
+      state.charKbSearchTimer = window.setTimeout(() => {
+        state.charKbSearchTimer = null;
+        void loadCharacterKb();
+      }, 240);
+    });
+  }
+  if (els.charKbStatusTabs) {
+    els.charKbStatusTabs.addEventListener("click", (ev) => {
+      const btn =
+        ev.target instanceof Element
+          ? ev.target.closest("[data-charkb-status]")
+          : null;
+      if (!btn) return;
+      const val = btn.getAttribute("data-charkb-status") || "";
+      state.charKbStatus = val;
+      for (const tab of els.charKbStatusTabs.querySelectorAll(
+        "[data-charkb-status]"
+      )) {
+        const active = (tab.getAttribute("data-charkb-status") || "") === val;
+        tab.classList.toggle("active", active);
+        tab.setAttribute("aria-selected", String(active));
+      }
+      void loadCharacterKb();
+    });
+  }
+  if (els.charKbSourceTabs) {
+    els.charKbSourceTabs.addEventListener("click", (ev) => {
+      const btn =
+        ev.target instanceof Element
+          ? ev.target.closest("[data-charkb-source]")
+          : null;
+      if (!btn) return;
+      const val = btn.getAttribute("data-charkb-source") || "";
+      state.charKbSource = val;
+      for (const tab of els.charKbSourceTabs.querySelectorAll(
+        "[data-charkb-source]"
+      )) {
+        const active = (tab.getAttribute("data-charkb-source") || "") === val;
+        tab.classList.toggle("active", active);
+        tab.setAttribute("aria-selected", String(active));
+      }
+      void loadCharacterKb();
+    });
+  }
+  if (els.charKbForm) {
+    els.charKbForm.addEventListener("submit", handleCharKbSave);
+  }
+  if (els.charKbModalCancel) {
+    els.charKbModalCancel.addEventListener("click", closeCharKbModal);
+  }
+  if (els.charKbModal) {
+    els.charKbModal.addEventListener("click", (ev) => {
+      if (ev.target === els.charKbModal) closeCharKbModal();
+    });
+  }
+  if (els.charKbFieldSha256) {
+    els.charKbFieldSha256.addEventListener("input", () => {
+      renderCharKbAvatarBox(
+        els.charKbModalAvatar,
+        els.charKbFieldSha256.value,
+        (els.charKbFieldName && els.charKbFieldName.value) || "角"
+      );
+    });
+  }
+  if (els.charKbFieldName) {
+    els.charKbFieldName.addEventListener("input", () => {
+      if (
+        !els.charKbFieldSha256 ||
+        !CHARKB_SHA256_RE.test(els.charKbFieldSha256.value.trim())
+      ) {
+        renderCharKbAvatarBox(
+          els.charKbModalAvatar,
+          "",
+          els.charKbFieldName.value || "角"
+        );
+      }
+    });
+  }
+  if (els.charKbInvClose) {
+    els.charKbInvClose.addEventListener("click", closeCharKbInvestigateModal);
+  }
+  if (els.charKbInvModal) {
+    els.charKbInvModal.addEventListener("click", (ev) => {
+      if (ev.target === els.charKbInvModal) closeCharKbInvestigateModal();
+    });
+  }
+  if (els.charKbInvSha256) {
+    els.charKbInvSha256.addEventListener("input", () => {
+      renderCharKbAvatarBox(
+        els.charKbInvAvatar,
+        els.charKbInvSha256.value,
+        "查"
+      );
+    });
+  }
+  if (els.charKbInvBtnPreview) {
+    els.charKbInvBtnPreview.addEventListener("click", () => {
+      void runCharKbInvestigate("preview");
+    });
+  }
+  if (els.charKbInvBtnDetective) {
+    els.charKbInvBtnDetective.addEventListener("click", () => {
+      void runCharKbInvestigate("detective");
+    });
   }
   if (els.modeLogs) {
     els.modeLogs.addEventListener("click", () => switchPage("logs"));
@@ -11906,6 +13032,8 @@ function bindEvents() {
         await loadUsage();
       } else if (state.activePage === "model-calls") {
         await loadModelCallsPage({ reset: true });
+      } else if (state.activePage === "character-kb") {
+        await loadCharacterKb();
       }
       closeAuthModal();
       showToast("身份验证成功。", "success");
@@ -11972,6 +13100,16 @@ function bindEvents() {
     if (ev.key === "Escape" && state.personaModal) {
       ev.preventDefault();
       closePersonaModal();
+      return;
+    }
+    if (ev.key === "Escape" && state.charKbModal) {
+      ev.preventDefault();
+      closeCharKbModal();
+      return;
+    }
+    if (ev.key === "Escape" && state.charKbInvestigateOpen) {
+      ev.preventDefault();
+      closeCharKbInvestigateModal();
       return;
     }
     if (ev.key === "Escape" && state.promptModal) {

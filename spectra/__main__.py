@@ -250,6 +250,9 @@ async def _run_bot(
                 trace_payload_store=bot.trace_payload_store,
                 model_call_store=getattr(bot, "model_call_store", None),
                 usage_store=getattr(bot, "usage_store", None),
+                character_kb=getattr(bot, "character_kb", None),
+                wd_tagger=getattr(bot, "wd_tagger", None),
+                character_detective=getattr(bot, "character_detective", None),
                 uptime_provider=(
                     (lambda: (bot.started_at, bot.get_uptime_seconds()))
                     if hasattr(bot, "get_uptime_seconds")
