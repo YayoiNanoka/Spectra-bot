@@ -20,9 +20,10 @@ import os
 import re
 import ssl
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urlparse
 from urllib.request import url2pathname
 
@@ -38,6 +39,12 @@ from tenacity import (
 )
 from tenacity.wait import wait_base
 
+from spectra.character_kb import (
+    _GENERIC_NON_IDENTITY_TAGS,
+    CandidateMatch,
+    CharacterKB,
+    adjudicate_checklist,
+)
 from spectra.config import (
     DEFAULT_MONTAGE_PROMPT_NOTE,
     DEFAULT_VISION_CLASSIFY_PROMPT,
@@ -52,6 +59,10 @@ from spectra.db import Database
 from spectra.model_transport import emit_openai_sdk_call, parse_token_usage
 from spectra.providers import OpenAICompatProfile, resolve_openai_compat
 from spectra.usage import UsageCallback, UsageRecord, emit_usage
+from spectra.wd_tagger import WdTaggerEngine, WdTagResult
+
+if TYPE_CHECKING:
+    from spectra.character_detective import CharacterDetective
 
 logger = logging.getLogger(__name__)
 
@@ -67,6 +78,9 @@ _MIGRATIONS: tuple[str, ...] = (
     ALTER TABLE image_cache ADD COLUMN category TEXT NOT NULL DEFAULT '';
     ALTER TABLE image_cache ADD COLUMN ocr_text TEXT NOT NULL DEFAULT '';
     ALTER TABLE image_cache ADD COLUMN prompt_hash TEXT NOT NULL DEFAULT '';
+    """,
+    """
+    ALTER TABLE image_cache ADD COLUMN character_json TEXT NOT NULL DEFAULT '';
     """,
 )
 
@@ -640,40 +654,60 @@ class ImageCaptionResult:
     category: ImageCategory
     summary: str
     ocr_text: str = ""
+    character_name: str = ""
+    character_work: str = ""
+    character_source: str = ""
+    character_confidence: float = 0.0
+    wd_general_tags: tuple[str, ...] = ()
+    checklist_debug: dict[str, Any] | None = None
+
+    def _character_prefix_label(self) -> str:
+        name = self.character_name.strip()
+        if not name:
+            return ""
+        work = self.character_work.strip()
+        if work and work not in name:
+            return f"({name}·{work})"
+        return f"({name})"
 
     def format_tag(self, *, nsfw_mode: str = "sanitized") -> str:
         """Render the context tag injected into inbound message text."""
         summary = _normalize_caption(self.summary)
         ocr = _normalize_caption(self.ocr_text)
+        char_label = self._character_prefix_label()
         if self.category == "sticker":
+            head = f"表情包{char_label}"
             if summary:
                 if ocr and ocr not in summary:
-                    return f"[表情包: {summary}（配字：{ocr}）]"
-                return f"[表情包: {summary}]"
+                    return f"[{head}: {summary}（配字：{ocr}）]"
+                return f"[{head}: {summary}]"
             if ocr:
-                return f"[表情包: {ocr}]"
-            return "[表情包]"
+                return f"[{head}: {ocr}]"
+            return f"[{head}]"
         if self.category == "meme":
+            head = f"梗图{char_label}"
             if summary:
                 if ocr and ocr not in summary:
-                    return f"[梗图: {summary}（配字：{ocr}）]"
-                return f"[梗图: {summary}]"
+                    return f"[{head}: {summary}（配字：{ocr}）]"
+                return f"[{head}: {summary}]"
             if ocr:
-                return f"[梗图: {ocr}]"
-            return "[梗图]"
+                return f"[{head}: {ocr}]"
+            return f"[{head}]"
         if self.category == "nsfw":
             if nsfw_mode == "placeholder":
                 return "[擦边/色图]"
+            head = f"擦边/色图{char_label}"
             if summary:
-                return f"[擦边/色图: {summary}]"
-            return "[擦边/色图]"
+                return f"[{head}: {summary}]"
+            return f"[{head}]"
+        head = f"图片{char_label}"
         if summary:
             if ocr and ocr not in summary:
-                return f"[图片: {summary}（图中文字：{ocr}）]"
-            return f"[图片: {summary}]"
+                return f"[{head}: {summary}（图中文字：{ocr}）]"
+            return f"[{head}: {summary}]"
         if ocr:
-            return f"[图片: {ocr}]"
-        return "[图片]"
+            return f"[{head}: {ocr}]"
+        return f"[{head}]"
 
 
 def _compute_prompt_hash(*parts: str) -> str:
@@ -698,14 +732,13 @@ def _strip_json_fences(raw: str) -> str:
     return text
 
 
-def _parse_typed_caption(raw: str) -> ImageCaptionResult | None:
-    """Parse VLM JSON response into :class:`ImageCaptionResult`.
-
-    Gracefully degrades plain non-JSON text to ``category="other"``.
-    """
+def _parse_typed_caption_and_checklist(
+    raw: str,
+) -> tuple[ImageCaptionResult | None, list[dict[str, Any]]]:
+    """Parse VLM JSON response into result and optional checklist items."""
     cleaned = _strip_json_fences(raw)
     if not cleaned:
-        return None
+        return None, []
     parsed: Any = None
     try:
         parsed = json.loads(cleaned)
@@ -721,17 +754,171 @@ def _parse_typed_caption(raw: str) -> ImageCaptionResult | None:
         category = _normalize_category(parsed.get("category"))
         summary = _normalize_caption(str(parsed.get("summary") or ""))
         ocr_text = _normalize_caption(str(parsed.get("ocr_text") or ""))
+        raw_checklist = parsed.get("checklist")
+        checklist: list[dict[str, Any]] = []
+        if isinstance(raw_checklist, list):
+            checklist = [item for item in raw_checklist if isinstance(item, dict)]
         if not summary and not ocr_text and category != "nsfw":
-            return None
-        return ImageCaptionResult(
-            category=category,
-            summary=summary,
-            ocr_text=ocr_text,
+            return None, checklist
+        return (
+            ImageCaptionResult(
+                category=category,
+                summary=summary,
+                ocr_text=ocr_text,
+            ),
+            checklist,
         )
     fallback = _normalize_caption(raw)
     if not fallback:
-        return None
-    return ImageCaptionResult(category="other", summary=fallback)
+        return None, []
+    return ImageCaptionResult(category="other", summary=fallback), []
+
+
+def _parse_typed_caption(raw: str) -> ImageCaptionResult | None:
+    """Parse VLM JSON response into :class:`ImageCaptionResult`.
+
+    Gracefully degrades plain non-JSON text to ``category="other"``.
+    """
+    result, _ = _parse_typed_caption_and_checklist(raw)
+    return result
+
+
+def _serialize_character_meta(result: ImageCaptionResult) -> str:
+    if (
+        not result.character_name
+        and not result.character_work
+        and not result.character_source
+        and not result.wd_general_tags
+        and result.checklist_debug is None
+    ):
+        return ""
+    payload: dict[str, Any] = {
+        "character_name": result.character_name,
+        "character_work": result.character_work,
+        "character_source": result.character_source,
+        "character_confidence": result.character_confidence,
+        "wd_general_tags": list(result.wd_general_tags),
+    }
+    if result.checklist_debug is not None:
+        payload["checklist_debug"] = result.checklist_debug
+    return json.dumps(payload, ensure_ascii=False)
+
+
+def _deserialize_character_meta(raw: str) -> dict[str, Any]:
+    if not raw or not raw.strip():
+        return {}
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict):
+            return parsed
+    except json.JSONDecodeError:
+        pass
+    return {}
+
+
+def _format_wd_character_tag(tag: str) -> str:
+    return tag.strip().replace("_", " ")
+
+
+def _extract_informative_wd_tags(
+    wd_res: WdTagResult,
+    *,
+    limit: int = 18,
+) -> tuple[str, ...]:
+    tags: list[str] = []
+    for tag, _ in sorted(
+        wd_res.general_tags.items(),
+        key=lambda kv: kv[1],
+        reverse=True,
+    ):
+        if tag in _GENERIC_NON_IDENTITY_TAGS:
+            continue
+        tags.append(tag)
+        if len(tags) >= limit:
+            break
+    return tuple(tags)
+
+
+def _is_high_conf_solo_anime(wd_res: WdTagResult) -> bool:
+    if not wd_res.is_anime_character:
+        return False
+    solo_gender = max(
+        wd_res.general_tags.get("1girl", 0.0),
+        wd_res.general_tags.get("1boy", 0.0),
+    )
+    if solo_gender < 0.65:
+        return False
+    multi_prob = max(
+        (
+            wd_res.general_tags.get(t, 0.0)
+            for t in (
+                "multiple_girls",
+                "multiple_boys",
+                "2girls",
+                "2boys",
+                "3girls",
+                "3boys",
+                "4girls",
+                "5girls",
+                "6+girls",
+            )
+        ),
+        default=0.0,
+    )
+    return multi_prob < 0.50
+
+
+def _build_checklist_prompt_suffix(
+    wd_tags: Sequence[str],
+    candidates: Sequence[CandidateMatch],
+) -> str:
+    lines: list[str] = [
+        "\n【角色特征核验（严格按客观视觉证据核对，禁止凭感觉瞎猜）】",
+    ]
+    if wd_tags:
+        lines.append(
+            "本地视觉分类器锚定属性（仅供参考防看错基础颜色/配饰）："
+            + ", ".join(wd_tags)
+        )
+    lines.append(
+        "请逐一核对以下候选角色卡片，在输出 JSON 中额外增加 `checklist` 数组："
+    )
+    for cand in candidates:
+        c = cand.character
+        traits = c.traits
+        trait_parts: list[str] = []
+        for k, label in (
+            ("hair", "发色发型"),
+            ("eyes", "瞳色"),
+            ("ears_or_horns", "耳/角"),
+            ("headwear", "头饰"),
+            ("outfit", "服装"),
+            ("distinguishing", "辨识点"),
+        ):
+            val = traits.get(k)
+            if isinstance(val, str) and val.strip():
+                trait_parts.append(f"{label}={val.strip()}")
+        card_desc = "；".join(trait_parts) if trait_parts else ", ".join(c.core_wd_tags)
+        must_list = list(c.must_match)
+        anti_list = list(c.anti_confusion)
+        lines.append(
+            f"- candidate_id=`{c.id}` | 角色={c.name}"
+            + (f"（{c.work}）" if c.work else "")
+            + f" | 特征：{card_desc}"
+            + (f" | 必须吻合项：{must_list}" if must_list else "")
+            + (f" | 防混淆排除：{anti_list}" if anti_list else "")
+        )
+    lines.append(
+        "输出 JSON 须在原有 category / summary / ocr_text 字段外附加：\n"
+        '"checklist": [{"candidate_id": "上述候选id", "checks": '
+        '[{"trait": "核验的特征", "verdict": "match|mismatch|not_visible", '
+        '"evidence": "画面依据"}], '
+        '"anti_confusion_triggered": false, "anti_confusion_reason": ""}]\n'
+        "注意：若画面中看不清某特征标 `not_visible`，若明显矛盾标 `mismatch`；"
+        "summary 中严禁写入任何候选角色名或作品名，"
+        "仅客观描述人物外貌、表情动作与图中文字（角色名由系统硬规则裁定通过后自动标注）。"
+    )
+    return "\n".join(lines)
 
 
 class ImageCaptioner:
@@ -755,10 +942,16 @@ class ImageCaptioner:
         retry_wait: wait_base | None = None,
         media_cache_dir: Path | None = None,
         usage_callback: UsageCallback | None = None,
+        wd_tagger: WdTaggerEngine | None = None,
+        character_kb: CharacterKB | None = None,
+        character_detective: CharacterDetective | None = None,
     ) -> None:
         self._db = db
         self._config = config
         self._usage_callback = usage_callback
+        self._wd_tagger = wd_tagger
+        self._character_kb = character_kb
+        self._character_detective = character_detective
         self._media_cache_dir: Path | None = (
             media_cache_dir
             if media_cache_dir is not None
@@ -927,15 +1120,40 @@ class ImageCaptioner:
             return f"{assembled}\n{montage_note}"
         return assembled
 
+    def _character_pipeline_fingerprint(self) -> str:
+        wd_active = bool(self._config.wd_tagger_enabled and self._wd_tagger is not None)
+        if not wd_active:
+            return ""
+        kb_active = bool(
+            self._config.character_kb_enabled and self._character_kb is not None
+        )
+        kb_rev = (
+            self._character_kb.revision()
+            if (kb_active and self._character_kb is not None)
+            else ""
+        )
+        return (
+            f"wd=1:ct={self._config.wd_char_threshold:.2f}:"
+            f"gt={self._config.wd_general_threshold:.2f}:"
+            f"kb={int(kb_active)}:{kb_rev}:"
+            f"k={self._config.character_kb_top_k}:"
+            f"m={self._config.character_kb_min_matched_tags}:"
+            f"s={self._config.character_kb_min_score:.2f}"
+        )
+
     def _typed_prompt_hash(self) -> str:
         montage_note = (
             self._config.montage_prompt_note.strip() or DEFAULT_MONTAGE_PROMPT_NOTE
         )
-        return _compute_prompt_hash(
+        char_fp = self._character_pipeline_fingerprint()
+        parts: list[str] = [
             "typed",
             self._build_typed_prompt(is_montage=False),
             montage_note,
-        )
+        ]
+        if char_fp:
+            parts.append(char_fp)
+        return _compute_prompt_hash(*parts)
 
     async def _get_cached_caption(self, digest: str, prompt_hash: str) -> str | None:
         row = await self._db.fetchone(
@@ -958,15 +1176,17 @@ class ImageCaptioner:
         await self._db.execute(
             """
             INSERT INTO image_cache (
-                sha256, caption, updated_at, category, ocr_text, prompt_hash
+                sha256, caption, updated_at, category,
+                ocr_text, prompt_hash, character_json
             )
-            VALUES (?, ?, ?, '', '', ?)
+            VALUES (?, ?, ?, '', '', ?, '')
             ON CONFLICT(sha256) DO UPDATE SET
                 caption = excluded.caption,
                 updated_at = excluded.updated_at,
                 category = excluded.category,
                 ocr_text = excluded.ocr_text,
-                prompt_hash = excluded.prompt_hash
+                prompt_hash = excluded.prompt_hash,
+                character_json = excluded.character_json
             """,
             (digest, caption, int(time.time()), prompt_hash),
         )
@@ -978,7 +1198,7 @@ class ImageCaptioner:
     ) -> ImageCaptionResult | None:
         row = await self._db.fetchone(
             """
-            SELECT caption, category, ocr_text, prompt_hash
+            SELECT caption, category, ocr_text, prompt_hash, character_json
             FROM image_cache
             WHERE sha256 = ?
             """,
@@ -989,10 +1209,25 @@ class ImageCaptioner:
         raw_cat = str(row["category"])
         if raw_cat not in _VALID_CATEGORIES:
             return None
+        char_meta = _deserialize_character_meta(str(row["character_json"] or ""))
+        raw_tags = char_meta.get("wd_general_tags")
+        wd_tags = (
+            tuple(str(t) for t in raw_tags if isinstance(t, str))
+            if isinstance(raw_tags, list)
+            else ()
+        )
+        raw_debug = char_meta.get("checklist_debug")
+        checklist_debug = raw_debug if isinstance(raw_debug, dict) else None
         return ImageCaptionResult(
             category=raw_cat,  # type: ignore[arg-type]
             summary=str(row["caption"]),
             ocr_text=str(row["ocr_text"]),
+            character_name=str(char_meta.get("character_name") or ""),
+            character_work=str(char_meta.get("character_work") or ""),
+            character_source=str(char_meta.get("character_source") or ""),
+            character_confidence=float(char_meta.get("character_confidence") or 0.0),
+            wd_general_tags=wd_tags,
+            checklist_debug=checklist_debug,
         )
 
     async def _store_cached_typed_result(
@@ -1004,18 +1239,21 @@ class ImageCaptioner:
         if _is_vlm_refusal(result.summary):
             logger.info("Skipping image_cache write for VLM refusal typed summary.")
             return
+        character_json = _serialize_character_meta(result)
         await self._db.execute(
             """
             INSERT INTO image_cache (
-                sha256, caption, updated_at, category, ocr_text, prompt_hash
+                sha256, caption, updated_at, category,
+                ocr_text, prompt_hash, character_json
             )
-            VALUES (?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(sha256) DO UPDATE SET
                 caption = excluded.caption,
                 updated_at = excluded.updated_at,
                 category = excluded.category,
                 ocr_text = excluded.ocr_text,
-                prompt_hash = excluded.prompt_hash
+                prompt_hash = excluded.prompt_hash,
+                character_json = excluded.character_json
             """,
             (
                 digest,
@@ -1024,6 +1262,7 @@ class ImageCaptioner:
                 result.category,
                 result.ocr_text,
                 prompt_hash,
+                character_json,
             ),
         )
 
@@ -1228,6 +1467,8 @@ class ImageCaptioner:
         digest: str,
         raw_bytes: bytes,
         prompt_hash: str,
+        *,
+        recent_works: Sequence[str] = (),
     ) -> ImageCaptionResult | None:
         try:
             cached = await self._get_cached_typed_result(digest, prompt_hash)
@@ -1244,6 +1485,11 @@ class ImageCaptioner:
                 )
                 return cached
 
+            # Step 1: Optional local WD-Tagger ONNX pass (single frame, non-blocking).
+            wd_res: WdTagResult | None = None
+            if self._config.wd_tagger_enabled and self._wd_tagger is not None:
+                wd_res = await self._wd_tagger.predict(raw_bytes)
+
             prepared_bytes, mime_type, is_montage = await asyncio.to_thread(
                 prepare_image_sync,
                 raw_bytes,
@@ -1252,10 +1498,159 @@ class ImageCaptioner:
             encoded = base64.b64encode(prepared_bytes).decode("ascii")
             data_url = f"data:{mime_type};base64,{encoded}"
             prompt = self._build_typed_prompt(is_montage=is_montage)
+
+            wd_informative_tags: tuple[str, ...] = ()
+            confirmed_name = ""
+            confirmed_work = ""
+            confirmed_source = ""
+            confirmed_conf = 0.0
+            candidates: list[CandidateMatch] = []
+            checklist_debug: dict[str, Any] | None = None
+            branch = "legacy_vlm"
+
+            if wd_res is not None:
+                wd_informative_tags = _extract_informative_wd_tags(wd_res)
+                if not wd_res.is_anime_character:
+                    # Branch A: Non-anime image — forbid guessing anime character names.
+                    branch = "non_anime"
+                    prompt = (
+                        f"{prompt}\n\n"
+                        "【角色名约束】当前图片不是动漫角色立绘/表情包，"
+                        "严禁瞎猜或杜撰任何动漫/游戏角色名字。"
+                    )
+                elif (
+                    wd_res.top_character
+                    and wd_res.top_character_prob > self._config.wd_char_threshold
+                ):
+                    # Branch B: High-confidence WD direct character lock.
+                    branch = "wd_direct"
+                    kb_rec = None
+                    if (
+                        self._config.character_kb_enabled
+                        and self._character_kb is not None
+                    ):
+                        kb_rec = await self._character_kb.find_by_wd_tag(
+                            wd_res.top_character
+                        )
+                    if kb_rec is not None:
+                        confirmed_name = kb_rec.name
+                        confirmed_work = kb_rec.work
+                        lore_note = (
+                            f"；设定/群梗：{kb_rec.lore_and_memes}"
+                            if kb_rec.lore_and_memes
+                            else ""
+                        )
+                        await self._character_kb.record_hit(kb_rec.id)
+                    else:
+                        confirmed_name = _format_wd_character_tag(wd_res.top_character)
+                        confirmed_work = ""
+                        lore_note = ""
+                    confirmed_source = "wd_direct"
+                    confirmed_conf = float(wd_res.top_character_prob)
+                    work_part = f"（{confirmed_work}）" if confirmed_work else ""
+                    tag_hint = (
+                        f"\n参考视觉属性：{', '.join(wd_informative_tags)}"
+                        if wd_informative_tags
+                        else ""
+                    )
+                    prompt = (
+                        f"{prompt}\n\n"
+                        "【已确认角色】图中角色已由本地分类器确认是："
+                        f"{confirmed_name}{work_part}{lore_note}。"
+                        "请在 summary 中自然准确地使用该角色名"
+                        "描述其动作、神态与画面内容。"
+                        f"{tag_hint}"
+                    )
+                else:
+                    # Branch C: Anime character, OOV or below WD direct threshold.
+                    if (
+                        self._config.character_kb_enabled
+                        and self._character_kb is not None
+                    ):
+                        candidates = await self._character_kb.recall_candidates(
+                            wd_res.general_tags,
+                            recent_works=recent_works,
+                            top_k=self._config.character_kb_top_k,
+                            min_matched_tags=self._config.character_kb_min_matched_tags,
+                            min_score=self._config.character_kb_min_score,
+                        )
+                    if candidates:
+                        branch = "kb_checklist"
+                        prompt = f"{prompt}\n" + _build_checklist_prompt_suffix(
+                            wd_informative_tags, candidates
+                        )
+                    else:
+                        branch = "anime_unknown"
+                        tag_hint = (
+                            "参考视觉属性（防看错发色/瞳色/头饰）："
+                            f"{', '.join(wd_informative_tags)}\n"
+                            if wd_informative_tags
+                            else ""
+                        )
+                        prompt = (
+                            f"{prompt}\n\n"
+                            "【未知动漫角色约束】\n"
+                            f"{tag_hint}"
+                            "严禁猜测或编造任何动漫/游戏角色名，仅客观描述人物外貌、表情动作与图中文字。"
+                        )
+
             raw_text = await self._request_caption(data_url, prompt)
-            result = _parse_typed_caption(raw_text)
-            if result is None:
+            parsed_result, checklist_items = _parse_typed_caption_and_checklist(
+                raw_text
+            )
+            if parsed_result is None:
                 return None
+
+            if branch == "kb_checklist" and candidates:
+                adj = adjudicate_checklist(candidates, checklist_items)
+                checklist_debug = {
+                    "status": adj.status,
+                    "reason": adj.reason,
+                    "matched_count": adj.matched_count,
+                    "total_checks": adj.total_checks,
+                    "details": list(adj.details),
+                }
+                if adj.matched_character is not None:
+                    confirmed_name = adj.matched_character.name
+                    confirmed_work = adj.matched_character.work
+                    confirmed_source = "kb_checklist"
+                    confirmed_conf = adj.matched_count / max(1, adj.total_checks)
+                    if self._character_kb is not None:
+                        await self._character_kb.record_hit(adj.matched_character.id)
+
+            # Step 4: Slow-path async detective enqueue on unresolved solo anime images.
+            if (
+                wd_res is not None
+                and branch in ("kb_checklist", "anime_unknown")
+                and not confirmed_name
+                and self._character_detective is not None
+                and self._config.detective_enabled
+                and self._config.detective_auto_enqueue
+                and _is_high_conf_solo_anime(wd_res)
+            ):
+                from spectra.character_detective import DetectiveRequest
+
+                self._character_detective.enqueue(
+                    DetectiveRequest(
+                        sha256=digest,
+                        raw_bytes=raw_bytes,
+                        wd_general_tags=dict(wd_res.general_tags),
+                        recent_works=tuple(recent_works),
+                        ocr_text=parsed_result.ocr_text,
+                    )
+                )
+
+            result = ImageCaptionResult(
+                category=parsed_result.category,
+                summary=parsed_result.summary,
+                ocr_text=parsed_result.ocr_text,
+                character_name=confirmed_name,
+                character_work=confirmed_work,
+                character_source=confirmed_source,
+                character_confidence=confirmed_conf,
+                wd_general_tags=wd_informative_tags,
+                checklist_debug=checklist_debug,
+            )
             await self._store_cached_typed_result(digest, result, prompt_hash)
             return result
         except (
@@ -1399,6 +1794,8 @@ class ImageCaptioner:
         self,
         digest: str,
         raw_bytes: bytes,
+        *,
+        recent_works: Sequence[str] = (),
     ) -> ImageCaptionResult | None:
         if not self._config.enabled or not self._config.api_key.strip():
             return None
@@ -1427,7 +1824,12 @@ class ImageCaptioner:
         task = self._typed_inflight.get(inflight_key)
         if task is None:
             task = asyncio.create_task(
-                self._analyze_typed_uncached(digest, raw_bytes, prompt_hash)
+                self._analyze_typed_uncached(
+                    digest,
+                    raw_bytes,
+                    prompt_hash,
+                    recent_works=tuple(recent_works),
+                )
             )
             self._typed_inflight[inflight_key] = task
 
@@ -1442,7 +1844,12 @@ class ImageCaptioner:
 
         return await task
 
-    async def caption_with_media(self, source: str) -> tuple[str | None, str, str]:
+    async def caption_with_media(
+        self,
+        source: str,
+        *,
+        recent_works: Sequence[str] = (),
+    ) -> tuple[str | None, str, str]:
         """Download once, persist local media cache, and caption if enabled."""
         try:
             raw_bytes = await self._load_source_bytes(source)
@@ -1458,12 +1865,37 @@ class ImageCaptioner:
         cached_media = await self.cache_media_bytes(raw_bytes, sha256=digest)
         media_sha = cached_media[0] if cached_media is not None else ""
         media_mime = cached_media[1] if cached_media is not None else ""
+        if (
+            self._config.wd_tagger_enabled
+            and self._wd_tagger is not None
+            and self._config.enable_typed_classification
+        ):
+            res = await self._analyze_loaded_bytes(
+                digest, raw_bytes, recent_works=recent_works
+            )
+            if res is None:
+                return None, media_sha, media_mime
+            summary = _normalize_caption(res.summary)
+            ocr = _normalize_caption(res.ocr_text)
+            if summary and ocr and ocr not in summary:
+                label = f"{summary}（配字：{ocr}）"
+            else:
+                label = summary or ocr
+            if res.character_name:
+                char_prefix = res._character_prefix_label().strip("()")
+                if label and res.character_name not in label:
+                    label = f"{char_prefix}: {label}"
+                elif not label:
+                    label = char_prefix
+            return (label or None), media_sha, media_mime
         cap = await self._caption_loaded_bytes(digest, raw_bytes)
         return cap, media_sha, media_mime
 
     async def analyze_inbound_image_with_media(
         self,
         source: str,
+        *,
+        recent_works: Sequence[str] = (),
     ) -> tuple[ImageCaptionResult | None, str, str]:
         """Download once, persist local media cache, and run typed analysis."""
         try:
@@ -1480,7 +1912,14 @@ class ImageCaptioner:
         cached_media = await self.cache_media_bytes(raw_bytes, sha256=digest)
         media_sha = cached_media[0] if cached_media is not None else ""
         media_mime = cached_media[1] if cached_media is not None else ""
-        res = await self._analyze_loaded_bytes(digest, raw_bytes)
+        if recent_works:
+            res = await self._analyze_loaded_bytes(
+                digest,
+                raw_bytes,
+                recent_works=recent_works,
+            )
+        else:
+            res = await self._analyze_loaded_bytes(digest, raw_bytes)
         return res, media_sha, media_mime
 
     async def caption(self, source: str) -> str | None:
@@ -1502,7 +1941,12 @@ class ImageCaptioner:
         cap, _, _ = await self.caption_with_media(source)
         return cap
 
-    async def analyze_inbound_image(self, source: str) -> ImageCaptionResult | None:
+    async def analyze_inbound_image(
+        self,
+        source: str,
+        *,
+        recent_works: Sequence[str] = (),
+    ) -> ImageCaptionResult | None:
         """Analyze an inbound image into ``sticker`` / ``meme`` / ``nsfw`` / ``other``.
 
         When ``enable_typed_classification`` is disabled, delegates to
@@ -1511,5 +1955,8 @@ class ImageCaptioner:
         if not self._config.enabled or not self._config.api_key.strip():
             return None
 
-        res, _, _ = await self.analyze_inbound_image_with_media(source)
+        res, _, _ = await self.analyze_inbound_image_with_media(
+            source,
+            recent_works=recent_works,
+        )
         return res

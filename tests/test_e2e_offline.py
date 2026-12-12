@@ -362,7 +362,7 @@ async def test_e2e_group_rich_message_gif_vision_cache_llm_tool_loop_segmented_r
             "SELECT module, version FROM _migrations ORDER BY module"
         )
         assert [(str(r["module"]), int(r["version"])) for r in migration_rows] == [
-            ("image_cache", 2),
+            ("image_cache", 3),
             ("messages", 3),
         ]
 

@@ -1,6 +1,18 @@
 """Spectra-bot core package."""
 
 from spectra.bot import SpectraBot
+from spectra.character_detective import (
+    CharacterDetective,
+    DetectiveOutcome,
+    DetectiveRequest,
+)
+from spectra.character_kb import (
+    CandidateMatch,
+    CharacterKB,
+    CharacterRecord,
+    ChecklistAdjudication,
+    adjudicate_checklist,
+)
 from spectra.config import (
     AccessConfig,
     ActiveReplyConfig,
@@ -161,6 +173,7 @@ from spectra.stickers import (
 )
 from spectra.trace import TraceEntry, TraceLogger, read_recent_traces
 from spectra.vision import ImageCaptioner
+from spectra.wd_tagger import WdTaggerEngine, WdTagResult
 from spectra.web_search import WebSearchToolkit
 from spectra.webui import WebUIServer
 
@@ -169,6 +182,11 @@ __all__ = [
     "ActiveReplyConfig",
     "AgentResult",
     "AppConfig",
+    "CandidateMatch",
+    "CharacterDetective",
+    "CharacterKB",
+    "CharacterRecord",
+    "ChecklistAdjudication",
     "ClosedEpisode",
     "ConsolidationResult",
     "DEFAULT_USER_AGENT",
@@ -177,6 +195,8 @@ __all__ = [
     "DailyDiaryRecord",
     "DecisionEndpointProfile",
     "DecisionProtocol",
+    "DetectiveOutcome",
+    "DetectiveRequest",
     "DiaryConfig",
     "DiaryManager",
     "DiaryPromptsConfig",
@@ -197,6 +217,9 @@ __all__ = [
     "GateDecision",
     "GroupProfile",
     "ImageCaptioner",
+    "WdTagResult",
+    "WdTaggerEngine",
+    "adjudicate_checklist",
     "InboundMessage",
     "InboundPokeEvent",
     "JargonEntry",

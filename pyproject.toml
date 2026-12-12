@@ -15,6 +15,13 @@ dependencies = [
     "pillow>=11.0.0",
 ]
 
+[project.optional-dependencies]
+wd = [
+    "onnxruntime>=1.19.0",
+    "numpy>=2.0.0",
+    "huggingface-hub>=0.25.0",
+]
+
 [project.scripts]
 spectra = "spectra.__main__:main"
 
