@@ -170,7 +170,11 @@ _DIRECTOR_HISTORY_MAX_MESSAGES = 60
 _DIRECTOR_HISTORY_KEEP_MESSAGES = 20
 
 _GROUP_SPEAKER_NO_EMPTY_TALK_PROMPT = (
-    "【群聊发言底线】\n"
+    "【群聊环境与发言底线】\n"
+    "你当前处于多人 QQ 群聊环境，上下文历史中会混杂大量群友互聊、`@他人` "
+    "以及此前已略过的无关消息，它们大多不是对你说的。"
+    "你只须紧扣交接单（`reply_brief`）聚焦回应目标消息，"
+    "绝不要把别人互 `@` 或引用第三方的对话揽到自己头上。\n"
     "只说有具体内容的话（真能帮上忙、有具体梗点或贴合细节的回应），"
     "绝不说空泛附和、无意义客套或硬挤出来的废话。"
     "如果你结合上下文与工具结果思考后，发现此刻确实没有有帮助、有趣或贴合细节的话可说，"
@@ -178,6 +182,11 @@ _GROUP_SPEAKER_NO_EMPTY_TALK_PROMPT = (
 )
 
 _NO_REPLY_STRIP_CHARS = " \t\r\n`\"'“”‘’.,。!！?？*"
+
+
+def _is_msg_at_other_only(msg: InboundMessage) -> bool:
+    """Return True iff ``msg`` starts with ``@other`` without mentioning bot."""
+    return bool(msg.starts_with_at_other) and not bool(msg.is_mentioned_bot)
 
 
 def _is_speaker_no_reply(text: str) -> bool:
@@ -3196,10 +3205,7 @@ class SpectraBot:
 
         started = self._clock_fn()
         session_key = f"group:{group_id}"
-        batch_mentioned = any(
-            m.is_mentioned_bot or bool(getattr(m, "is_direct_reply_to_bot", False))
-            for m in batch
-        )
+        batch_mentioned = any(m.is_mentioned_bot for m in batch)
         if batch_mentioned:
             self._gate.record_group_engagement(group_id)
         batch_ts = max(int(m.timestamp) for m in batch)
@@ -3248,6 +3254,15 @@ class SpectraBot:
                 decision=_mk_dec(target, False, "filtered_group_muted", latency_ms=lat),
                 director_payload=None,
                 skip_reason="filtered_group_muted",
+            )
+            return
+
+        if batch and all(_is_msg_at_other_only(m) for m in batch):
+            lat = max(0.0, (self._clock_fn() - started) * 1000.0)
+            await self._emit_director_trace(
+                decision=_mk_dec(target, False, "filtered_at_other", latency_ms=lat),
+                director_payload=None,
+                skip_reason="filtered_at_other",
             )
             return
 
@@ -3336,6 +3351,7 @@ class SpectraBot:
                     "sender_name": m.sender_name,
                     "content": m.content,
                     "is_mentioned_bot": m.is_mentioned_bot,
+                    "starts_with_at_other": bool(m.starts_with_at_other),
                     "reply_to_message_id": m.reply_to_message_id,
                 }
             )
@@ -3406,15 +3422,66 @@ class SpectraBot:
             dir_res, crud_res=crud_res, recalled_memories=recalled_memories
         )
         dec_latency_ms = max(0.0, (self._clock_fn() - started) * 1000.0)
-        target_msg = next(
-            (m for m in batch if m.db_id == dir_res.decision.target_msg_id),
-            target,
+        batch_by_id = {m.db_id: m for m in batch}
+        explicit_target = (
+            batch_by_id.get(dir_res.decision.target_msg_id)
+            if dir_res.decision.target_msg_id is not None
+            else None
         )
+        if (
+            batch_mentioned
+            and explicit_target is not None
+            and _is_msg_at_other_only(explicit_target)
+        ):
+            target_msg = target
+        else:
+            target_msg = explicit_target or target
+
         target_aff = (
             affinity
             if target_msg.user_id == target.user_id
             else await self._resolve_user_affinity(target_msg.user_id)
         )
+        if not dir_res.degraded and not batch_mentioned:
+            post_director_block: str | None = None
+            if dir_res.decision.action == "reply":
+                if _is_msg_at_other_only(target_msg):
+                    post_director_block = "filtered_at_other"
+                elif dir_res.decision.addressee == "pair_private":
+                    post_director_block = "filtered_pair_private"
+
+            if post_director_block is None and dir_res.decision.addressee == "to_self":
+                if explicit_target is not None:
+                    if _is_msg_at_other_only(explicit_target):
+                        post_director_block = "filtered_at_other"
+                else:
+                    to_self_msgs = [
+                        batch_by_id[u.msg_id]
+                        for u in dir_res.message_updates
+                        if u.addressee == "to_self" and u.msg_id in batch_by_id
+                    ]
+                    if to_self_msgs:
+                        if all(_is_msg_at_other_only(m) for m in to_self_msgs):
+                            target_msg = to_self_msgs[-1]
+                            post_director_block = "filtered_at_other"
+                    elif _is_msg_at_other_only(target_msg):
+                        post_director_block = "filtered_at_other"
+
+            if post_director_block is not None:
+                await self._emit_director_trace(
+                    decision=_mk_dec(
+                        target_msg,
+                        False,
+                        post_director_block,
+                        dir_res.decision.effort,
+                        dec_latency_ms,
+                    ),
+                    director_payload=director_payload,
+                    skip_reason=post_director_block,
+                    persona_id=persona.persona_id,
+                )
+                return
+
         if not dir_res.degraded and dir_res.decision.addressee == "to_self":
             self._gate.record_group_engagement(group_id)
         if (

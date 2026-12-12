@@ -8516,6 +8516,8 @@ function getTracePillMeta(tr) {
     filtered_group_muted: "群禁言跳过",
     filtered_unanswered_backoff: "连续无人理退避中",
     filtered_group_silent: "该群已设静默仅回@",
+    filtered_at_other: "句首@他人拦截",
+    filtered_pair_private: "群友双人私聊拦截",
   };
   const labelReason = reasonMap[skipReason] || reasonMap[reason] || reason || "skip";
   const parts = ["已过滤", labelReason];
@@ -9999,6 +10001,8 @@ const TRACE_REASON_ZH = {
   filtered_group_muted: "群禁言跳过 (filtered_group_muted)",
   filtered_unanswered_backoff: "连续无人理退避中",
   filtered_group_silent: "该群已设静默仅回@",
+  filtered_at_other: "句首@他人拦截 (filtered_at_other)",
+  filtered_pair_private: "群友双人私聊拦截 (filtered_pair_private)",
 };
 
 function formatTraceReasonZh(reason) {

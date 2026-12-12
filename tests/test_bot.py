@@ -655,7 +655,8 @@ async def test_bot_shadow_and_filtered_decisions_write_single_trace_without_llm(
             assert lines[0]["reply_sent"] is False
 
             assert lines[1]["source"] == "director"
-            assert lines[1]["reason"] == "director_ignore"
+            assert lines[1]["reason"] == "filtered_at_other"
+            assert lines[1]["skip_reason"] == "filtered_at_other"
             assert lines[1]["should_reply"] is False
             assert lines[1]["llm_model"] is None
             assert lines[1]["reply_sent"] is False
