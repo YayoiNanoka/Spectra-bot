@@ -897,6 +897,142 @@ class VisionConfig(BaseModel):
         title="识图附加请求体参数",
         description="合并到视觉接口 Chat Completions 请求体中的额外 JSON 参数。",
     )
+    wd_tagger_enabled: bool = Field(
+        default=False,
+        title="启用本地 WD-Tagger 预处理",
+        description=(
+            "开启后在 VLM 识图前先通过本地 ONNX WD-Tagger 提取动漫角色与外貌标签，"
+            "用于毫秒级初筛与防幻觉锚定（需安装 wd 可选依赖）。"
+        ),
+    )
+    wd_model_dir: str = Field(
+        default="",
+        title="WD-Tagger 本地模型目录",
+        description=(
+            "可选，直接指向包含 model.onnx 与 selected_tags.csv 的本地目录；"
+            "留空则按 wd_model_repo 从 HuggingFace Hub 自动下载缓存。"
+        ),
+    )
+    wd_model_repo: str = Field(
+        default="SmilingWolf/wd-swinv2-tagger-v3",
+        title="WD-Tagger 模型仓库",
+        description="HuggingFace 模型仓库标识（仅在 wd_model_dir 留空时使用）。",
+    )
+    wd_general_threshold: float = Field(
+        default=0.35,
+        ge=0.05,
+        le=0.95,
+        allow_inf_nan=False,
+        title="WD 通用属性标签阈值",
+        description="WD-Tagger 输出 category==0 通用视觉属性标签的最低置信度阈值。",
+    )
+    wd_char_threshold: float = Field(
+        default=0.85,
+        ge=0.3,
+        le=0.99,
+        allow_inf_nan=False,
+        title="WD 角色直出锁定阈值",
+        description=(
+            "WD-Tagger category==4 角色标签概率严格大于此阈值时直接锁定角色，"
+            "跳过候选 Checklist 核验。"
+        ),
+    )
+    wd_idle_unload_sec: float = Field(
+        default=600.0,
+        ge=0.0,
+        allow_inf_nan=False,
+        title="WD-Tagger 空闲卸载时间（秒）",
+        description=(
+            "超过该秒数未推理时自动释放 ONNX Runtime 会话内存（0 表示永不自动卸载）。"
+        ),
+    )
+    character_kb_enabled: bool = Field(
+        default=True,
+        title="启用符号化角色特征知识库",
+        description=(
+            "开启后结合 WD-Tagger 属性标签在本地角色知识库中初筛候选角色，"
+            "并由 VLM Checklist + 硬规则反证裁定角色身份。"
+        ),
+    )
+    character_kb_top_k: int = Field(
+        default=3,
+        ge=1,
+        le=10,
+        title="角色知识库初筛 Top-K",
+        description="Step 2 符号初筛最多送入 VLM Checklist 核验的候选角色数。",
+    )
+    character_kb_min_matched_tags: int = Field(
+        default=2,
+        ge=1,
+        le=10,
+        title="角色初筛最少命中标签数",
+        description="无作品/名字线索时进入候选所需命中的核心特征标签下限。",
+    )
+    character_kb_min_score: float = Field(
+        default=0.28,
+        ge=0.0,
+        le=1.0,
+        allow_inf_nan=False,
+        title="角色初筛最低加权分",
+        description="Step 2 符号初筛候选的最低准入加权重合分（宁缺毋滥）。",
+    )
+    detective_enabled: bool = Field(
+        default=False,
+        title="启用异步侦探自动扩库",
+        description=(
+            "开启后对高置信动漫单人图但未识别出角色的样本，"
+            "在后台异步调用多模态模型+联网检索核验并自动扩充角色知识库。"
+        ),
+    )
+    detective_auto_enqueue: bool = Field(
+        default=True,
+        title="识图未命中自动入队侦探",
+        description=(
+            "开启后 Branch C 未识别出角色的高置信动漫单人图自动进入侦探后台队列。"
+        ),
+    )
+    detective_auto_approve: bool = Field(
+        default=False,
+        title="侦探扩库自动启用",
+        description=(
+            "开启后侦探核验通过的新角色直接置为 active；"
+            "关闭则置为 pending_review 待人工审核。"
+        ),
+    )
+    detective_daily_limit: int = Field(
+        default=20,
+        ge=0,
+        le=1000,
+        title="侦探每日扩库上限",
+        description="后台自动侦探每日最多执行的调查次数（0 表示不限制）。",
+    )
+    detective_base_url: str = Field(
+        default="",
+        title="侦探模型接口地址",
+        description="可选，侦探专用 OpenAI 兼容接口 Base URL（留空回退识图配置）。",
+    )
+    detective_api_key: str = Field(
+        default="",
+        title="侦探模型 API 密钥",
+        description="可选，侦探专用 API Key（留空回退识图配置）。",
+    )
+    detective_model: str = Field(
+        default="",
+        title="侦探模型名称",
+        description="可选，侦探专用多模态模型名称（留空回退识图配置）。",
+    )
+    detective_timeout_sec: float = Field(
+        default=45.0,
+        gt=0.0,
+        allow_inf_nan=False,
+        title="侦探请求超时（秒）",
+        description="侦探单次多模态模型请求的超时时间（秒）。",
+    )
+    detective_reasoning_effort: str = Field(
+        default="",
+        title="侦探推理强度",
+        description="可选，侦探模型的 reasoning_effort（留空回退识图配置）。",
+    )
 
 
 class LLMConfig(BaseModel):

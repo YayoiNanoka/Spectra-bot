@@ -469,6 +469,9 @@ class NapCatAdapter:
         *,
         on_poke: Callable[[InboundPokeEvent], Awaitable[None]] | None = None,
         on_self_connected: Callable[[str], None] | None = None,
+        recent_works_provider: (
+            Callable[[str | None], Awaitable[Sequence[str]]] | None
+        ) = None,
         sleep_fn: Callable[[float], Awaitable[None]] | None = None,
         wall_clock_fn: Callable[[], float] = time.time,
     ) -> None:
@@ -478,6 +481,7 @@ class NapCatAdapter:
         self._on_message = on_message
         self._on_poke = on_poke
         self._on_self_connected = on_self_connected
+        self._recent_works_provider = recent_works_provider
         self._sleep = sleep_fn or asyncio.sleep
         self._wall_clock = wall_clock_fn
 
@@ -861,6 +865,26 @@ class NapCatAdapter:
         msg_session_key = (
             f"group:{group_id}" if group_id is not None else f"private:{user_id}"
         )
+        recent_works_loaded = False
+        recent_works_cache: tuple[str, ...] = ()
+
+        async def _get_recent_works() -> tuple[str, ...]:
+            nonlocal recent_works_loaded, recent_works_cache
+            if not recent_works_loaded:
+                recent_works_loaded = True
+                if group_id is not None and self._recent_works_provider is not None:
+                    try:
+                        works = await self._recent_works_provider(group_id)
+                        recent_works_cache = tuple(
+                            str(w).strip() for w in works if str(w).strip()
+                        )
+                    except Exception:
+                        logger.debug(
+                            "Failed to fetch recent_works for group %s.",
+                            group_id,
+                            exc_info=True,
+                        )
+            return recent_works_cache
 
         async def _call_vision(coro: Any) -> Any:
             with (
@@ -868,6 +892,15 @@ class NapCatAdapter:
                 capture_model_call_ids(vision_call_ids),
             ):
                 return await coro
+
+        async def _call_caption_fn(fn: Any, src: str) -> Any:
+            works = await _get_recent_works()
+            if works:
+                try:
+                    return await _call_vision(fn(src, recent_works=works))
+                except TypeError:
+                    pass
+            return await _call_vision(fn(src))
 
         for seg in raw_segments:
             if not isinstance(seg, Mapping):
@@ -966,8 +999,8 @@ class NapCatAdapter:
                             self._captioner, "caption_with_media", None
                         )
                         if callable(cap_with_media):
-                            caption, media_sha, media_mime = await _call_vision(
-                                cap_with_media(source)
+                            caption, media_sha, media_mime = await _call_caption_fn(
+                                cap_with_media, source
                             )
                         else:
                             caption = await _call_vision(
@@ -1002,8 +1035,8 @@ class NapCatAdapter:
                             self._captioner, "analyze_inbound_image", None
                         )
                         if callable(analyze_with_media):
-                            typed_res, media_sha, media_mime = await _call_vision(
-                                analyze_with_media(source)
+                            typed_res, media_sha, media_mime = await _call_caption_fn(
+                                analyze_with_media, source
                             )
                             if typed_res is not None:
                                 typed_tag = typed_res.format_tag(
@@ -1012,7 +1045,7 @@ class NapCatAdapter:
                                 media_category = typed_res.category
                                 media_caption = typed_res.summary or typed_res.ocr_text
                         elif callable(analyze_fn):
-                            typed_res = await _call_vision(analyze_fn(source))
+                            typed_res = await _call_caption_fn(analyze_fn, source)
                             if typed_res is not None:
                                 typed_tag = typed_res.format_tag(
                                     nsfw_mode=self._config.vision.nsfw_mode
@@ -1078,8 +1111,8 @@ class NapCatAdapter:
                         self._captioner, "caption_with_media", None
                     )
                     if callable(cap_with_media):
-                        caption, media_sha, media_mime = await _call_vision(
-                            cap_with_media(source)
+                        caption, media_sha, media_mime = await _call_caption_fn(
+                            cap_with_media, source
                         )
                     else:
                         caption = await _call_vision(self._captioner.caption(source))

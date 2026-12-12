@@ -15,6 +15,8 @@ from typing import Any, Self
 from zoneinfo import ZoneInfo
 
 from spectra.affinity import AffinitySnapshot, resolve_user_affinity
+from spectra.character_detective import CharacterDetective
+from spectra.character_kb import CharacterKB
 from spectra.config import (
     DEFAULT_DIRECTOR_PERSONA_CARD,
     DEFAULT_STICKER_USAGE_PROMPT,
@@ -111,6 +113,7 @@ from spectra.trace import (
 )
 from spectra.usage import UsageStore
 from spectra.vision import ImageCaptioner
+from spectra.wd_tagger import WdTaggerEngine
 from spectra.web_search import WebSearchToolkit
 
 logger = logging.getLogger(__name__)
@@ -291,6 +294,9 @@ class SpectraBot:
         *,
         db: Database | None = None,
         captioner: ImageCaptioner | None = None,
+        character_kb: CharacterKB | None = None,
+        wd_tagger: WdTaggerEngine | None = None,
+        character_detective: CharacterDetective | None = None,
         jev_client: JevClient | None = None,
         llm_client: LLMClient | None = None,
         adapter: NapCatAdapter | None = None,
@@ -331,6 +337,11 @@ class SpectraBot:
         self._owns_db = db is None
         self._captioner = captioner
         self._owns_captioner = captioner is None
+        self._character_kb = character_kb
+        self._wd_tagger = wd_tagger
+        self._owns_wd_tagger = wd_tagger is None
+        self._character_detective = character_detective
+        self._owns_character_detective = character_detective is None
         self._jev_client = jev_client
         self._owns_jev_client = jev_client is None
         self._llm_client = llm_client
@@ -482,6 +493,21 @@ class SpectraBot:
     def captioner(self) -> ImageCaptioner | None:
         """Return the active :class:`ImageCaptioner`, if enabled or injected."""
         return self._captioner
+
+    @property
+    def character_kb(self) -> CharacterKB | None:
+        """Return the active :class:`CharacterKB`, if initialized."""
+        return self._character_kb
+
+    @property
+    def wd_tagger(self) -> WdTaggerEngine | None:
+        """Return the active :class:`WdTaggerEngine`, if initialized."""
+        return self._wd_tagger
+
+    @property
+    def character_detective(self) -> CharacterDetective | None:
+        """Return the active :class:`CharacterDetective`, if initialized."""
+        return self._character_detective
 
     @property
     def jev_client(self) -> JevClient | None:
@@ -724,11 +750,38 @@ class SpectraBot:
                 self._topic_store = TopicStore(self._db)
             await self._topic_store.init()
 
+            if self._web_search is None and self._config.web_search.enabled:
+                self._web_search = WebSearchToolkit(self._config.web_search)
+
+            if self._character_kb is None:
+                self._character_kb = CharacterKB(self._db)
+            await self._character_kb.init()
+
+            if self._wd_tagger is None:
+                self._wd_tagger = WdTaggerEngine(self._config.vision)
+
+            if self._character_detective is None:
+                self._character_detective = CharacterDetective(
+                    self._config.vision,
+                    self._character_kb,
+                    web_search=self._web_search,
+                    usage_callback=usage_cb,
+                    wall_clock_fn=self._wall_clock_fn,
+                )
+            elif (
+                hasattr(self._character_detective, "set_usage_callback")
+                and getattr(self._character_detective, "_usage_callback", None) is None
+            ):
+                self._character_detective.set_usage_callback(usage_cb)
+
             if self._captioner is None and self._config.vision.enabled:
                 self._captioner = ImageCaptioner(
                     self._db,
                     self._config.vision,
                     usage_callback=usage_cb,
+                    wd_tagger=self._wd_tagger,
+                    character_kb=self._character_kb,
+                    character_detective=self._character_detective,
                 )
             if self._captioner is not None:
                 if (
@@ -903,6 +956,7 @@ class SpectraBot:
                     on_message=self._handle_inbound_message,
                     on_poke=self._handle_poke,
                     on_self_connected=self._handle_self_connected,
+                    recent_works_provider=self._get_recent_works_for_group,
                     sleep_fn=self._sleep_fn,
                     wall_clock_fn=self._wall_clock_fn,
                 )
@@ -1052,6 +1106,16 @@ class SpectraBot:
                 )
         if self._on_daily_diary_created is not None:
             await self._on_daily_diary_created(daily)
+
+    async def _get_recent_works_for_group(self, group_id: str | None) -> list[str]:
+        """Return active topic titles for ``group_id`` as character-recall context."""
+        if not group_id or self._topic_store is None:
+            return []
+        try:
+            topics = await self._topic_store.list_active_topics(f"group:{group_id}")
+        except Exception:
+            return []
+        return [t.title.strip() for t in topics if t.title and t.title.strip()]
 
     def _now_local_dt(self, now_ts: float | None = None) -> datetime:
         ts = self._wall_clock_fn() if now_ts is None else now_ts
@@ -4107,6 +4171,10 @@ class SpectraBot:
             steps.append(("consolidator", self._consolidator.close))
         if self._owns_web_search and self._web_search is not None:
             steps.append(("web_search", self._web_search.close))
+        if self._owns_character_detective and self._character_detective is not None:
+            steps.append(("character_detective", self._character_detective.stop))
+        if self._owns_wd_tagger and self._wd_tagger is not None:
+            steps.append(("wd_tagger", self._wd_tagger.unload))
         if self._owns_embedding_client and self._embedding_client is not None:
             steps.append(("embedding_client", self._embedding_client.close))
         if self._owns_captioner and self._captioner is not None:

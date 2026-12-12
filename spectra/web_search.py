@@ -496,6 +496,45 @@ class WebSearchToolkit:
             )
         return ()
 
+    async def search(self, query: str, max_results: int = 5) -> str:
+        """Run a single web search using the active configured provider.
+
+        Reuses the existing provider handlers and key-failover transport without
+        duplicating HTTP logic. Returns ``""`` when web search is disabled, no
+        provider is configured, or the search yields an error.
+        """
+        cleaned = str(query or "").strip()
+        if not cleaned or not self._config.enabled:
+            return ""
+        limit = max(1, min(20, int(max_results)))
+        dispatch: dict[str, tuple[Callable[..., Any], str]] = {
+            "tavily": (self._web_search_tavily, "max_results"),
+            "bocha": (self._web_search_bocha, "count"),
+            "brave": (self._web_search_brave, "count"),
+            "firecrawl": (self._web_search_firecrawl, "limit"),
+            "baidu_ai_search": (self._web_search_baidu, "top_k"),
+            "exa": (self._web_search_exa, "num_results"),
+            "anysearch": (self._web_search_anysearch, "max_results"),
+            "deepseek": (self._web_search_deepseek, "count"),
+            "serpapi": (self._web_search_serpapi, "max_results"),
+        }
+        entry = dispatch.get(self._config.provider)
+        if entry is None:
+            return ""
+        handler, count_param = entry
+        try:
+            result = await handler(query=cleaned, **{count_param: limit})
+        except (ValueError, RuntimeError) as exc:
+            logger.warning(
+                "WebSearchToolkit.search failed (provider=%s): %s",
+                self._config.provider,
+                exc,
+            )
+            return ""
+        if not isinstance(result, str) or result.startswith("Error:"):
+            return ""
+        return result
+
     # ------------------------------------------------------------------
     # Shared HTTP failover helper for header-authenticated JSON providers
     # ------------------------------------------------------------------
