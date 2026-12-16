@@ -456,7 +456,7 @@ class MemoryConsolidator:
                 "%Y-%m-%d %H:%M"
             )
             if rec.role == "assistant":
-                lines.append(f"[{ts_str}] {persona_name}: {rec.content}")
+                lines.append(f"[{ts_str}] {persona_name}(你): {rec.content}")
             elif is_group:
                 lines.append(
                     f"[{ts_str}] {rec.sender_name}({rec.user_id}): {rec.content}"
@@ -544,12 +544,13 @@ class MemoryConsolidator:
         self, *, shared_prefix_msg: dict[str, Any], is_group: bool
     ) -> list[dict[str, Any]]:
         p = self._config.memory.prompts
+        persona_name = self._resolve_persona_name()
         obs = (
             p.group_observation_prompt.strip() or DEFAULT_GROUP_OBSERVATION_PROMPT
             if is_group
             else p.private_observation_prompt.strip()
             or DEFAULT_PRIVATE_OBSERVATION_PROMPT
-        )
+        ).replace("{persona_name}", persona_name)
         return [shared_prefix_msg, {"role": "user", "content": obs}]
 
     async def maybe_cleanup_expired_messages(self, *, force: bool = False) -> int:

@@ -199,11 +199,11 @@ def build_hourly_digest(
         if not text:
             continue
         dt = datetime.fromtimestamp(rec.created_at, tz=tz)
-        who = (
-            (rec.sender_name.strip() or bot_name.strip() or "Bot")
-            if rec.role == "assistant"
-            else (rec.sender_name.strip() or rec.user_id)
-        )
+        if rec.role == "assistant":
+            self_label = bot_name.strip() or rec.sender_name.strip() or "小鲸鱼"
+            who = f"{self_label}(你)"
+        else:
+            who = rec.sender_name.strip() or rec.user_id
         lines.append(f"[{dt.strftime('%H:%M')} {who}]: {text}")
 
     joined = "\n".join(lines)

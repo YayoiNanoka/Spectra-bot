@@ -1441,7 +1441,8 @@ class SessionStore:
                         "chat_type": "group" if is_group else "private",
                         "idle_minutes": round(gap / 60.0, 1),
                         "previous_tail": [
-                            self._format_message(r, is_group=is_group) for r in tail
+                            self._format_transcript_message(r, is_group=is_group)
+                            for r in tail
                         ],
                         "new_messages": [
                             line
@@ -1664,8 +1665,14 @@ class SessionStore:
         user_id: str,
         start_id: int,
         up_to_id: int | None,
+        include_later_assistant: bool = False,
     ) -> list[MessageRecord]:
-        """Fetch all messages in ``[start_id, up_to_id]`` ordered ascending."""
+        """Fetch all messages in ``[start_id, up_to_id]`` ordered ascending.
+
+        When ``include_later_assistant`` is True for a group chat with an
+        explicit ``up_to_id``, also includes persisted ``role='assistant'``
+        rows with ``id > up_to_id`` so PK-inverted replies remain visible.
+        """
         if group_id is not None:
             if up_to_id is None:
                 sql = (
@@ -1674,6 +1681,14 @@ class SessionStore:
                     "ORDER BY id ASC"
                 )
                 params: tuple[Any, ...] = (str(group_id), start_id)
+            elif include_later_assistant:
+                sql = (
+                    f"SELECT {_MESSAGE_COLUMNS} FROM messages "
+                    "WHERE group_id = ? AND id >= ? "
+                    "AND (id <= ? OR role = 'assistant') "
+                    "ORDER BY id ASC"
+                )
+                params = (str(group_id), start_id, int(up_to_id))
             else:
                 sql = (
                     f"SELECT {_MESSAGE_COLUMNS} FROM messages "
@@ -1707,6 +1722,18 @@ class SessionStore:
             )
             return f"[{rec.sender_name}({rec.user_id}) {hh_mm}]: {rec.content}"
         return rec.content
+
+    def _format_transcript_message(self, rec: MessageRecord, *, is_group: bool) -> str:
+        """Format a message for plain-text transcript inputs (e.g. Jev continuity)."""
+        if rec.role == "assistant":
+            self_label = rec.sender_name.strip() or "小鲸鱼"
+            if is_group:
+                hh_mm = datetime.fromtimestamp(rec.created_at, tz=self._tz).strftime(
+                    "%H:%M"
+                )
+                return f"[{self_label}(你) {hh_mm}]: {rec.content}"
+            return f"[{self_label}(你)]: {rec.content}"
+        return self._format_message(rec, is_group=is_group)
 
     def format_inbound_batch(
         self,
@@ -2169,6 +2196,7 @@ class SessionStore:
             user_id="",
             start_id=session.window_start_id,
             up_to_id=up_to_id,
+            include_later_assistant=True,
         ):
             if rec.role == "assistant":
                 formatted = clean_assistant_text(rec.content)
@@ -2188,7 +2216,15 @@ class SessionStore:
                 fallback_batch, is_group=True, include_datetime_reminder=False
             ):
                 messages.append({"role": "user", "content": fb})
-        if reminder := dynamic_reminder.strip():
+        reminder = dynamic_reminder.strip()
+        if len(messages) > prefix_len and messages[-1].get("role") == "assistant":
+            trailing = reminder or (
+                "<system-reminder>\n"
+                "请结合上方最新群聊记录继续回应。\n"
+                "</system-reminder>"
+            )
+            messages.append({"role": "user", "content": trailing})
+        elif reminder:
             for idx in range(len(messages) - 1, prefix_len - 1, -1):
                 if messages[idx].get("role") == "user":
                     base = str(messages[idx].get("content") or "")

@@ -390,7 +390,7 @@ class EntryGate:
         recent_rows = prior_rows[-limit:]
         recent_messages = [
             (
-                f"[{bot_name}]: {rec.content}"
+                f"[{bot_name}(你)]: {rec.content}"
                 if rec.role == "assistant"
                 else f"[{rec.sender_name}]: {rec.content}"
             )

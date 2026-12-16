@@ -514,6 +514,35 @@ class MessageStore:
             )
         return [_row_to_record(row) for row in rows]
 
+    async def get_group_assistant_messages_after(
+        self,
+        group_id: str,
+        *,
+        after_id: int,
+        limit: int = 10,
+    ) -> list[MessageRecord]:
+        """Fetch persisted group ``assistant`` replies with ``id > after_id``.
+
+        Used to surface just-sent bot replies whose auto-increment ``id`` is
+        higher than the current inbound batch's ``id`` (PK inversion).
+        """
+        if limit < 0:
+            raise ValueError("limit must be non-negative.")
+        if limit == 0:
+            return []
+        rows = await self._db.fetchall(
+            f"""
+            SELECT {_SELECT_COLUMNS}
+            FROM messages
+            WHERE group_id = ? AND id > ? AND role = 'assistant'
+            ORDER BY id DESC
+            LIMIT ?
+            """,
+            (str(group_id), int(after_id), limit),
+        )
+        rows.reverse()
+        return [_row_to_record(row) for row in rows]
+
     async def get_private_messages(
         self,
         user_id: str,

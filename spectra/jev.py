@@ -1578,13 +1578,14 @@ class JevClient:
             if cleaned_recent:
                 state["recent_messages"] = cleaned_recent
 
+        bot_label = bot_name.strip() or "角色"
         questions: dict[str, dict[str, Any]] = {
             "still_fits": {
                 "type": "noul",
                 "instructions": _prompt_or_default(
                     self._config.still_fits_instructions,
                     DEFAULT_JEV_STILL_FITS_INSTRUCTIONS,
-                ),
+                ).replace("{bot_name}", bot_label),
                 "criteria": {
                     "true": _prompt_or_default(
                         self._config.still_fits_true,
@@ -1743,6 +1744,7 @@ class JevClient:
             if cleaned_recent:
                 state["recent_messages"] = cleaned_recent
 
+        bot_label = bot_name.strip() or "角色"
         questions: dict[str, dict[str, Any]] = {}
         if check_stale:
             questions["still_fits"] = {
@@ -1750,7 +1752,7 @@ class JevClient:
                 "instructions": _prompt_or_default(
                     self._config.still_fits_instructions,
                     DEFAULT_JEV_STILL_FITS_INSTRUCTIONS,
-                ),
+                ).replace("{bot_name}", bot_label),
                 "criteria": {
                     "true": _prompt_or_default(
                         self._config.still_fits_true,

@@ -64,6 +64,11 @@ _SCHEMA_BLOCK = (
     "- `message_updates` 仅针对本批 `pending_messages` 输出；"
     '严禁对 `unassigned_msg_ids` 中的历史未归类消息输出 `topic_op="none"`'
     "（历史散消息仅在被 `promote_new` 纳入 `seed_msg_ids` 时引用）。\n"
+    "- 若输入包含 `just_sent_self_replies`，那是你在处理上一批期间刚发出的回复"
+    "（可能晚于整批或穿插在本批 `pending_messages` 之间，"
+    "请结合各条 `id` 与 `note` 判断时序），"
+    "仅作防复读与时序参考（不要为其输出 `message_updates`）；"
+    "对早于该回复的同话题/同图内容请勿重复发言，也勿把早于它的消息误判为在回复你刚才这句。\n"
     "- 非 `reply`（`wait`/`ignore`）时 `decision` 只填 3 个字段："
     '{"addressee":"to_self|open_to_group|pair_private","action":"wait|ignore","reason":""}\n'
     '- 仅当 `action == "reply"` 时 `decision` 填完整交接单：'
@@ -268,6 +273,7 @@ def build_director_user_payload(
     matched_jargon: Sequence[Mapping[str, Any]] = (),
     group_rhythm: Mapping[str, Any] | None = None,
     pending_messages: Sequence[Mapping[str, Any]] = (),
+    just_sent_self_replies: Sequence[Mapping[str, Any]] = (),
     extra_context: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Assemble the compact Stage-3 dynamic JSON payload for the final ``user`` turn."""
@@ -278,6 +284,8 @@ def build_director_user_payload(
         ],
         "pending_messages": [dict(m) for m in pending_messages],
     }
+    if just_sent_self_replies:
+        out["just_sent_self_replies"] = [dict(r) for r in just_sent_self_replies]
     if unassigned_messages:
         out["unassigned_messages"] = [dict(m) for m in unassigned_messages]
     if matched_jargon:
@@ -484,6 +492,7 @@ class DirectorClient:
         matched_jargon: Sequence[Mapping[str, Any]] = (),
         group_rhythm: Mapping[str, Any] | None = None,
         pending_messages: Sequence[Mapping[str, Any]] = (),
+        just_sent_self_replies: Sequence[Mapping[str, Any]] = (),
         extra_context: Mapping[str, Any] | None = None,
         session_key: str | None = None,
         tz: ZoneInfo | None = None,
@@ -510,6 +519,7 @@ class DirectorClient:
             matched_jargon=matched_jargon,
             group_rhythm=group_rhythm,
             pending_messages=pending_messages,
+            just_sent_self_replies=just_sent_self_replies,
             extra_context=extra_context,
         )
         try:
