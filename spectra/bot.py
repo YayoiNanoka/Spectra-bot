@@ -169,6 +169,34 @@ def _format_mute_duration(duration_sec: int) -> str:
 _DIRECTOR_HISTORY_MAX_MESSAGES = 60
 _DIRECTOR_HISTORY_KEEP_MESSAGES = 20
 _DIRECTOR_UNASSIGNED_MAX_AGE_SEC = 3600
+_DIRECTOR_WAIT_TIMEOUT_SEC = 15.0
+
+
+@dataclass(slots=True)
+class _DirectorGroupState:
+    """Per-group sliding-debounce deadlines and ``director_wait`` held state."""
+
+    first_arrival: float | None = None
+    deadline: float | None = None
+    max_deadline: float | None = None
+    held_batch: tuple[InboundMessage, ...] = ()
+    held_wait_timer: asyncio.Task[None] | None = None
+    wait_timeout_due: bool = False
+
+
+def _merge_director_batches(
+    held: Sequence[InboundMessage],
+    incoming: Sequence[InboundMessage],
+) -> tuple[InboundMessage, ...]:
+    """Merge ``held`` and ``incoming``, deduplicating and sorting by ``db_id``."""
+    merged: list[InboundMessage] = []
+    seen: set[int] = set()
+    for msg in (*held, *incoming):
+        if msg.db_id not in seen:
+            seen.add(msg.db_id)
+            merged.append(msg)
+    return tuple(sorted(merged, key=lambda m: m.db_id))
+
 
 _GROUP_SPEAKER_NO_EMPTY_TALK_PROMPT = (
     "【群聊环境与发言底线】\n"
@@ -393,6 +421,8 @@ class SpectraBot:
         self._on_topic_archived = on_topic_archived
         self._director_queues: dict[str, list[InboundMessage]] = {}
         self._director_workers: dict[str, asyncio.Task[None]] = {}
+        self._director_states: dict[str, _DirectorGroupState] = {}
+        self._director_wait_timeout_sec: float = _DIRECTOR_WAIT_TIMEOUT_SEC
         self._director_window_start_id: dict[str, int] = {}
         self._nightly_reset_lock = asyncio.Lock()
         self._nightly_reset_task: asyncio.Task[None] | None = None
@@ -3099,11 +3129,109 @@ class SpectraBot:
             except Exception:
                 logger.warning("Failed to save director trace payload.", exc_info=True)
 
+    def _resolve_director_debounce(self) -> tuple[float, float]:
+        """Resolve ``(debounce_sec, max_wait_sec)`` for group sliding debounce."""
+        if self._config.director.natural_batch_debounce_sec <= 0.0:
+            return 0.0, 0.0
+        debounce_sec = float(self._config.gate.group_debounce_sec)
+        max_wait_sec = float(self._config.gate.max_batch_wait_sec)
+        if debounce_sec <= 0.0 or max_wait_sec <= 0.0:
+            return 0.0, 0.0
+        return debounce_sec, max_wait_sec
+
+    def _cleanup_director_state_if_idle(self, group_id: str) -> None:
+        state = self._director_states.get(group_id)
+        if (
+            state is not None
+            and not self._director_queues.get(group_id)
+            and not state.held_batch
+            and not state.wait_timeout_due
+            and (state.held_wait_timer is None or state.held_wait_timer.done())
+        ):
+            self._director_states.pop(group_id, None)
+
+    def _cancel_director_wait_timer(
+        self,
+        group_id: str,
+        *,
+        clear_held: bool = False,
+    ) -> None:
+        state = self._director_states.get(group_id)
+        if state is None:
+            return
+        timer = state.held_wait_timer
+        state.held_wait_timer = None
+        state.wait_timeout_due = False
+        if clear_held:
+            state.held_batch = ()
+        if timer is not None and not timer.done():
+            timer.cancel()
+        self._cleanup_director_state_if_idle(group_id)
+
+    def _hold_director_wait_batch(
+        self,
+        group_id: str,
+        batch: tuple[InboundMessage, ...],
+    ) -> None:
+        """Hold a ``director_wait`` batch for at-most-once continuation or timeout."""
+        if self._closed or not batch or self._is_group_muted(group_id):
+            return
+        self._cancel_director_wait_timer(group_id, clear_held=False)
+        state = self._director_states.setdefault(group_id, _DirectorGroupState())
+        state.held_batch = batch
+        state.wait_timeout_due = False
+        if not self._director_queues.get(group_id):
+            state.held_wait_timer = asyncio.create_task(
+                self._director_wait_timeout_task(
+                    group_id, self._director_wait_timeout_sec
+                ),
+                name=f"director-wait-timeout:{group_id}",
+            )
+
+    async def _director_wait_timeout_task(
+        self,
+        group_id: str,
+        timeout_sec: float,
+    ) -> None:
+        current = asyncio.current_task()
+        try:
+            if timeout_sec > 0.0:
+                await self._sleep_fn(timeout_sec)
+            if self._closed:
+                return
+            state = self._director_states.get(group_id)
+            if state is None or not state.held_batch:
+                return
+            if self._director_queues.get(group_id):
+                return
+            if self._is_group_muted(group_id):
+                state.held_batch = ()
+                return
+            state.wait_timeout_due = True
+            w = self._director_workers.get(group_id)
+            if w is None or w.done():
+                self._director_workers[group_id] = asyncio.create_task(
+                    self._director_group_worker(group_id),
+                    name=f"director-group:{group_id}",
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception(
+                "Unhandled Director wait-timeout error (group=%s).", group_id
+            )
+        finally:
+            state = self._director_states.get(group_id)
+            if state is not None and state.held_wait_timer is current:
+                state.held_wait_timer = None
+            self._cleanup_director_state_if_idle(group_id)
+
     async def _submit_director_group_message(self, msg: InboundMessage) -> None:
         """Enqueue a persisted group message into its per-group Director queue."""
         assert msg.group_id is not None
         gid = msg.group_id
         if self._is_group_muted(gid):
+            self._cancel_director_wait_timer(gid, clear_held=True)
             muted_dec = GateDecision(
                 f"group:{gid}",
                 gid,
@@ -3123,7 +3251,21 @@ class SpectraBot:
                 skip_reason="filtered_group_muted",
             )
             return
-        self._director_queues.setdefault(gid, []).append(msg)
+        state = self._director_states.setdefault(gid, _DirectorGroupState())
+        q = self._director_queues.setdefault(gid, [])
+        debounce_sec, max_wait_sec = self._resolve_director_debounce()
+        now = self._clock_fn()
+        if not q:
+            state.first_arrival = now
+            state.max_deadline = now + max_wait_sec
+            state.deadline = min(state.max_deadline, now + debounce_sec)
+        else:
+            if state.max_deadline is None:
+                state.first_arrival = now
+                state.max_deadline = now + max_wait_sec
+            state.deadline = min(state.max_deadline, now + debounce_sec)
+        q.append(msg)
+        self._cancel_director_wait_timer(gid, clear_held=False)
         w = self._director_workers.get(gid)
         if w is None or w.done():
             self._director_workers[gid] = asyncio.create_task(
@@ -3131,21 +3273,68 @@ class SpectraBot:
             )
 
     async def _director_group_worker(self, group_id: str) -> None:
-        """Per-group serial loop draining natural batches into Director + Speaker."""
+        """Per-group serial loop draining sliding-debounced batches into Director."""
         try:
             while not self._closed:
+                state = self._director_states.setdefault(
+                    group_id, _DirectorGroupState()
+                )
                 q = self._director_queues.get(group_id)
-                if not q:
+                if q:
+                    debounce_sec, max_wait_sec = self._resolve_director_debounce()
+                    if (
+                        debounce_sec > 0.0
+                        and max_wait_sec > 0.0
+                        and state.first_arrival is not None
+                    ):
+                        slept_until = state.first_arrival
+                        while not self._closed and (
+                            q := self._director_queues.get(group_id)
+                        ):
+                            now = self._clock_fn()
+                            effective_now = max(now, slept_until)
+                            target = state.deadline
+                            if target is None:
+                                break
+                            remaining = target - effective_now
+                            if remaining <= 0.0:
+                                break
+                            await self._sleep_fn(remaining)
+                            slept_until = max(slept_until, target)
+                    if self._closed or not (q := self._director_queues.get(group_id)):
+                        return
+                    incoming = tuple(q)
+                    q.clear()
+                    state.first_arrival = None
+                    state.deadline = None
+                    state.max_deadline = None
+
+                    wait_context: str | None = None
+                    if state.held_batch:
+                        self._cancel_director_wait_timer(group_id, clear_held=False)
+                        held = state.held_batch
+                        state.held_batch = ()
+                        batch = _merge_director_batches(held, incoming)
+                        wait_context = "resumed"
+                    else:
+                        batch = incoming
+                elif state.wait_timeout_due and state.held_batch:
+                    batch = state.held_batch
+                    state.held_batch = ()
+                    state.wait_timeout_due = False
+                    wait_context = "timeout"
+                else:
                     return
-                if (debounce := self._config.director.natural_batch_debounce_sec) > 0.0:
-                    await self._sleep_fn(debounce)
-                if self._closed or not (q := self._director_queues.get(group_id)):
-                    return
-                batch = tuple(q)
-                q.clear()
+
                 try:
                     async with self.get_session_lock(f"group:{group_id}"):
-                        await self._process_director_batch(group_id, batch)
+                        should_hold = await self._process_director_batch(
+                            group_id,
+                            batch,
+                            wait_context=wait_context,
+                        )
+                    if should_hold and wait_context is None:
+                        self._hold_director_wait_batch(group_id, batch)
                 except asyncio.CancelledError:
                     raise
                 except Exception:
@@ -3157,18 +3346,26 @@ class SpectraBot:
                 self._director_workers.pop(group_id, None)
             if not self._director_queues.get(group_id):
                 self._director_queues.pop(group_id, None)
+            self._cleanup_director_state_if_idle(group_id)
 
     async def _process_director_batch(
         self,
         group_id: str,
         batch: tuple[InboundMessage, ...],
-    ) -> None:
+        *,
+        wait_context: str | None = None,
+    ) -> bool:
         """Run Director evaluation, topic CRUD, hippocampus dispatch, and Speaker."""
         trace_id = new_trace_id()
         session_key = f"group:{group_id}"
         self._attach_batch_vision_calls(batch, trace_id, session_key)
         with model_call_scope(trace_id=trace_id, session_key=session_key):
-            await self._process_director_batch_body(group_id, batch, trace_id=trace_id)
+            return await self._process_director_batch_body(
+                group_id,
+                batch,
+                trace_id=trace_id,
+                wait_context=wait_context,
+            )
 
     async def _resolve_director_history_rows(
         self,
@@ -3239,7 +3436,8 @@ class SpectraBot:
         batch: tuple[InboundMessage, ...],
         *,
         trace_id: str,
-    ) -> None:
+        wait_context: str | None = None,
+    ) -> bool:
         assert self._topic_store is not None
         assert self._director_client is not None
         assert self._message_store is not None
@@ -3291,7 +3489,7 @@ class SpectraBot:
                 director_payload=None,
                 skip_reason="filtered_sleep",
             )
-            return
+            return False
 
         if self._is_group_muted(group_id):
             lat = max(0.0, (self._clock_fn() - started) * 1000.0)
@@ -3300,7 +3498,7 @@ class SpectraBot:
                 director_payload=None,
                 skip_reason="filtered_group_muted",
             )
-            return
+            return False
 
         if batch and all(_is_msg_at_other_only(m) for m in batch):
             lat = max(0.0, (self._clock_fn() - started) * 1000.0)
@@ -3309,7 +3507,7 @@ class SpectraBot:
                 director_payload=None,
                 skip_reason="filtered_at_other",
             )
-            return
+            return False
 
         cfg = self._config.director
         persona = await self._persona_store.resolve_effective_persona(
@@ -3444,6 +3642,25 @@ class SpectraBot:
                 }
             )
 
+        extra_context: dict[str, Any] | None = None
+        if wait_context == "resumed":
+            extra_context = {
+                "wait_state": {
+                    "status": "resumed_after_wait",
+                    "note": (
+                        "本批已将上一轮 wait 暂存消息与后续新消息合并；"
+                        "最多只允许等待一次，请直接决定 reply 或 ignore，勿再 wait。"
+                    ),
+                }
+            }
+        elif wait_context == "timeout":
+            extra_context = {
+                "wait_state": {
+                    "status": "wait_timeout",
+                    "note": "已等待超时无后续补充，请直接 reply 或 ignore，勿再 wait。",
+                }
+            }
+
         dir_res = await self._director_client.evaluate(
             persona_card=persona_card,
             group_profile=group_profile,
@@ -3489,28 +3706,11 @@ class SpectraBot:
             group_rhythm=self._gate.get_group_rhythm(group_id),
             pending_messages=pending_payload,
             just_sent_self_replies=just_sent_self_replies,
-            session_key=session_key,
+            extra_context=extra_context,
+            session_key=f"spectra:director:{session_key}",
             tz=ZoneInfo(self._config.session.timezone),
         )
 
-        crud_res = await self._topic_store.apply_director_updates(
-            session_key,
-            dir_res.message_updates,
-            current_seq=current_seq,
-            msg_meta=msg_meta,
-            expire_after=cfg.topic_expire_messages,
-            max_active=cfg.max_active_topics,
-            promote_min_messages=cfg.topic_promote_min_messages,
-            now=batch_ts,
-        )
-        for archived in crud_res.archived_topics:
-            if not archived.consolidated:
-                self._dispatch_topic_consolidation(archived)
-
-        director_payload = self._serialize_director_payload(
-            dir_res, crud_res=crud_res, recalled_memories=recalled_memories
-        )
-        dec_latency_ms = max(0.0, (self._clock_fn() - started) * 1000.0)
         batch_by_id = {m.db_id: m for m in batch}
         explicit_target = (
             batch_by_id.get(dir_res.decision.target_msg_id)
@@ -3531,8 +3731,8 @@ class SpectraBot:
             if target_msg.user_id == target.user_id
             else await self._resolve_user_affinity(target_msg.user_id)
         )
+        post_director_block: str | None = None
         if not dir_res.degraded and not batch_mentioned:
-            post_director_block: str | None = None
             if dir_res.decision.action == "reply":
                 if _is_msg_at_other_only(target_msg):
                     post_director_block = "filtered_at_other"
@@ -3556,32 +3756,63 @@ class SpectraBot:
                     elif _is_msg_at_other_only(target_msg):
                         post_director_block = "filtered_at_other"
 
-            if post_director_block is not None:
-                await self._emit_director_trace(
-                    decision=_mk_dec(
-                        target_msg,
-                        False,
-                        post_director_block,
-                        dir_res.decision.effort,
-                        dec_latency_ms,
-                    ),
-                    director_payload=director_payload,
-                    skip_reason=post_director_block,
-                    persona_id=persona.persona_id,
-                )
-                return
-
-        if not dir_res.degraded and dir_res.decision.addressee == "to_self":
-            self._gate.record_group_engagement(group_id)
-        if (
-            guardrail_block := self._gate.check_director_guardrails(
+        guardrail_block: str | None = None
+        if post_director_block is None:
+            if not dir_res.degraded and dir_res.decision.addressee == "to_self":
+                self._gate.record_group_engagement(group_id)
+            guardrail_block = self._gate.check_director_guardrails(
                 group_id,
                 batch,
                 batch_mentioned=batch_mentioned,
                 target_user_id=target_msg.user_id,
                 affinity=target_aff,
             )
-        ) is not None:
+
+        will_hold_wait = (
+            not batch_mentioned
+            and post_director_block is None
+            and guardrail_block is None
+            and not dir_res.degraded
+            and dir_res.decision.action == "wait"
+            and wait_context is None
+        )
+        crud_res: Any = None
+        if not will_hold_wait:
+            crud_res = await self._topic_store.apply_director_updates(
+                session_key,
+                dir_res.message_updates,
+                current_seq=current_seq,
+                msg_meta=msg_meta,
+                expire_after=cfg.topic_expire_messages,
+                max_active=cfg.max_active_topics,
+                promote_min_messages=cfg.topic_promote_min_messages,
+                now=batch_ts,
+            )
+            for archived in crud_res.archived_topics:
+                if not archived.consolidated:
+                    self._dispatch_topic_consolidation(archived)
+
+        director_payload = self._serialize_director_payload(
+            dir_res, crud_res=crud_res, recalled_memories=recalled_memories
+        )
+        dec_latency_ms = max(0.0, (self._clock_fn() - started) * 1000.0)
+
+        if post_director_block is not None:
+            await self._emit_director_trace(
+                decision=_mk_dec(
+                    target_msg,
+                    False,
+                    post_director_block,
+                    dir_res.decision.effort,
+                    dec_latency_ms,
+                ),
+                director_payload=director_payload,
+                skip_reason=post_director_block,
+                persona_id=persona.persona_id,
+            )
+            return False
+
+        if guardrail_block is not None:
             await self._emit_director_trace(
                 decision=_mk_dec(
                     target_msg,
@@ -3594,17 +3825,21 @@ class SpectraBot:
                 skip_reason=guardrail_block,
                 persona_id=persona.persona_id,
             )
-            return
+            return False
 
         if not batch_mentioned and (
             dir_res.degraded or dir_res.decision.action != "reply"
         ):
-            skip = (
-                "director_wait"
-                if not dir_res.degraded and dir_res.decision.action == "wait"
-                else "director_ignore"
-            )
-            reason = "director_degraded" if dir_res.degraded else skip
+            is_wait = not dir_res.degraded and dir_res.decision.action == "wait"
+            if will_hold_wait:
+                skip = "director_wait"
+                reason = "director_wait"
+            elif is_wait:
+                skip = "director_ignore"
+                reason = "director_wait_exhausted"
+            else:
+                skip = "director_ignore"
+                reason = "director_degraded" if dir_res.degraded else "director_ignore"
             await self._emit_director_trace(
                 decision=_mk_dec(
                     target_msg, False, reason, dir_res.decision.effort, dec_latency_ms
@@ -3613,7 +3848,7 @@ class SpectraBot:
                 skip_reason=skip,
                 persona_id=persona.persona_id,
             )
-            return
+            return will_hold_wait
 
         should_quote = (
             dir_res.decision.should_quote
@@ -3637,6 +3872,7 @@ class SpectraBot:
                 "should_quote": should_quote,
             },
         )
+        return False
 
     async def _collect_active_speaker_ids(
         self,
@@ -4142,7 +4378,9 @@ class SpectraBot:
                 reset_ts: int,
             ) -> None:
                 if session_key.startswith("group:"):
-                    self._director_window_start_id.pop(session_key[6:], None)
+                    gid = session_key[6:]
+                    self._director_window_start_id.pop(gid, None)
+                    self._cancel_director_wait_timer(gid, clear_held=True)
                 if self._topic_store is not None:
                     archived = await self._topic_store.archive_all_active_topics(
                         session_key,
@@ -4297,6 +4535,18 @@ class SpectraBot:
             if not task.done():
                 task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+
+        wait_timers = [
+            st.held_wait_timer
+            for st in self._director_states.values()
+            if st.held_wait_timer is not None
+        ]
+        for t in wait_timers:
+            if not t.done():
+                t.cancel()
+        if wait_timers:
+            await asyncio.gather(*wait_timers, return_exceptions=True)
+        self._director_states.clear()
 
         if self._director_workers:
             ws = list(self._director_workers.values())

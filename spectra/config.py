@@ -3582,7 +3582,9 @@ class DirectorConfig(BaseModel):
         allow_inf_nan=False,
         title="自然队列合批防抖（秒）",
         description=(
-            "群内串行队列空闲时等待极短同秒网络抖动的时长（秒）；设为 0.0 即零等待。"
+            "群内串行队列防抖开关：大于 0.0 时启用滑动防抖"
+            "（复用 gate.group_debounce_sec 与 gate.max_batch_wait_sec）；"
+            "设为 0.0 即零等待。"
         ),
     )
     persona_card: str = Field(

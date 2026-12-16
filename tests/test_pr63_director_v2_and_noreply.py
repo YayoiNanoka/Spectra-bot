@@ -532,7 +532,7 @@ async def test_bot_director_v2_60_to_20_anchor_stage3_and_noreply_e2e(
         assert "UNIQUE_FULL_PERSONA_MARKER" not in call1["persona_card"]
         assert "大肥鱼" in call1["persona_card"]
         assert "大肥鱼妈妈" not in call1["persona_card"]
-        assert call1["session_key"] == "group:g63"
+        assert call1["session_key"] == "spectra:director:group:g63"
         assert call1["matched_jargon"] == [{"term": "鸽王", "meaning": "爱放鸽子"}]
         t_info = call1["active_topics"][0]
         assert t_info["self_participated"] is True
