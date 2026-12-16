@@ -1665,8 +1665,14 @@ class SessionStore:
         user_id: str,
         start_id: int,
         up_to_id: int | None,
+        include_later_assistant: bool = False,
     ) -> list[MessageRecord]:
-        """Fetch all messages in ``[start_id, up_to_id]`` ordered ascending."""
+        """Fetch all messages in ``[start_id, up_to_id]`` ordered ascending.
+
+        When ``include_later_assistant`` is True for a group chat with an
+        explicit ``up_to_id``, also includes persisted ``role='assistant'``
+        rows with ``id > up_to_id`` so PK-inverted replies remain visible.
+        """
         if group_id is not None:
             if up_to_id is None:
                 sql = (
@@ -1675,11 +1681,18 @@ class SessionStore:
                     "ORDER BY id ASC"
                 )
                 params: tuple[Any, ...] = (str(group_id), start_id)
-            else:
+            elif include_later_assistant:
                 sql = (
                     f"SELECT {_MESSAGE_COLUMNS} FROM messages "
                     "WHERE group_id = ? AND id >= ? "
                     "AND (id <= ? OR role = 'assistant') "
+                    "ORDER BY id ASC"
+                )
+                params = (str(group_id), start_id, int(up_to_id))
+            else:
+                sql = (
+                    f"SELECT {_MESSAGE_COLUMNS} FROM messages "
+                    "WHERE group_id = ? AND id >= ? AND id <= ? "
                     "ORDER BY id ASC"
                 )
                 params = (str(group_id), start_id, int(up_to_id))
@@ -1865,8 +1878,6 @@ class SessionStore:
                     active = kept
                 else:
                     next_start_id = active[-1].id + 1
-                    if up_to_id is not None:
-                        next_start_id = min(next_start_id, int(up_to_id) + 1)
                     if next_start_id > session.window_start_id:
                         await self.update_window(
                             session_key,
@@ -2041,8 +2052,7 @@ class SessionStore:
                     start_id=session.window_start_id,
                     up_to_id=batch_max_id,
                 )
-                window_rows = [r for r in rows if r.id <= batch_max_id]
-                win_id = _pick_keep_start(window_rows, trim_keep=over_max)
+                win_id = _pick_keep_start(rows, trim_keep=over_max)
                 if over_max:
                     compacted_summary = format_compacted_prefix_summary(
                         active_topics, list(recent_archived_topics)[:2]
@@ -2115,8 +2125,7 @@ class SessionStore:
                 start_id=effective_start,
                 up_to_id=batch_max_id,
             )
-            window_active = [r for r in active if r.id <= batch_max_id]
-            new_start_id = _pick_keep_start(window_active, trim_keep=True)
+            new_start_id = _pick_keep_start(active, trim_keep=True)
             return await _reset_and_persist(
                 new_start_id,
                 format_compacted_prefix_summary(
@@ -2187,6 +2196,7 @@ class SessionStore:
             user_id="",
             start_id=session.window_start_id,
             up_to_id=up_to_id,
+            include_later_assistant=True,
         ):
             if rec.role == "assistant":
                 formatted = clean_assistant_text(rec.content)

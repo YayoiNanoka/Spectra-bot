@@ -388,6 +388,9 @@ async def test_pk_inversion_director_speaker_and_jev_post_draft(
         assert len(jev_payloads) == 1
         jev_state = jev_payloads[0]["state"]
         assert "still_fits" in jev_payloads[0]["questions"]
+        sf_instructions = jev_payloads[0]["questions"]["still_fits"]["instructions"]
+        assert "{bot_name}" not in sf_instructions
+        assert "小鲸鱼(你)" in sf_instructions
         assert "meaningful" not in jev_payloads[0]["questions"]
         recent = jev_state.get("recent_messages", [])
         assert any(
@@ -401,6 +404,126 @@ async def test_pk_inversion_director_speaker_and_jev_post_draft(
         await llm_sdk.close()
         await llm_http.aclose()
         await jev_http.aclose()
+
+
+@pytest.mark.asyncio
+async def test_pk_inversion_batch_interleaved_just_sent_note_and_group_seq(
+    tmp_path: Path,
+) -> None:
+    """Batch-interleaved reply (#103 in [#101, #104]) gets accurate interleaved note."""
+    cfg = _make_config(tmp_path)
+    director_payloads: list[dict[str, Any]] = []
+
+    def dir_handler(req: httpx.Request) -> httpx.Response:
+        director_payloads.append(json.loads(req.content.decode("utf-8")))
+        decision = {
+            "message_updates": [],
+            "decision": {
+                "addressee": "open_to_group",
+                "action": "ignore",
+                "reason": "观察",
+            },
+        }
+        return httpx.Response(
+            200, json=_chat_completion_json(json.dumps(decision, ensure_ascii=False))
+        )
+
+    dir_client, dir_http = _make_director_client(cfg.director, dir_handler)
+    llm_client, llm_http, llm_sdk = _make_llm_client(
+        cfg.llm, lambda _r: httpx.Response(200, json=_chat_completion_json("ok"))
+    )
+    bot = SpectraBot(cfg, llm_client=llm_client, director_client=dir_client)
+    await bot.start()
+    try:
+        assert bot.db is not None
+        assert bot.message_store is not None
+        gid = "665360916"
+        ts0 = int(time.time()) - 20
+        rows = [
+            (101, gid, "10001", "Alice", "user", "第一句", ts0, 1),
+            (103, gid, "99999", "小鲸鱼", "assistant", "我刚接了一句", ts0 + 2, 2),
+            (104, gid, "10002", "Bob", "user", "哈哈小鲸鱼说得对", ts0 + 4, 3),
+        ]
+        for mid, g, uid, name, role, content, created_at, gseq in rows:
+            await bot.db.execute(
+                "INSERT INTO messages "
+                "(id, group_id, user_id, sender_name, role, content, created_at, "
+                "group_seq, topic_id) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)",
+                (mid, g, uid, name, role, content, created_at, gseq),
+            )
+        await bot.db.execute(
+            "INSERT OR REPLACE INTO group_seq_counters (group_id, last_seq) "
+            "VALUES (?, ?)",
+            (gid, 3),
+        )
+        batch = (
+            InboundMessage(
+                db_id=101,
+                group_id=gid,
+                user_id="10001",
+                self_id="99999",
+                sender_name="Alice",
+                content="第一句",
+                timestamp=ts0,
+                message_id="101",
+                is_mentioned_bot=False,
+                starts_with_at_other=False,
+            ),
+            InboundMessage(
+                db_id=104,
+                group_id=gid,
+                user_id="10002",
+                self_id="99999",
+                sender_name="Bob",
+                content="哈哈小鲸鱼说得对",
+                timestamp=ts0 + 4,
+                message_id="104",
+                is_mentioned_bot=False,
+                starts_with_at_other=False,
+            ),
+        )
+        await bot._process_director_batch(gid, batch)
+        assert len(director_payloads) == 1
+        final_user = director_payloads[0]["messages"][-1]["content"]
+        marker = "【当前场控台状态 JSON】\n"
+        stage3 = json.loads(
+            final_user.split(marker, 1)[1] if marker in final_user else final_user
+        )
+        js = stage3["just_sent_self_replies"][0]
+        assert js["id"] == 103
+        assert js["group_seq"] == 2
+        assert "穿插" in js["note"]
+        assert "id < 103" in js["note"]
+        assert "id > 103" in js["note"]
+
+        # P2-1: get_group_assistant_messages_after returns newest `limit` in ASC order.
+        await bot.message_store.append_message(
+            group_id=gid,
+            user_id="99999",
+            sender_name="小鲸鱼",
+            role="assistant",
+            content="回复2",
+            created_at=ts0 + 6,
+        )
+        id3 = await bot.message_store.append_message(
+            group_id=gid,
+            user_id="99999",
+            sender_name="小鲸鱼",
+            role="assistant",
+            content="回复3",
+            created_at=ts0 + 7,
+        )
+        latest_two = await bot.message_store.get_group_assistant_messages_after(
+            gid, after_id=100, limit=2
+        )
+        assert [r.content for r in latest_two] == ["回复2", "回复3"]
+        assert latest_two[-1].id == id3
+    finally:
+        await bot.close()
+        await dir_http.aclose()
+        await llm_sdk.close()
+        await llm_http.aclose()
 
 
 @pytest.mark.asyncio
@@ -487,13 +610,26 @@ async def test_speaker_compaction_anchor_unaffected_by_later_assistant_row(
         )
         assert built[-1]["role"] == "user"
 
+        # P1-1: legacy build_context must NOT leak id > up_to_id assistant rows.
+        legacy_built = await sess_store.build_context(
+            session_key=f"group:{gid}",
+            group_id=gid,
+            user_id="1001",
+            system_prompt="你是小鲸鱼",
+            up_to_id=ids[10],
+            min_keep_id=ids[0],
+            now=ts + 10,
+        )
+        assert legacy_built[-1]["role"] == "user"
+        assert not any("刚发完的回复" in m["content"] for m in legacy_built)
+
 
 @pytest.mark.asyncio
 async def test_jev_post_draft_fallback_recent_when_context_slice_empty(
     tmp_path: Path,
 ) -> None:
-    """When context_messages[prefix_len:-1] is empty, Jev falls back to DB."""
-    cfg = _make_config(tmp_path, low_value_check_enabled=True, still_fits_enabled=False)
+    """Fallback DB query stays <= up_to_id and never mixes new_user_msgs into recent."""
+    cfg = _make_config(tmp_path, low_value_check_enabled=True, still_fits_enabled=True)
     jev_calls: list[dict[str, Any]] = []
 
     def llm_handler(_req: httpx.Request) -> httpx.Response:
@@ -504,7 +640,12 @@ async def test_jev_post_draft_fallback_recent_when_context_slice_empty(
         jev_calls.append(body)
         return httpx.Response(
             200,
-            json={"answers": {"meaningful": {"probability": 0.1}}},
+            json={
+                "answers": {
+                    "still_fits": {"probability": 0.9},
+                    "meaningful": {"probability": 0.1},
+                }
+            },
         )
 
     llm, llm_http, llm_sdk = _make_llm_client(cfg.llm, llm_handler)
@@ -536,6 +677,16 @@ async def test_jev_post_draft_fallback_recent_when_context_slice_empty(
             content="今天天气不错",
             created_at=ts,
         )
+        # Seed 8 future user messages (id > up_to_id) that must NOT enter recent!
+        for i in range(8):
+            await bot.message_store.append_message(
+                group_id=gid,
+                user_id="1002",
+                sender_name="Bob",
+                role="user",
+                content=f"未来新消息-{i}",
+                created_at=ts + 1 + i,
+            )
         # Start window strictly at uid_msg so context_messages[prefix_len:-1] is [].
         await bot.session_store.get_or_create(f"group:{gid}", now=ts)
         await bot.session_store.update_window(
@@ -570,11 +721,18 @@ async def test_jev_post_draft_fallback_recent_when_context_slice_empty(
         assert sent is False
         assert len(jev_calls) == 1
         assert "meaningful" in jev_calls[0]["questions"]
+        assert "still_fits" in jev_calls[0]["questions"]
+        sf_instr = jev_calls[0]["questions"]["still_fits"]["instructions"]
+        assert "{bot_name}" not in sf_instr
+        assert "小鲸鱼(你)" in sf_instr
         recent = jev_calls[0]["state"].get("recent_messages", [])
         assert any(
             "[小鲸鱼(你)]:" in line and "我刚才已经说过这句了" in line
             for line in recent
         )
+        assert not any("未来新消息-" in line for line in recent)
+        new_msgs = jev_calls[0]["state"].get("new_messages", [])
+        assert len(new_msgs) == 8
     finally:
         await bot.close()
         await llm_sdk.close()

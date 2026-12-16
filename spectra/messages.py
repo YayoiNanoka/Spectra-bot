@@ -535,11 +535,12 @@ class MessageStore:
             SELECT {_SELECT_COLUMNS}
             FROM messages
             WHERE group_id = ? AND id > ? AND role = 'assistant'
-            ORDER BY id ASC
+            ORDER BY id DESC
             LIMIT ?
             """,
             (str(group_id), int(after_id), limit),
         )
+        rows.reverse()
         return [_row_to_record(row) for row in rows]
 
     async def get_private_messages(

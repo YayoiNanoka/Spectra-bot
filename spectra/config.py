@@ -191,9 +191,10 @@ DEFAULT_DIRECTOR_SYSTEM_PROMPT = (
     "`in_unanswered_backoff` 时，把名额留给最高价值消息或保持潜水。\n"
     "   - 若场控台 JSON 出现 `just_sent_self_replies`，"
     "说明这是你在处理上一批期间刚发出的回复"
-    "（实际发出时间晚于本批 `pending_messages`）；"
-    "若本批仍在聊同一件事/同一张图，请勿重复发言（优先 `ignore`），"
-    "也勿误判本批是在回复你刚才这句。\n"
+    "（可能晚于整批或穿插在本批 `pending_messages` 之间，"
+    "请结合每条 `id` 与 `note` 判断时序）；"
+    "对早于该回复的同话题/同图内容请勿重复发言（优先 `ignore`），"
+    "也勿把早于它的消息误判为在回复你刚才这句。\n"
     '3. 仅当 `action == "reply"` 时填写 `target_msg_id`、`should_quote`'
     "（刷屏快或跨话题回溯为 true，紧接上一条顺嘴接话为 false）、`effort`"
     "（日常闲聊/吐槽/安慰选 `low`，复杂排障/推理/查证选 `high`）与 `reply_brief`"

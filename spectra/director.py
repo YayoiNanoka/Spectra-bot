@@ -65,9 +65,10 @@ _SCHEMA_BLOCK = (
     '严禁对 `unassigned_msg_ids` 中的历史未归类消息输出 `topic_op="none"`'
     "（历史散消息仅在被 `promote_new` 纳入 `seed_msg_ids` 时引用）。\n"
     "- 若输入包含 `just_sent_self_replies`，那是你在处理上一批期间刚发出的回复"
-    "（时间晚于本批 `pending_messages`），仅作防复读与时序参考"
-    "（不要为其输出 `message_updates`）；若本批仍在聊同一件事/同一张图请勿重复发言，"
-    "也勿误判本批是在回复你刚才这句。\n"
+    "（可能晚于整批或穿插在本批 `pending_messages` 之间，"
+    "请结合各条 `id` 与 `note` 判断时序），"
+    "仅作防复读与时序参考（不要为其输出 `message_updates`）；"
+    "对早于该回复的同话题/同图内容请勿重复发言，也勿把早于它的消息误判为在回复你刚才这句。\n"
     "- 非 `reply`（`wait`/`ignore`）时 `decision` 只填 3 个字段："
     '{"addressee":"to_self|open_to_group|pair_private","action":"wait|ignore","reason":""}\n'
     '- 仅当 `action == "reply"` 时 `decision` 填完整交接单：'

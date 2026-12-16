@@ -603,7 +603,7 @@ async def test_anysearch_anonymous_mode_and_vertical_extras() -> None:
         out = await _tool_map(toolkit)["web_search_anysearch"].handler(
             query="AAPL",
             tag="finance.quote",
-            zone="global",
+            zone="intl",
             language="en",
             params={"symbol": "AAPL", "type": "stock"},
         )

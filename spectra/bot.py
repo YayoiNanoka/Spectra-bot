@@ -2542,7 +2542,8 @@ class SpectraBot:
                         batch_db_ids = {int(m.db_id) for m in decision.messages}
                         fallback_rows = await self._message_store.get_group_messages(
                             decision.group_id,
-                            limit=8,
+                            limit=max(8, 6 + len(batch_db_ids)),
+                            before_id=up_to_id + 1,
                         )
                         for r in fallback_rows:
                             if r.id in batch_db_ids:
@@ -3253,6 +3254,7 @@ class SpectraBot:
             self._gate.record_group_engagement(group_id)
         batch_ts = max(int(m.timestamp) for m in batch)
         batch_min_id = min(int(m.db_id) for m in batch)
+        batch_max_id = max(int(m.db_id) for m in batch)
         batch_id_set = {int(m.db_id) for m in batch}
 
         target, affinity = await self._gate._select_target_and_affinity(
@@ -3394,12 +3396,20 @@ class SpectraBot:
         just_sent_self_replies = [
             {
                 "id": r.id,
+                "group_seq": r.group_seq,
                 "content": clean_assistant_text(r.content),
                 "created_at": r.created_at,
                 "note": (
-                    "你在处理上一批期间刚发出的回复（实际发出时间晚于本批 "
+                    "你在处理上一批期间刚发出的回复（实际发出时间晚于整批 "
                     "pending_messages）；若本批仍在聊同一件事/同一张图请勿重复发言，"
                     "也勿误判本批是在回复你刚才这句。"
+                    if r.id > batch_max_id
+                    else (
+                        "你在处理上一批期间刚发出的回复（穿插在本批 pending_messages "
+                        f"之间，按 id 序：id < {r.id} 的消息早于你这句，"
+                        f"id > {r.id} 的消息晚于你这句且可能正在接你的话茬）；"
+                        f"勿对早于 #{r.id} 的内容重复发言。"
+                    )
                 ),
             }
             for r in just_sent_rows
