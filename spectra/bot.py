@@ -3607,7 +3607,7 @@ class SpectraBot:
             before_id=batch_min_id,
         )
         prev_ts = prev_rows[-1].created_at if prev_rows else session_rec.last_message_at
-        if session_rec.last_message_at > 0 and prev_ts > 0:
+        if prev_ts > 0 and session_rec.window_start_id < batch_min_id:
             idle_sec = max(0, first_batch_ts - prev_ts)
             hard_sec = sess_cfg.group_idle_reset_hard_hours * 3600.0
             no_active_sec = sess_cfg.group_idle_reset_no_active_hours * 3600.0
@@ -3822,7 +3822,9 @@ class SpectraBot:
                     "id": r.id,
                     "group_seq": r.group_seq,
                     "sender_name": r.sender_name,
-                    "content": r.content[:120],
+                    "content": r.content.replace(
+                        VISION_PENDING_IMAGE_TAG, "[图片]"
+                    ).replace(VISION_PENDING_STICKER_TAG, "[表情包]")[:120],
                 }
                 for r in unassigned_older
             ],
@@ -4520,6 +4522,7 @@ class SpectraBot:
                 if session_key.startswith("group:"):
                     gid = session_key[6:]
                     self._director_window_start_id.pop(gid, None)
+                    self._pending_group_idle_reset.pop(gid, None)
                     self._cancel_director_wait_timer(gid, clear_held=True)
                 if self._topic_store is not None:
                     archived = await self._topic_store.archive_all_active_topics(

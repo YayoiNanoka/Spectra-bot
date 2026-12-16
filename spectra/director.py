@@ -58,7 +58,11 @@ _CODE_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL | re.IGNORE
 
 
 def _is_empty_json_value(value: Any) -> bool:
-    return value is None or (isinstance(value, str) and not value.strip())
+    return (
+        value is None
+        or (isinstance(value, str) and not value.strip())
+        or (isinstance(value, (list, dict)) and not value)
+    )
 
 
 def _merge_duplicate_json_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -296,7 +300,11 @@ def build_director_history_messages(
                 continue
             turn_role = "assistant"
         else:
-            content = raw_content.strip()
+            content = (
+                raw_content.replace("[图片识别中]", "[图片]")
+                .replace("[表情包识别中]", "[表情包]")
+                .strip()
+            )
             if not content:
                 continue
             mid = _as_int(item.get("id"))

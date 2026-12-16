@@ -922,11 +922,13 @@ class NapCatAdapter:
                 return await _call_vision(coro)
             return await _call_vision(fn(src))
 
-        defer_vision = bool(
-            self._defer_group_vision
-            and group_id is not None
-            and self._captioner is not None
+        vision_allowed = bool(
+            self._captioner is not None
             and not sleep_blocked
+            and (group_id is None or not self.is_group_muted(group_id))
+        )
+        defer_vision = bool(
+            self._defer_group_vision and group_id is not None and vision_allowed
         )
         deferred_slots: list[_DeferredVisionSlot] = []
         has_non_deferred_non_sticker = False
@@ -1023,7 +1025,7 @@ class NapCatAdapter:
                     caption: str | None = None
                     media_sha = ""
                     media_mime = ""
-                    if source and self._captioner is not None and not sleep_blocked:
+                    if source and vision_allowed:
                         if defer_vision:
                             cache_probe = getattr(
                                 self._captioner, "try_cached_caption_with_media", None
@@ -1080,7 +1082,7 @@ class NapCatAdapter:
                     media_mime = ""
                     media_category = "other"
                     media_caption = ""
-                    if source and self._captioner is not None and not sleep_blocked:
+                    if source and vision_allowed:
                         if defer_vision:
                             cache_probe = getattr(
                                 self._captioner, "try_cached_analyze_with_media", None
@@ -1203,7 +1205,7 @@ class NapCatAdapter:
                 caption = None
                 media_sha = ""
                 media_mime = ""
-                if source and self._captioner is not None and not sleep_blocked:
+                if source and vision_allowed:
                     if defer_vision:
                         cache_probe = getattr(
                             self._captioner, "try_cached_caption_with_media", None
@@ -2630,6 +2632,39 @@ class NapCatAdapter:
         media_items = list(base_media_items)
         saw_sticker = base_saw_sticker
         has_non_sticker = base_has_non_sticker
+        backfilled = False
+
+        async def _backfill_fallback() -> None:
+            nonlocal backfilled
+            if backfilled:
+                return
+            for slot in slots:
+                if 0 <= slot.token_index < len(updated_tokens):
+                    cur_txt = updated_tokens[slot.token_index][1]
+                    if cur_txt in (
+                        VISION_PENDING_IMAGE_TAG,
+                        VISION_PENDING_STICKER_TAG,
+                    ):
+                        if slot.kind in ("sticker", "mface"):
+                            label = _extract_inner_summary(slot.summary)
+                            tag = f"[表情包: {label}]" if label else "[表情包]"
+                        else:
+                            tag = "[图片]"
+                        updated_tokens[slot.token_index] = (False, tag)
+            try:
+                await self._message_store.update_message_content(
+                    db_id,
+                    content=_join_tokens(updated_tokens),
+                    media=media_items,
+                )
+                backfilled = True
+            except Exception:
+                logger.debug(
+                    "Best-effort fallback backfill skipped (group=%s, db_id=%d).",
+                    group_id,
+                    db_id,
+                    exc_info=True,
+                )
 
         try:
             recent_works: tuple[str, ...] = ()
@@ -2789,6 +2824,7 @@ class NapCatAdapter:
                 content=final_content,
                 media=media_items,
             )
+            backfilled = True
             if vision_call_ids:
                 self._vision_call_ids_by_msg[db_id] = tuple(vision_call_ids)
                 if len(self._vision_call_ids_by_msg) > 4096:
@@ -2799,6 +2835,8 @@ class NapCatAdapter:
             if len(self._pure_sticker_by_msg) > 4096:
                 self._pure_sticker_by_msg.pop(next(iter(self._pure_sticker_by_msg)))
         except asyncio.CancelledError:
+            if not backfilled:
+                await _backfill_fallback()
             raise
         except Exception:
             logger.exception(
@@ -2806,6 +2844,8 @@ class NapCatAdapter:
                 group_id,
                 db_id,
             )
+            if not backfilled:
+                await _backfill_fallback()
         finally:
             gmap = self._inflight_vision_tasks.get(group_id)
             if gmap is not None:

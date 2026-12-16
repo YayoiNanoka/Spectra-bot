@@ -37,7 +37,8 @@ from spectra.director import (
     parse_director_response,
 )
 from spectra.messages import MessageStore
-from spectra.napcat import VISION_PENDING_IMAGE_TAG
+from spectra.napcat import VISION_PENDING_IMAGE_TAG, InboundMessage
+from spectra.sessions import SessionStore
 from spectra.topics import TopicStore
 from spectra.vision import ImageCaptioner, ImageCaptionResult
 
@@ -295,20 +296,34 @@ async def test_p0_1_vision_timeout_fallback_and_clean_shutdown(tmp_path: Path) -
         async def close(self) -> None:
             return None
 
-    director = _FakeDirector(
-        lambda kw: DirectorResult(
+    def _dir_handler(kw: dict[str, Any]) -> DirectorResult:
+        last = kw["pending_messages"][-1]
+        if int(last["id"]) >= 2:
+            return DirectorResult(
+                [],
+                DirectorDecision(
+                    action="reply",
+                    target_msg_id=int(last["id"]),
+                    reason="reply_on_hang",
+                ),
+                model="fake-dir",
+            )
+        return DirectorResult(
             [],
             DirectorDecision(action="ignore", reason="ok"),
             model="fake-dir",
         )
-    )
+
+    director = _FakeDirector(_dir_handler)
+    llm = _FakeLLM("看到图啦")
     bot = SpectraBot(
         cfg,
         captioner=_HangingAndFailingCaptioner(),  # type: ignore[arg-type]
-        llm_client=_FakeLLM(),  # type: ignore[arg-type]
+        llm_client=llm,  # type: ignore[arg-type]
         director_client=director,  # type: ignore[arg-type]
         vision_wait_timeout_sec=0.05,
     )
+    hang_db_id = 0
     async with bot:
         assert bot.adapter is not None
         assert bot.message_store is not None
@@ -330,7 +345,7 @@ async def test_p0_1_vision_timeout_fallback_and_clean_shutdown(tmp_path: Path) -
         assert fail_row is not None
         assert fail_row.content == "[图片]"
 
-        # 2) Hanging vision -> Director waits <=0.05s and receives sanitized "[图片]".
+        # 2) Hanging vision -> Director & Speaker wait <=0.05s and see "[图片]".
         hang_in = await bot.adapter.handle_event(
             _group_event(
                 msg_id=202,
@@ -341,13 +356,30 @@ async def test_p0_1_vision_timeout_fallback_and_clean_shutdown(tmp_path: Path) -
             )
         )
         assert hang_in is not None
+        hang_db_id = hang_in.db_id
         for w in list(bot._director_workers.values()):
             await w
         assert len(director.calls) == 2
         hang_pending = str(director.calls[1]["pending_messages"][0]["content"])
         assert hang_pending == "[图片]"
         assert VISION_PENDING_IMAGE_TAG not in hang_pending
+        assert len(llm.calls) == 1
+        speaker_blob = "\n".join(str(m.get("content", "")) for m in llm.calls[0])
+        assert "[图片]" in speaker_blob
+        assert VISION_PENDING_IMAGE_TAG not in speaker_blob
         # Exiting `async with bot` cancels the hanging task with 0 ResourceWarning.
+
+    # After close(), cancelled in-flight vision row must be degraded to "[图片]" in DB.
+    check_db = Database(cfg.db.path)
+    await check_db.connect()
+    try:
+        ms = MessageStore(check_db)
+        hang_row = await ms.get_message(hang_db_id)
+        assert hang_row is not None
+        assert hang_row.content == "[图片]"
+        assert VISION_PENDING_IMAGE_TAG not in hang_row.content
+    finally:
+        await check_db.close()
 
 
 @pytest.mark.asyncio
@@ -410,7 +442,7 @@ def test_p0_4_duplicate_json_keys_preserve_non_empty_title_and_summary() -> None
         '{"message_updates":[{"msg_id":8965,"topic_op":"promote_new",'
         '"topic_id":null,"summary_update":null,"title":"塔理开阿尔局",'
         '"summary":"塔理在星趴开新对局","seed_msg_ids":[8965,8966,8967],'
-        '"title":null,"summary":null}],'
+        '"title":null,"summary":null,"seed_msg_ids":[]}],'
         '"decision":{"addressee":"open_to_group","action":"ignore","reason":"ok"}}'
     )
     parsed = _parse_director_json_object(raw)
@@ -422,11 +454,23 @@ def test_p0_4_duplicate_json_keys_preserve_non_empty_title_and_summary() -> None
     assert len(updates) == 1
     assert updates[0].title == "塔理开阿尔局"
     assert updates[0].summary == "塔理在星趴开新对局"
+    assert updates[0].seed_msg_ids == (8965, 8966, 8967)
 
-    # Empty string after non-empty does not overwrite; non-empty after null wins.
-    raw2 = '{"title":"真标题","title":"   ","summary":null,"summary":"后置摘要"}'
+    # Empty string/list/dict do not overwrite; False and 0 are preserved, not empty.
+    raw2 = (
+        '{"title":"真标题","title":"   ","summary":null,"summary":"后置摘要",'
+        '"meta":{"a":1},"meta":{},"should_quote":false,"should_quote":null,'
+        '"flag":true,"flag":false,"count":0,"count":""}'
+    )
     parsed2 = _parse_director_json_object(raw2)
-    assert parsed2 == {"title": "真标题", "summary": "后置摘要"}
+    assert parsed2 == {
+        "title": "真标题",
+        "summary": "后置摘要",
+        "meta": {"a": 1},
+        "should_quote": False,
+        "flag": False,
+        "count": 0,
+    }
 
 
 @pytest.mark.asyncio
@@ -859,3 +903,226 @@ async def test_p0_5_idle_6h_triggers_idle_hard_atomic_sync(tmp_path: Path) -> No
         ]
         replied_traces = [t for t in trace_lines if t.get("should_reply") is True]
         assert replied_traces[-1]["continuity_reason"] == "idle_hard"
+
+
+@pytest.mark.asyncio
+async def test_p0_5_idle_reset_restart_profile_reload_and_over_max_compaction(
+    tmp_path: Path,
+) -> None:
+    """P1-2/P1-3: restart after idle reset reloads profile; >max msgs compacts."""
+    db = Database(tmp_path / "sess_idle.db")
+    await db.connect()
+    try:
+        ms = MessageStore(db)
+        await ms.init()
+        ss = SessionStore(
+            db,
+            ms,
+            SessionConfig(
+                group_context_max_messages=10,
+                group_context_keep_messages=4,
+            ),
+        )
+        await ss.init()
+
+        m1 = await ms.append_message(
+            group_id="100",
+            user_id="u1",
+            sender_name="Alice",
+            role="user",
+            content="旧消息",
+            created_at=1000,
+        )
+        m2 = await ms.append_message(
+            group_id="100",
+            user_id="u2",
+            sender_name="Bob",
+            role="user",
+            content="冷场后首条",
+            created_at=20000,
+        )
+        await ss.apply_group_idle_reset(
+            session_key="group:100",
+            window_start_id=m2,
+            reason="idle_no_active",
+            now=20000,
+        )
+
+        # Case 1: Simulated restart (pending_idle_reset_reason=None) still reloads
+        # profile_snapshot because apply_group_idle_reset persisted last_message_at=0.
+        m3 = await ms.append_message(
+            group_id="100",
+            user_id="u2",
+            sender_name="Bob",
+            role="user",
+            content="重启后首句",
+            created_at=20030,
+        )
+        batch_m3 = [
+            InboundMessage(
+                db_id=m3,
+                message_id="m3",
+                self_id="999",
+                group_id="100",
+                user_id="u2",
+                sender_name="Bob",
+                content="重启后首句",
+                is_mentioned_bot=False,
+                starts_with_at_other=False,
+                timestamp=20030,
+            )
+        ]
+
+        async def _profile_loader() -> str:
+            return "【群画像】重启重载成功"
+
+        ctx_restart = await ss.prepare_director_group_context(
+            session_key="group:100",
+            group_id="100",
+            batch_messages=batch_m3,
+            profile_loader=_profile_loader,
+            pending_idle_reset_reason=None,
+            now=20030,
+        )
+        assert ctx_restart.session.window_start_id == m2
+        assert ctx_restart.session.profile_snapshot == "【群画像】重启重载成功"
+        assert m1 < ctx_restart.session.window_start_id
+
+        # Case 2: pending_idle_reset_reason with > group_context_max_messages compacts.
+        m_start = await ms.append_message(
+            group_id="100",
+            user_id="u1",
+            sender_name="Alice",
+            role="user",
+            content="二次冷场首条",
+            created_at=50000,
+        )
+        await ss.apply_group_idle_reset(
+            session_key="group:100",
+            window_start_id=m_start,
+            reason="idle_no_active",
+            now=50000,
+        )
+        last_mid = m_start
+        for idx in range(12):
+            last_mid = await ms.append_message(
+                group_id="100",
+                user_id="u1",
+                sender_name="Alice",
+                role="user",
+                content=f"忽略消息{idx}",
+                created_at=50010 + idx,
+            )
+        ctx_compact = await ss.prepare_director_group_context(
+            session_key="group:100",
+            group_id="100",
+            batch_messages=[
+                InboundMessage(
+                    db_id=last_mid,
+                    message_id="mlast",
+                    self_id="999",
+                    group_id="100",
+                    user_id="u1",
+                    sender_name="Alice",
+                    content="忽略消息6",
+                    is_mentioned_bot=False,
+                    starts_with_at_other=False,
+                    timestamp=50020,
+                )
+            ],
+            profile_loader=_profile_loader,
+            pending_idle_reset_reason="idle_no_active",
+            now=50020,
+        )
+        assert ctx_compact.reset_reason == "idle_no_active"
+        assert ctx_compact.compacted is True
+        assert ctx_compact.session.window_start_id > m_start
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_p0_5_nightly_reset_then_morning_ignore_then_5h_idle_syncs(
+    tmp_path: Path,
+) -> None:
+    """P1-2: After nightly reset, 08:00 ignore + 13:00 reply syncs without split."""
+    cfg = _base_config(
+        tmp_path,
+        debounce_sec=0.0,
+        max_wait_sec=0.0,
+        idle_no_active_hours=3.0,
+        idle_hard_hours=6.0,
+    )
+    t0 = 1700020000
+    wall_now = [t0]
+
+    def _dir_handler(kw: dict[str, Any]) -> DirectorResult:
+        last = kw["pending_messages"][-1]
+        mid = int(last["id"])
+        if "八点路过" in str(last["content"]):
+            return DirectorResult(
+                [],
+                DirectorDecision(action="ignore", reason="morning_ignore"),
+                model="fake-dir",
+            )
+        return DirectorResult(
+            [],
+            DirectorDecision(action="reply", target_msg_id=mid, reason="afternoon"),
+            model="fake-dir",
+        )
+
+    director = _FakeDirector(_dir_handler)
+    llm = _FakeLLM("下午好")
+    bot = SpectraBot(
+        cfg,
+        llm_client=llm,  # type: ignore[arg-type]
+        director_client=director,  # type: ignore[arg-type]
+        wall_clock_fn=lambda: float(wall_now[0]),
+    )
+    async with bot:
+        assert bot.adapter is not None
+        assert bot.session_store is not None
+
+        # Seed prior session then run nightly reset (last_message_at -> 0).
+        await bot.session_store.get_or_create("group:100", now=t0 - 3600)
+        await bot.run_nightly_context_reset_once(now_ts=t0, force=True)
+
+        # 08:00 message ignored by Director.
+        t_8am = t0 + 60
+        wall_now[0] = t_8am
+        m_8am = await bot.adapter.handle_event(
+            _group_event(
+                msg_id=501,
+                user_id="1001",
+                sender_name="Alice",
+                timestamp=t_8am,
+                segments=[{"type": "text", "data": {"text": "八点路过一下"}}],
+            )
+        )
+        assert m_8am is not None
+        for w in list(bot._director_workers.values()):
+            await w
+
+        # 13:00 (5h later) message triggers Speaker -> must sync Director & Speaker!
+        t_1pm = t_8am + 5 * 3600
+        wall_now[0] = t_1pm
+        m_1pm = await bot.adapter.handle_event(
+            _group_event(
+                msg_id=502,
+                user_id="1002",
+                sender_name="Bob",
+                timestamp=t_1pm,
+                segments=[{"type": "text", "data": {"text": "下午一点开饭了吗"}}],
+            )
+        )
+        assert m_1pm is not None
+        for w in list(bot._director_workers.values()):
+            await w
+
+        assert bot._director_window_start_id["100"] == m_1pm.db_id
+        sess = await bot.session_store.get_or_create("group:100")
+        assert sess.window_start_id == m_1pm.db_id
+        assert director.calls[-1]["history_messages"] == []
+        speaker_blob = "\n".join(str(m.get("content", "")) for m in llm.calls[-1])
+        assert "下午一点开饭了吗" in speaker_blob
+        assert "八点路过一下" not in speaker_blob

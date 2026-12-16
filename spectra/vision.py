@@ -1889,6 +1889,22 @@ class ImageCaptioner:
             return digest, found[1]
         return "", ""
 
+    @staticmethod
+    def _format_typed_sticker_label(res: ImageCaptionResult) -> str | None:
+        summary = _normalize_caption(res.summary)
+        ocr = _normalize_caption(res.ocr_text)
+        if summary and ocr and ocr not in summary:
+            label = f"{summary}（配字：{ocr}）"
+        else:
+            label = summary or ocr
+        if res.character_name:
+            char_prefix = res._character_prefix_label().strip("()")
+            if label and res.character_name not in label:
+                label = f"{char_prefix}: {label}"
+            elif not label:
+                label = char_prefix
+        return label or None
+
     async def try_cached_caption_with_media(
         self, source: str
     ) -> tuple[bool, str | None, str, str]:
@@ -1919,19 +1935,7 @@ class ImageCaptioner:
             media_sha, media_mime = await self._resolve_cached_media_meta(
                 digest, raw_bytes
             )
-            summary = _normalize_caption(res.summary)
-            ocr = _normalize_caption(res.ocr_text)
-            if summary and ocr and ocr not in summary:
-                label = f"{summary}（配字：{ocr}）"
-            else:
-                label = summary or ocr
-            if res.character_name:
-                char_prefix = res._character_prefix_label().strip("()")
-                if label and res.character_name not in label:
-                    label = f"{char_prefix}: {label}"
-                elif not label:
-                    label = char_prefix
-            return True, (label or None), media_sha, media_mime
+            return True, self._format_typed_sticker_label(res), media_sha, media_mime
 
         cached = await self._get_cached_caption(digest, self._legacy_prompt_hash())
         if cached is None:
@@ -2030,19 +2034,7 @@ class ImageCaptioner:
             )
             if res is None:
                 return None, media_sha, media_mime
-            summary = _normalize_caption(res.summary)
-            ocr = _normalize_caption(res.ocr_text)
-            if summary and ocr and ocr not in summary:
-                label = f"{summary}（配字：{ocr}）"
-            else:
-                label = summary or ocr
-            if res.character_name:
-                char_prefix = res._character_prefix_label().strip("()")
-                if label and res.character_name not in label:
-                    label = f"{char_prefix}: {label}"
-                elif not label:
-                    label = char_prefix
-            return (label or None), media_sha, media_mime
+            return self._format_typed_sticker_label(res), media_sha, media_mime
         cap = await self._caption_loaded_bytes(digest, raw_bytes)
         return cap, media_sha, media_mime
 

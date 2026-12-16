@@ -1716,12 +1716,17 @@ class SessionStore:
         return [_row_to_message(row) for row in rows]
 
     def _format_message(self, rec: MessageRecord, *, is_group: bool) -> str:
+        content = rec.content
+        if "[图片识别中]" in content:
+            content = content.replace("[图片识别中]", "[图片]")
+        if "[表情包识别中]" in content:
+            content = content.replace("[表情包识别中]", "[表情包]")
         if is_group and rec.role == "user":
             hh_mm = datetime.fromtimestamp(rec.created_at, tz=self._tz).strftime(
                 "%H:%M"
             )
-            return f"[{rec.sender_name}({rec.user_id}) {hh_mm}]: {rec.content}"
-        return rec.content
+            return f"[{rec.sender_name}({rec.user_id}) {hh_mm}]: {content}"
+        return content
 
     def _format_transcript_message(self, rec: MessageRecord, *, is_group: bool) -> str:
         """Format a message for plain-text transcript inputs (e.g. Jev continuity)."""
@@ -1956,16 +1961,14 @@ class SessionStore:
             else ""
         )
         next_ext = max(session.last_extracted_id, max(0, win_id - 1))
-        next_last_msg = max(session.last_message_at, ts)
         next_updated = max(session.updated_at, ts)
         await self._db.execute(
             "UPDATE sessions SET episode_start_id=0, window_start_id=?, "
-            "last_message_at=?, last_extracted_id=?, profile_snapshot='', "
+            "last_message_at=0, last_extracted_id=?, profile_snapshot='', "
             "injected_speaker_ids_json='[]', compacted_prefix_summary=?, "
             "updated_at=? WHERE session_key=?",
             (
                 win_id,
-                next_last_msg,
                 next_ext,
                 compacted,
                 next_updated,
@@ -1977,7 +1980,7 @@ class SessionStore:
             session.episode_id,
             0,
             win_id,
-            next_last_msg,
+            0,
             next_ext,
             "",
             next_updated,
@@ -2091,16 +2094,38 @@ class SessionStore:
                 if 0 < session.window_start_id <= first_new_msg_id
                 else first_new_msg_id
             )
-            compacted = session.compacted_prefix_summary or (
-                format_compacted_prefix_summary(active_topics, ())
-                if (pending_idle_reset_reason == "idle_hard" and active_topics)
-                else ""
+            cnt_row = await self._db.fetchone(
+                "SELECT COUNT(*) AS cnt FROM messages "
+                "WHERE group_id = ? AND id >= ? AND id <= ?",
+                (gid, int(win_id), int(batch_max_id)),
             )
+            over_max = (
+                int(cnt_row["cnt"]) if cnt_row else 0
+            ) > self._config.group_context_max_messages
+            if over_max:
+                rows = await self._fetch_range_messages(
+                    group_id=gid,
+                    user_id="",
+                    start_id=win_id,
+                    up_to_id=batch_max_id,
+                )
+                win_id = _pick_keep_start(rows, trim_keep=True)
+                compacted = format_compacted_prefix_summary(
+                    active_topics, list(recent_archived_topics)[:2]
+                )
+                compacted_flag = True
+            else:
+                compacted = session.compacted_prefix_summary or (
+                    format_compacted_prefix_summary(active_topics, ())
+                    if (pending_idle_reset_reason == "idle_hard" and active_topics)
+                    else ""
+                )
+                compacted_flag = bool(compacted)
             return await _reset_and_persist(
                 win_id,
                 compacted,
                 pending_idle_reset_reason,
-                bool(compacted),
+                compacted_flag,
                 True,
             )
 
