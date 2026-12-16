@@ -1441,7 +1441,8 @@ class SessionStore:
                         "chat_type": "group" if is_group else "private",
                         "idle_minutes": round(gap / 60.0, 1),
                         "previous_tail": [
-                            self._format_message(r, is_group=is_group) for r in tail
+                            self._format_transcript_message(r, is_group=is_group)
+                            for r in tail
                         ],
                         "new_messages": [
                             line
@@ -1677,7 +1678,8 @@ class SessionStore:
             else:
                 sql = (
                     f"SELECT {_MESSAGE_COLUMNS} FROM messages "
-                    "WHERE group_id = ? AND id >= ? AND id <= ? "
+                    "WHERE group_id = ? AND id >= ? "
+                    "AND (id <= ? OR role = 'assistant') "
                     "ORDER BY id ASC"
                 )
                 params = (str(group_id), start_id, int(up_to_id))
@@ -1707,6 +1709,18 @@ class SessionStore:
             )
             return f"[{rec.sender_name}({rec.user_id}) {hh_mm}]: {rec.content}"
         return rec.content
+
+    def _format_transcript_message(self, rec: MessageRecord, *, is_group: bool) -> str:
+        """Format a message for plain-text transcript inputs (e.g. Jev continuity)."""
+        if rec.role == "assistant":
+            self_label = rec.sender_name.strip() or "小鲸鱼"
+            if is_group:
+                hh_mm = datetime.fromtimestamp(rec.created_at, tz=self._tz).strftime(
+                    "%H:%M"
+                )
+                return f"[{self_label}(你) {hh_mm}]: {rec.content}"
+            return f"[{self_label}(你)]: {rec.content}"
+        return self._format_message(rec, is_group=is_group)
 
     def format_inbound_batch(
         self,
@@ -1851,6 +1865,8 @@ class SessionStore:
                     active = kept
                 else:
                     next_start_id = active[-1].id + 1
+                    if up_to_id is not None:
+                        next_start_id = min(next_start_id, int(up_to_id) + 1)
                     if next_start_id > session.window_start_id:
                         await self.update_window(
                             session_key,
@@ -2025,7 +2041,8 @@ class SessionStore:
                     start_id=session.window_start_id,
                     up_to_id=batch_max_id,
                 )
-                win_id = _pick_keep_start(rows, trim_keep=over_max)
+                window_rows = [r for r in rows if r.id <= batch_max_id]
+                win_id = _pick_keep_start(window_rows, trim_keep=over_max)
                 if over_max:
                     compacted_summary = format_compacted_prefix_summary(
                         active_topics, list(recent_archived_topics)[:2]
@@ -2098,7 +2115,8 @@ class SessionStore:
                 start_id=effective_start,
                 up_to_id=batch_max_id,
             )
-            new_start_id = _pick_keep_start(active, trim_keep=True)
+            window_active = [r for r in active if r.id <= batch_max_id]
+            new_start_id = _pick_keep_start(window_active, trim_keep=True)
             return await _reset_and_persist(
                 new_start_id,
                 format_compacted_prefix_summary(
@@ -2188,7 +2206,15 @@ class SessionStore:
                 fallback_batch, is_group=True, include_datetime_reminder=False
             ):
                 messages.append({"role": "user", "content": fb})
-        if reminder := dynamic_reminder.strip():
+        reminder = dynamic_reminder.strip()
+        if len(messages) > prefix_len and messages[-1].get("role") == "assistant":
+            trailing = reminder or (
+                "<system-reminder>\n"
+                "请结合上方最新群聊记录继续回应。\n"
+                "</system-reminder>"
+            )
+            messages.append({"role": "user", "content": trailing})
+        elif reminder:
             for idx in range(len(messages) - 1, prefix_len - 1, -1):
                 if messages[idx].get("role") == "user":
                     base = str(messages[idx].get("content") or "")

@@ -175,7 +175,16 @@ _GROUP_SPEAKER_NO_EMPTY_TALK_PROMPT = (
     "你当前处于多人 QQ 群聊环境，上下文历史中会混杂大量群友互聊、`@他人` "
     "以及此前已略过的无关消息，它们大多不是对你说的。"
     "你只须紧扣交接单（`reply_brief`）聚焦回应目标消息，"
-    "绝不要把别人互 `@` 或引用第三方的对话揽到自己头上。\n"
+    "绝不要把别人互 `@` 或引用第三方的对话揽到自己头上。"
+    "上下文中只有你自己的回复轮次（assistant）才是你说的话，"
+    "其他任何群友哪怕昵称、外号或画风与你相近，其发言、战绩与经历都绝不属于你，严禁认领。\n"
+    "你只在群里文字聊天，绝不假装能上语音连麦、进游戏联机、替人代打或线下赴约；"
+    "真被点名拉着玩时，自然当云观众/军师接梗即可。\n"
+    "聊到游戏卡牌/机制/数值/剧情/新游情报等客观事实时，不确定的绝不硬编，"
+    "若当前配备了联网搜索工具（如 `web_search_anysearch`）应先查证再说；"
+    "查不到就直说记不清。\n"
+    "除非对方明确求助或追问细节，否则不必全面复述截图或把数字挨个报一遍，"
+    "随手挑 1 个有梗的点接一句即可；少把每句话都变成客服式反问，吐槽完可以直接停住。\n"
     "只说有具体内容的话（真能帮上忙、有具体梗点或贴合细节的回应），"
     "绝不说空泛附和、无意义客套或硬挤出来的废话。"
     "如果你结合上下文与工具结果思考后，发现此刻确实没有有帮助、有趣或贴合细节的话可说，"
@@ -2474,22 +2483,27 @@ class SpectraBot:
                 and self._message_store is not None
             ):
                 new_user_msgs: list[Any] = []
+                later_assistant_msgs: list[Any] = []
+                later_rows = await self._message_store.get_group_messages(
+                    decision.group_id,
+                    limit=20,
+                    after_id=up_to_id,
+                )
+                self_id_norm = str(decision.self_id).strip()
                 if check_stale_candidate:
-                    later_rows = await self._message_store.get_group_messages(
-                        decision.group_id,
-                        limit=20,
-                        after_id=up_to_id,
-                    )
-                    self_id_norm = str(decision.self_id).strip()
                     new_user_msgs = [
                         m
                         for m in later_rows
                         if m.role == "user" and str(m.user_id).strip() != self_id_norm
                     ]
-                check_stale = (
-                    check_stale_candidate
-                    and len(new_user_msgs)
-                    >= self._config.jev.still_fits_min_new_messages
+                later_assistant_msgs = [
+                    m
+                    for m in later_rows
+                    if m.role == "assistant" and clean_assistant_text(m.content)
+                ]
+                check_stale = check_stale_candidate and (
+                    len(new_user_msgs) >= self._config.jev.still_fits_min_new_messages
+                    or bool(later_assistant_msgs)
                 )
                 if check_stale or check_low_value:
                     sf_threshold = self._config.jev.still_fits_threshold
@@ -2521,9 +2535,37 @@ class SpectraBot:
                         if not ctx_content:
                             continue
                         if ctx_msg.get("role") == "assistant":
-                            recent_for_check.append(f"[{bot_name}]: {ctx_content}")
+                            recent_for_check.append(f"[{bot_name}(你)]: {ctx_content}")
                         else:
                             recent_for_check.append(ctx_content)
+                    if not recent_for_check:
+                        batch_db_ids = {int(m.db_id) for m in decision.messages}
+                        fallback_rows = await self._message_store.get_group_messages(
+                            decision.group_id,
+                            limit=8,
+                        )
+                        for r in fallback_rows:
+                            if r.id in batch_db_ids:
+                                continue
+                            if r.role == "assistant":
+                                cleaned = clean_assistant_text(r.content)
+                                if cleaned:
+                                    recent_for_check.append(
+                                        f"[{bot_name}(你)]: {cleaned}"
+                                    )
+                            elif r.content.strip():
+                                recent_for_check.append(
+                                    f"[{r.sender_name or r.user_id}]: "
+                                    f"{r.content.strip()}"
+                                )
+                        recent_for_check = recent_for_check[-6:]
+                    for m in later_assistant_msgs:
+                        cleaned = clean_assistant_text(m.content)
+                        if not cleaned:
+                            continue
+                        entry = f"[{bot_name}(你)]: {cleaned}"
+                        if entry not in recent_for_check:
+                            recent_for_check.append(entry)
                     try:
                         pd_res = await self._jev_client.evaluate_post_draft(
                             bot_name=bot_name,
@@ -3340,7 +3382,32 @@ class SpectraBot:
             for r in unassigned_rows
             if r.id < batch_min_id and r.id not in batch_id_set
         ][-cfg.unassigned_window_messages :]
+        just_sent_rows = [
+            r
+            for r in await self._message_store.get_group_assistant_messages_after(
+                group_id,
+                after_id=batch_min_id,
+                limit=10,
+            )
+            if r.id not in batch_id_set and clean_assistant_text(r.content)
+        ]
+        just_sent_self_replies = [
+            {
+                "id": r.id,
+                "content": clean_assistant_text(r.content),
+                "created_at": r.created_at,
+                "note": (
+                    "你在处理上一批期间刚发出的回复（实际发出时间晚于本批 "
+                    "pending_messages）；若本批仍在聊同一件事/同一张图请勿重复发言，"
+                    "也勿误判本批是在回复你刚才这句。"
+                ),
+            }
+            for r in just_sent_rows
+        ]
         unassigned_msg_ids = [r.id for r in unassigned_prior]
+        for r in just_sent_rows:
+            if r.topic_id is None and r.id not in unassigned_msg_ids:
+                unassigned_msg_ids.append(r.id)
         unassigned_older = [r for r in unassigned_prior if r.id not in history_id_set]
 
         # Fetch group_seq for pending batch messages from DB.
@@ -3411,6 +3478,7 @@ class SpectraBot:
             recalled_memories=recalled_memories,
             group_rhythm=self._gate.get_group_rhythm(group_id),
             pending_messages=pending_payload,
+            just_sent_self_replies=just_sent_self_replies,
             session_key=session_key,
             tz=ZoneInfo(self._config.session.timezone),
         )

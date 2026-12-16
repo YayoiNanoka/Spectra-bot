@@ -1745,8 +1745,7 @@ class WebSearchToolkit:
                     "zone": {
                         "type": "string",
                         "description": (
-                            'Optional. Result region, must be one of "cn", "intl", '
-                            '"global".'
+                            'Optional. Result region, must be one of "cn" or "intl".'
                         ),
                     },
                     "language": {
@@ -1809,7 +1808,7 @@ class WebSearchToolkit:
         zone, err = _validate_optional_str(kwargs.get("zone"), name="zone")
         if err is not None:
             return err
-        if zone in {"cn", "intl", "global"}:
+        if zone in {"cn", "intl"}:
             payload["zone"] = zone
 
         language, err = _validate_optional_str(kwargs.get("language"), name="language")

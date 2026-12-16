@@ -114,7 +114,7 @@ def test_diary_day_boundary_and_hourly_digest() -> None:
     lines = digest.splitlines()
     assert len(lines) == 3
     assert "[20:00 群友0]: 消息0" in lines[0]
-    assert "[20:03 Spectra]: 我是回复" in lines[1]
+    assert "[20:03 Spectra(你)]: 我是回复" in lines[1]
     assert "[20:05 群友5]: 消息5" in lines[2]
     short = build_hourly_digest(
         recs, bot_name="Spectra", tz=TZ, samples_per_hour=6, max_chars=20

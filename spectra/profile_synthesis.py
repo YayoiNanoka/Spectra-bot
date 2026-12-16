@@ -285,9 +285,14 @@ class ProfileSynthesisManager:
             "users_to_update": sel_users,
         }
         gl, bl = m.group_profile_max_chars, m.user_brief_profile_max_chars
+        persona_name = (
+            str(getattr(self._cfg.napcat, "bot_name", "") or "").strip() or "小鲸鱼"
+        )
         tpl = m.prompts.group_profile_synthesis_prompt.strip() or _DEF_GRP
-        sys_p = tpl.replace("{group_max_chars}", str(gl)).replace(
-            "{brief_max_chars}", str(bl)
+        sys_p = (
+            tpl.replace("{persona_name}", persona_name)
+            .replace("{group_max_chars}", str(gl))
+            .replace("{brief_max_chars}", str(bl))
         )
         with model_call_scope(trace_id=None, session_key=f"group:{gid}"):
             parsed = await self._call_json(
@@ -367,10 +372,15 @@ class ProfileSynthesisManager:
             ],
         }
         dl = m.user_detailed_profile_max_chars
+        persona_name = (
+            str(getattr(self._cfg.napcat, "bot_name", "") or "").strip() or "小鲸鱼"
+        )
         tpl = m.prompts.private_profile_synthesis_prompt.strip() or _DEF_PRIV
         with model_call_scope(trace_id=None, session_key=f"private:{uid}"):
             parsed = await self._call_json(
-                tpl.replace("{detailed_max_chars}", str(dl)),
+                tpl.replace("{persona_name}", persona_name).replace(
+                    "{detailed_max_chars}", str(dl)
+                ),
                 payload,
                 f"spectra:profile_synth:p:{uid}",
             )

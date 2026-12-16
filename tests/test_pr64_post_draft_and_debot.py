@@ -213,7 +213,7 @@ async def _seed_trigger_decision(
 async def test_jev_timeout_default_5s_and_low_value_hot_reload(tmp_path: Path) -> None:
     default_jev = JevConfig()
     assert default_jev.timeout_sec == 5.0
-    assert default_jev.low_value_check_enabled is True
+    assert default_jev.low_value_check_enabled is False
     assert default_jev.low_value_threshold == pytest.approx(0.5)
     assert default_jev.low_value_prompt == DEFAULT_JEV_LOW_VALUE_PROMPT
 
@@ -630,9 +630,9 @@ async def test_debot_prompts_and_consolidation_persona_name(tmp_path: Path) -> N
             await llm_sdk.close()
             await llm_http.aclose()
 
-    # Check transcript uses persona name, never "] Bot: "
+    # Check transcript uses persona name with (你), never "] Bot: "
     sys_transcript = captured_reqs[0][0]["content"]
-    assert "小鲸鱼: 冰美式提神呀！" in sys_transcript
+    assert "小鲸鱼(你): 冰美式提神呀！" in sys_transcript
     assert "] Bot: " not in sys_transcript
 
     # Default group & private prompts rendered {persona_name} cleanly

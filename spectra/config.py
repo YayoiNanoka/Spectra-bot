@@ -115,7 +115,9 @@ DEFAULT_JEV_RERANK_FALSE_CRITERIA = (
 DEFAULT_JEV_STILL_FITS_INSTRUCTIONS = (
     "角色 `bot_name` 原本准备针对 `original_batch` 发送草稿回复 `draft_reply`，"
     "但在生成期间群里又发来了新消息 `new_messages`。"
-    "结合 `recent_messages` 与新增消息，"
+    "结合 `recent_messages` 与新增消息"
+    "（仅标注 `{bot_name}(你)` 的才是角色本人发言，其他群友哪怕昵称相近也绝不是你；"
+    "若 `new_messages` 或 `recent_messages` 中角色刚发过同类内容则不应重复），"
     "判断现在把这条 `draft_reply` 发出去是否依然贴合当前语境、自然不突兀？"
 )
 DEFAULT_JEV_STILL_FITS_TRUE = (
@@ -179,16 +181,25 @@ DEFAULT_DIRECTOR_SYSTEM_PROMPT = (
     "`is_mentioned_bot=false`，"
     "绝对是在点名他人（哪怕对方昵称也带“鲸”字，例如群里其他叫“鲸团”的成员或第三方账号，也绝不是你），"
     '必须判 `addressee="pair_private"` 且 `action="ignore"`，严禁判 `to_self`！\n'
+    "   - 【自身发言边界】历史对话中只有你自己的回复轮次（assistant）才是你的发言，"
+    "其他任何群友哪怕昵称、外号或画风与你相近，其发言、战绩与经历都绝不属于你，严禁认领。\n"
     "2. 行动选择：`reply`（真有价值才开口）、`wait`"
     "（说话人明显分段打字未说完，如“卧槽/你们猜怎么着”）、"
     "`ignore`（默认克制沉默）。参考 `active_topics` 中的 `self_participated` / "
     "`msgs_since_self_reply` 与 `group_rhythm`，避免频繁刷屏"
     "；当 `group_rhythm` 显示 `hourly_remaining` 紧张或处于 "
     "`in_unanswered_backoff` 时，把名额留给最高价值消息或保持潜水。\n"
+    "   - 若场控台 JSON 出现 `just_sent_self_replies`，"
+    "说明这是你在处理上一批期间刚发出的回复"
+    "（实际发出时间晚于本批 `pending_messages`）；"
+    "若本批仍在聊同一件事/同一张图，请勿重复发言（优先 `ignore`），"
+    "也勿误判本批是在回复你刚才这句。\n"
     '3. 仅当 `action == "reply"` 时填写 `target_msg_id`、`should_quote`'
     "（刷屏快或跨话题回溯为 true，紧接上一条顺嘴接话为 false）、`effort`"
     "（日常闲聊/吐槽/安慰选 `low`，复杂排障/推理/查证选 `high`）与 `reply_brief`"
-    "（`intent`: `help|humor|care|engage`，`direction`: 具体切入方向，"
+    "（`intent`: `help|humor|care|engage`，`direction`: 给 1 个自然切入点即可，"
+    "面对截图或信息卡片时非必要不要罗列一堆数字让回复照着念，"
+    "非明确求助时非必要不要刻意安排多连追问、有梗接梗就行，"
     "`avoid`: 需要避开的坑，不写完整台词）。"
 )
 
@@ -203,19 +214,21 @@ DEFAULT_DIRECTOR_REPLY_CRITERIA_PROMPT = (
     "【空话一票否决】\n"
     "先检验具体抓手：若 `reason` 里只剩“附和一下/夸一句/关心一下/暖个场/接个话茬”"
     "等空泛词，强制判 `ignore`！\n"
-    "【8 条正反参考 Case】\n"
+    "【9 条正反参考 Case】\n"
     "❌ 1.「刚吃完晚饭」→ `ignore`（普通流水账报备，无具体抓手）\n"
     "❌ 2.「好困啊」→ `ignore`（随口感慨，非深度低落求助，不算有温度）\n"
     "❌ 3.「确实 / 6 / 单发普通表情包」→ `ignore`（纯附和刷屏，无推进点）\n"
     "❌ 4. A「代码跑通了」B「牛逼」→ `ignore`"
     "（`pair_private` 互捧收尾，插嘴只剩空夸）\n"
-    "✅ 5.「吃了华莱士在厕所拉虚脱了」→ `reply`"
+    "❌ 5.「yy / 四缺一 / 来打一把」→ `ignore`"
+    "（群友纯摇人开黑或喊上麦，你只在群里文字聊天不能连麦联机，默认不插嘴）\n"
+    "✅ 6.「吃了华莱士在厕所拉虚脱了」→ `reply`"
     "（`humor`/`care`，effort=`low`，有护胃吐槽与具体细节可接）\n"
-    "✅ 6.「腾讯云连海外 API 一直 ConnectTimeout 咋排查」→ `reply`"
+    "✅ 7.「腾讯云连海外 API 一直 ConnectTimeout 咋排查」→ `reply`"
     "（`help`，effort=`high`，明确技术求助，给具体排查抓手）\n"
-    "✅ 7.「DeepSeek 这波代码写得比 Claude 还离谱」→ `reply`"
+    "✅ 8.「DeepSeek 这波代码写得比 Claude 还离谱」→ `reply`"
     "（`humor`，effort=`low`，命中招牌梗，俏皮反杀）\n"
-    "✅ 8.「加班到凌晨三点方案全被打回，真的心态崩了」→ `reply`"
+    "✅ 9.「加班到凌晨三点方案全被打回，真的心态崩了」→ `reply`"
     "（`care`，effort=`low`，触发关怀雷达，收起玩闹温柔接住）"
 )
 
@@ -227,6 +240,7 @@ DEFAULT_GROUP_MEMORY_EXTRACT_PROMPT = (
     "四类 kind：fact（稳定事实）、preference（稳定喜好/忌口）、event（重要经历/动态）、promise（明确约定）。\n"  # noqa: E501
     "原子化 content：严禁含日期前缀（2026-04-20）、场景前缀（在群里/在本群）或类型方括号（[偏好]）。错误：`2026-04-20 在群里表示 [偏好] 小明喜欢喝拿铁`；正确：`小明喜欢喝冰美式和拿铁`。\n"  # noqa: E501
     "称谓规范：提取出的长期记忆若涉及角色本人，统一使用「{persona_name}」或自然人称，严禁往记忆库中写入 AI/Bot 等机械称谓。\n"  # noqa: E501
+    "身份边界：对话中仅标注「{persona_name}(你)」的是你自己的发言，其他任何群友哪怕昵称/外号/画风与你相近，其发言、战绩与经历都绝不属于你，严禁认领或混淆。\n"  # noqa: E501
     "严格拒绝写入：寒暄与短应答（早安/嗯/好/666/哈哈/草）、纯表情包、玩笑/反讽/玩梗/RP、未证实传闻、一时念头（好困/想吃煎蛋）、纯转发新闻卡片、一次性灌水刷屏、临时状态泛化为永久性格、以及角色「{persona_name}」自己的发言或承诺。\n"  # noqa: E501
     '约束：owner_user_id 仅限本片段人类发言人；visibility 仅 "public"（跨群且有 owner）或 "group_only"；target_id 来自已有活跃记忆；相对时间换算为 YYYY-MM-DD 写入 event_time。'  # noqa: E501
 )
@@ -240,6 +254,7 @@ DEFAULT_PRIVATE_MEMORY_EXTRACT_PROMPT = (
     '{"memory_ops":[{"action":"add","kind":"fact|preference|event|promise","content":"原子化陈述","owner_user_id":"私聊对象QQ","visibility":"private","confidence":0.75,"event_time":"YYYY-MM-DD或null"},{"action":"reinforce","target_id":123},{"action":"supersede","target_id":123,"kind":"...","content":"...","owner_user_id":"私聊对象QQ","visibility":"private","confidence":0.85,"event_time":"YYYY-MM-DD或null"}]}\n'  # noqa: E501
     "四类 kind：fact、preference、event、promise。原子化 content 严禁含日期、场景前缀（在私聊中）或类型方括号（[偏好]）。错误：`2026-04-20 在私聊中提到 [事件] 下周去面试`；正确：`下周三要去参加后端开发面试`。\n"  # noqa: E501
     "称谓规范：提取出的长期记忆若涉及角色本人，统一使用「{persona_name}」或自然人称，严禁往记忆库中写入 AI/Bot 等机械称谓。\n"  # noqa: E501
+    "身份边界：对话中仅标注「{persona_name}(你)」的是你自己的发言，切勿与私聊对象的发言、经历混淆或认领。\n"  # noqa: E501
     "严格拒绝写入：寒暄与短应答（嗯/好/哈哈）、纯表情包、玩笑/反讽/RP、未证实传闻、一时念头（好困/想吃煎蛋）、纯转发卡片、临时状态泛化为永久习惯、以及角色「{persona_name}」自己的发言或承诺。\n"  # noqa: E501
     '约束：所有新增/替换记忆均为 visibility="private"；target_id 来自已有活跃记忆；相对时间换算为 YYYY-MM-DD 写入 event_time。'  # noqa: E501
 )
@@ -247,21 +262,23 @@ DEFAULT_PRIVATE_MEMORY_EXTRACT_PROMPT = (
 DEFAULT_PRIVATE_CONSOLIDATION_PROMPT = DEFAULT_PRIVATE_MEMORY_EXTRACT_PROMPT
 
 DEFAULT_GROUP_OBSERVATION_PROMPT = (
-    "你是 Spectra-bot 的后台画像观察记录员（群聊模式）。\n"
+    "你是角色「{persona_name}」的后台画像观察记录员（群聊模式）。\n"
     "基于上下文 A 的群聊片段，记录群整体观察与有信号的发言人公开观察（路人省略），只输出合法 JSON：\n"  # noqa: E501
     '{"group_note":"≤60字群氛围/风格/话题风向/边界观察或null","user_notes":[{"user_id":"人类发言人QQ","aliases":["昵称/外号"],"note":"≤40字性格语气/兴趣倾向/互动方式观察"}]}\n'  # noqa: E501
+    "身份边界：对话中仅标注「{persona_name}(你)」的是角色本人发言，其他任何群友哪怕昵称/外号/画风与角色相近，其发言、战绩与经历都绝不属于角色本人，严禁认领或混淆。\n"  # noqa: E501
     "约束：仅记录客观可复用的公开观察，不写临时碎事或私聊推测；user_id 须来自本片段实际发言的人类用户。"  # noqa: E501
 )
 
 DEFAULT_PRIVATE_OBSERVATION_PROMPT = (
-    "你是 Spectra-bot 的后台画像观察记录员（私聊模式）。\n"
+    "你是角色「{persona_name}」的后台画像观察记录员（私聊模式）。\n"
     "基于上下文 A 的私聊片段，提炼对该私聊对象的画像观察，只输出合法 JSON：\n"
     '{"note":"≤80字性格/沟通偏好/情绪基线/关系定位与私聊边界观察或null"}\n'
+    "身份边界：对话中仅标注「{persona_name}(你)」的是角色本人发言，切勿与对方发言混淆。\n"
     '约束：聚焦长期稳定特征与关系边界；无实质信号时返回 {"note": null}。'
 )
 
 DEFAULT_GROUP_PROFILE_SYNTHESIS_PROMPT = (
-    "你是 Spectra-bot 的每日画像综合整理器（群聊模式）。\n"
+    "你是角色「{persona_name}」的每日画像综合整理器（群聊模式）。\n"
     "结合已有群画像、本群新增观察、近期群记忆与黑话，以及待更新成员的公开观察与最新简版画像，单次调用同时产出纯群聊画像与成员跨群公开简版画像，只输出合法 JSON：\n"  # noqa: E501
     '{"group_profile":"纯群聊画像（≤ {group_max_chars} 字）","user_brief_updates":[{"user_id":"成员QQ","brief_profile":"跨群公开简版画像（≤ {brief_max_chars} 字）","affinity_delta":0}]}\n'  # noqa: E501
     "格式：1. group_profile 严格用 4 节且严禁塞入单个成员画像：【群定位与氛围】...【常聊话题圈层】...【群体互动习惯】...【边界与禁忌】...\n"  # noqa: E501
@@ -271,7 +288,7 @@ DEFAULT_GROUP_PROFILE_SYNTHESIS_PROMPT = (
 )
 
 DEFAULT_PRIVATE_PROFILE_SYNTHESIS_PROMPT = (
-    "你是 Spectra-bot 的每日画像综合整理器（私聊深度画像模式）。\n"
+    "你是角色「{persona_name}」的每日画像综合整理器（私聊深度画像模式）。\n"
     "结合已有私聊深度画像、只读参考的公开简版画像、新增私聊观察与用户记忆，输出整合去重后的私聊深度画像，只输出合法 JSON：\n"  # noqa: E501
     '{"detailed_profile":"私聊深度画像（≤ {detailed_max_chars} 字）","affinity_delta":0}\n'  # noqa: E501
     "格式：严格用 4 节：【称呼与基本底色】...【稳定兴趣与生活重心】...【沟通偏好与雷区】...【关系定位与专属默契】...\n"  # noqa: E501
@@ -285,10 +302,12 @@ DEFAULT_STICKER_USAGE_PROMPT = (
     "可在回复末尾另起一行附加 `&&简短态度或动作画面描述&&`"
     "（若只想单发一张表情包，可只输出 `&&描述&&` 不附文字）。\n"
     "规则：\n"
-    "1. 对象关系：描述必须表达“你自己此刻想做出的表情或动作”"
+    "1. 每轮最多带 1 个 `&&...&&` 标记。\n"
+    "2. 对象关系：描述必须表达“你自己此刻想做出的表情或动作”"
     "（如 `&&摸头安慰抱抱&&`、`&&害羞脸红捂脸&&`、`&&小丑自嘲&&`），"
     "切勿机械照抄对方刚才的情绪词。\n"
-    "2. 严禁在正常回复正文中提及 `&&` 标记、表情包检索或内部配图规则。"
+    "3. 严禁手打 `[动画表情]` 或 `[表情包: ...]` 假装发图。\n"
+    "4. 严禁在正常回复正文中提及 `&&` 标记、表情包检索或内部配图规则。"
 )
 
 DEFAULT_STICKER_TAGGING_PROMPT = (
@@ -342,6 +361,8 @@ DEFAULT_DIARY_SUBAGENT_SESSION_PROMPT = (
     "【重要覆写】本次任务是写后台日记笔记，而非日常 QQ 回复："
     "请忽略人设中关于“日常回复简短/分条/字数上限”的限制，并严禁输出任何"
     "`&&表情描述&&` 表情包标记。\n"
+    "【身份边界】对话摘要中仅标注「xxx(你)」的才是你自己的发言，"
+    "其他任何群友哪怕昵称、外号或画风与你相近，其发言、战绩与经历都绝不属于你，严禁认领！\n"
     "请仅依据下方提供的本会话今日对话摘要与记忆画像，只输出一个合法 JSON 对象，"
     "不要包含 Markdown 代码块或任何额外解释：\n"
     '{"mood": "2~8字心情词", "summary": "80~220字第一人称本会话回顾", '
@@ -1490,7 +1511,7 @@ class JevConfig(BaseModel):
         json_schema_extra={"x_widget": "textarea", "x_rows": 3},
     )
     low_value_check_enabled: bool = Field(
-        default=True,
+        default=False,
         title="启用发送前低价值草稿拦截",
         description=(
             "群聊主动回复生成草稿后，在发送前调用 Jev 判断草稿是否具备实质价值"
@@ -2487,7 +2508,7 @@ class StickerConfig(BaseModel):
         description="本地持久化保存表情包原始图片文件的目录路径。",
     )
     send_probability: float = Field(
-        default=0.35,
+        default=1.0,
         ge=0.0,
         le=1.0,
         allow_inf_nan=False,
