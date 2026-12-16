@@ -589,3 +589,212 @@ async def test_director_and_speaker_split_opencode_session_header(
             scenes = {c["scene"] for c in calls}
             assert {"director", "chat_reply"} <= scenes
             assert all(c["session_key"] == "group:665360915" for c in calls)
+
+
+@pytest.mark.asyncio
+async def test_director_wait_defers_topic_crud_until_final_evaluation(
+    tmp_path: Path,
+) -> None:
+    """Round 1 wait skips topic CRUD so Round 2 can reassign or promote_new cleanly."""
+    mc = _ManualClock(start=500.0)
+    cfg = _make_cfg(
+        tmp_path,
+        group_debounce_sec=0.0,
+        max_batch_wait_sec=8.0,
+        natural_batch_debounce_sec=0.0,
+    )
+    cfg.director.topic_promote_min_messages = 2
+
+    t1_id = 0
+    t2_id = 0
+
+    def _decide(kw: dict[str, Any]) -> DirectorResult:
+        pending = kw["pending_messages"]
+        extra = kw.get("extra_context") or {}
+        ws = extra.get("wait_state") or {}
+        if ws.get("status") == "resumed_after_wait":
+            if any("建新题" in m["content"] for m in pending):
+                seeds = tuple(int(m["id"]) for m in pending)
+                return DirectorResult(
+                    [
+                        DirectorMessageUpdate(
+                            int(pending[-1]["id"]),
+                            "complete",
+                            "promote_new",
+                            title="续接新话题",
+                            summary="完整语境新建话题",
+                            seed_msg_ids=seeds,
+                        )
+                    ],
+                    DirectorDecision("ignore"),
+                    model="fake-dir",
+                )
+            return DirectorResult(
+                [
+                    DirectorMessageUpdate(
+                        int(m["id"]), "complete", "assign", topic_id=t2_id
+                    )
+                    for m in pending
+                ],
+                DirectorDecision("ignore"),
+                model="fake-dir",
+            )
+        # Round 1: speculative assign to t1_id alongside action="wait".
+        return DirectorResult(
+            [
+                DirectorMessageUpdate(
+                    int(m["id"]), "incomplete", "assign", topic_id=t1_id
+                )
+                for m in pending
+            ],
+            DirectorDecision("wait"),
+            model="fake-dir",
+        )
+
+    director = _FakeDirector(_decide)
+    adapter = _FakeAdapter()
+    bot = SpectraBot(
+        cfg,
+        adapter=adapter,
+        llm_client=_FakeLLM(),
+        director_client=director,
+        clock_fn=mc.clock,
+        sleep_fn=mc.sleep,
+    )
+    async with bot:
+        adapter._ms = bot.message_store
+        assert bot.message_store is not None
+        assert bot.topic_store is not None
+
+        # Seed two active topics T1 and T2 in group g5.
+        seed_a = await bot.message_store.append_message(
+            group_id="g5",
+            user_id="u0",
+            sender_name="路人",
+            role="user",
+            content="旧话题1a",
+            created_at=1_700_000_000,
+        )
+        seed_b = await bot.message_store.append_message(
+            group_id="g5",
+            user_id="u0",
+            sender_name="路人",
+            role="user",
+            content="旧话题1b",
+            created_at=1_700_000_001,
+        )
+        t1 = await bot.topic_store.promote_topic(
+            "group:g5",
+            [seed_a, seed_b],
+            title="话题1",
+            summary="旧话题1",
+            current_seq=2,
+            min_messages=2,
+            now=1_700_000_001,
+        )
+        assert t1 is not None
+        t1_id = t1.id
+
+        seed_c = await bot.message_store.append_message(
+            group_id="g5",
+            user_id="u0",
+            sender_name="路人",
+            role="user",
+            content="旧话题2a",
+            created_at=1_700_000_002,
+        )
+        seed_d = await bot.message_store.append_message(
+            group_id="g5",
+            user_id="u0",
+            sender_name="路人",
+            role="user",
+            content="旧话题2b",
+            created_at=1_700_000_003,
+        )
+        t2 = await bot.topic_store.promote_topic(
+            "group:g5",
+            [seed_c, seed_d],
+            title="话题2",
+            summary="旧话题2",
+            current_seq=4,
+            min_messages=2,
+            now=1_700_000_003,
+        )
+        assert t2 is not None
+        t2_id = t2.id
+
+        # Case A: Round 1 wait + assign(T1) defers CRUD; Round 2 reassigns T2.
+        m1 = await _push(bot, "g5", "u1", "小明", "其实我觉得", 1_700_000_010, "c1")
+        await bot.wait_director_idle("g5")
+        rec1 = await bot.message_store.get_message(m1.db_id)
+        assert rec1 is not None and rec1.topic_id is None
+
+        await mc.advance(5.0)
+        m2 = await _push(bot, "g5", "u1", "小明", "还是聊话题2吧", 1_700_000_015, "c2")
+        await bot.wait_director_idle("g5")
+        rec1_after = await bot.message_store.get_message(m1.db_id)
+        rec2_after = await bot.message_store.get_message(m2.db_id)
+        assert rec1_after is not None and rec1_after.topic_id == t2_id
+        assert rec2_after is not None and rec2_after.topic_id == t2_id
+
+        # Case B: Round 1 wait + assign(T1) must NOT block Round 2 promote_new.
+        m3 = await _push(bot, "g5", "u2", "小红", "突然想到", 1_700_000_020, "c3")
+        await bot.wait_director_idle("g5")
+        rec3 = await bot.message_store.get_message(m3.db_id)
+        assert rec3 is not None and rec3.topic_id is None
+
+        await mc.advance(4.0)
+        m4 = await _push(bot, "g5", "u2", "小红", "建新题聊聊吧", 1_700_000_024, "c4")
+        await bot.wait_director_idle("g5")
+        active = await bot.topic_store.list_active_topics("group:g5")
+        promoted = next((t for t in active if t.title == "续接新话题"), None)
+        assert promoted is not None
+        rec3_after = await bot.message_store.get_message(m3.db_id)
+        rec4_after = await bot.message_store.get_message(m4.db_id)
+        assert rec3_after is not None and rec3_after.topic_id == promoted.id
+        assert rec4_after is not None and rec4_after.topic_id == promoted.id
+
+
+@pytest.mark.asyncio
+async def test_nightly_reset_cancels_held_wait_batch_and_timer_cleanly(
+    tmp_path: Path,
+) -> None:
+    """Nightly reset cancels pending held_batch and 15s timer cleanly."""
+    mc = _ManualClock(start=600.0)
+    cfg = _make_cfg(
+        tmp_path,
+        group_debounce_sec=0.0,
+        max_batch_wait_sec=8.0,
+        natural_batch_debounce_sec=0.0,
+    )
+    director = _FakeDirector(
+        lambda kw: DirectorResult([], DirectorDecision("wait"), model="fake-dir")
+    )
+    adapter = _FakeAdapter()
+    bot = SpectraBot(
+        cfg,
+        adapter=adapter,
+        llm_client=_FakeLLM(),
+        director_client=director,
+        clock_fn=mc.clock,
+        sleep_fn=mc.sleep,
+    )
+    async with bot:
+        adapter._ms = bot.message_store
+        assert bot.session_store is not None
+        # Ensure session exists so nightly reset processes group:g7.
+        await bot.session_store.get_or_create("group:g7")
+        await _push(bot, "g7", "u1", "小明", "睡前说半句", 1_700_000_000, "n1")
+        await bot.wait_director_idle("g7")
+        assert len(director.calls) == 1
+        assert "g7" in bot._director_states
+        assert bot._director_states["g7"].held_wait_timer is not None
+
+        await bot.run_nightly_context_reset_once(now_ts=1_700_000_005, force=True)
+        await asyncio.sleep(0)
+        assert "g7" not in bot._director_states
+
+        # Advancing well past 15s MUST NOT trigger a stale wait_timeout evaluation.
+        await mc.advance(30.0)
+        await bot.wait_director_idle("g7")
+        assert len(director.calls) == 1
