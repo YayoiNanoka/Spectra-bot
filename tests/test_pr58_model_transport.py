@@ -258,7 +258,7 @@ def test_timeout_and_director_config_defaults() -> None:
     cfg = DirectorConfig()
     assert cfg.timeout_sec == 30.0
     assert cfg.max_tokens == 2048
-    assert cfg.reasoning_effort == "low"
+    assert cfg.reasoning_effort == "none"
     assert DirectorConfig(max_tokens=8192).max_tokens == 8192
     assert "reasoning_effort" in HOT_RELOAD_DIRECTOR_FIELDS
     assert DirectorConfig(reasoning_effort=" HIGH ").reasoning_effort == "high"
@@ -333,7 +333,7 @@ async def test_director_opencode_go_headers_reasoning_400_retry_and_error_body(
     assert len(reqs) == 3
     assert reqs[0][0] == "https://opencode.ai/inference/go/openai/v1/chat/completions"
     assert reqs[0][1]["x-opencode-session"] == "spectra:director"
-    assert reqs[0][2]["reasoning_effort"] == "low"
+    assert reqs[0][2]["reasoning_effort"] == "none"
     assert "response_format" in reqs[0][2] and "response_format" not in reqs[1][2]
 
     assert not ok_res.degraded and ok_res.decision.action == "wait"

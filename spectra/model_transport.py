@@ -551,9 +551,12 @@ class RetryPolicy:
     retry_on_timeout: bool = True
     retry_on_read_timeout: bool = True
     retry_on_transport_error: bool = True
+    retry_on_server_error: bool = True
 
     def is_status_retryable(self, status_code: int) -> bool:
-        return status_code in self.retryable_statuses or 500 <= status_code < 600
+        return status_code in self.retryable_statuses or (
+            self.retry_on_server_error and 500 <= status_code < 600
+        )
 
 
 @dataclass(slots=True, frozen=True)

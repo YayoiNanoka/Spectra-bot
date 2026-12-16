@@ -884,10 +884,10 @@ class VisionConfig(BaseModel):
         description="静态图片与动图拼图预处理时允许的最大最长边像素值。",
     )
     reasoning_effort: str = Field(
-        default="low",
+        default="none",
         title="识图推理强度",
         description=(
-            "可选，传给多模态推理模型的 reasoning_effort（默认 low）；"
+            "可选，传给多模态推理模型的 reasoning_effort（默认 none，关闭冗余思考）；"
             "留空则不传该字段。"
         ),
     )
@@ -3474,11 +3474,11 @@ class DirectorConfig(BaseModel):
         ),
     )
     reasoning_effort: Literal["", "none", "minimal", "low", "medium", "high"] = Field(
-        default="low",
+        default="none",
         title="场控推理强度",
         description=(
-            "传给推理模型的 reasoning_effort（none/minimal/low/medium/high）；"
-            "留空表示不传该字段。"
+            "传给推理模型的 reasoning_effort（none/minimal/low/medium/high，"
+            "默认 none 关闭冗余思考）；留空表示不传该字段。"
         ),
     )
 

@@ -213,22 +213,28 @@ class TopicStore:
         *,
         limit: int = 15,
         before_id: int | None = None,
+        min_group_seq: int | None = None,
+        since_ts: int | None = None,
     ) -> list[MessageRecord]:
         if (cap := max(0, int(limit))) == 0:
             return []
-        if before_id is None:
-            rows = await self._db.fetchall(
-                f"SELECT {_MCOLS} FROM messages "
-                "WHERE group_id = ? AND topic_id IS NULL ORDER BY id DESC LIMIT ?",
-                (str(group_id).strip(), cap),
-            )
-        else:
-            rows = await self._db.fetchall(
-                f"SELECT {_MCOLS} FROM messages "
-                "WHERE group_id = ? AND topic_id IS NULL AND id < ? "
-                "ORDER BY id DESC LIMIT ?",
-                (str(group_id).strip(), int(before_id), cap),
-            )
+        clauses = ["group_id = ?", "topic_id IS NULL"]
+        params: list[Any] = [str(group_id).strip()]
+        if before_id is not None:
+            clauses.append("id < ?")
+            params.append(int(before_id))
+        if min_group_seq is not None and int(min_group_seq) > 0:
+            clauses.append("(group_seq IS NULL OR group_seq >= ?)")
+            params.append(int(min_group_seq))
+        if since_ts is not None and int(since_ts) > 0:
+            clauses.append("created_at >= ?")
+            params.append(int(since_ts))
+        params.append(cap)
+        rows = await self._db.fetchall(
+            f"SELECT {_MCOLS} FROM messages "
+            f"WHERE {' AND '.join(clauses)} ORDER BY id DESC LIMIT ?",
+            tuple(params),
+        )
         rows.reverse()
         return [_row_to_record(r) for r in rows]
 
