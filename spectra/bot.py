@@ -168,6 +168,7 @@ def _format_mute_duration(duration_sec: int) -> str:
 
 _DIRECTOR_HISTORY_MAX_MESSAGES = 60
 _DIRECTOR_HISTORY_KEEP_MESSAGES = 20
+_DIRECTOR_UNASSIGNED_MAX_AGE_SEC = 3600
 
 _GROUP_SPEAKER_NO_EMPTY_TALK_PROMPT = (
     "【群聊环境与发言底线】\n"
@@ -3323,6 +3324,16 @@ class SpectraBot:
             group_id,
             limit=cfg.unassigned_window_messages,
             before_id=batch_min_id,
+            min_group_seq=(
+                max(1, current_seq - cfg.topic_expire_messages)
+                if current_seq > 0
+                else None
+            ),
+            since_ts=(
+                max(0, batch_ts - _DIRECTOR_UNASSIGNED_MAX_AGE_SEC)
+                if batch_ts > 0
+                else None
+            ),
         )
         unassigned_prior = [
             r
@@ -3671,7 +3682,10 @@ class SpectraBot:
                 self._config.stickers.enabled
                 and self._config.stickers.inject_system_prompt
                 and self._sticker_store is not None
-                and await self._sticker_store.has_enabled_stickers(group_id=gid)
+                and await self._sticker_store.has_enabled_stickers(
+                    group_id=gid,
+                    user_id="",
+                )
             ):
                 up = (
                     self._config.stickers.prompts.usage_system_prompt.strip()

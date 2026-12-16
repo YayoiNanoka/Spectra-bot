@@ -61,6 +61,9 @@ _SCHEMA_BLOCK = (
     "根对象包含 `message_updates`（数组）与 `decision`（对象）：\n"
     '- `message_updates` 每项：{"msg_id":101,"topic_op":"assign|promote_new|none",'
     '"topic_id":null,"summary_update":null,"title":null,"summary":null,"seed_msg_ids":[]}\n'
+    "- `message_updates` 仅针对本批 `pending_messages` 输出；"
+    '严禁对 `unassigned_msg_ids` 中的历史未归类消息输出 `topic_op="none"`'
+    "（历史散消息仅在被 `promote_new` 纳入 `seed_msg_ids` 时引用）。\n"
     "- 非 `reply`（`wait`/`ignore`）时 `decision` 只填 3 个字段："
     '{"addressee":"to_self|open_to_group|pair_private","action":"wait|ignore","reason":""}\n'
     '- 仅当 `action == "reply"` 时 `decision` 填完整交接单：'

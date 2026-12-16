@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from typing import Any, Literal, Self
 
 import httpx
+from tenacity import wait_fixed
 
 from spectra.config import (
     DEFAULT_DIARY_JEV_WORTH_FALSE,
@@ -80,6 +81,15 @@ _JEV_OPERATION_SCENES: dict[str, str] = {
 
 _CODE_FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.IGNORECASE)
 _JSON_DECODER = json.JSONDecoder()
+_JEV_CONNECT_RETRY_POLICY = RetryPolicy(
+    max_retries=1,
+    retryable_statuses=frozenset(),
+    retry_on_timeout=True,
+    retry_on_read_timeout=False,
+    retry_on_transport_error=True,
+    retry_on_server_error=False,
+    wait=wait_fixed(0.1),
+)
 
 
 def _extract_jev_usage(usage: Any) -> tuple[int, int, int, int]:
@@ -876,7 +886,7 @@ class JevClient:
             payload,
             headers,
             timeout_sec=self._config.timeout_sec,
-            retry_policy=RetryPolicy(max_retries=0),
+            retry_policy=_JEV_CONNECT_RETRY_POLICY,
             scene=scene,
             role_label=f"jev:{operation}",
             protocol=self._profile.protocol,
@@ -988,7 +998,7 @@ class JevClient:
             response_format={"type": "json_object"},
             extra_body=self._config.openai_chat_extra_body,
             timeout_sec=self._config.timeout_sec,
-            retry_policy=RetryPolicy(max_retries=0),
+            retry_policy=_JEV_CONNECT_RETRY_POLICY,
             scene=scene,
             role_label=f"jev:{operation}",
             strip_response_format_on_400=True,

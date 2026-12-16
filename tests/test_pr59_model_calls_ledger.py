@@ -260,7 +260,7 @@ async def test_vision_emits_sanitized_event_and_defaults_low_effort() -> None:
         }
         return httpx.Response(200, json=_cmpl("紫色方块", model="vlm-t", usage=u))
 
-    assert VisionConfig().reasoning_effort == "low"
+    assert VisionConfig().reasoning_effort == "none"
     db = Database(":memory:")
     await db.connect()
     hc, sdk = _mk_sdk(handler, api_key="sk-vis")
@@ -275,7 +275,7 @@ async def test_vision_emits_sanitized_event_and_defaults_low_effort() -> None:
         src = "base64://" + base64.b64encode(_jpeg()).decode("ascii")
         with model_call_scope(session_key="group:9", sink=events):
             assert await cap.caption(src) == "紫色方块"
-        assert bodies[0]["reasoning_effort"] == "low"
+        assert bodies[0]["reasoning_effort"] == "none"
         assert len(events) == 1 and events[0].usage.cached_tokens == 20
         url = events[0].request_payload["messages"][0]["content"][1]["image_url"]["url"]
         assert url.startswith("<omitted base64 image: image/jpeg")
@@ -541,9 +541,9 @@ async def test_review_edge_cases_openrouter_chunking_isolation_and_cycle_guard(
         with model_call_scope(session_key="group:1", sink=events):
             assert await cap.caption(src) == "openrouter猫"
         assert "reasoning_effort" not in bodies[0]
-        assert bodies[0]["reasoning"] == {"effort": "low"}
+        assert bodies[0]["reasoning"] == {"effort": "none"}
         assert "reasoning_effort" not in events[0].request_payload
-        assert events[0].request_payload["reasoning"] == {"effort": "low"}
+        assert events[0].request_payload["reasoning"] == {"effort": "none"}
         await cap.close()
     finally:
         await hc.aclose()
