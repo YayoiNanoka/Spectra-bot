@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import time
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Collection, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -218,7 +218,7 @@ class TopicStore:
     ) -> list[MessageRecord]:
         if (cap := max(0, int(limit))) == 0:
             return []
-        clauses = ["group_id = ?", "topic_id IS NULL"]
+        clauses = ["group_id = ?", "topic_id IS NULL", "role = 'user'"]
         params: list[Any] = [str(group_id).strip()]
         if before_id is not None:
             clauses.append("id < ?")
@@ -290,6 +290,9 @@ class TopicStore:
         sender_name: str = "",
         summary_update: str | None = None,
         is_bot: bool = False,
+        require_user_role: bool = False,
+        min_group_seq: int | None = None,
+        min_created_at: int | None = None,
         now: int | None = None,
         _tx: Transaction | None = None,
     ) -> TopicRecord | None:
@@ -306,11 +309,23 @@ class TopicStore:
             if topic.session_key != sk or topic.status != "active":
                 return None
             mrow = await tx.fetchone(
-                "SELECT group_id, sender_name, role, group_seq, topic_id "
+                "SELECT group_id, sender_name, role, created_at, group_seq, topic_id "
                 "FROM messages WHERE id = ?",
                 (int(msg_id),),
             )
             if mrow is None or str(mrow["group_id"] or "") != gid:
+                return None
+            if require_user_role and str(mrow["role"]) != "user":
+                return None
+            if (
+                min_group_seq is not None
+                and mrow["group_seq"] is not None
+                and int(mrow["group_seq"]) < int(min_group_seq)
+            ):
+                return None
+            if min_created_at is not None and int(mrow["created_at"]) < int(
+                min_created_at
+            ):
                 return None
             existing_tid = mrow["topic_id"]
             if existing_tid is not None and int(existing_tid) != topic.id:
@@ -379,24 +394,32 @@ class TopicStore:
         async with self._tx_scope(_tx) as tx:
             sk, gid = session_key.strip(), _group_id_of(session_key)
             ts = int(time.time()) if now is None else int(now)
+            clean_title = title.strip() if isinstance(title, str) else ""
+            if not clean_title:
+                return None
             unique_ids: list[int] = []
             for raw in seed_msg_ids:
                 val = _opt_int(raw)
                 if val is None:
-                    return None
+                    continue
                 if val not in unique_ids:
                     unique_ids.append(val)
-            if len(unique_ids) < max(1, int(min_messages)):
+            min_req = max(1, int(min_messages))
+            if len(unique_ids) < min_req:
                 return None
             ph = ", ".join("?" for _ in unique_ids)
-            rows = await tx.fetchall(
-                f"SELECT id, sender_name, role, created_at, group_seq FROM messages "
-                f"WHERE id IN ({ph}) AND group_id = ? AND topic_id IS NULL "
-                "ORDER BY id ASC",
-                (*unique_ids, gid),
+            all_rows = await tx.fetchall(
+                "SELECT id, group_id, sender_name, role, created_at, group_seq, "
+                f"topic_id FROM messages WHERE id IN ({ph}) ORDER BY id ASC",
+                tuple(unique_ids),
             )
-            if len(rows) != len(unique_ids):
+            if any(str(r["group_id"] or "") != gid for r in all_rows):
                 return None
+            rows = [r for r in all_rows if r["topic_id"] is None]
+            if len(rows) < min_req:
+                return None
+            valid_ids = [int(r["id"]) for r in rows]
+            vph = ", ".join("?" for _ in valid_ids)
             seqs = [int(r["group_seq"]) for r in rows if r["group_seq"] is not None]
             bots = [r for r in rows if str(r["role"]) == "assistant"]
             bseqs = [int(r["group_seq"]) for r in bots if r["group_seq"] is not None]
@@ -408,7 +431,7 @@ class TopicStore:
                 "VALUES (?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, 0)",
                 (
                     sk,
-                    title.strip() or "未命名话题",
+                    clean_title,
                     summary.strip(),
                     _dump_names([r["sender_name"] or "" for r in rows]),
                     min(seqs) if seqs else int(current_seq),
@@ -423,8 +446,8 @@ class TopicStore:
             tid = res.lastrowid
             await tx.execute(
                 f"UPDATE messages SET topic_id = ? "
-                f"WHERE id IN ({ph}) AND group_id = ? AND topic_id IS NULL",
-                (tid, *unique_ids, gid),
+                f"WHERE id IN ({vph}) AND group_id = ? AND topic_id IS NULL",
+                (tid, *valid_ids, gid),
             )
             row = await tx.fetchone(f"SELECT {_TCOLS} FROM topics WHERE id = ?", (tid,))
             return _to_topic(row) if row is not None else None
@@ -435,6 +458,7 @@ class TopicStore:
         current_seq: int,
         *,
         expire_after: int = 50,
+        expire_after_sec: int | None = None,
         max_active: int = 8,
         now: int | None = None,
         _tx: Transaction | None = None,
@@ -449,6 +473,17 @@ class TopicStore:
                 (sk, int(current_seq), max(1, int(expire_after))),
             )
             archived = await self._archive_rows(tx, stale, ts, "inactive_50")
+            if expire_after_sec is not None and int(expire_after_sec) > 0:
+                timed_out = await tx.fetchall(
+                    f"SELECT {_TCOLS} FROM topics "
+                    "WHERE session_key = ? AND status = 'active' "
+                    "AND (? - last_active_at) >= ? "
+                    "ORDER BY last_active_at ASC, id ASC",
+                    (sk, ts, int(expire_after_sec)),
+                )
+                archived.extend(
+                    await self._archive_rows(tx, timed_out, ts, "inactive_timeout")
+                )
             active = await tx.fetchall(
                 f"SELECT {_TCOLS} FROM topics WHERE session_key = ? "
                 "AND status = 'active' ORDER BY last_msg_seq DESC, id DESC",
@@ -484,6 +519,9 @@ class TopicStore:
         msg_id: int,
         meta_map: Mapping[int, Mapping[str, Any]],
         ts: int,
+        *,
+        min_group_seq: int | None = None,
+        min_created_at: int | None = None,
     ) -> bool:
         tid = _opt_int(_field(upd, "topic_id"))
         if tid is None:
@@ -497,6 +535,9 @@ class TopicStore:
             sender_name=str(meta.get("sender_name") or ""),
             summary_update=_field(upd, "summary_update"),
             is_bot=bool(meta.get("is_bot", False)),
+            require_user_role=True,
+            min_group_seq=min_group_seq,
+            min_created_at=min_created_at,
             now=ts,
             _tx=tx,
         )
@@ -509,7 +550,11 @@ class TopicStore:
         *,
         current_seq: int,
         msg_meta: Mapping[int, Mapping[str, Any]] | None = None,
+        allowed_assign_msg_ids: Collection[int] | None = None,
+        min_assign_seq: int | None = None,
+        min_assign_ts: int | None = None,
         expire_after: int = 50,
+        expire_after_sec: int | None = None,
         max_active: int = 8,
         promote_min_messages: int = 3,
         now: int | None = None,
@@ -518,6 +563,11 @@ class TopicStore:
         _group_id_of(sk)
         ts = int(time.time()) if now is None else int(now)
         meta_map = msg_meta or {}
+        allowed_set = (
+            {int(x) for x in allowed_assign_msg_ids}
+            if allowed_assign_msg_ids is not None
+            else None
+        )
         out = ApplyDirectorUpdatesResult()
         async with self._db.transaction() as tx:
             for upd in updates:
@@ -528,7 +578,18 @@ class TopicStore:
                 elif op == "none":
                     continue
                 elif op == "assign":
-                    if await self._assign_one(tx, sk, upd, mid, meta_map, ts):
+                    if allowed_set is not None and mid not in allowed_set:
+                        out.ignored_updates += 1
+                    elif await self._assign_one(
+                        tx,
+                        sk,
+                        upd,
+                        mid,
+                        meta_map,
+                        ts,
+                        min_group_seq=min_assign_seq,
+                        min_created_at=min_assign_ts,
+                    ):
                         out.assigned_msg_ids.append(mid)
                     else:
                         out.ignored_updates += 1
@@ -563,6 +624,7 @@ class TopicStore:
                 sk,
                 current_seq,
                 expire_after=expire_after,
+                expire_after_sec=expire_after_sec,
                 max_active=max_active,
                 now=ts,
                 _tx=tx,

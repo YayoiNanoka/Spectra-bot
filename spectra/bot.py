@@ -9,7 +9,7 @@ import logging
 import random
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta
 from typing import Any, Self
 from zoneinfo import ZoneInfo
@@ -61,6 +61,8 @@ from spectra.model_transport import (
     set_global_model_call_observer,
 )
 from spectra.napcat import (
+    VISION_PENDING_IMAGE_TAG,
+    VISION_PENDING_STICKER_TAG,
     GroupMutedError,
     InboundMessage,
     InboundPokeEvent,
@@ -378,6 +380,7 @@ class SpectraBot:
         clock_fn: Callable[[], float] = time.monotonic,
         wall_clock_fn: Callable[[], float] = time.time,
         rand_fn: Callable[[], float] = random.random,
+        vision_wait_timeout_sec: float = 8.0,
     ) -> None:
         self._config = config
         self._db = db
@@ -423,7 +426,9 @@ class SpectraBot:
         self._director_workers: dict[str, asyncio.Task[None]] = {}
         self._director_states: dict[str, _DirectorGroupState] = {}
         self._director_wait_timeout_sec: float = _DIRECTOR_WAIT_TIMEOUT_SEC
+        self._vision_wait_timeout_sec: float = max(0.0, float(vision_wait_timeout_sec))
         self._director_window_start_id: dict[str, int] = {}
+        self._pending_group_idle_reset: dict[str, str] = {}
         self._nightly_reset_lock = asyncio.Lock()
         self._nightly_reset_task: asyncio.Task[None] | None = None
         self._nightly_config_changed = asyncio.Event()
@@ -1009,6 +1014,7 @@ class SpectraBot:
                     recent_works_provider=self._get_recent_works_for_group,
                     sleep_fn=self._sleep_fn,
                     wall_clock_fn=self._wall_clock_fn,
+                    defer_group_vision=True,
                 )
             elif isinstance(self._adapter, NapCatAdapter):
                 if self._adapter._on_message is None:
@@ -2108,6 +2114,11 @@ class SpectraBot:
                         if mrec is not None and mrec.topic_id is not None:
                             dir_target_topic_id = mrec.topic_id
                             break
+                pending_idle_reason = (
+                    self._pending_group_idle_reset.pop(decision.group_id, None)
+                    if decision.group_id is not None
+                    else None
+                )
                 ctx_state = await self._session_store.prepare_director_group_context(
                     session_key=decision.session_key,
                     group_id=decision.group_id,
@@ -2115,6 +2126,7 @@ class SpectraBot:
                     active_topics=dir_active_topics,
                     recent_archived_topics=recent_archived,
                     profile_loader=_load_profile,
+                    pending_idle_reset_reason=pending_idle_reason,
                     now=batch_ts,
                 )
                 active_session = ctx_state.session
@@ -2125,7 +2137,9 @@ class SpectraBot:
                     and ctx_state.reset_reason != "initial"
                     and decision.group_id is not None
                 ):
-                    self._director_window_start_id.pop(decision.group_id, None)
+                    self._director_window_start_id[decision.group_id] = (
+                        active_session.window_start_id
+                    )
                 episode_id = active_session.episode_id
                 continuity_reason = dir_reset_reason
             else:
@@ -3327,6 +3341,7 @@ class SpectraBot:
                     return
 
                 try:
+                    batch = await self._wait_and_refresh_batch_vision(group_id, batch)
                     async with self.get_session_lock(f"group:{group_id}"):
                         should_hold = await self._process_director_batch(
                             group_id,
@@ -3347,6 +3362,69 @@ class SpectraBot:
             if not self._director_queues.get(group_id):
                 self._director_queues.pop(group_id, None)
             self._cleanup_director_state_if_idle(group_id)
+
+    async def _wait_and_refresh_batch_vision(
+        self,
+        group_id: str,
+        batch: tuple[InboundMessage, ...],
+    ) -> tuple[InboundMessage, ...]:
+        """Await bounded in-flight group vision tasks and refresh batch from DB."""
+        if not batch or self._adapter is None:
+            return batch
+        wait_fn = getattr(self._adapter, "wait_group_vision", None)
+        if not callable(wait_fn):
+            return batch
+        batch_max_id = max(int(m.db_id) for m in batch)
+        await wait_fn(
+            group_id,
+            up_to_msg_id=batch_max_id,
+            timeout_sec=self._vision_wait_timeout_sec,
+        )
+        if self._message_store is None:
+            return batch
+        rows_by_id = await self._message_store.get_messages_by_ids(
+            [m.db_id for m in batch]
+        )
+        pop_calls_fn = getattr(self._adapter, "pop_vision_call_ids", None)
+        pop_stk_fn = getattr(self._adapter, "pop_pure_sticker_override", None)
+        refreshed: list[InboundMessage] = []
+        for msg in batch:
+            rec = rows_by_id.get(msg.db_id)
+            new_content = rec.content if rec is not None else msg.content
+            if VISION_PENDING_IMAGE_TAG in new_content:
+                new_content = new_content.replace(VISION_PENDING_IMAGE_TAG, "[图片]")
+            if VISION_PENDING_STICKER_TAG in new_content:
+                new_content = new_content.replace(
+                    VISION_PENDING_STICKER_TAG, "[表情包]"
+                )
+            extra_calls = (
+                tuple(pop_calls_fn(msg.db_id)) if callable(pop_calls_fn) else ()
+            )
+            merged_calls = (
+                tuple(dict.fromkeys((*msg.vision_call_ids, *extra_calls)))
+                if extra_calls
+                else msg.vision_call_ids
+            )
+            stk_override = pop_stk_fn(msg.db_id) if callable(pop_stk_fn) else None
+            new_pure_stk = (
+                bool(stk_override) if stk_override is not None else msg.is_pure_sticker
+            )
+            if (
+                new_content != msg.content
+                or merged_calls != msg.vision_call_ids
+                or new_pure_stk != msg.is_pure_sticker
+            ):
+                refreshed.append(
+                    replace(
+                        msg,
+                        content=new_content,
+                        is_pure_sticker=new_pure_stk,
+                        vision_call_ids=merged_calls,
+                    )
+                )
+            else:
+                refreshed.append(msg)
+        return tuple(refreshed)
 
     async def _process_director_batch(
         self,
@@ -3500,6 +3578,56 @@ class SpectraBot:
             )
             return False
 
+        cfg = self._config.director
+        sess_cfg = self._config.session
+        first_batch_ts = min(int(m.timestamp) for m in batch)
+        topic_expire_sec: int | None = (
+            int(round(sess_cfg.group_idle_reset_no_active_hours * 3600.0))
+            if sess_cfg.group_idle_reset_no_active_hours > 0
+            else None
+        )
+        current_seq = await self._topic_store.get_current_group_seq(group_id)
+        entry_archived = await self._topic_store.expire_stale_topics(
+            session_key,
+            current_seq,
+            expire_after=cfg.topic_expire_messages,
+            expire_after_sec=topic_expire_sec,
+            max_active=cfg.max_active_topics,
+            now=batch_ts,
+        )
+        for archived in entry_archived:
+            if not archived.consolidated:
+                self._dispatch_topic_consolidation(archived)
+        active_topics = await self._topic_store.list_active_topics(session_key)
+
+        session_rec = await self._session_store.get_or_create(session_key, now=batch_ts)
+        prev_rows = await self._message_store.get_group_messages(
+            group_id,
+            limit=1,
+            before_id=batch_min_id,
+        )
+        prev_ts = prev_rows[-1].created_at if prev_rows else session_rec.last_message_at
+        if prev_ts > 0 and session_rec.window_start_id < batch_min_id:
+            idle_sec = max(0, first_batch_ts - prev_ts)
+            hard_sec = sess_cfg.group_idle_reset_hard_hours * 3600.0
+            no_active_sec = sess_cfg.group_idle_reset_no_active_hours * 3600.0
+            idle_reason: str | None = None
+            if idle_sec >= hard_sec:
+                idle_reason = "idle_hard"
+            elif idle_sec >= no_active_sec and not active_topics:
+                idle_reason = "idle_no_active"
+            if idle_reason is not None:
+                self._director_window_start_id[group_id] = batch_min_id
+                await self._session_store.apply_group_idle_reset(
+                    session_key=session_key,
+                    window_start_id=batch_min_id,
+                    reason=idle_reason,
+                    active_topics=active_topics,
+                    now=batch_ts,
+                )
+                if self._pending_group_idle_reset.get(group_id) != "idle_hard":
+                    self._pending_group_idle_reset[group_id] = idle_reason
+
         if batch and all(_is_msg_at_other_only(m) for m in batch):
             lat = max(0.0, (self._clock_fn() - started) * 1000.0)
             await self._emit_director_trace(
@@ -3509,7 +3637,6 @@ class SpectraBot:
             )
             return False
 
-        cfg = self._config.director
         persona = await self._persona_store.resolve_effective_persona(
             group_id=group_id,
             user_id=target.user_id,
@@ -3551,8 +3678,6 @@ class SpectraBot:
                         "Director recall failed (group=%s).", group_id, exc_info=True
                     )
 
-        active_topics = await self._topic_store.list_active_topics(session_key)
-        current_seq = await self._topic_store.get_current_group_seq(group_id)
         history_rows = await self._resolve_director_history_rows(
             group_id=group_id,
             session_key=session_key,
@@ -3697,7 +3822,9 @@ class SpectraBot:
                     "id": r.id,
                     "group_seq": r.group_seq,
                     "sender_name": r.sender_name,
-                    "content": r.content[:120],
+                    "content": r.content.replace(
+                        VISION_PENDING_IMAGE_TAG, "[图片]"
+                    ).replace(VISION_PENDING_STICKER_TAG, "[表情包]")[:120],
                 }
                 for r in unassigned_older
             ],
@@ -3778,12 +3905,27 @@ class SpectraBot:
         )
         crud_res: Any = None
         if not will_hold_wait:
+            allowed_assign_ids = batch_id_set | {r.id for r in unassigned_prior}
+            min_assign_seq = (
+                max(1, current_seq - cfg.topic_expire_messages)
+                if current_seq > 0
+                else None
+            )
+            min_assign_ts = (
+                max(0, batch_ts - _DIRECTOR_UNASSIGNED_MAX_AGE_SEC)
+                if batch_ts > 0
+                else None
+            )
             crud_res = await self._topic_store.apply_director_updates(
                 session_key,
                 dir_res.message_updates,
                 current_seq=current_seq,
                 msg_meta=msg_meta,
+                allowed_assign_msg_ids=allowed_assign_ids,
+                min_assign_seq=min_assign_seq,
+                min_assign_ts=min_assign_ts,
                 expire_after=cfg.topic_expire_messages,
+                expire_after_sec=topic_expire_sec,
                 max_active=cfg.max_active_topics,
                 promote_min_messages=cfg.topic_promote_min_messages,
                 now=batch_ts,
@@ -4380,6 +4522,7 @@ class SpectraBot:
                 if session_key.startswith("group:"):
                     gid = session_key[6:]
                     self._director_window_start_id.pop(gid, None)
+                    self._pending_group_idle_reset.pop(gid, None)
                     self._cancel_director_wait_timer(gid, clear_held=True)
                 if self._topic_store is not None:
                     archived = await self._topic_store.archive_all_active_topics(
@@ -4556,6 +4699,7 @@ class SpectraBot:
             await asyncio.gather(*ws, return_exceptions=True)
             self._director_workers.clear()
         self._director_queues.clear()
+        self._pending_group_idle_reset.clear()
 
         if self._bg_tasks:
             for task in list(self._bg_tasks):

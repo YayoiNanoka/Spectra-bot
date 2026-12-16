@@ -322,6 +322,41 @@ class MessageStore:
         )
         return _row_to_record(row) if row is not None else None
 
+    async def get_messages_by_ids(
+        self, msg_ids: Sequence[int]
+    ) -> dict[int, MessageRecord]:
+        """Fetch multiple message rows by primary key IDs in a single query."""
+        unique_ids = list(dict.fromkeys(int(mid) for mid in msg_ids if int(mid) > 0))
+        if not unique_ids:
+            return {}
+        placeholders = ", ".join("?" for _ in unique_ids)
+        rows = await self._db.fetchall(
+            f"SELECT {_SELECT_COLUMNS} FROM messages WHERE id IN ({placeholders})",
+            tuple(unique_ids),
+        )
+        return {int(row["id"]): _row_to_record(row) for row in rows}
+
+    async def update_message_content(
+        self,
+        msg_id: int,
+        *,
+        content: str,
+        media: Sequence[Mapping[str, Any]] | None = None,
+    ) -> bool:
+        """Atomically backfill ``content`` (and optional ``media_json``) for a row."""
+        if media is None:
+            result = await self._db.execute(
+                "UPDATE messages SET content = ? WHERE id = ?",
+                (str(content), int(msg_id)),
+            )
+        else:
+            media_json = _serialize_media_json(media)
+            result = await self._db.execute(
+                "UPDATE messages SET content = ?, media_json = ? WHERE id = ?",
+                (str(content), media_json, int(msg_id)),
+            )
+        return result.rowcount > 0
+
     async def resolve_platform_message_id(
         self,
         *,

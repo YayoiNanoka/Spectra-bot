@@ -142,7 +142,7 @@
       "rerank_true_criteria": "该条记忆直接涉及当前对话所讨论的对象、事实、偏好、经历或约定，引入它能让回复更准确贴合。",
       "rerank_false_criteria": "该条记忆说的是其他人、无关话题，或者对当前对话没有实质参考意义。"
     },
-    "still_fits_enabled": true,
+    "still_fits_enabled": false,
     "still_fits_skip_direct": true,
     "still_fits_min_new_messages": 1,
     "still_fits_threshold": 0.5,

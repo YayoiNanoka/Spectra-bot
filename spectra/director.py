@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -23,7 +24,6 @@ from spectra.config import (
     JevConfig,
     LLMConfig,
 )
-from spectra.jev import _parse_json_object_from_text
 from spectra.model_transport import (
     ModelHttpTransport,
     OpenAIChatTransport,
@@ -54,6 +54,68 @@ _ADDR_MAP: dict[str, Addressee] = {
 }
 _ACT_SET = frozenset({"reply", "wait", "ignore"})
 _INTENT_SET = frozenset({"help", "humor", "care", "engage"})
+_CODE_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
+
+
+def _is_empty_json_value(value: Any) -> bool:
+    return (
+        value is None
+        or (isinstance(value, str) and not value.strip())
+        or (isinstance(value, (list, dict)) and not value)
+    )
+
+
+def _merge_duplicate_json_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Preserve non-null/non-empty values when an LLM emits duplicate JSON keys."""
+    out: dict[str, Any] = {}
+    for key, value in pairs:
+        if (
+            key in out
+            and not _is_empty_json_value(out[key])
+            and _is_empty_json_value(value)
+        ):
+            continue
+        out[key] = value
+    return out
+
+
+_DIRECTOR_JSON_DECODER = json.JSONDecoder(object_pairs_hook=_merge_duplicate_json_pairs)
+
+
+def _parse_director_json_object(text: str) -> dict[str, Any] | None:
+    """Parse Director JSON while guarding against duplicate-key clobbering."""
+    cleaned = text.strip()
+    if not cleaned:
+        return None
+    try:
+        parsed = json.loads(cleaned, object_pairs_hook=_merge_duplicate_json_pairs)
+        if isinstance(parsed, dict):
+            return parsed
+    except json.JSONDecodeError:
+        pass
+    for match in _CODE_FENCE_RE.finditer(cleaned):
+        candidate = match.group(1).strip()
+        if not candidate:
+            continue
+        try:
+            parsed = json.loads(
+                candidate, object_pairs_hook=_merge_duplicate_json_pairs
+            )
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            continue
+    start = cleaned.find("{")
+    while start != -1:
+        try:
+            obj, _ = _DIRECTOR_JSON_DECODER.raw_decode(cleaned, start)
+            if isinstance(obj, dict):
+                return obj
+        except json.JSONDecodeError:
+            pass
+        start = cleaned.find("{", start + 1)
+    return None
+
 
 _SCHEMA_BLOCK = (
     "【严格 JSON 输出格式】\n"
@@ -238,7 +300,11 @@ def build_director_history_messages(
                 continue
             turn_role = "assistant"
         else:
-            content = raw_content.strip()
+            content = (
+                raw_content.replace("[图片识别中]", "[图片]")
+                .replace("[表情包识别中]", "[表情包]")
+                .strip()
+            )
             if not content:
                 continue
             mid = _as_int(item.get("id"))
@@ -570,7 +636,7 @@ class DirectorClient:
         raw = resp.data
         model = resp.model or self._model
         text = resp.output_text
-        parsed = _parse_json_object_from_text(text) if text else None
+        parsed = _parse_director_json_object(text) if text else None
         norm = parse_director_response(parsed) if parsed is not None else None
         if norm is None:
             err = (
