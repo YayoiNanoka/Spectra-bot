@@ -20,6 +20,7 @@ import os
 import re
 import ssl
 import time
+from collections import OrderedDict
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -976,6 +977,7 @@ class ImageCaptioner:
         self._typed_inflight: dict[
             tuple[str, str], asyncio.Task[ImageCaptionResult | None]
         ] = {}
+        self._url_sha_cache: OrderedDict[str, str] = OrderedDict()
 
     @property
     def compat(self) -> OpenAICompatProfile:
@@ -1320,7 +1322,7 @@ class ImageCaptioner:
         try:
             async for attempt in AsyncRetrying(
                 retry=retry_if_exception_type(_TRANSIENT_OPENAI_ERRORS),
-                stop=stop_after_attempt(3),
+                stop=stop_after_attempt(2),
                 wait=self._retry_wait,
                 reraise=True,
             ):
@@ -1844,6 +1846,158 @@ class ImageCaptioner:
 
         return await task
 
+    def _remember_url_digest(self, source: str, digest: str) -> None:
+        cleaned = source.strip()
+        if not cleaned or not digest:
+            return
+        if cleaned.startswith(("http://", "https://")):
+            self._url_sha_cache[cleaned] = digest
+            self._url_sha_cache.move_to_end(cleaned)
+            while len(self._url_sha_cache) > 2048:
+                self._url_sha_cache.popitem(last=False)
+
+    async def _try_resolve_local_digest(
+        self, source: str
+    ) -> tuple[str | None, bytes | None]:
+        """Resolve SHA-256 locally without performing any remote HTTP request."""
+        cleaned = source.strip()
+        if not cleaned:
+            return None, None
+        if cleaned.startswith(("http://", "https://")):
+            digest = self._url_sha_cache.get(cleaned)
+            if digest is not None:
+                self._url_sha_cache.move_to_end(cleaned)
+                return digest, None
+            return None, None
+        try:
+            raw_bytes = await self._load_source_bytes(cleaned)
+        except Exception:
+            return None, None
+        if not raw_bytes:
+            return None, None
+        return hashlib.sha256(raw_bytes).hexdigest(), raw_bytes
+
+    async def _resolve_cached_media_meta(
+        self, digest: str, raw_bytes: bytes | None
+    ) -> tuple[str, str]:
+        if raw_bytes is not None:
+            cached_media = await self.cache_media_bytes(raw_bytes, sha256=digest)
+            if cached_media is not None:
+                return cached_media[0], cached_media[1]
+        found = find_cached_media_file(self._media_cache_dir, digest)
+        if found is not None:
+            return digest, found[1]
+        return "", ""
+
+    async def try_cached_caption_with_media(
+        self, source: str
+    ) -> tuple[bool, str | None, str, str]:
+        """Fast local-only cache probe for sticker/legacy captioning."""
+        if not self._config.enabled or not self._config.api_key.strip():
+            return True, None, "", ""
+        digest, raw_bytes = await self._try_resolve_local_digest(source)
+        if not digest:
+            return False, None, "", ""
+        if (
+            self._config.wd_tagger_enabled
+            and self._wd_tagger is not None
+            and self._config.enable_typed_classification
+        ):
+            res = await self._get_cached_typed_result(digest, self._typed_prompt_hash())
+            if res is None:
+                return False, None, "", ""
+            await emit_usage(
+                self._usage_callback,
+                UsageRecord(
+                    kind="vision",
+                    scene="vision_inbound",
+                    model=self._config.model,
+                    ok=True,
+                    local_cache_hit=True,
+                ),
+            )
+            media_sha, media_mime = await self._resolve_cached_media_meta(
+                digest, raw_bytes
+            )
+            summary = _normalize_caption(res.summary)
+            ocr = _normalize_caption(res.ocr_text)
+            if summary and ocr and ocr not in summary:
+                label = f"{summary}（配字：{ocr}）"
+            else:
+                label = summary or ocr
+            if res.character_name:
+                char_prefix = res._character_prefix_label().strip("()")
+                if label and res.character_name not in label:
+                    label = f"{char_prefix}: {label}"
+                elif not label:
+                    label = char_prefix
+            return True, (label or None), media_sha, media_mime
+
+        cached = await self._get_cached_caption(digest, self._legacy_prompt_hash())
+        if cached is None:
+            return False, None, "", ""
+        await emit_usage(
+            self._usage_callback,
+            UsageRecord(
+                kind="vision",
+                scene="vision_inbound",
+                model=self._config.model,
+                ok=True,
+                local_cache_hit=True,
+            ),
+        )
+        media_sha, media_mime = await self._resolve_cached_media_meta(digest, raw_bytes)
+        return True, cached, media_sha, media_mime
+
+    async def try_cached_analyze_with_media(
+        self, source: str
+    ) -> tuple[bool, ImageCaptionResult | None, str, str]:
+        """Fast local-only cache probe for typed inbound image analysis."""
+        if not self._config.enabled or not self._config.api_key.strip():
+            return True, None, "", ""
+        digest, raw_bytes = await self._try_resolve_local_digest(source)
+        if not digest:
+            return False, None, "", ""
+        if not self._config.enable_typed_classification:
+            cached = await self._get_cached_caption(digest, self._legacy_prompt_hash())
+            if cached is None:
+                return False, None, "", ""
+            await emit_usage(
+                self._usage_callback,
+                UsageRecord(
+                    kind="vision",
+                    scene="vision_inbound",
+                    model=self._config.model,
+                    ok=True,
+                    local_cache_hit=True,
+                ),
+            )
+            media_sha, media_mime = await self._resolve_cached_media_meta(
+                digest, raw_bytes
+            )
+            return (
+                True,
+                ImageCaptionResult(category="other", summary=cached),
+                media_sha,
+                media_mime,
+            )
+
+        res = await self._get_cached_typed_result(digest, self._typed_prompt_hash())
+        if res is None:
+            return False, None, "", ""
+        await emit_usage(
+            self._usage_callback,
+            UsageRecord(
+                kind="vision",
+                scene="vision_inbound",
+                model=self._config.model,
+                ok=True,
+                local_cache_hit=True,
+            ),
+        )
+        media_sha, media_mime = await self._resolve_cached_media_meta(digest, raw_bytes)
+        return True, res, media_sha, media_mime
+
     async def caption_with_media(
         self,
         source: str,
@@ -1862,6 +2016,7 @@ class ImageCaptioner:
             return None, "", ""
 
         digest = hashlib.sha256(raw_bytes).hexdigest()
+        self._remember_url_digest(source, digest)
         cached_media = await self.cache_media_bytes(raw_bytes, sha256=digest)
         media_sha = cached_media[0] if cached_media is not None else ""
         media_mime = cached_media[1] if cached_media is not None else ""
@@ -1909,6 +2064,7 @@ class ImageCaptioner:
             return None, "", ""
 
         digest = hashlib.sha256(raw_bytes).hexdigest()
+        self._remember_url_digest(source, digest)
         cached_media = await self.cache_media_bytes(raw_bytes, sha256=digest)
         media_sha = cached_media[0] if cached_media is not None else ""
         media_mime = cached_media[1] if cached_media is not None else ""

@@ -1032,6 +1032,15 @@ async def test_fullstack_e2e_four_act_lifecycle(tmp_path: Path) -> None:
                 if expect_trace:
                     trace_count += 1
                     await waiter.wait_count(trace_count)
+                    if inbound is not None and bot.message_store is not None:
+                        refreshed = await bot.message_store.get_message(inbound.db_id)
+                        if (
+                            refreshed is not None
+                            and refreshed.content != inbound.content
+                        ):
+                            from dataclasses import replace
+
+                            inbound = replace(inbound, content=refreshed.content)
                 return inbound
 
             async def count_rows(sql: str, params: tuple[Any, ...] = ()) -> int:
@@ -1804,7 +1813,7 @@ async def test_fullstack_e2e_four_act_lifecycle(tmp_path: Path) -> None:
                     "director_mentioned",
                     1,
                     None,
-                    "continue",
+                    "idle_hard",
                     ["recall_memory"],
                 ),
             ]

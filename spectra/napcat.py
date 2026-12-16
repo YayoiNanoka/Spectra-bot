@@ -46,6 +46,18 @@ _ECHOED_STICKER_TAG_RE = re.compile(r"\[表情包(?:[:：][^\]\n]*)?\]")
 _HALLUCINATED_POKE_RE = re.compile(r"[\[【]\s*(?:拍一拍|拍了拍|戳一戳)[^\]】]*[\]】]")
 _HALLUCINATED_ACTION_RE = re.compile(r"[\[【]\s*动作[:：][^\]】]*[\]】]")
 _MUTE_RESULT_120_RE = re.compile(r'"result"\s*:\s*120\b')
+VISION_PENDING_IMAGE_TAG = "[图片识别中]"
+VISION_PENDING_STICKER_TAG = "[表情包识别中]"
+
+
+@dataclass(slots=True, frozen=True)
+class _DeferredVisionSlot:
+    """One inbound media segment scheduled for background vision resolution."""
+
+    token_index: int
+    kind: Literal["sticker", "image", "mface"]
+    source: str
+    summary: str = ""
 
 
 class GroupMutedError(RuntimeError):
@@ -474,6 +486,8 @@ class NapCatAdapter:
         ) = None,
         sleep_fn: Callable[[float], Awaitable[None]] | None = None,
         wall_clock_fn: Callable[[], float] = time.time,
+        defer_group_vision: bool = False,
+        vision_concurrency: int = 4,
     ) -> None:
         self._config = config
         self._message_store = message_store
@@ -484,6 +498,11 @@ class NapCatAdapter:
         self._recent_works_provider = recent_works_provider
         self._sleep = sleep_fn or asyncio.sleep
         self._wall_clock = wall_clock_fn
+        self._defer_group_vision: bool = bool(defer_group_vision)
+        self._vision_semaphore = asyncio.Semaphore(max(1, int(vision_concurrency)))
+        self._inflight_vision_tasks: dict[str, dict[int, asyncio.Task[None]]] = {}
+        self._vision_call_ids_by_msg: dict[int, tuple[int, ...]] = {}
+        self._pure_sticker_by_msg: dict[int, bool] = {}
 
         self._bot = CQHttp(
             use_ws_reverse=True,
@@ -903,6 +922,15 @@ class NapCatAdapter:
                 return await _call_vision(coro)
             return await _call_vision(fn(src))
 
+        defer_vision = bool(
+            self._defer_group_vision
+            and group_id is not None
+            and self._captioner is not None
+            and not sleep_blocked
+        )
+        deferred_slots: list[_DeferredVisionSlot] = []
+        has_non_deferred_non_sticker = False
+
         for seg in raw_segments:
             if not isinstance(seg, Mapping):
                 continue
@@ -996,17 +1024,41 @@ class NapCatAdapter:
                     media_sha = ""
                     media_mime = ""
                     if source and self._captioner is not None and not sleep_blocked:
-                        cap_with_media = getattr(
-                            self._captioner, "caption_with_media", None
-                        )
-                        if callable(cap_with_media):
-                            caption, media_sha, media_mime = await _call_caption_fn(
-                                cap_with_media, source
+                        if defer_vision:
+                            cache_probe = getattr(
+                                self._captioner, "try_cached_caption_with_media", None
                             )
+                            cache_hit = False
+                            if callable(cache_probe):
+                                (
+                                    cache_hit,
+                                    caption,
+                                    media_sha,
+                                    media_mime,
+                                ) = await cache_probe(source)
+                            if not cache_hit:
+                                deferred_slots.append(
+                                    _DeferredVisionSlot(
+                                        token_index=len(tokens),
+                                        kind="sticker",
+                                        source=source,
+                                        summary=summary,
+                                    )
+                                )
+                                tokens.append((False, VISION_PENDING_STICKER_TAG))
+                                continue
                         else:
-                            caption = await _call_vision(
-                                self._captioner.caption(source)
+                            cap_with_media = getattr(
+                                self._captioner, "caption_with_media", None
                             )
+                            if callable(cap_with_media):
+                                caption, media_sha, media_mime = await _call_caption_fn(
+                                    cap_with_media, source
+                                )
+                            else:
+                                caption = await _call_vision(
+                                    self._captioner.caption(source)
+                                )
                     label = caption or _extract_inner_summary(summary)
                     if label:
                         tokens.append((False, f"[表情包: {label}]"))
@@ -1029,41 +1081,84 @@ class NapCatAdapter:
                     media_category = "other"
                     media_caption = ""
                     if source and self._captioner is not None and not sleep_blocked:
-                        analyze_with_media = getattr(
-                            self._captioner, "analyze_inbound_image_with_media", None
-                        )
-                        analyze_fn = getattr(
-                            self._captioner, "analyze_inbound_image", None
-                        )
-                        if callable(analyze_with_media):
-                            typed_res, media_sha, media_mime = await _call_caption_fn(
-                                analyze_with_media, source
+                        if defer_vision:
+                            cache_probe = getattr(
+                                self._captioner, "try_cached_analyze_with_media", None
                             )
-                            if typed_res is not None:
-                                typed_tag = typed_res.format_tag(
-                                    nsfw_mode=self._config.vision.nsfw_mode
+                            cache_hit = False
+                            typed_res: Any = None
+                            if callable(cache_probe):
+                                (
+                                    cache_hit,
+                                    typed_res,
+                                    media_sha,
+                                    media_mime,
+                                ) = await cache_probe(source)
+                                if cache_hit and typed_res is not None:
+                                    typed_tag = typed_res.format_tag(
+                                        nsfw_mode=self._config.vision.nsfw_mode
+                                    )
+                                    media_category = typed_res.category
+                                    media_caption = (
+                                        typed_res.summary or typed_res.ocr_text
+                                    )
+                            if not cache_hit:
+                                has_non_sticker_content = True
+                                deferred_slots.append(
+                                    _DeferredVisionSlot(
+                                        token_index=len(tokens),
+                                        kind="image",
+                                        source=source,
+                                        summary=summary,
+                                    )
                                 )
-                                media_category = typed_res.category
-                                media_caption = typed_res.summary or typed_res.ocr_text
-                        elif callable(analyze_fn):
-                            typed_res = await _call_caption_fn(analyze_fn, source)
-                            if typed_res is not None:
-                                typed_tag = typed_res.format_tag(
-                                    nsfw_mode=self._config.vision.nsfw_mode
-                                )
-                                media_category = typed_res.category
-                                media_caption = typed_res.summary or typed_res.ocr_text
+                                tokens.append((False, VISION_PENDING_IMAGE_TAG))
+                                continue
                         else:
-                            caption = await _call_vision(
-                                self._captioner.caption(source)
+                            analyze_with_media = getattr(
+                                self._captioner,
+                                "analyze_inbound_image_with_media",
+                                None,
                             )
-                            if caption:
-                                typed_tag = f"[图片: {caption}]"
-                                media_caption = caption
+                            analyze_fn = getattr(
+                                self._captioner, "analyze_inbound_image", None
+                            )
+                            if callable(analyze_with_media):
+                                (
+                                    typed_res,
+                                    media_sha,
+                                    media_mime,
+                                ) = await _call_caption_fn(analyze_with_media, source)
+                                if typed_res is not None:
+                                    typed_tag = typed_res.format_tag(
+                                        nsfw_mode=self._config.vision.nsfw_mode
+                                    )
+                                    media_category = typed_res.category
+                                    media_caption = (
+                                        typed_res.summary or typed_res.ocr_text
+                                    )
+                            elif callable(analyze_fn):
+                                typed_res = await _call_caption_fn(analyze_fn, source)
+                                if typed_res is not None:
+                                    typed_tag = typed_res.format_tag(
+                                        nsfw_mode=self._config.vision.nsfw_mode
+                                    )
+                                    media_category = typed_res.category
+                                    media_caption = (
+                                        typed_res.summary or typed_res.ocr_text
+                                    )
+                            else:
+                                caption = await _call_vision(
+                                    self._captioner.caption(source)
+                                )
+                                if caption:
+                                    typed_tag = f"[图片: {caption}]"
+                                    media_caption = caption
                     if media_category == "sticker":
                         saw_sticker = True
                     else:
                         has_non_sticker_content = True
+                        has_non_deferred_non_sticker = True
                     tokens.append((False, typed_tag or "[图片]"))
                     if media_sha:
                         if media_category == "sticker":
@@ -1104,20 +1199,46 @@ class NapCatAdapter:
             elif seg_type == "mface":
                 saw_sticker = True
                 source = str(data.get("url") or "").strip()
+                summary = str(data.get("summary") or "").strip()
                 caption = None
                 media_sha = ""
                 media_mime = ""
                 if source and self._captioner is not None and not sleep_blocked:
-                    cap_with_media = getattr(
-                        self._captioner, "caption_with_media", None
-                    )
-                    if callable(cap_with_media):
-                        caption, media_sha, media_mime = await _call_caption_fn(
-                            cap_with_media, source
+                    if defer_vision:
+                        cache_probe = getattr(
+                            self._captioner, "try_cached_caption_with_media", None
                         )
+                        cache_hit = False
+                        if callable(cache_probe):
+                            (
+                                cache_hit,
+                                caption,
+                                media_sha,
+                                media_mime,
+                            ) = await cache_probe(source)
+                        if not cache_hit:
+                            deferred_slots.append(
+                                _DeferredVisionSlot(
+                                    token_index=len(tokens),
+                                    kind="mface",
+                                    source=source,
+                                    summary=summary,
+                                )
+                            )
+                            tokens.append((False, VISION_PENDING_STICKER_TAG))
+                            continue
                     else:
-                        caption = await _call_vision(self._captioner.caption(source))
-                summary = str(data.get("summary") or "").strip()
+                        cap_with_media = getattr(
+                            self._captioner, "caption_with_media", None
+                        )
+                        if callable(cap_with_media):
+                            caption, media_sha, media_mime = await _call_caption_fn(
+                                cap_with_media, source
+                            )
+                        else:
+                            caption = await _call_vision(
+                                self._captioner.caption(source)
+                            )
                 label = caption or _extract_inner_summary(summary)
                 if label:
                     tokens.append((False, f"[表情包: {label}]"))
@@ -1181,6 +1302,28 @@ class NapCatAdapter:
             is_pure_sticker=is_pure_sticker,
             vision_call_ids=tuple(vision_call_ids),
         )
+
+        if deferred_slots and group_id is not None:
+            has_other_non_sticker = has_non_deferred_non_sticker or any(
+                (is_txt and bool(chunk.strip()))
+                or (
+                    not is_txt
+                    and chunk
+                    not in (VISION_PENDING_IMAGE_TAG, VISION_PENDING_STICKER_TAG)
+                    and not chunk.startswith("[表情包")
+                )
+                for is_txt, chunk in tokens
+            )
+            self._spawn_deferred_vision_task(
+                group_id=group_id,
+                db_id=db_id,
+                msg_session_key=msg_session_key,
+                tokens=list(tokens),
+                base_media_items=list(media_items),
+                slots=list(deferred_slots),
+                base_saw_sticker=saw_sticker,
+                base_has_non_sticker=has_other_non_sticker,
+            )
 
         if self._on_message is not None:
             try:
@@ -2441,10 +2584,285 @@ class NapCatAdapter:
         finally:
             self._shutdown_event.clear()
 
+    def _spawn_deferred_vision_task(
+        self,
+        *,
+        group_id: str,
+        db_id: int,
+        msg_session_key: str,
+        tokens: list[tuple[bool, str]],
+        base_media_items: list[dict[str, Any]],
+        slots: list[_DeferredVisionSlot],
+        base_saw_sticker: bool,
+        base_has_non_sticker: bool,
+    ) -> asyncio.Task[None]:
+        task = asyncio.create_task(
+            self._run_deferred_vision(
+                group_id=group_id,
+                db_id=db_id,
+                msg_session_key=msg_session_key,
+                tokens=tokens,
+                base_media_items=base_media_items,
+                slots=slots,
+                base_saw_sticker=base_saw_sticker,
+                base_has_non_sticker=base_has_non_sticker,
+            ),
+            name=f"vision-bg:{group_id}:{db_id}",
+        )
+        group_map = self._inflight_vision_tasks.setdefault(group_id, {})
+        group_map[db_id] = task
+        return task
+
+    async def _run_deferred_vision(
+        self,
+        *,
+        group_id: str,
+        db_id: int,
+        msg_session_key: str,
+        tokens: list[tuple[bool, str]],
+        base_media_items: list[dict[str, Any]],
+        slots: list[_DeferredVisionSlot],
+        base_saw_sticker: bool,
+        base_has_non_sticker: bool,
+    ) -> None:
+        vision_call_ids: list[int] = []
+        updated_tokens = list(tokens)
+        media_items = list(base_media_items)
+        saw_sticker = base_saw_sticker
+        has_non_sticker = base_has_non_sticker
+
+        try:
+            recent_works: tuple[str, ...] = ()
+            if self._recent_works_provider is not None:
+                try:
+                    works = await self._recent_works_provider(group_id)
+                    recent_works = tuple(
+                        str(w).strip() for w in works if str(w).strip()
+                    )
+                except Exception:
+                    logger.debug(
+                        "Failed to fetch recent_works in bg vision (group=%s).",
+                        group_id,
+                        exc_info=True,
+                    )
+
+            async def _resolve_slot(
+                slot: _DeferredVisionSlot,
+            ) -> tuple[str, dict[str, Any] | None, bool, bool]:
+                captioner = self._captioner
+                if captioner is None:
+                    fallback = (
+                        "[表情包]" if slot.kind in ("sticker", "mface") else "[图片]"
+                    )
+                    return (
+                        fallback,
+                        None,
+                        slot.kind in ("sticker", "mface"),
+                        slot.kind == "image",
+                    )
+
+                async def _invoke(fn: Any) -> Any:
+                    with (
+                        model_call_scope(session_key=msg_session_key),
+                        capture_model_call_ids(vision_call_ids),
+                    ):
+                        if recent_works:
+                            try:
+                                coro = fn(slot.source, recent_works=recent_works)
+                            except TypeError:
+                                coro = fn(slot.source)
+                            return await coro
+                        return await fn(slot.source)
+
+                async with self._vision_semaphore:
+                    try:
+                        if slot.kind in ("sticker", "mface"):
+                            caption: str | None = None
+                            media_sha = ""
+                            media_mime = ""
+                            cap_with_media = getattr(
+                                captioner, "caption_with_media", None
+                            )
+                            if callable(cap_with_media):
+                                caption, media_sha, media_mime = await _invoke(
+                                    cap_with_media
+                                )
+                            else:
+                                caption = await _invoke(captioner.caption)
+                            label = caption or _extract_inner_summary(slot.summary)
+                            tag = f"[表情包: {label}]" if label else "[表情包]"
+                            item = (
+                                {
+                                    "kind": "sticker",
+                                    "sha256": media_sha,
+                                    "caption": label,
+                                    "category": "sticker",
+                                    "mime_type": media_mime,
+                                }
+                                if media_sha
+                                else None
+                            )
+                            return tag, item, True, False
+
+                        typed_tag: str | None = None
+                        media_sha = ""
+                        media_mime = ""
+                        media_category = "other"
+                        media_caption = ""
+                        analyze_with_media = getattr(
+                            captioner, "analyze_inbound_image_with_media", None
+                        )
+                        analyze_fn = getattr(captioner, "analyze_inbound_image", None)
+                        if callable(analyze_with_media):
+                            typed_res, media_sha, media_mime = await _invoke(
+                                analyze_with_media
+                            )
+                            if typed_res is not None:
+                                typed_tag = typed_res.format_tag(
+                                    nsfw_mode=self._config.vision.nsfw_mode
+                                )
+                                media_category = typed_res.category
+                                media_caption = typed_res.summary or typed_res.ocr_text
+                        elif callable(analyze_fn):
+                            typed_res = await _invoke(analyze_fn)
+                            if typed_res is not None:
+                                typed_tag = typed_res.format_tag(
+                                    nsfw_mode=self._config.vision.nsfw_mode
+                                )
+                                media_category = typed_res.category
+                                media_caption = typed_res.summary or typed_res.ocr_text
+                        else:
+                            caption = await _invoke(captioner.caption)
+                            if caption:
+                                typed_tag = f"[图片: {caption}]"
+                                media_caption = caption
+                        item = None
+                        if media_sha:
+                            if media_category == "sticker":
+                                media_kind = "sticker"
+                            elif media_category == "meme":
+                                media_kind = "meme"
+                            elif media_category == "nsfw":
+                                media_kind = "nsfw"
+                            else:
+                                media_kind = "image"
+                            item = {
+                                "kind": media_kind,
+                                "sha256": media_sha,
+                                "caption": media_caption,
+                                "category": media_category,
+                                "mime_type": media_mime,
+                            }
+                        is_stk = media_category == "sticker"
+                        return typed_tag or "[图片]", item, is_stk, (not is_stk)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        logger.warning(
+                            "Deferred vision resolution failed (group=%s, db_id=%d).",
+                            group_id,
+                            db_id,
+                            exc_info=True,
+                        )
+                        if slot.kind in ("sticker", "mface"):
+                            label = _extract_inner_summary(slot.summary)
+                            tag = f"[表情包: {label}]" if label else "[表情包]"
+                            return tag, None, True, False
+                        return "[图片]", None, False, True
+
+            results = await asyncio.gather(*(_resolve_slot(s) for s in slots))
+            for slot, (tag, item, is_stk, is_non_stk) in zip(
+                slots, results, strict=True
+            ):
+                if 0 <= slot.token_index < len(updated_tokens):
+                    updated_tokens[slot.token_index] = (False, tag)
+                if item is not None:
+                    media_items.append(item)
+                if is_stk:
+                    saw_sticker = True
+                if is_non_stk:
+                    has_non_sticker = True
+
+            final_content = _join_tokens(updated_tokens)
+            await self._message_store.update_message_content(
+                db_id,
+                content=final_content,
+                media=media_items,
+            )
+            if vision_call_ids:
+                self._vision_call_ids_by_msg[db_id] = tuple(vision_call_ids)
+                if len(self._vision_call_ids_by_msg) > 4096:
+                    self._vision_call_ids_by_msg.pop(
+                        next(iter(self._vision_call_ids_by_msg))
+                    )
+            self._pure_sticker_by_msg[db_id] = saw_sticker and not has_non_sticker
+            if len(self._pure_sticker_by_msg) > 4096:
+                self._pure_sticker_by_msg.pop(next(iter(self._pure_sticker_by_msg)))
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception(
+                "Unhandled error in deferred vision backfill (group=%s, db_id=%d).",
+                group_id,
+                db_id,
+            )
+        finally:
+            gmap = self._inflight_vision_tasks.get(group_id)
+            if gmap is not None:
+                if gmap.get(db_id) is asyncio.current_task():
+                    gmap.pop(db_id, None)
+                if not gmap:
+                    self._inflight_vision_tasks.pop(group_id, None)
+
+    async def wait_group_vision(
+        self,
+        group_id: str,
+        *,
+        up_to_msg_id: int | None = None,
+        timeout_sec: float = 8.0,
+    ) -> bool:
+        """Wait up to ``timeout_sec`` for in-flight vision tasks in ``group_id``."""
+        gmap = self._inflight_vision_tasks.get(str(group_id))
+        if not gmap:
+            return True
+        tasks = [
+            task
+            for mid, task in list(gmap.items())
+            if not task.done() and (up_to_msg_id is None or mid <= up_to_msg_id)
+        ]
+        if not tasks:
+            return True
+        timeout = max(0.0, float(timeout_sec))
+        if timeout == 0.0:
+            return all(t.done() for t in tasks)
+        _, pending = await asyncio.wait(tasks, timeout=timeout)
+        return len(pending) == 0
+
+    def pop_vision_call_ids(self, msg_id: int) -> tuple[int, ...]:
+        """Pop and return background vision model-call IDs captured for ``msg_id``."""
+        return self._vision_call_ids_by_msg.pop(int(msg_id), ())
+
+    def pop_pure_sticker_override(self, msg_id: int) -> bool | None:
+        """Pop and return updated ``is_pure_sticker`` classification for ``msg_id``."""
+        return self._pure_sticker_by_msg.pop(int(msg_id), None)
+
     async def shutdown(self) -> None:
         """Signal server shutdown and close all active reverse WebSocket clients."""
         self._shutdown_event.set()
         await self.stop_watchdog()
+        vision_tasks = [
+            task
+            for gmap in self._inflight_vision_tasks.values()
+            for task in gmap.values()
+        ]
+        for task in vision_tasks:
+            if not task.done():
+                task.cancel()
+        if vision_tasks:
+            await asyncio.gather(*vision_tasks, return_exceptions=True)
+        self._inflight_vision_tasks.clear()
+        self._vision_call_ids_by_msg.clear()
+        self._pure_sticker_by_msg.clear()
         if self._bg_mute_tasks:
             await asyncio.gather(*list(self._bg_mute_tasks), return_exceptions=True)
             self._bg_mute_tasks.clear()

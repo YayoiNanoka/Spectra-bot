@@ -1935,6 +1935,56 @@ class SessionStore:
 
         return messages
 
+    async def apply_group_idle_reset(
+        self,
+        *,
+        session_key: str,
+        window_start_id: int,
+        reason: str,
+        active_topics: Sequence[Any] = (),
+        now: int | None = None,
+    ) -> SessionRecord:
+        """Atomically reset a group session window on 3h/6h idle detection."""
+        if not session_key.startswith("group:"):
+            raise ValueError("apply_group_idle_reset only supports group sessions.")
+        ts = int(time.time()) if now is None else int(now)
+        win_id = max(0, int(window_start_id))
+        session = await self.get_or_create(session_key, now=ts)
+        compacted = (
+            format_compacted_prefix_summary(active_topics, ())
+            if (reason == "idle_hard" and active_topics)
+            else ""
+        )
+        next_ext = max(session.last_extracted_id, max(0, win_id - 1))
+        next_last_msg = max(session.last_message_at, ts)
+        next_updated = max(session.updated_at, ts)
+        await self._db.execute(
+            "UPDATE sessions SET episode_start_id=0, window_start_id=?, "
+            "last_message_at=?, last_extracted_id=?, profile_snapshot='', "
+            "injected_speaker_ids_json='[]', compacted_prefix_summary=?, "
+            "updated_at=? WHERE session_key=?",
+            (
+                win_id,
+                next_last_msg,
+                next_ext,
+                compacted,
+                next_updated,
+                session_key,
+            ),
+        )
+        return SessionRecord(
+            session_key,
+            session.episode_id,
+            0,
+            win_id,
+            next_last_msg,
+            next_ext,
+            "",
+            next_updated,
+            (),
+            compacted,
+        )
+
     async def prepare_director_group_context(
         self,
         *,
@@ -1949,6 +1999,7 @@ class SessionStore:
         initial_injected_speakers_loader: (
             Callable[[], Awaitable[Sequence[str]]] | None
         ) = None,
+        pending_idle_reset_reason: str | None = None,
         now: int | None = None,
     ) -> DirectorGroupContextState:
         """Maintain 2-tier idle reset & zero-LLM block compaction for group Director."""
@@ -2034,6 +2085,25 @@ class SessionStore:
             )
 
         hard_sec = self._config.group_idle_reset_hard_hours * 3600.0
+        if pending_idle_reset_reason in ("idle_hard", "idle_no_active"):
+            win_id = (
+                session.window_start_id
+                if 0 < session.window_start_id <= first_new_msg_id
+                else first_new_msg_id
+            )
+            compacted = session.compacted_prefix_summary or (
+                format_compacted_prefix_summary(active_topics, ())
+                if (pending_idle_reset_reason == "idle_hard" and active_topics)
+                else ""
+            )
+            return await _reset_and_persist(
+                win_id,
+                compacted,
+                pending_idle_reset_reason,
+                bool(compacted),
+                True,
+            )
+
         if session.last_message_at == 0:
             compacted_summary = ""
             compacted_flag = False

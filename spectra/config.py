@@ -1459,7 +1459,7 @@ class JevConfig(BaseModel):
         json_schema_extra={"x_collapsed": True},
     )
     still_fits_enabled: bool = Field(
-        default=True,
+        default=False,
         title="启用发送前过时复核",
         description=(
             "主模型生成草稿期间若群里新增外部消息，"
