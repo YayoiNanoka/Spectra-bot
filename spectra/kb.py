@@ -3160,15 +3160,19 @@ class KBWebDistiller:
     ) -> tuple[list[WebSource], FetchStatus | None]:
         if not term_norm:
             return [], None
+        like_prefix = (
+            term_norm.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        )
         try:
             row = await self._db.fetchone(
                 """
                 SELECT results_json FROM web_cache
                 WHERE query_norm = ?
+                   OR query_norm LIKE ? || char(31) || '%' ESCAPE '\\'
                 ORDER BY fetched_at DESC
                 LIMIT 1
                 """,
-                (term_norm,),
+                (term_norm, like_prefix),
             )
         except aiosqlite.OperationalError:
             return [], None

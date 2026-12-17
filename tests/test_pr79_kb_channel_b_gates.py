@@ -1299,3 +1299,25 @@ async def test_director_post_topic_assignment_hydrates_sticky_across_turns() -> 
             assert captured_ctx[-1]["kb_recall"].entities == ()
         finally:
             await bot.close()
+
+
+@pytest.mark.asyncio
+async def test_web_distiller_reads_count_suffixed_web_cache_key() -> None:
+    """_read_cached_sources matches exact query_norm and \\x1fcount=* cache keys."""
+    async with Database(":memory:") as db:
+        kb = KnowledgeBase(db)
+        await kb.init()
+        cache = WebCache(db)
+        await cache.init()
+        payload = json.dumps(
+            {"results": [{"url": "https://zh.wikipedia.org/wiki/Test", "title": "T"}]}
+        )
+        key_with_count = f"{norm('测试词条')}\x1fcount=5"
+        await db.execute(
+            "INSERT INTO web_cache (provider, query_norm, results_json, fetched_at) "
+            "VALUES (?, ?, ?, ?)",
+            ("tavily", key_with_count, payload, 1000),
+        )
+        distiller = KBWebDistiller(kb, db)
+        sources, status = await distiller._read_cached_sources(norm("测试词条"))
+        assert status == "hit" and len(sources) == 1
