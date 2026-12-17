@@ -606,13 +606,22 @@ class EntryGate:
         cur = self._clock() if now is None else now
         anchor_at = self._continuation_anchor_at.get(group_id)
         if anchor_at is None or (cur - anchor_at) > _CONTINUATION_REGULAR_WINDOW_SEC:
-            if group_id in self._last_replied_users:
-                self._last_replied_users.pop(group_id, None)
+            self.clear_group_continuation(group_id)
             return ()
         return tuple(self._last_replied_users.get(group_id, ()))
 
-    def get_last_bot_reply_db_id(self, group_id: str) -> int | None:
-        """Return the DB row ID of the last persisted bot reply in ``group_id``."""
+    def get_last_bot_reply_db_id(
+        self,
+        group_id: str,
+        *,
+        now: float | None = None,
+    ) -> int | None:
+        """Return the last persisted bot reply DB ID if within the 120s window."""
+        cur = self._clock() if now is None else now
+        anchor_at = self._continuation_anchor_at.get(group_id)
+        if anchor_at is None or (cur - anchor_at) > _CONTINUATION_REGULAR_WINDOW_SEC:
+            self.clear_group_continuation(group_id)
+            return None
         return self._last_bot_reply_db_id.get(group_id)
 
     def classify_group_reply_kind(
@@ -642,7 +651,7 @@ class EntryGate:
         if elapsed < 0.0:
             return "initiation"
         if elapsed > _CONTINUATION_REGULAR_WINDOW_SEC:
-            self._last_replied_users.pop(group_id, None)
+            self.clear_group_continuation(group_id)
             return "initiation"
         if intervening_other_messages is None:
             return "initiation"
@@ -867,6 +876,27 @@ class EntryGate:
             **rate_snapshot,
         }
 
+    def observe_group_refusal(
+        self,
+        group_id: str,
+        batch: Sequence[InboundMessage],
+        *,
+        now: float | None = None,
+    ) -> bool:
+        """Record refusal cooldown if a hot-window batch hits a refusal keyword."""
+        gate_cfg = self._config.gate
+        if gate_cfg.hot_window_sec <= 0.0:
+            return False
+        cur = self._clock() if now is None else now
+        last_bot = self._last_bot_reply_at.get(group_id)
+        if last_bot is None or (cur - last_bot) > gate_cfg.hot_window_sec:
+            return False
+        if not _contains_refusal_keyword(batch, gate_cfg.refusal_keywords):
+            return False
+        if gate_cfg.refusal_cooldown_sec > 0.0:
+            self._refusal_until[group_id] = cur + gate_cfg.refusal_cooldown_sec
+        return True
+
     def check_director_guardrails(
         self,
         group_id: str,
@@ -910,15 +940,7 @@ class EntryGate:
         effective_hourly_cap = self._effective_hourly_cap(group_id)
         if effective_hourly_cap == 0:
             return "filtered_group_silent"
-        last_bot = self._last_bot_reply_at.get(group_id)
-        in_hot = (
-            gate_cfg.hot_window_sec > 0.0
-            and last_bot is not None
-            and (now - last_bot) <= gate_cfg.hot_window_sec
-        )
-        if in_hot and _contains_refusal_keyword(batch, gate_cfg.refusal_keywords):
-            if gate_cfg.refusal_cooldown_sec > 0.0:
-                self._refusal_until[group_id] = now + gate_cfg.refusal_cooldown_sec
+        if self.observe_group_refusal(group_id, batch, now=now):
             return "filtered_refusal_cooldown"
         if now < self._refusal_until.get(group_id, 0.0):
             return "filtered_refusal_cooldown"

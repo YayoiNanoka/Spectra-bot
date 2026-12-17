@@ -8515,6 +8515,9 @@ function getTracePillMeta(tr) {
     speaker_no_reply: "发言阶段主动弃权 [NO_REPLY]",
     filtered_group_muted: "群禁言跳过",
     filtered_unanswered_backoff: "连续无人理退避中",
+    filtered_proactive_cooldown: "主动起话头冷却中",
+    filtered_recent_share: "近期话语份额已满",
+    cancelled_stale_deterministic: "发送前确定性过时取消",
     filtered_group_silent: "该群已设静默仅回@",
     filtered_at_other: "句首@他人拦截",
     filtered_pair_private: "群友双人私聊拦截",
@@ -9978,6 +9981,7 @@ const DIRECTOR_INTENT_LABELS = {
   help: "帮忙解答 (help)",
   humor: "玩梗吐槽 (humor)",
   care: "温柔接住 (care)",
+  react: "随口接一句 (react)",
   engage: "推进互动 (engage)",
 };
 
@@ -9991,6 +9995,8 @@ const TRACE_REASON_ZH = {
   filtered_sleep: "睡眠时段静默拦截 (filtered_sleep)",
   bedtime_goodnight: "睡前自然道晚安 (bedtime_goodnight)",
   cancelled_stale: "发送前过时取消 (cancelled_stale)",
+  cancelled_stale_deterministic:
+    "发送前确定性过时取消 (cancelled_stale_deterministic)",
   cancelled_low_value: "发前质检拦截（空话/低价值） (cancelled_low_value)",
   speaker_no_reply: "发言阶段主动弃权 [NO_REPLY] (speaker_no_reply)",
   director_mentioned: "直接唤醒/场控回复 (director_mentioned)",
@@ -10000,6 +10006,8 @@ const TRACE_REASON_ZH = {
   director_ignore: "场控决定忽略 (director_ignore)",
   filtered_group_muted: "群禁言跳过 (filtered_group_muted)",
   filtered_unanswered_backoff: "连续无人理退避中",
+  filtered_proactive_cooldown: "主动起话头冷却中 (filtered_proactive_cooldown)",
+  filtered_recent_share: "近期话语份额已满 (filtered_recent_share)",
   filtered_group_silent: "该群已设静默仅回@",
   filtered_at_other: "句首@他人拦截 (filtered_at_other)",
   filtered_pair_private: "群友双人私聊拦截 (filtered_pair_private)",

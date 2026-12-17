@@ -28,7 +28,7 @@ from spectra.director import (
 )
 from spectra.gate import EntryGate
 from spectra.messages import MessageStore
-from spectra.napcat import InboundMessage
+from spectra.napcat import InboundMessage, split_reply_text
 from spectra.sessions import format_director_dynamic_reminder
 
 
@@ -1091,3 +1091,270 @@ async def test_initiation_sticker_budget_and_trace_fields(
         assert saved is not None
         assert saved["payload"]["delivery"]["trimmed_tail"] == ["需要我帮你查吗？"]
         assert saved["payload"]["delivery"]["shadow_tail_question"] is False
+
+
+def test_trim_initiation_preserves_words_mode_and_cleanup_rule() -> None:
+    """P1-1: raw pieces are preserved so re-splitting and shadow checks stay exact."""
+    seg_words = SegmentedReplyConfig(split_mode="words")
+    out_q, trim_q, shadow_q = trim_initiation_tail_bubbles(
+        "要不要喝奶茶？", intent="react", seg_cfg=seg_words
+    )
+    assert out_q == "要不要喝奶茶？"
+    assert trim_q == []
+    assert shadow_q is True
+
+    out_w, trim_w, shadow_w = trim_initiation_tail_bubbles(
+        "第一句。第二句。需要我帮你查一下吗？", intent="react", seg_cfg=seg_words
+    )
+    assert trim_w == ["需要我帮你查一下吗"]
+    assert out_w == "第一句。第二句。"
+    assert shadow_w is False
+    assert split_reply_text(out_w, seg_words) == ["第一句", "第二句"]
+
+    seg_clean = SegmentedReplyConfig(content_cleanup_rule=r"。$")
+    out_c, trim_c, shadow_c = trim_initiation_tail_bubbles(
+        "第一句。第二句。需要我帮你查一下吗？", intent="react", seg_cfg=seg_clean
+    )
+    assert trim_c == ["需要我帮你查一下吗？"]
+    assert out_c == "第一句。第二句。"
+    assert shadow_c is False
+    assert split_reply_text(out_c, seg_clean) == ["第一句", "第二句"]
+
+
+@pytest.mark.asyncio
+async def test_hot_window_refusal_recorded_when_director_ignores(
+    tmp_path: Path,
+) -> None:
+    """P1-2: refusal keywords in hot window set cooldown even on Director ignore."""
+    decisions: list[DirectorDecision] = []
+
+    def _dir(kw: dict[str, Any]) -> DirectorResult:
+        return DirectorResult([], decisions.pop(0))
+
+    bot, llm, adapter, clock, wts = await _make_bot(
+        tmp_path,
+        _dir,
+        gate_overrides={
+            "proactive_cooldown_sec": 0.0,
+            "hot_window_sec": 60.0,
+            "refusal_cooldown_sec": 600.0,
+            "unanswered_backoff_threshold": 0,
+            "density_limit_enabled": False,
+        },
+    )
+    async with bot:
+        assert bot.gate and bot.message_store and bot.trace_payload_store
+        adapter._ms = bot.message_store
+
+        bot.gate.record_group_reply(
+            "g1", reply_kind="mentioned", target_user_id="u1", reply_db_id=1
+        )
+        # 1. pair_private with refusal keyword must NOT trigger cooldown.
+        clock.now += 5.0
+        m_priv = await bot.message_store.append_message(
+            group_id="g1",
+            user_id="u2",
+            sender_name="Bob",
+            role="user",
+            content="行了闭嘴吧",
+            created_at=int(wts[0]) + 5,
+        )
+        decisions.append(DirectorDecision(action="ignore", addressee="pair_private"))
+        await bot._process_director_batch_body(
+            "g1", (_msg(m_priv, "g1", "u2", "行了闭嘴吧"),), trace_id="tr_priv_ref"
+        )
+        assert (
+            bot.gate.check_director_guardrails(
+                "g1",
+                (_msg(m_priv + 1, "g1", "u3", "普通消息"),),
+                batch_mentioned=False,
+                target_user_id="u3",
+                affinity=None,
+                reply_kind="initiation",
+            )
+            is None
+        )
+
+        # 2. open_to_group with action="ignore" sets refusal cooldown cleanly.
+        m_ref = await bot.message_store.append_message(
+            group_id="g1",
+            user_id="u1",
+            sender_name="Alice",
+            role="user",
+            content="行了闭嘴吧",
+            created_at=int(wts[0]) + 10,
+        )
+        decisions.append(DirectorDecision(action="ignore", addressee="open_to_group"))
+        await bot._process_director_batch_body(
+            "g1", (_msg(m_ref, "g1", "u1", "行了闭嘴吧"),), trace_id="tr_ign_ref"
+        )
+        saved_ign = await bot.trace_payload_store.get_payload("tr_ign_ref")
+        assert saved_ign is not None
+        assert saved_ign["payload"]["gate"]["reason"] == "director_ignore"
+
+        # 3. Subsequent initiation is blocked by filtered_refusal_cooldown.
+        m_next = await bot.message_store.append_message(
+            group_id="g1",
+            user_id="u3",
+            sender_name="Carol",
+            role="user",
+            content="大家吃啥",
+            created_at=int(wts[0]) + 20,
+        )
+        decisions.append(
+            DirectorDecision(
+                action="reply",
+                target_msg_id=m_next,
+                addressee="open_to_group",
+                reply_brief=ReplyBrief(intent="react", direction="接一句"),
+            )
+        )
+        await bot._process_director_batch_body(
+            "g1", (_msg(m_next, "g1", "u3", "大家吃啥"),), trace_id="tr_after_ref"
+        )
+        assert len(adapter.sent) == 0
+        saved_after = await bot.trace_payload_store.get_payload("tr_after_ref")
+        assert saved_after is not None
+        assert saved_after["payload"]["gate"]["reason"] == "filtered_refusal_cooldown"
+
+
+@pytest.mark.asyncio
+async def test_continuation_expiry_and_nightly_reset_clear_anchor(
+    tmp_path: Path,
+) -> None:
+    """P2-1 & P2-2: 120s expiry and nightly reset clear continuation anchor/db_id."""
+    clock = _FakeClock(start=1000.0)
+    wts = [1_700_000_000.0]
+
+    def _dir(kw: dict[str, Any]) -> DirectorResult:
+        return DirectorResult([], DirectorDecision(action="ignore"))
+
+    bot, _llm, _adapter, _clk, _wts = await _make_bot(
+        tmp_path, _dir, clock=clock, wall_ts=wts
+    )
+    async with bot:
+        assert bot.gate and bot.session_store
+        bot.gate.record_group_reply(
+            "g1", reply_kind="mentioned", target_user_id="u1", reply_db_id=42
+        )
+        assert bot.gate.get_last_bot_reply_db_id("g1") == 42
+
+        # Expire > 120s -> get_last_bot_reply_db_id returns None & clears state.
+        clock.now += 121.0
+        assert bot.gate.get_last_bot_reply_db_id("g1") is None
+        assert bot.gate.get_last_replied_users("g1") == ()
+
+        # Nightly context reset clears continuation anchor/users for the group.
+        await bot.session_store.get_or_create("group:g2", now=int(wts[0]))
+        await bot.session_store.record_turn(
+            "group:g2", message_at=int(wts[0]), message_id=99
+        )
+        bot.gate.record_group_reply(
+            "g2", reply_kind="mentioned", target_user_id="u1", reply_db_id=99
+        )
+        assert bot.gate.get_last_bot_reply_db_id("g2") == 99
+        await bot.run_nightly_context_reset_once(force=True, now_ts=int(wts[0]) + 10)
+        assert bot.gate.get_last_bot_reply_db_id("g2") is None
+        assert bot.gate.get_last_replied_users("g2") == ()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["mentioned", "continuation"])
+async def test_deterministic_stale_gate_exempts_mentioned_and_continuation(
+    tmp_path: Path,
+    kind: str,
+) -> None:
+    """P2-4: deterministic stale gate never cancels mentioned or continuation turns."""
+
+    def _dir(kw: dict[str, Any]) -> DirectorResult:
+        last = kw["pending_messages"][-1]
+        return DirectorResult(
+            [],
+            DirectorDecision(
+                action="reply",
+                target_msg_id=int(last["id"]),
+                addressee="to_self",
+                reply_brief=ReplyBrief(intent="react", direction="接一句"),
+            ),
+        )
+
+    bot, llm, adapter, clock, wts = await _make_bot(tmp_path, _dir, replies="收到。")
+    async with bot:
+        assert bot.gate and bot.message_store and bot.trace_payload_store
+        adapter._ms = bot.message_store
+
+        if kind == "continuation":
+            bot_id = await bot.message_store.append_message(
+                group_id="g1",
+                user_id="bot1",
+                sender_name="Bot",
+                role="assistant",
+                content="上一句",
+                created_at=int(wts[0]),
+            )
+            bot.gate.record_group_reply(
+                "g1", reply_kind="mentioned", target_user_id="u1", reply_db_id=bot_id
+            )
+            clock.now += 10.0
+            wts[0] += 10.0
+            adapter.wall_ts = int(wts[0])
+
+        t_id = await bot.message_store.append_message(
+            group_id="g1",
+            user_id="u1",
+            sender_name="Alice",
+            role="user",
+            content="再确认一下",
+            created_at=int(wts[0]),
+            platform_message_id=f"pm_{kind}",
+        )
+
+        async def _inject_all(_idx: int, _msgs: Any) -> None:
+            assert bot.message_store is not None
+            await bot.message_store.append_message(
+                group_id="g1",
+                user_id="bot1",
+                sender_name="Bot",
+                role="assistant",
+                content="并行回复",
+                created_at=int(wts[0]) + 1,
+            )
+            for i in range(3):
+                await bot.message_store.append_message(
+                    group_id="g1",
+                    user_id=f"u{i + 2}",
+                    sender_name=f"U{i + 2}",
+                    role="user",
+                    content=f"刷屏{i}",
+                    created_at=int(wts[0]) + 2 + i,
+                )
+            await bot.message_store.append_message(
+                group_id="g1",
+                user_id="u9",
+                sender_name="U9",
+                role="user",
+                content="我来答",
+                created_at=int(wts[0]) + 5,
+                reply_to_message_id=f"pm_{kind}",
+            )
+
+        llm.on_call = _inject_all
+        await bot._process_director_batch_body(
+            "g1",
+            (
+                _msg(
+                    t_id,
+                    "g1",
+                    "u1",
+                    "再确认一下",
+                    mentioned=(kind == "mentioned"),
+                    msg_id=f"pm_{kind}",
+                ),
+            ),
+            trace_id=f"tr_exempt_{kind}",
+        )
+        assert len(adapter.sent) == 1
+        saved = await bot.trace_payload_store.get_payload(f"tr_exempt_{kind}")
+        assert saved is not None
+        assert saved["payload"]["gate"]["reply_kind"] == kind
+        assert saved["payload"]["delivery"]["skip_reason"] is None

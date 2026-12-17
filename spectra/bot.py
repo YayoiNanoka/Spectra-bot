@@ -71,6 +71,7 @@ from spectra.napcat import (
     OutboundSticker,
     UnmuteAnchor,
     sanitize_outbound_reply_text,
+    split_reply_segments,
     split_reply_text,
 )
 from spectra.napcat_webui import NapCatWebUIClient
@@ -261,22 +262,23 @@ def trim_initiation_tail_bubbles(
     """
     if not text or "```" in text:
         return text, [], bool(text and _SHADOW_TAIL_QUESTION_RE.search(text.strip()))
-    bubbles = split_reply_text(text, seg_cfg)
-    if not bubbles:
+    segments = split_reply_segments(text, seg_cfg)
+    if not segments:
         return text, [], False
     is_humor = (intent or "").strip().lower() == "humor"
     trimmed_rev: list[str] = []
-    while len(bubbles) > 1:
-        tail = bubbles[-1]
-        matched = bool(_SERVICE_TAIL_RE.search(tail))
+    while len(segments) > 1:
+        _raw_tail, clean_tail = segments[-1]
+        matched = bool(_SERVICE_TAIL_RE.search(clean_tail))
         if not matched and not is_humor:
-            matched = bool(_EITHER_OR_TAIL_RE.search(tail))
+            matched = bool(_EITHER_OR_TAIL_RE.search(clean_tail))
         if not matched:
             break
-        trimmed_rev.append(bubbles.pop())
+        segments.pop()
+        trimmed_rev.append(clean_tail)
     trimmed = list(reversed(trimmed_rev))
-    final_text = "\n".join(bubbles) if trimmed else text
-    shadow_q = bool(_SHADOW_TAIL_QUESTION_RE.search(bubbles[-1].strip()))
+    final_text = "".join(raw for raw, _ in segments).strip() if trimmed else text
+    shadow_q = bool(_SHADOW_TAIL_QUESTION_RE.search(segments[-1][0].strip()))
     return final_text, trimmed, shadow_q
 
 
@@ -4167,6 +4169,12 @@ class SpectraBot:
                 self._gate.record_group_engagement(group_id)
             if guardrail_block == "filtered_unanswered_backoff":
                 would_backoff = True
+        elif (
+            post_director_block is None
+            and not batch_mentioned
+            and (dir_res.degraded or dir_res.decision.addressee != "pair_private")
+        ):
+            self._gate.observe_group_refusal(group_id, batch)
         crud_res: Any = None
         if not will_hold_wait:
             allowed_assign_ids = batch_id_set | {r.id for r in unassigned_prior}
@@ -4798,6 +4806,8 @@ class SpectraBot:
                     self._director_window_start_id.pop(gid, None)
                     self._pending_group_idle_reset.pop(gid, None)
                     self._cancel_director_wait_timer(gid, clear_held=True)
+                    if self._gate is not None:
+                        self._gate.clear_group_continuation(gid)
                 if self._topic_store is not None:
                     archived = await self._topic_store.archive_all_active_topics(
                         session_key,
