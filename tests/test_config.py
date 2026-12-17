@@ -97,8 +97,9 @@ def test_default_config_values() -> None:
     assert cfg.embedding.base_url == "https://dashscope.aliyuncs.com/compatible-mode/v1"
     assert cfg.embedding.api_key == ""
     assert cfg.embedding.model == ""
-    assert cfg.embedding.dimensions is None
+    assert cfg.embedding.dimensions == 512
     assert cfg.embedding.dimensions_mode == "auto"
+    assert cfg.embedding.text_type_mode == "auto"
     assert cfg.embedding.timeout_sec == 15.0
     assert cfg.embedding.max_retries == 2
     assert cfg.embedding.batch_size == 10

@@ -1178,11 +1178,11 @@ class EmbeddingConfig(BaseModel):
         ),
     )
     dimensions: int | None = Field(
-        default=None,
+        default=512,
         ge=1,
         title="输出向量维度",
         description=(
-            "可选，向支持自定义维度的模型请求的目标向量维度（至少为 1）；"
+            "可选，向支持自定义维度的模型请求的目标向量维度（默认 512，至少为 1）；"
             "留空则使用模型默认维度。"
         ),
     )
@@ -1192,6 +1192,15 @@ class EmbeddingConfig(BaseModel):
         description=(
             "控制请求体是否携带 dimensions 参数：auto 按已知支持自定义维度的"
             "模型前缀自动发送，always 始终发送，never 永不发送。"
+        ),
+    )
+    text_type_mode: Literal["auto", "always", "never"] = Field(
+        default="auto",
+        title="非对称检索 text_type 策略",
+        description=(
+            "控制请求体是否携带 text_type（document/query）参数："
+            "auto 对 DashScope text-embedding-v3/v4 自动发送，"
+            "always 始终发送，never 永不发送。"
         ),
     )
     timeout_sec: float = Field(

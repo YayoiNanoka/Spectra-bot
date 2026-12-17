@@ -28,6 +28,7 @@ OPENCODE_SESSION_HEADER = "x-opencode-session"
 
 DecisionProtocol = Literal["system_one", "openai_decision", "openai_chat"]
 EmbeddingDimensionsMode = Literal["auto", "always", "never"]
+EmbeddingTextTypeMode = Literal["auto", "always", "never"]
 
 _OPENROUTER_JEV_ZERO_PATCH_RE = re.compile(r"^(typesafe/jev-\d+\.\d+)\.0$")
 _OPENAI_DECISION_PROB_SUM_TOL = 1e-2
@@ -42,6 +43,10 @@ _AUTO_DIMENSIONS_MODEL_PREFIXES: tuple[str, ...] = (
     "qwen3-embedding",
     "jina-embeddings-v3",
     "embed-v4",
+)
+_AUTO_TEXT_TYPE_MODEL_PREFIXES: tuple[str, ...] = (
+    "text-embedding-v3",
+    "text-embedding-v4",
 )
 
 
@@ -680,3 +685,35 @@ def should_send_embedding_dimensions(
 
     bare_model = model.strip().lower().rsplit("/", 1)[-1]
     return bare_model.startswith(_AUTO_DIMENSIONS_MODEL_PREFIXES)
+
+
+def should_send_embedding_text_type(
+    model: str,
+    mode: EmbeddingTextTypeMode,
+) -> bool:
+    """Return whether ``text_type`` should be included in the embedding payload.
+
+    DashScope ``text-embedding-v3`` and ``text-embedding-v4`` accept
+    ``text_type`` (``"document"`` / ``"query"``) on their OpenAI-compatible
+    endpoint for asymmetric retrieval, while generic OpenAI-compatible
+    endpoints reject unknown top-level parameters.
+
+    Args:
+        model: Configured embedding model identifier (may include vendor prefix).
+        mode: Strategy controlling inclusion (``"auto"``, ``"always"``, ``"never"``).
+
+    Returns:
+        ``True`` if ``text_type`` should be sent when provided by callers.
+
+    Raises:
+        ValueError: If ``mode`` is not one of ``"auto"``, ``"always"``, ``"never"``.
+    """
+    if mode == "never":
+        return False
+    if mode == "always":
+        return True
+    if mode != "auto":
+        raise ValueError(f"Unsupported embedding text_type mode: {mode!r}")
+
+    bare_model = model.strip().lower().rsplit("/", 1)[-1]
+    return bare_model.startswith(_AUTO_TEXT_TYPE_MODEL_PREFIXES)

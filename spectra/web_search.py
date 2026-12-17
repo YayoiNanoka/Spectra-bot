@@ -12,15 +12,19 @@ import asyncio
 import json
 import logging
 import re
+import time
+import unicodedata
 import uuid
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, replace
 from typing import Any, Self
 from urllib.parse import quote, quote_plus, urlsplit
 
 import httpx
 
 from spectra.config import WebSearchConfig
+from spectra.db import Database
 from spectra.llm import ToolSpec
 from spectra.providers import DEFAULT_USER_AGENT
 
@@ -45,6 +49,219 @@ WEB_SEARCH_TOOL_NAMES: tuple[str, ...] = (
     "web_search_deepseek",
     "deepseek_fetch_web_page",
 )
+
+DEFAULT_WEB_CACHE_TTL_SEC = 7 * 86400
+DEFAULT_WEB_CACHE_RETENTION_SEC = 30 * 86400
+
+_WEB_CACHE_MIGRATIONS: tuple[str, ...] = (
+    """
+    CREATE TABLE web_cache (
+        provider TEXT NOT NULL,
+        query_norm TEXT NOT NULL,
+        results_json TEXT NOT NULL,
+        fetched_at INTEGER NOT NULL,
+        PRIMARY KEY (provider, query_norm)
+    );
+
+    CREATE INDEX idx_web_cache_fetched_at ON web_cache(fetched_at);
+    """,
+)
+
+# Maps cacheable tool names to (cache_provider_key, query_arg, allowed_count_args).
+_CACHEABLE_SEARCH_TOOLS: dict[str, tuple[str, str, frozenset[str]]] = {
+    "web_search_tavily": ("tavily", "query", frozenset({"max_results"})),
+    "web_search_bocha": ("bocha", "query", frozenset({"count"})),
+    "web_search_brave": ("brave", "query", frozenset({"count"})),
+    "web_search_firecrawl": ("firecrawl", "query", frozenset({"limit"})),
+    "web_search_baidu": ("baidu_ai_search", "query", frozenset({"top_k"})),
+    "web_search_exa": ("exa", "query", frozenset({"num_results"})),
+    "web_search_anysearch": ("anysearch", "query", frozenset({"max_results"})),
+    "web_search_deepseek": ("deepseek", "query", frozenset({"count"})),
+    "web_search_serpapi": ("serpapi", "query", frozenset({"max_results"})),
+    "news_search_serpapi": ("serpapi_news", "query", frozenset({"max_results"})),
+    "image_search_serpapi": ("serpapi_image", "query", frozenset({"max_results"})),
+    "scholar_search_serpapi": ("serpapi_scholar", "query", frozenset({"max_results"})),
+}
+
+
+def norm(text: str) -> str:
+    """Normalize text with NFKC, casefold, and removal of whitespace and punctuation.
+
+    Shared canonical normalizer used for ``web_cache`` keys (and reusable by
+    downstream knowledge-base alias matching).
+    """
+    if not isinstance(text, str) or not text:
+        return ""
+    folded = unicodedata.normalize("NFKC", text).casefold()
+    return "".join(
+        ch
+        for ch in folded
+        if not (ch.isspace() or unicodedata.category(ch).startswith("P"))
+    )
+
+
+class WebCache:
+    """SQLite-backed pure cache for web search responses with single-flight locking.
+
+    Stores raw ``results_json`` keyed by ``(provider, norm(query))`` with no
+    knowledge-base business state. Concurrent callers for the same key share an
+    in-process ref-counted ``asyncio.Lock`` so upstream providers are queried at
+    most once on a cache miss.
+    """
+
+    def __init__(
+        self,
+        db: Database,
+        *,
+        ttl_sec: int = DEFAULT_WEB_CACHE_TTL_SEC,
+        retention_sec: int = DEFAULT_WEB_CACHE_RETENTION_SEC,
+        wall_clock_fn: Callable[[], float] | None = None,
+    ) -> None:
+        self._db = db
+        self._ttl_sec = max(0, int(ttl_sec))
+        self._retention_sec = max(1, int(retention_sec))
+        self._wall_clock_fn = wall_clock_fn or time.time
+        self._locks: dict[tuple[str, str], list[Any]] = {}
+
+    async def init(self) -> None:
+        """Apply schema migrations for the ``web_search`` cache module."""
+        await self._db.migrate("web_search", _WEB_CACHE_MIGRATIONS)
+
+    def _now(self, override: int | None = None) -> int:
+        return int(self._wall_clock_fn()) if override is None else int(override)
+
+    @asynccontextmanager
+    async def single_flight(
+        self, provider: str, query_norm: str
+    ) -> AsyncIterator[None]:
+        """Serialize in-process fetches for the same ``(provider, query_norm)`` key."""
+        key = (provider, query_norm)
+        entry = self._locks.get(key)
+        if entry is None:
+            entry = [asyncio.Lock(), 0]
+            self._locks[key] = entry
+        entry[1] += 1
+        lock: asyncio.Lock = entry[0]
+        try:
+            async with lock:
+                yield
+        finally:
+            entry[1] -= 1
+            if entry[1] <= 0 and self._locks.get(key) is entry:
+                del self._locks[key]
+
+    async def get(
+        self,
+        provider: str,
+        query: str,
+        *,
+        ttl_sec: int | None = None,
+        now: int | None = None,
+    ) -> str | None:
+        """Return cached ``results_json`` if present and within TTL, else ``None``."""
+        eff_ttl = self._ttl_sec if ttl_sec is None else max(0, int(ttl_sec))
+        if eff_ttl <= 0:
+            return None
+        prov = str(provider or "").strip()
+        q_norm = norm(query)
+        if not prov or not q_norm:
+            return None
+        row = await self._db.fetchone(
+            """
+            SELECT results_json, fetched_at
+            FROM web_cache
+            WHERE provider = ? AND query_norm = ?
+            """,
+            (prov, q_norm),
+        )
+        if row is None:
+            return None
+        ts = self._now(now)
+        if ts - int(row["fetched_at"]) > eff_ttl:
+            return None
+        return str(row["results_json"])
+
+    async def put(
+        self,
+        provider: str,
+        query: str,
+        results_json: str,
+        *,
+        fetched_at: int | None = None,
+    ) -> bool:
+        """Insert or update a cache row only if ``fetched_at`` is strictly newer.
+
+        Returns ``True`` when the row was inserted or updated.
+        """
+        prov = str(provider or "").strip()
+        q_norm = norm(query)
+        if not prov or not q_norm or not isinstance(results_json, str):
+            return False
+        ts = self._now(fetched_at)
+        res = await self._db.execute(
+            """
+            INSERT INTO web_cache (provider, query_norm, results_json, fetched_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(provider, query_norm) DO UPDATE SET
+                results_json = excluded.results_json,
+                fetched_at = excluded.fetched_at
+            WHERE excluded.fetched_at > web_cache.fetched_at
+            """,
+            (prov, q_norm, results_json, ts),
+        )
+        return res.rowcount > 0
+
+    async def cleanup(
+        self,
+        *,
+        retention_sec: int | None = None,
+        now: int | None = None,
+    ) -> int:
+        """Delete cache entries older than ``retention_sec`` (default 30 days)."""
+        eff_ret = (
+            self._retention_sec if retention_sec is None else max(0, int(retention_sec))
+        )
+        cutoff = self._now(now) - eff_ret
+        res = await self._db.execute(
+            "DELETE FROM web_cache WHERE fetched_at < ?",
+            (cutoff,),
+        )
+        return res.rowcount
+
+    async def get_or_fetch(
+        self,
+        provider: str,
+        query: str,
+        fetcher: Callable[[], Awaitable[str]],
+        *,
+        ttl_sec: int | None = None,
+    ) -> str:
+        """Return a fresh cached result or invoke ``fetcher`` under single-flight."""
+        prov = str(provider or "").strip()
+        q_norm = norm(query)
+        if not prov or not q_norm:
+            return await fetcher()
+
+        async with self.single_flight(prov, q_norm):
+            cached = await self.get(prov, query, ttl_sec=ttl_sec)
+            if cached is not None:
+                return cached
+            result = await fetcher()
+            if (
+                isinstance(result, str)
+                and result.strip()
+                and not result.lstrip().startswith("Error:")
+            ):
+                try:
+                    await self.put(prov, query, result)
+                except Exception:
+                    logger.warning(
+                        "Failed to persist web_cache entry (provider=%s).",
+                        prov,
+                        exc_info=True,
+                    )
+            return result
+
 
 # Exact per-provider retryable HTTP status codes aligned with AstrBot.
 _TAVILY_RETRYABLE_STATUSES: frozenset[int] = frozenset({401, 403, 429, 432, 433})
@@ -401,11 +618,26 @@ class WebSearchToolkit:
         self,
         config: WebSearchConfig,
         http_client: httpx.AsyncClient | None = None,
+        *,
+        db: Database | None = None,
+        cache_ttl_sec: int = DEFAULT_WEB_CACHE_TTL_SEC,
+        cache_retention_sec: int = DEFAULT_WEB_CACHE_RETENTION_SEC,
+        wall_clock_fn: Callable[[], float] | None = None,
     ) -> None:
         self._config = config
         self._http_client = http_client
         self._owns_client = http_client is None
         self._closed = False
+        self._cache: WebCache | None = (
+            WebCache(
+                db,
+                ttl_sec=cache_ttl_sec,
+                retention_sec=cache_retention_sec,
+                wall_clock_fn=wall_clock_fn,
+            )
+            if db is not None
+            else None
+        )
         _install_http_log_redaction_filter()
 
         self._tavily_keys = _KeyRotator("Tavily", config.tavily_keys)
@@ -421,6 +653,56 @@ class WebSearchToolkit:
     def config(self) -> WebSearchConfig:
         """Return the active :class:`WebSearchConfig`."""
         return self._config
+
+    @property
+    def cache(self) -> WebCache | None:
+        """Return the attached :class:`WebCache`, or ``None`` if disabled."""
+        return self._cache
+
+    async def init(self) -> None:
+        """Initialize the attached ``web_cache`` table if a database was provided."""
+        if self._cache is not None:
+            await self._cache.init()
+
+    async def cleanup_cache(
+        self,
+        *,
+        retention_sec: int | None = None,
+        now: int | None = None,
+    ) -> int:
+        """Purge expired ``web_cache`` entries older than ``retention_sec``."""
+        if self._cache is None:
+            return 0
+        return await self._cache.cleanup(retention_sec=retention_sec, now=now)
+
+    def _wrap_search_tool(self, spec: ToolSpec) -> ToolSpec:
+        if self._cache is None:
+            return spec
+        meta = _CACHEABLE_SEARCH_TOOLS.get(spec.name)
+        if meta is None:
+            return spec
+        provider_key, query_arg, count_args = meta
+        orig_handler = spec.handler
+        cache = self._cache
+
+        async def _cached_handler(**kwargs: Any) -> Any:
+            raw_query = kwargs.get(query_arg)
+            if not isinstance(raw_query, str) or not raw_query.strip():
+                return await orig_handler(**kwargs)
+            extra_keys = {
+                k
+                for k, v in kwargs.items()
+                if k != query_arg and k not in count_args and v is not None
+            }
+            if extra_keys:
+                return await orig_handler(**kwargs)
+            return await cache.get_or_fetch(
+                provider_key,
+                raw_query,
+                lambda: orig_handler(**kwargs),
+            )
+
+        return replace(spec, handler=_cached_handler)
 
     def _get_http_client(self) -> httpx.AsyncClient:
         if self._closed:
@@ -458,43 +740,46 @@ class WebSearchToolkit:
             return ()
 
         provider = self._config.provider
+        tools: tuple[ToolSpec, ...] = ()
         if provider == "tavily":
-            return (
+            tools = (
                 self._build_tavily_search_tool(),
                 self._build_tavily_extract_tool(),
             )
-        if provider == "bocha":
-            return (self._build_bocha_search_tool(),)
-        if provider == "brave":
-            return (self._build_brave_search_tool(),)
-        if provider == "firecrawl":
-            return (
+        elif provider == "bocha":
+            tools = (self._build_bocha_search_tool(),)
+        elif provider == "brave":
+            tools = (self._build_brave_search_tool(),)
+        elif provider == "firecrawl":
+            tools = (
                 self._build_firecrawl_search_tool(),
                 self._build_firecrawl_extract_tool(),
             )
-        if provider == "baidu_ai_search":
-            return (self._build_baidu_search_tool(),)
-        if provider == "exa":
-            return (
+        elif provider == "baidu_ai_search":
+            tools = (self._build_baidu_search_tool(),)
+        elif provider == "exa":
+            tools = (
                 self._build_exa_search_tool(),
                 self._build_exa_get_contents_tool(),
             )
-        if provider == "anysearch":
-            return (self._build_anysearch_search_tool(),)
-        if provider == "deepseek":
-            return (
+        elif provider == "anysearch":
+            tools = (self._build_anysearch_search_tool(),)
+        elif provider == "deepseek":
+            tools = (
                 self._build_deepseek_search_tool(),
                 self._build_deepseek_fetch_tool(),
             )
-        if provider == "serpapi":
-            return (
+        elif provider == "serpapi":
+            tools = (
                 self._build_serpapi_web_search_tool(),
                 self._build_serpapi_news_search_tool(),
                 self._build_serpapi_image_search_tool(),
                 self._build_serpapi_finance_search_tool(),
                 self._build_serpapi_scholar_search_tool(),
             )
-        return ()
+        if not tools or self._cache is None:
+            return tools
+        return tuple(self._wrap_search_tool(spec) for spec in tools)
 
     async def search(self, query: str, max_results: int = 5) -> str:
         """Run a single web search using the active configured provider.
@@ -523,7 +808,14 @@ class WebSearchToolkit:
             return ""
         handler, count_param = entry
         try:
-            result = await handler(query=cleaned, **{count_param: limit})
+            if self._cache is not None:
+                result = await self._cache.get_or_fetch(
+                    self._config.provider,
+                    cleaned,
+                    lambda: handler(query=cleaned, **{count_param: limit}),
+                )
+            else:
+                result = await handler(query=cleaned, **{count_param: limit})
         except (ValueError, RuntimeError) as exc:
             logger.warning(
                 "WebSearchToolkit.search failed (provider=%s): %s",
