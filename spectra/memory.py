@@ -2478,19 +2478,6 @@ class MemoryStore:
                     now=ts,
                 )
                 return int(eid)
-            if await self._table_exists("kb_entity"):
-                from spectra.kb import KnowledgeBase
-
-                kb = KnowledgeBase(self._db)
-                eid, _ = await kb.upsert_entity(
-                    scope=norm_gid,
-                    name=norm_term,
-                    card=norm_meaning,
-                    basis="manual",
-                    verified=norm_conf >= self._config.jargon_min_confidence,
-                    now=ts,
-                )
-                return eid
             return 0
 
         async with self._db.transaction() as tx:

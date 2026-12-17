@@ -44,7 +44,12 @@ from spectra.director import DirectorClient, DirectorResult
 from spectra.embedding import EmbeddingClient
 from spectra.gate import EntryGate, GateDecision, ReplyKind
 from spectra.jev import JevClient
-from spectra.kb import KBRecallResult, KnowledgeBase
+from spectra.kb import (
+    KBRecallResult,
+    KBWebDistiller,
+    KBWebDistillReport,
+    KnowledgeBase,
+)
 from spectra.llm import LLMClient, ToolSpec
 from spectra.memory import (
     MemorySearchHit,
@@ -527,6 +532,7 @@ class SpectraBot:
         self._owns_embedding_client = embedding_client is None
         self._memory_store = memory_store
         self._kb = kb_store
+        self._kb_distiller: KBWebDistiller | None = None
         self._persona_store = persona_store
         self._sticker_store = sticker_store
         self._poke_manager = poke_manager
@@ -553,6 +559,7 @@ class SpectraBot:
         self._director_window_start_id: dict[str, int] = {}
         self._pending_group_idle_reset: dict[str, str] = {}
         self._nightly_reset_lock = asyncio.Lock()
+        self._nightly_kb_lock = asyncio.Lock()
         self._nightly_reset_task: asyncio.Task[None] | None = None
         self._nightly_config_changed = asyncio.Event()
         self._goodnight_lock = asyncio.Lock()
@@ -1057,6 +1064,15 @@ class SpectraBot:
                     wall_clock_fn=self._wall_clock_fn,
                 )
             await self._kb.init()
+            if self._kb_distiller is None:
+                self._kb_distiller = KBWebDistiller(
+                    self._kb,
+                    self._db,
+                    llm_client=self._llm_client,
+                    web_search=self._web_search,
+                    wall_clock_fn=self._wall_clock_fn,
+                )
+            self._kb.set_same_referent_checker(self._kb_distiller.check_same_referent)
             if hasattr(self._memory_store, "set_kb_store"):
                 self._memory_store.set_kb_store(self._kb)
             if self._web_search is not None and hasattr(
@@ -2520,17 +2536,33 @@ class SpectraBot:
                 else:
                     topic_key = (
                         f"{decision.group_id}:{dir_target_topic_id}"
-                        if is_director and dir_target_topic_id
-                        else decision.group_id
+                        if is_director and dir_target_topic_id is not None
+                        else ""
                     )
-                    speaker_kb_res = await self._kb.recall(
-                        decision.group_id,
-                        batch_text,
-                        topic_key=topic_key,
-                        wrap_speaker_tag=not is_director,
-                    )
-                    dir_jargon_text = speaker_kb_res.speaker_text
-                matched_jargon_list = list(speaker_kb_res.director_items)
+                    try:
+                        speaker_kb_res = await self._kb.recall(
+                            decision.group_id,
+                            batch_text,
+                            topic_key=topic_key,
+                            user_id=str(decision.user_id or ""),
+                            wrap_speaker_tag=not is_director,
+                        )
+                        dir_jargon_text = speaker_kb_res.speaker_text
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        logger.warning(
+                            "Speaker KB recall failed (group=%s).",
+                            decision.group_id,
+                            exc_info=True,
+                        )
+                        speaker_kb_res = None
+                        dir_jargon_text = ""
+                matched_jargon_list = (
+                    list(speaker_kb_res.director_items)
+                    if speaker_kb_res is not None
+                    else []
+                )
 
             if self._config.memory.enabled and self._memory_store is not None:
                 active_speaker_ids = await self._collect_active_speaker_ids(
@@ -4051,6 +4083,7 @@ class SpectraBot:
         matched_jargon: list[dict[str, str]] = []
         recalled_memories: list[str] = []
         kb_recall: KBRecallResult | None = None
+        kb_topic_key = ""
         focus_query_vec: bytes | None = None
         q_txt = "\n".join(m.content for m in batch if m.content.strip())
 
@@ -4105,17 +4138,44 @@ class SpectraBot:
                         )
 
         if self._kb is not None and self._config.kb.enabled and q_txt:
+            kb_topic_id: int | None = None
+            if self._message_store is not None:
+                try:
+                    trec = await self._message_store.get_message(target.db_id)
+                    if trec is not None and trec.topic_id is not None:
+                        kb_topic_id = trec.topic_id
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.debug(
+                        "Failed to resolve target topic_id for KB recall (group=%s).",
+                        group_id,
+                        exc_info=True,
+                    )
             kb_topic_key = (
-                f"{group_id}:{active_topics[0].id}" if active_topics else group_id
+                f"{group_id}:{kb_topic_id}" if kb_topic_id is not None else ""
             )
-            kb_recall = await self._kb.recall(
-                group_id,
-                q_txt,
-                topic_key=kb_topic_key,
-                query_embedding=focus_query_vec,
-                wrap_speaker_tag=False,
-            )
-            matched_jargon = list(kb_recall.director_items)
+            try:
+                kb_recall = await self._kb.recall(
+                    group_id,
+                    q_txt,
+                    topic_key=kb_topic_key,
+                    user_id=str(target.user_id or ""),
+                    query_embedding=focus_query_vec,
+                    wrap_speaker_tag=False,
+                    now=batch_ts,
+                )
+                matched_jargon = list(kb_recall.director_items)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.warning(
+                    "Director KB recall failed (group=%s).",
+                    group_id,
+                    exc_info=True,
+                )
+                kb_recall = None
+                matched_jargon = []
         elif self._config.memory.enabled and self._memory_store is not None and q_txt:
             jargon = await self._memory_store.match_jargon_in_text(group_id, q_txt)
             matched_jargon = [{"term": j.term, "meaning": j.meaning} for j in jargon]
@@ -4419,6 +4479,53 @@ class SpectraBot:
             for archived in crud_res.archived_topics:
                 if not archived.consolidated:
                     self._dispatch_topic_consolidation(archived)
+            # Refresh & hydrate Layer-2 KB sticky under the assigned target topic.
+            if (
+                kb_recall is not None
+                and self._kb is not None
+                and self._message_store is not None
+            ):
+                hit_ids = [
+                    *kb_recall.layer_hits.get("l1", ()),
+                    *kb_recall.layer_hits.get("l3", ()),
+                ]
+                try:
+                    assigned_rec = await self._message_store.get_message(
+                        target_msg.db_id
+                    )
+                    if assigned_rec is not None and assigned_rec.topic_id is not None:
+                        resolved_topic_key = f"{group_id}:{assigned_rec.topic_id}"
+                        if hit_ids:
+                            self._kb.update_topic_sticky(
+                                resolved_topic_key,
+                                hit_ids,
+                                now=batch_ts,
+                            )
+                        card_cap = self._config.kb.max_inject_cards
+                        if (
+                            resolved_topic_key != kb_topic_key
+                            and len(kb_recall.entities) < card_cap
+                            and q_txt
+                        ):
+                            kb_recall = await self._kb.recall(
+                                group_id,
+                                q_txt,
+                                topic_key=resolved_topic_key,
+                                user_id="",
+                                query_embedding=focus_query_vec,
+                                update_sticky=False,
+                                wrap_speaker_tag=False,
+                                record_hits=False,
+                                now=batch_ts,
+                            )
+                            matched_jargon = list(kb_recall.director_items)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.debug(
+                        "Failed to update/hydrate KB sticky after topic assignment.",
+                        exc_info=True,
+                    )
 
         director_payload = self._serialize_director_payload(
             dir_res, crud_res=crud_res, recalled_memories=recalled_memories
@@ -5074,29 +5181,7 @@ class SpectraBot:
                             ep.session_key,
                             ep.episode_id,
                         )
-            if self._web_search is not None and hasattr(
-                self._web_search, "cleanup_cache"
-            ):
-                try:
-                    await self._web_search.cleanup_cache(now=ts)
-                except asyncio.CancelledError:
-                    raise
-                except Exception:
-                    logger.warning(
-                        "Failed to clean up expired web_cache entries during "
-                        "nightly reset.",
-                        exc_info=True,
-                    )
-            if self._kb is not None and self._config.kb.enabled:
-                try:
-                    await self._kb.run_gc(now=ts)
-                except asyncio.CancelledError:
-                    raise
-                except Exception:
-                    logger.warning(
-                        "Failed to run KB lifecycle GC during nightly reset.",
-                        exc_info=True,
-                    )
+            await self.run_nightly_kb_maintenance_once(now_ts=ts, force=force)
             logger.info(
                 "Nightly group context reset completed "
                 "(date=%s, reset_time=%s, groups_reset=%d, episodes_closed=%d)",
@@ -5112,6 +5197,113 @@ class SpectraBot:
                 closed_episodes=tuple(closed_episodes),
             )
 
+    async def run_web_distillation_once(
+        self, *, now: int | None = None
+    ) -> KBWebDistillReport | None:
+        """Run one Channel B web distillation pass (exposed for tests/E2E)."""
+        if self._kb_distiller is None or not self._config.kb.enabled:
+            return None
+        return await self._kb_distiller.run_web_distillation_once(now=now)
+
+    async def run_nightly_kb_maintenance_once(
+        self,
+        *,
+        now_ts: int | None = None,
+        force: bool = False,
+    ) -> bool:
+        """Run daily KB GC, Channel B web distillation, and ``web_cache`` cleanup.
+
+        Intentionally decoupled from ``sleep.nightly_context_reset_enabled`` so
+        KB maintenance still executes daily when context resets are disabled.
+        Idempotent per cleanup date via ``nightly_cleanup_log`` (``kb:<date>``).
+        """
+        if self._session_store is None:
+            return False
+        if self._web_search is None and (
+            self._kb is None or not self._config.kb.enabled
+        ):
+            return False
+
+        ts = int(self._wall_clock_fn()) if now_ts is None else int(now_ts)
+        local_dt = self._now_local_dt(ts)
+        cleanup_date = local_dt.strftime("%Y-%m-%d")
+
+        if not force:
+            target_h, target_m = parse_hhmm(
+                self._config.sleep.nightly_context_reset_time
+            )
+            cur_min = local_dt.hour * 60 + local_dt.minute
+            target_min = target_h * 60 + target_m
+            minutes_since = (cur_min - target_min) % (24 * 60)
+            if minutes_since >= _NIGHTLY_RESET_WINDOW_MINUTES:
+                return False
+            if cur_min < target_min:
+                cleanup_date = (local_dt - timedelta(days=1)).strftime("%Y-%m-%d")
+
+        log_key = f"kb:{cleanup_date}"
+        async with self._nightly_kb_lock:
+            if not force and await self._session_store.has_nightly_cleanup_run(log_key):
+                return False
+
+            if self._web_search is not None and hasattr(
+                self._web_search, "cleanup_cache"
+            ):
+                try:
+                    purged = await self._web_search.cleanup_cache(now=ts)
+                    logger.info(
+                        "Nightly web_cache cleanup completed (date=%s, purged=%d)",
+                        cleanup_date,
+                        int(purged or 0),
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.warning(
+                        "Failed to clean up expired web_cache entries during "
+                        "nightly KB maintenance.",
+                        exc_info=True,
+                    )
+
+            if self._kb_distiller is not None and self._config.kb.enabled:
+                try:
+                    await self.run_web_distillation_once(now=ts)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.warning(
+                        "Failed to run KB web distillation during nightly maintenance.",
+                        exc_info=True,
+                    )
+
+            if self._kb is not None and self._config.kb.enabled:
+                try:
+                    gc_report = await self._kb.run_gc(now=ts)
+                    logger.info(
+                        "Nightly KB lifecycle GC completed "
+                        "(date=%s, candidates_deleted=%d, entities_deleted=%d, "
+                        "evidence_deleted=%d, web_refresh_due=%d)",
+                        cleanup_date,
+                        gc_report.candidates_deleted,
+                        gc_report.entities_deleted,
+                        gc_report.evidence_deleted,
+                        gc_report.web_refresh_due,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.warning(
+                        "Failed to run KB lifecycle GC during nightly maintenance.",
+                        exc_info=True,
+                    )
+
+            await self._session_store.record_nightly_cleanup_run(
+                log_key,
+                executed_at=ts,
+                groups_reset=0,
+                episodes_closed=0,
+            )
+            return True
+
     async def _nightly_reset_loop(self) -> None:
         """Background daily scheduler for bedtime goodnight & nightly group cleanup."""
         while not self._closed:
@@ -5121,10 +5313,15 @@ class SpectraBot:
                     await self.run_bedtime_goodnight_once()
                 if self._config.sleep.nightly_context_reset_enabled:
                     await self.run_nightly_context_reset_once()
+                await self.run_nightly_kb_maintenance_once()
 
                 now_ts = self._wall_clock_fn()
                 delays: list[float] = []
-                if self._config.sleep.nightly_context_reset_enabled:
+                if (
+                    self._config.sleep.nightly_context_reset_enabled
+                    or self._web_search is not None
+                    or (self._kb is not None and self._config.kb.enabled)
+                ):
                     delays.append(self._seconds_until_next_nightly_reset(now_ts))
                 if self._config.sleep.enabled and self._config.sleep.goodnight_enabled:
                     gn_delay = self._seconds_until_next_goodnight(now_ts)
@@ -5268,6 +5465,8 @@ class SpectraBot:
             steps.append(("director_client", self._director_client.close))
         if self._owns_llm_client and self._llm_client is not None:
             steps.append(("llm_client", self._llm_client.close))
+        if self._kb is not None and hasattr(self._kb, "flush_hit_tasks"):
+            steps.append(("kb_hit_tasks", self._kb.flush_hit_tasks))
         if self._owns_db and self._db is not None:
             steps.append(("db", self._db.close))
 
