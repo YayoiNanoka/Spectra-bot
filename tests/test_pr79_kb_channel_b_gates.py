@@ -19,6 +19,7 @@ from spectra.kb import (
     KBSourceMessage,
     KBWebDistiller,
     KnowledgeBase,
+    _extract_verbatim_quote,
     is_question_text,
     kb_day,
     validate_usage_quotes,
@@ -176,7 +177,7 @@ async def test_web_distiller_public_ref_fallback_and_shadow() -> None:
         d1 = _ts(2026, 12, 10, 12)
         d2 = _ts(2026, 12, 11, 12)
 
-        # Case 1: single-hit public_ref with web miss -> fallback to usage candidate.
+        # Case 1: single-hit public_ref with cached empty web result -> fallback.
         m1 = await msg_store.append_message(
             group_id="g1",
             user_id="u1",
@@ -195,15 +196,21 @@ async def test_web_distiller_public_ref_fallback_and_shadow() -> None:
             ],
             now=d1,
         )
+        await cache.put(
+            "tavily",
+            "量子土豆",
+            json.dumps({"results": []}),
+            fetched_at=d1,
+        )
 
-        # Case 2: public_ref colliding with global card (same_referent='no').
+        # Case 2: public_ref vs fresh (<30d) global card (same_referent='no').
         gid_ent, _ = await kb.upsert_entity(
             scope="global",
             name="煤球",
             card="燃煤压制成的球形燃料",
             basis="web",
             verified=True,
-            now=d1 - 100 * 86400,  # stale so not skipped by fresh-global guard
+            now=d1,
         )
         m2 = await msg_store.append_message(
             group_id="g1",
@@ -555,15 +562,15 @@ async def test_usage_quotes_require_term_clue_len_short_echo_and_db_learner_scan
     ok, reason, _ = validate_usage_quotes(
         [{"quote": "今天天气真好哈哈", "user_id": "u1"}],
         [KBSourceMessage(1, "u1", "user", "今天天气真好哈哈", t0)],
-        term="鲸团",
+        term="星云兔",
     )
     assert not ok and reason == "source_msg_missing_term"
 
     # Quote too short to be a substantive clue (just term itself).
     ok, reason, _ = validate_usage_quotes(
-        [{"quote": "鲸团", "user_id": "u1"}],
-        [KBSourceMessage(1, "u1", "user", "鲸团好可爱", t0)],
-        term="鲸团",
+        [{"quote": "星云兔", "user_id": "u1"}],
+        [KBSourceMessage(1, "u1", "user", "星云兔好可爱", t0)],
+        term="星云兔",
     )
     assert not ok and reason == "quote_too_short_for_clue"
 
@@ -592,18 +599,18 @@ async def test_usage_quotes_require_term_clue_len_short_echo_and_db_learner_scan
             user_id="u_new",
             sender_name="Newbie",
             role="user",
-            content="鲸团是啥意思呀",
+            content="星云兔是啥意思呀",
             created_at=d1,
         )
         res = await kb.ingest_group_candidate(
             group_id="g1",
-            term="鲸团",
+            term="星云兔",
             meaning="某个群体昵称",
             track="usage",
             source_messages=[
-                KBSourceMessage(10, "u_new", "user", "鲸团真的太厉害了", d3)
+                KBSourceMessage(10, "u_new", "user", "星云兔真的太厉害了", d3)
             ],
-            quotes=[{"quote": "鲸团真的太厉害了", "user_id": "u_new"}],
+            quotes=[{"quote": "星云兔真的太厉害了", "user_id": "u_new"}],
             now=d3,
         )
         assert res.status == "rejected" and res.reason == "quote_from_learner"
@@ -774,14 +781,14 @@ async def test_learner_ref_separated_from_bot_ask_ref() -> None:
         await kb.init()
         t0 = _ts(2026, 12, 10, 12)
 
-        await kb.record_learner_signal("g1", "鲸团", "u1", now=t0)
-        assert await kb.has_recent_bot_ask("g1", "鲸团", now=t0) is False
+        await kb.record_learner_signal("g1", "星云兔", "u1", now=t0)
+        assert await kb.has_recent_bot_ask("g1", "星云兔", now=t0) is False
 
         await kb.record_evidence(
-            "g1", "鲸团", "asked", user_id="bot", ref=BOT_ASK_EVIDENCE_REF, now=t0
+            "g1", "星云兔", "asked", user_id="bot", ref=BOT_ASK_EVIDENCE_REF, now=t0
         )
-        assert await kb.has_recent_bot_ask("g1", "鲸团", now=t0) is True
-        learners = await kb._get_recent_learners("g1", "鲸团", now=t0)
+        assert await kb.has_recent_bot_ask("g1", "星云兔", now=t0) is True
+        learners = await kb._get_recent_learners("g1", "星云兔", now=t0)
         assert learners == {"u1"}
 
 
@@ -894,3 +901,401 @@ def test_bot_kb_recall_has_exception_guards() -> None:
     src = Path("spectra/bot.py").read_text(encoding="utf-8")
     assert "Speaker KB recall failed" in src
     assert "Director KB recall failed" in src
+
+
+# ---------------------------------------------------------------------------
+# Review P1-1 / P1-2 / P1-3 / P2-2 / P2-4 Regressions
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_web_distiller_no_false_fallback_on_unavailable_budget_or_error() -> None:
+    """Only genuine empty results trigger public_ref fallback; never errors/quota."""
+    async with Database(":memory:") as db:
+        kb = KnowledgeBase(db)
+        await kb.init()
+        msg_store = MessageStore(db)
+        await msg_store.init()
+
+        d1 = _ts(2026, 12, 10, 12)
+        d2 = _ts(2026, 12, 11, 12)
+
+        async def _add_eligible_public_ref(term: str, ts1: int, ts2: int) -> None:
+            m1 = await msg_store.append_message(
+                group_id="g1",
+                user_id="u1",
+                sender_name="A",
+                role="user",
+                content=f"今天在看{term}相关资料",
+                created_at=ts1,
+            )
+            m2 = await msg_store.append_message(
+                group_id="g1",
+                user_id="u2",
+                sender_name="B",
+                role="user",
+                content=f"我也听说了{term}挺火的",
+                created_at=ts2,
+            )
+            await kb.ingest_group_candidate(
+                group_id="g1",
+                term=term,
+                meaning="外部词",
+                kind="public_ref",
+                source_messages=[
+                    KBSourceMessage(m1, "u1", "user", f"今天在看{term}相关资料", ts1),
+                    KBSourceMessage(m2, "u2", "user", f"我也听说了{term}挺火的", ts2),
+                ],
+                now=ts2,
+            )
+
+        # 1. Newer 1-hit ineligible public_ref terms MUST NOT burn live search budget.
+        for i in range(3):
+            m_id = await msg_store.append_message(
+                group_id="g1",
+                user_id="u1",
+                sender_name="A",
+                role="user",
+                content=f"随便提一句单次外部词{i}吧",
+                created_at=d2 + 100 + i,
+            )
+            await kb.ingest_group_candidate(
+                group_id="g1",
+                term=f"单次外部词{i}",
+                meaning="外部词",
+                kind="public_ref",
+                source_messages=[
+                    KBSourceMessage(
+                        m_id, "u1", "user", f"随便提一句单次外部词{i}吧", d2 + 100 + i
+                    )
+                ],
+                now=d2 + 100 + i,
+            )
+
+        await _add_eligible_public_ref("报错外部词", d1, d2 + 10)
+        await _add_eligible_public_ref("超额外部词", d1, d2 + 5)
+
+        llm = _FakeLLM(lambda _m, _k: json.dumps({"meaning": "不应回退"}))
+
+        # (a) web_search=None -> no fallback at all.
+        d_unavail = KBWebDistiller(kb, db, llm_client=llm, web_search=None)
+        rep_u = await d_unavail.run_web_distillation_once(now=d2 + 200)
+        assert rep_u.fallback_usage == 0
+        assert rep_u.searches_used == 0
+        _, total = await kb.list_entities(scope="g1")
+        assert total == 0
+
+        # (b) Provider returns error / exception for 1st eligible, 2nd hits budget cap.
+        class _FailingWebSearch(_FakeWebSearch):
+            async def search(self, query: str, max_results: int = 5) -> str:
+                self.queries.append(query)
+                if query == "报错外部词":
+                    raise RuntimeError("upstream 503")
+                return "Error: rate limited"
+
+        ws_fail = _FailingWebSearch()
+        d_fail = KBWebDistiller(
+            kb, db, llm_client=llm, web_search=ws_fail, max_searches_per_run=1
+        )
+        rep_f = await d_fail.run_web_distillation_once(now=d2 + 200)
+        assert rep_f.searches_used == 1
+        # Eligible candidate ran BEFORE newer 1-hit ineligible terms!
+        assert ws_fail.queries == ["报错外部词"]
+        assert rep_f.failed == 1
+        assert rep_f.fallback_usage == 0
+        _, total = await kb.list_entities(scope="g1")
+        assert total == 0
+
+
+@pytest.mark.asyncio
+async def test_web_distiller_vector_same_referent_merge() -> None:
+    """KBWebDistiller passes same_referent_merge_fn to deduplicate via VectorIndex."""
+    from spectra.embedding import pack_normalized_vector
+
+    vec = [1.0, 0.0, 0.0, 0.0]
+    blob, _ = pack_normalized_vector(vec)
+
+    class _FakeEmbedder:
+        def resolve_target_model_tag(self, *, asymmetric: bool = False) -> str:
+            return "fake-emb:4"
+
+        async def embed_one(self, text: str, **kwargs: Any) -> SimpleNamespace:
+            return SimpleNamespace(blob=blob, model_tag="fake-emb:4")
+
+    async with Database(":memory:") as db:
+        kb = KnowledgeBase(db, embedding_client=_FakeEmbedder())  # type: ignore[arg-type]
+        await kb.init()
+        cache = WebCache(db)
+        await cache.init()
+
+        d1 = _ts(2026, 12, 10, 12)
+        d2 = _ts(2026, 12, 11, 12)
+
+        existing_id, _ = await kb.upsert_entity(
+            scope="global",
+            name="Balatro",
+            card="扑克题材肉鸽卡牌构筑游戏。",
+            basis="web",
+            verified=True,
+            embedding=blob,
+            embedding_model="fake-emb:4",
+            now=d1,
+        )
+
+        # Eligible search for alias "小丑牌" with NO exact alias overlap on Balatro.
+        await kb.record_search_evidence(
+            group_id="g1", subject="小丑牌", user_id="u1", now=d1
+        )
+        await kb.record_search_evidence(
+            group_id="g1", subject="小丑牌", user_id="u2", now=d2
+        )
+        await cache.put(
+            "tavily",
+            "小丑牌",
+            json.dumps(
+                {
+                    "results": [
+                        {
+                            "url": "https://store.steampowered.com/app/2379780",
+                            "title": "小丑牌",
+                            "snippet": "扑克题材肉鸽卡牌游戏。",
+                        }
+                    ]
+                },
+                ensure_ascii=False,
+            ),
+            fetched_at=d2,
+        )
+
+        def _llm_resp(messages: list[dict[str, Any]], kwargs: dict[str, Any]) -> str:
+            if kwargs.get("scene") == "kb_same_referent":
+                return json.dumps({"same_referent": "yes"})
+            return json.dumps(
+                {
+                    "canonical_name": "小丑牌",
+                    "card": "扑克题材肉鸽卡牌游戏，通过小丑牌叠加倍率。",
+                    "same_referent": "yes",
+                    "aliases": ["小丑牌"],
+                },
+                ensure_ascii=False,
+            )
+
+        distiller = KBWebDistiller(kb, db, llm_client=_FakeLLM(_llm_resp))
+        rep = await distiller.run_web_distillation_once(now=d2 + 10)
+        assert rep.merged == 1
+        assert rep.created == 0
+        ents, total = await kb.list_entities(scope="global")
+        assert total == 1 and ents[0].id == existing_id
+        assert norm("小丑牌") in ents[0].aliases
+
+
+def test_extract_verbatim_quote_handles_spaced_and_punctuated_terms() -> None:
+    content = (
+        "前面有一大段很长的铺垫用来把核心词条推到三十个字之后再出现 Star Rail 真好玩呀"
+    )
+    q = _extract_verbatim_quote(content, norm("Star Rail"), max_chars=30)
+    assert len(q) <= 30
+    assert q in content
+    assert "Star Rail" in q
+
+
+@pytest.mark.asyncio
+async def test_gc_does_not_keep_unverified_candidate_alive_from_global_hits() -> None:
+    async with Database(":memory:") as db:
+        kb = KnowledgeBase(db)
+        await kb.init()
+        t0 = _ts(2026, 1, 1, 12)
+
+        global_id, _ = await kb.upsert_entity(
+            scope="global",
+            name="同名热词",
+            card="全局百科释义",
+            basis="web",
+            verified=True,
+            now=t0,
+        )
+        cand_id, _ = await kb.upsert_entity(
+            scope="g1",
+            name="同名热词",
+            card="未核实本地猜测",
+            basis="usage",
+            verified=False,
+            now=t0,
+        )
+        # Hitting global entity writes ref='hit' in g1 on day 12.
+        await kb.recall("g1", "今天聊同名热词", user_id="u1", now=t0 + 12 * 86400)
+        await kb.flush_hit_tasks()
+
+        # On day 20 (>14d), unverified local candidate MUST be GC'd; global survives.
+        rep = await kb.run_gc(now=t0 + 20 * 86400)
+        assert rep.candidates_deleted == 1
+        assert await kb.get_entity(cand_id) is None
+        assert await kb.get_entity(global_id) is not None
+
+
+@pytest.mark.asyncio
+async def test_director_post_topic_assignment_hydrates_sticky_across_turns() -> None:
+    """Turn 1 writes sticky under assigned topic; Turn 2 in same topic hydrates it."""
+    from spectra.bot import SpectraBot
+    from spectra.director import (
+        DirectorDecision,
+        DirectorMessageUpdate,
+        DirectorResult,
+    )
+    from spectra.napcat import InboundMessage
+    from tests.helpers_director import FakeDirectorClient
+
+    cfg = AppConfig()
+    cfg.kb = KBConfig(enabled=True)
+    cfg.memory.enabled = False
+    cfg.sleep.nightly_context_reset_enabled = False
+    cfg.session.timezone = "Asia/Shanghai"
+
+    t0 = _ts(2026, 12, 15, 12, 0)
+    captured_ctx: list[dict[str, Any]] = []
+    topic_ids: dict[str, int] = {}
+
+    def _dir_handler(kwargs: dict[str, Any]) -> DirectorResult:
+        pending = kwargs["pending_messages"]
+        mid = int(pending[-1]["id"])
+        txt = str(pending[-1]["content"])
+        if "星辰剑" in txt:
+            upd = DirectorMessageUpdate(
+                msg_id=mid,
+                topic_op="assign",
+                topic_id=topic_ids["t1"],
+                addressee="to_self",
+            )
+        elif "继续聊" in txt:
+            upd = DirectorMessageUpdate(
+                msg_id=mid,
+                topic_op="assign",
+                topic_id=topic_ids["t1"],
+                addressee="to_self",
+            )
+        else:
+            upd = DirectorMessageUpdate(
+                msg_id=mid,
+                topic_op="assign",
+                topic_id=topic_ids["t2"],
+                addressee="to_self",
+            )
+        return DirectorResult(
+            message_updates=[upd],
+            decision=DirectorDecision(
+                action="reply",
+                target_msg_id=mid,
+                addressee="to_self",
+                should_quote=False,
+                reason="test",
+            ),
+            model="fake",
+        )
+
+    async with Database(":memory:") as db:
+        bot = SpectraBot(
+            cfg,
+            db=db,
+            web_search=_FakeWebSearch(),
+            llm_client=_FakeLLM([]),
+            director_client=FakeDirectorClient(_dir_handler),
+            wall_clock_fn=lambda: float(t0),
+        )
+        await bot.start()
+        try:
+            assert bot._kb is not None
+            assert bot._message_store is not None
+            assert bot._topic_store is not None
+
+            ent_id, _ = await bot._kb.upsert_entity(
+                scope="g1",
+                name="星辰剑",
+                card="某虚构传说武器",
+                basis="anchor",
+                verified=True,
+                now=t0,
+            )
+            s1 = await bot._message_store.append_message(
+                group_id="g1",
+                user_id="u2",
+                sender_name="Bob",
+                role="user",
+                content="看看装备",
+                created_at=t0 - 10,
+            )
+            s2 = await bot._message_store.append_message(
+                group_id="g1",
+                user_id="u2",
+                sender_name="Bob",
+                role="user",
+                content="吃午饭了吗",
+                created_at=t0 - 5,
+            )
+            t1 = await bot._topic_store.promote_topic(
+                "group:g1",
+                [s1],
+                title="装备",
+                summary="聊武器",
+                current_seq=1,
+                min_messages=1,
+                now=t0,
+            )
+            t2 = await bot._topic_store.promote_topic(
+                "group:g1",
+                [s2],
+                title="午餐",
+                summary="聊午饭",
+                current_seq=2,
+                min_messages=1,
+                now=t0,
+            )
+            assert t1 is not None and t2 is not None
+            topic_ids["t1"] = t1.id
+            topic_ids["t2"] = t2.id
+
+            async def _fake_handle_trigger(
+                decision: Any, *, director_ctx: dict[str, Any] | None = None
+            ) -> None:
+                captured_ctx.append(director_ctx or {})
+
+            bot._handle_trigger_locked = _fake_handle_trigger  # type: ignore[method-assign]
+
+            async def _send(content: str, offset: int) -> None:
+                ts = t0 + offset
+                mid = await bot._message_store.append_message(  # type: ignore[union-attr]
+                    group_id="g1",
+                    user_id="u1",
+                    sender_name="Alice",
+                    role="user",
+                    content=content,
+                    created_at=ts,
+                )
+                msg = InboundMessage(
+                    db_id=mid,
+                    message_id=str(mid),
+                    self_id="10000",
+                    group_id="g1",
+                    user_id="u1",
+                    sender_name="Alice",
+                    content=content,
+                    is_mentioned_bot=True,
+                    starts_with_at_other=False,
+                    timestamp=ts,
+                )
+                await bot._process_director_batch("g1", (msg,))
+
+            # Turn 1: mentions term, assigned to t1 -> writes sticky for g1:t1.
+            await _send("这把星辰剑真强", 10)
+            assert [e.id for e in captured_ctx[-1]["kb_recall"].entities] == [ent_id]
+
+            # Turn 2: no term, assigned to t1 -> hydrates Layer-2 sticky for Speaker!
+            await _send("继续聊这个吧", 20)
+            r2 = captured_ctx[-1]["kb_recall"]
+            assert [e.id for e in r2.entities] == [ent_id]
+            assert r2.layer_hits["l2"] == [ent_id]
+
+            # Turn 3: no term, assigned to t2 -> must NOT receive t1's sticky.
+            await _send("中午吃什么面", 30)
+            assert captured_ctx[-1]["kb_recall"].entities == ()
+        finally:
+            await bot.close()

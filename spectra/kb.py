@@ -2580,7 +2580,9 @@ class KnowledgeBase:
             eid = int(r["id"])
             ver = r["verified_at"]
             upd = int(r["updated_at"])
-            stats = await self.get_entity_evidence_stats(eid, include_hits=True)
+            stats = await self.get_entity_evidence_stats(
+                eid, include_hits=(ver is not None)
+            )
             latest_ev = stats.latest_created_at if stats is not None else 0
             last_activity = max(upd, latest_ev)
             if ver is None:
@@ -3043,17 +3045,20 @@ def _parse_json_object(raw: str) -> dict[str, Any] | None:
     return None
 
 
-def _parse_web_sources(raw: str) -> list[WebSource]:
-    """Parse ``web_cache.results_json`` or ``WebSearchToolkit.search`` payload."""
+FetchStatus = Literal["hit", "empty", "unavailable", "budget_exhausted", "error"]
+
+
+def _parse_web_sources_with_status(raw: str) -> tuple[list[WebSource], FetchStatus]:
+    """Parse search payload and distinguish valid empty results from errors."""
     if not isinstance(raw, str) or not raw.strip() or raw.startswith("Error:"):
-        return []
+        return [], "error"
     try:
         parsed = json.loads(raw)
     except (ValueError, TypeError):
-        return []
+        return [], "error"
     items: Any = parsed.get("results") if isinstance(parsed, dict) else parsed
     if not isinstance(items, list):
-        return []
+        return [], "error"
     out: list[WebSource] = []
     for item in items:
         if not isinstance(item, Mapping):
@@ -3064,7 +3069,13 @@ def _parse_web_sources(raw: str) -> list[WebSource]:
         title = str(item.get("title") or "").strip()
         snippet = str(item.get("snippet") or item.get("content") or "").strip()
         out.append(WebSource(url=url, title=title, snippet=snippet))
-    return out
+    return (out, "hit") if out else ([], "empty")
+
+
+def _parse_web_sources(raw: str) -> list[WebSource]:
+    """Parse ``web_cache.results_json`` or ``WebSearchToolkit.search`` payload."""
+    sources, _ = _parse_web_sources_with_status(raw)
+    return sources
 
 
 def _extract_verbatim_quote(
@@ -3074,12 +3085,29 @@ def _extract_verbatim_quote(
     cleaned = str(content or "").strip()
     if len(cleaned) <= max_chars:
         return cleaned
-    lower_c = cleaned.casefold()
-    idx = lower_c.find(term_norm.casefold()) if term_norm else -1
-    if idx < 0:
+    if not term_norm:
         return cleaned[:max_chars].strip()
-    half = max(0, (max_chars - len(term_norm)) // 2)
-    start = max(0, idx - half)
+    orig_start = cleaned.casefold().find(term_norm.casefold())
+    orig_end = orig_start + len(term_norm) if orig_start >= 0 else -1
+    if orig_start < 0:
+        # Map normalized chars back to original indices for spaced/punctuated terms.
+        norm_chars: list[str] = []
+        norm_to_orig: list[int] = []
+        for idx, ch in enumerate(cleaned):
+            nch = norm(ch)
+            for c in nch:
+                norm_chars.append(c)
+                norm_to_orig.append(idx)
+        joined = "".join(norm_chars)
+        n_idx = joined.find(term_norm)
+        if n_idx >= 0 and n_idx + len(term_norm) <= len(norm_to_orig):
+            orig_start = norm_to_orig[n_idx]
+            orig_end = norm_to_orig[n_idx + len(term_norm) - 1] + 1
+    if orig_start < 0:
+        return cleaned[:max_chars].strip()
+    span = orig_end - orig_start
+    half = max(0, (max_chars - span) // 2)
+    start = max(0, orig_start - half)
     end = min(len(cleaned), start + max_chars)
     start = max(0, end - max_chars)
     return cleaned[start:end].strip()
@@ -3127,9 +3155,11 @@ class KBWebDistiller:
     def _now(self, now: int | None = None) -> int:
         return int(self._wall_clock_fn()) if now is None else int(now)
 
-    async def _read_cached_sources(self, term_norm: str) -> list[WebSource]:
+    async def _read_cached_sources(
+        self, term_norm: str
+    ) -> tuple[list[WebSource], FetchStatus | None]:
         if not term_norm:
-            return []
+            return [], None
         try:
             row = await self._db.fetchone(
                 """
@@ -3141,10 +3171,13 @@ class KBWebDistiller:
                 (term_norm,),
             )
         except aiosqlite.OperationalError:
-            return []
+            return [], None
         if row is None:
-            return []
-        return _parse_web_sources(str(row["results_json"] or ""))
+            return [], None
+        sources, status = _parse_web_sources_with_status(str(row["results_json"] or ""))
+        if status in ("hit", "empty"):
+            return sources, status
+        return [], None
 
     async def _fetch_sources(
         self,
@@ -3152,17 +3185,20 @@ class KBWebDistiller:
         *,
         searches_used: list[int],
         force_refresh: bool = False,
-    ) -> list[WebSource]:
+        allow_live_search: bool = True,
+    ) -> tuple[list[WebSource], FetchStatus]:
         qn = norm(query)
         if not force_refresh and qn:
-            cached = await self._read_cached_sources(qn)
-            if cached:
-                return cached
-        if self._web_search is None or searches_used[0] >= self._max_searches_per_run:
-            return []
+            cached, c_status = await self._read_cached_sources(qn)
+            if c_status is not None:
+                return cached, c_status
+        if not allow_live_search or self._web_search is None:
+            return [], "unavailable"
         search_fn = getattr(self._web_search, "search", None)
         if not callable(search_fn):
-            return []
+            return [], "unavailable"
+        if searches_used[0] >= self._max_searches_per_run:
+            return [], "budget_exhausted"
         searches_used[0] += 1
         try:
             raw = await search_fn(query, max_results=5)
@@ -3172,8 +3208,8 @@ class KBWebDistiller:
             logger.warning(
                 "KBWebDistiller web search failed (query=%r).", query, exc_info=True
             )
-            return []
-        return _parse_web_sources(str(raw or ""))
+            return [], "error"
+        return _parse_web_sources_with_status(str(raw or ""))
 
     async def _fetch_context_messages(
         self, group_id: str, term_norm: str, *, limit: int = 3
@@ -3270,6 +3306,7 @@ class KBWebDistiller:
         *,
         now: int,
         include_unverified_local: bool = False,
+        check_global: bool = True,
     ) -> bool:
         """Return whether ``term_norm`` is covered by a local or fresh global card."""
         local_filter = (
@@ -3286,6 +3323,8 @@ class KBWebDistiller:
         )
         if local_row is not None:
             return True
+        if not check_global:
+            return False
         global_ent = await self._kb.find_verified_global_by_terms([term_norm])
         if global_ent is not None and not await self._kb.is_global_shadowed(
             group_id, global_ent.id
@@ -3448,7 +3487,8 @@ class KBWebDistiller:
         rows = await self._db.fetchall(
             """
             SELECT DISTINCT le.scope AS group_id, le.name AS local_name,
-                            le.card AS local_card, ge.id AS global_id
+                            le.card AS local_card, ge.id AS global_id,
+                            le.updated_at AS local_updated_at, le.id AS local_id
             FROM kb_entity le
             JOIN kb_alias la ON la.entity_id = le.id
             JOIN kb_alias ga ON ga.alias_norm = la.alias_norm
@@ -3465,6 +3505,7 @@ class KBWebDistiller:
                     AND ev.day = 0
                     AND ev.user_id = ''
               )
+            ORDER BY le.updated_at DESC, le.id DESC, ge.id ASC
             LIMIT 20
             """
         )
@@ -3501,18 +3542,26 @@ class KBWebDistiller:
         if not self._kb.config.enabled:
             return KBWebDistillReport()
 
-        # 1. Scan search evidence grouped by (group_id, term_norm).
+        # 1. Scan search evidence grouped by (group_id, term_norm), eligible first.
         cand_rows = await self._db.fetchall(
             """
             SELECT group_id, term_norm,
-                   MAX(CASE WHEN ref = 'public_ref' THEN 1 ELSE 0 END) AS has_public_ref
+                   MAX(CASE WHEN ref = 'public_ref' THEN 1 ELSE 0 END)
+                       AS has_public_ref,
+                   CASE WHEN COUNT(DISTINCT day) >= ?
+                         AND COUNT(DISTINCT user_id) >= ?
+                        THEN 1 ELSE 0 END AS is_eligible
             FROM kb_evidence
             WHERE kind = 'search' AND group_id != '*' AND user_id != ''
             GROUP BY group_id, term_norm
-            ORDER BY MAX(created_at) DESC
+            ORDER BY is_eligible DESC, MAX(created_at) DESC
             LIMIT ?
             """,
-            (self._max_candidates_per_run * 3,),
+            (
+                self._kb.config.web_min_days,
+                self._kb.config.web_min_users,
+                self._max_candidates_per_run * 3,
+            ),
         )
 
         for r in cand_rows:
@@ -3524,7 +3573,10 @@ class KBWebDistiller:
             if not gid or not tn or await self._kb.is_vetoed(gid, tn):
                 skipped += 1
                 continue
-            if await self._is_already_covered(gid, tn, now=ts):
+            # Do not let a fresh global card skip public_ref homonym/shadow checks.
+            if await self._is_already_covered(
+                gid, tn, now=ts, check_global=not has_public_ref
+            ):
                 skipped += 1
                 continue
 
@@ -3536,18 +3588,30 @@ class KBWebDistiller:
                     skipped += 1
                     continue
                 if await self._is_already_covered(
-                    gid, tn, now=ts, include_unverified_local=True
+                    gid,
+                    tn,
+                    now=ts,
+                    include_unverified_local=True,
+                    check_global=False,
                 ):
                     skipped += 1
                     continue
-                ctx_msgs = await self._fetch_context_messages(gid, tn)
-                sources = await self._fetch_sources(tn, searches_used=searches_used)
-                if not sources:
+                # Cache-only for ineligible public_ref: never burn live search cap.
+                attempted += 1
+                sources, fetch_status = await self._fetch_sources(
+                    tn, searches_used=searches_used, allow_live_search=False
+                )
+                if fetch_status == "empty":
+                    ctx_msgs = await self._fetch_context_messages(gid, tn)
                     if await self._try_fallback_public_ref(gid, tn, ctx_msgs, now=ts):
                         fallback_usage += 1
                     else:
                         skipped += 1
                     continue
+                if fetch_status != "hit":
+                    skipped += 1
+                    continue
+                ctx_msgs = await self._fetch_context_messages(gid, tn)
                 distilled = await self._distill_term(tn, sources, ctx_msgs)
                 if distilled is None:
                     skipped += 1
@@ -3567,12 +3631,20 @@ class KBWebDistiller:
             # Eligible for web promotion (>=2 kb_day and >=2 distinct users).
             attempted += 1
             ctx_msgs = await self._fetch_context_messages(gid, tn)
-            sources = await self._fetch_sources(tn, searches_used=searches_used)
-            if not sources:
+            sources, fetch_status = await self._fetch_sources(
+                tn, searches_used=searches_used, allow_live_search=True
+            )
+            if fetch_status == "empty":
                 if has_public_ref and await self._try_fallback_public_ref(
                     gid, tn, ctx_msgs, now=ts
                 ):
                     fallback_usage += 1
+                else:
+                    skipped += 1
+                continue
+            if fetch_status != "hit":
+                if fetch_status == "error":
+                    failed += 1
                 else:
                     skipped += 1
                 continue
@@ -3607,6 +3679,15 @@ class KBWebDistiller:
                     skipped += 1
                 continue
 
+            async def _merge_check(
+                cand_ent: KBEntity,
+                _cname: str = cname,
+                _card: str = card,
+            ) -> bool:
+                return (
+                    await self.check_same_referent(_cname, _card, cand_ent)
+                ) == "yes"
+
             res = await self._kb.ingest_web_entity(
                 trigger_group_id=gid,
                 query=tn,
@@ -3615,6 +3696,7 @@ class KBWebDistiller:
                 sources=sources,
                 same_referent=sr,
                 candidate_aliases=cand_aliases,
+                same_referent_merge_fn=_merge_check,
                 check_eligibility=True,
                 now=ts,
             )
@@ -3628,11 +3710,15 @@ class KBWebDistiller:
         # 2. Refresh stale active web entities (keeps old card on gate failure).
         refresh_cands = await self._kb.list_web_refresh_candidates(now=ts)
         for ent in refresh_cands:
-            sources = await self._fetch_sources(
+            sources, fetch_status = await self._fetch_sources(
                 ent.name, searches_used=searches_used, force_refresh=True
             )
-            if not sources:
-                skipped += 1
+            if fetch_status != "hit":
+                if fetch_status == "error":
+                    failed += 1
+                else:
+                    skipped += 1
+                continue
                 continue
             ctx_msgs = await self._fetch_context_messages(ent.scope, norm(ent.name))
             distilled = await self._distill_term(ent.name, sources, ctx_msgs)

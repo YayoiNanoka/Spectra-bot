@@ -4083,6 +4083,7 @@ class SpectraBot:
         matched_jargon: list[dict[str, str]] = []
         recalled_memories: list[str] = []
         kb_recall: KBRecallResult | None = None
+        kb_topic_key = ""
         focus_query_vec: bytes | None = None
         q_txt = "\n".join(m.content for m in batch if m.content.strip())
 
@@ -4478,7 +4479,7 @@ class SpectraBot:
             for archived in crud_res.archived_topics:
                 if not archived.consolidated:
                     self._dispatch_topic_consolidation(archived)
-            # Refresh Layer-2 KB sticky under the Director-assigned target topic.
+            # Refresh & hydrate Layer-2 KB sticky under the assigned target topic.
             if (
                 kb_recall is not None
                 and self._kb is not None
@@ -4488,27 +4489,43 @@ class SpectraBot:
                     *kb_recall.layer_hits.get("l1", ()),
                     *kb_recall.layer_hits.get("l3", ()),
                 ]
-                if hit_ids:
-                    try:
-                        assigned_rec = await self._message_store.get_message(
-                            target_msg.db_id
-                        )
-                        if (
-                            assigned_rec is not None
-                            and assigned_rec.topic_id is not None
-                        ):
+                try:
+                    assigned_rec = await self._message_store.get_message(
+                        target_msg.db_id
+                    )
+                    if assigned_rec is not None and assigned_rec.topic_id is not None:
+                        resolved_topic_key = f"{group_id}:{assigned_rec.topic_id}"
+                        if hit_ids:
                             self._kb.update_topic_sticky(
-                                f"{group_id}:{assigned_rec.topic_id}",
+                                resolved_topic_key,
                                 hit_ids,
                                 now=batch_ts,
                             )
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception:
-                        logger.debug(
-                            "Failed to update KB sticky after topic assignment.",
-                            exc_info=True,
-                        )
+                        card_cap = self._config.kb.max_inject_cards
+                        if (
+                            resolved_topic_key != kb_topic_key
+                            and len(kb_recall.entities) < card_cap
+                            and q_txt
+                        ):
+                            kb_recall = await self._kb.recall(
+                                group_id,
+                                q_txt,
+                                topic_key=resolved_topic_key,
+                                user_id="",
+                                query_embedding=focus_query_vec,
+                                update_sticky=False,
+                                wrap_speaker_tag=False,
+                                record_hits=False,
+                                now=batch_ts,
+                            )
+                            matched_jargon = list(kb_recall.director_items)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.debug(
+                        "Failed to update/hydrate KB sticky after topic assignment.",
+                        exc_info=True,
+                    )
 
         director_payload = self._serialize_director_payload(
             dir_res, crud_res=crud_res, recalled_memories=recalled_memories
@@ -5408,8 +5425,6 @@ class SpectraBot:
         self._director_queues.clear()
         self._pending_group_idle_reset.clear()
 
-        if self._kb is not None and hasattr(self._kb, "flush_hit_tasks"):
-            await self._kb.flush_hit_tasks()
         if self._bg_tasks:
             for task in list(self._bg_tasks):
                 if not task.done():
@@ -5450,6 +5465,8 @@ class SpectraBot:
             steps.append(("director_client", self._director_client.close))
         if self._owns_llm_client and self._llm_client is not None:
             steps.append(("llm_client", self._llm_client.close))
+        if self._kb is not None and hasattr(self._kb, "flush_hit_tasks"):
+            steps.append(("kb_hit_tasks", self._kb.flush_hit_tasks))
         if self._owns_db and self._db is not None:
             steps.append(("db", self._db.close))
 
