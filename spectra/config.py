@@ -2193,6 +2193,202 @@ class MemoryConfig(BaseModel):
     )
 
 
+DEFAULT_KB_WEB_WHITELIST_DOMAINS: tuple[str, ...] = (
+    "steampowered.com",
+    "moegirl.org.cn",
+    "wiki.biligame.com",
+    "fandom.com",
+    "wiki.gg",
+    "wikipedia.org",
+)
+
+DEFAULT_KB_WEB_BLACKLIST_DOMAINS: tuple[str, ...] = (
+    "baijiahao.baidu.com",
+    "sohu.com",
+    "dy.163.com",
+    "new.qq.com",
+    "kuaibao.qq.com",
+    "toutiao.com",
+    "k.sina.com.cn",
+)
+
+
+class KBConfig(BaseModel):
+    """Knowledge-base schema, anti-poisoning gates, recall, and GC configuration."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+        title="知识库配置",
+        json_schema_extra={
+            "description": (
+                "知识库核心开关、双渠道防毒门禁、在线三层召回（含向量影子模式）"
+                "与生命周期 GC 配置。"
+            )
+        },
+    )
+
+    enabled: bool = Field(
+        default=True,
+        title="启用知识库",
+        description="是否启用知识库双渠道写入、三层召回与生命周期清理。",
+    )
+    max_inject_cards: int = Field(
+        default=3,
+        ge=1,
+        le=3,
+        title="单次注入卡片硬上限",
+        description="单次召回注入 Director / Speaker 的最大知识卡片数（硬上限 3 张）。",
+    )
+    max_inject_chars: int = Field(
+        default=600,
+        ge=100,
+        le=600,
+        title="单次注入字数硬上限",
+        description="单次召回注入 Speaker 的知识卡片总字符数上限（硬上限 600 字）。",
+    )
+    director_max_chars_per_card: int = Field(
+        default=40,
+        ge=16,
+        le=80,
+        title="场控单卡最大字数",
+        description="Director 收到的精简知识卡（名字 + 释义第一句）单张字数上限。",
+    )
+    card_max_chars: int = Field(
+        default=200,
+        ge=40,
+        le=500,
+        title="卡片正文最大字数",
+        description="kb_entity.card 持久化正文的最大字符数（默认 200 字）。",
+    )
+    kb_vector_shadow_only: bool = Field(
+        default=True,
+        title="向量召回仅影子追踪",
+        description=(
+            "PR2 默认开启：Layer 3 向量兜底只计算分数并记录 would_inject 影子 trace，"
+            "不实际注入上下文；标定阈值后可关闭以正式生效。"
+        ),
+    )
+    vector_min_score: float = Field(
+        default=0.65,
+        ge=0.0,
+        le=1.0,
+        allow_inf_nan=False,
+        title="向量召回最低余弦分数 (τ_kb)",
+        description="Layer 3 向量召回命中所需的最低余弦相似度阈值。",
+    )
+    vector_min_margin: float = Field(
+        default=0.05,
+        ge=0.0,
+        le=1.0,
+        allow_inf_nan=False,
+        title="向量召回最小间隔 (δ_kb)",
+        description="Layer 3 向量召回相对次优候选的最小分数差值。",
+    )
+    merge_vector_threshold: float = Field(
+        default=0.85,
+        ge=0.0,
+        le=1.0,
+        allow_inf_nan=False,
+        title="实体合并向量阈值 (τ_merge)",
+        description="写入前实体解析通过向量候选触发 same_referent 合并的最低相似度。",
+    )
+    sticky_max_per_topic: int = Field(
+        default=2,
+        ge=0,
+        le=5,
+        title="话题粘性卡片上限",
+        description="Layer 2 话题内存保留的最近命中 entity_id 数量（默认 2，0 关闭）。",
+    )
+    usage_min_users: int = Field(
+        default=2,
+        ge=1,
+        le=20,
+        title="用法推断最少独立群友数",
+        description="渠道 A usage 轨转正所需的最少独立群友数（默认 2）。",
+    )
+    usage_min_days: int = Field(
+        default=2,
+        ge=1,
+        le=30,
+        title="用法推断最少跨日数",
+        description="渠道 A usage 轨转正所需的最少不同 kb_day 数（默认 2）。",
+    )
+    learner_window_days: int = Field(
+        default=7,
+        ge=1,
+        le=60,
+        title="学习者排除窗口（天）",
+        description="usage 轨排除近 N 天内对该词提问或表示不懂的学习者。",
+    )
+    web_min_users: int = Field(
+        default=2,
+        ge=1,
+        le=20,
+        title="Web 提炼最少触发人数",
+        description="渠道 B 升级资格所需的最少不同触发人数（默认 2）。",
+    )
+    web_min_days: int = Field(
+        default=2,
+        ge=1,
+        le=30,
+        title="Web 提炼最少跨日数",
+        description="渠道 B 升级资格所需的最少不同 kb_day 数（默认 2）。",
+    )
+    web_whitelist_domains: list[str] = Field(
+        default_factory=lambda: list(DEFAULT_KB_WEB_WHITELIST_DOMAINS),
+        title="权威来源白名单域名",
+        description="渠道 B 命中任一白名单域名（且通过 same_referent）即可过质检。",
+    )
+    web_blacklist_domains: list[str] = Field(
+        default_factory=lambda: list(DEFAULT_KB_WEB_BLACKLIST_DOMAINS),
+        title="低质来源黑名单域名",
+        description="渠道 B 排除的营销号/农场域名（如百家号、搜狐号等）。",
+    )
+    web_jaccard_threshold: float = Field(
+        default=0.60,
+        ge=0.0,
+        le=1.0,
+        allow_inf_nan=False,
+        title="Web 摘要去重 3-gram Jaccard 上限",
+        description="非白名单来源间摘要字 3-gram Jaccard 必须严格小于该值。",
+    )
+    web_refresh_days: int = Field(
+        default=30,
+        ge=1,
+        le=365,
+        title="Web 卡片刷新周期（天）",
+        description="web 卡片满 N 天且近期活跃时纳入刷新候选。",
+    )
+    web_active_window_days: int = Field(
+        default=14,
+        ge=1,
+        le=90,
+        title="Web 卡片活跃判定窗口（天）",
+        description="web 卡片近 N 天内有新证据才触发到期刷新。",
+    )
+    gc_candidate_days: int = Field(
+        default=14,
+        ge=1,
+        le=365,
+        title="未转正候选过期天数",
+        description="verified_at 为空的候选实体零新证据满 N 天后自动清理。",
+    )
+    gc_entity_days: int = Field(
+        default=45,
+        ge=1,
+        le=730,
+        title="普通卡片过期天数",
+        description="非 manual 卡片零新证据满 N 天后自动清理。",
+    )
+    gc_evidence_days: int = Field(
+        default=45,
+        ge=1,
+        le=730,
+        title="证据记录保留天数",
+        description="use/search/asked/anchor 证据保留天数；veto/shadow 永不自动清理。",
+    )
+
+
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
 
 
@@ -3715,6 +3911,11 @@ class AppConfig(BaseModel):
         default_factory=MemoryConfig,
         title="长期记忆",
         description="长期记忆库开关、向量召回、Jev 精排与群黑话匹配配置。",
+    )
+    kb: KBConfig = Field(
+        default_factory=KBConfig,
+        title="知识库",
+        description="知识库双渠道防毒门禁、在线三层召回与生命周期 GC 配置。",
     )
     logging: LoggingConfig = Field(
         default_factory=LoggingConfig,

@@ -251,6 +251,7 @@ class MemoryConsolidator:
         session_store: SessionStore,
         memory_store: MemoryStore,
         llm_client: LLMClient,
+        kb: Any = None,
         persona_name: str | None = None,
         clock_fn: Callable[[], float] = time.monotonic,
         time_fn: Callable[[], float] = time.time,
@@ -259,6 +260,7 @@ class MemoryConsolidator:
         self._message_store = message_store
         self._session_store = session_store
         self._memory_store = memory_store
+        self._kb = kb
         self._llm_client = llm_client
         self._persona_name = (persona_name or "").strip()
         self._clock_fn = clock_fn
@@ -944,8 +946,21 @@ class MemoryConsolidator:
                     exc,
                 )
 
-        if is_group:
+        if is_group and self._kb is not None and self._config.kb.enabled:
             assert episode.group_id is not None
+            from spectra.kb import KBSourceMessage
+
+            kb_source_msgs = [
+                KBSourceMessage(
+                    msg_id=rec.id,
+                    user_id=rec.user_id,
+                    role=rec.role,
+                    content=rec.content,
+                    created_at=rec.created_at,
+                )
+                for rec in bounded_records
+                if rec.role != "assistant"
+            ]
             raw_jargon_ops = payload.get("jargon_ops")
             if raw_jargon_ops is not None and not isinstance(raw_jargon_ops, list):
                 logger.warning(
@@ -968,21 +983,48 @@ class MemoryConsolidator:
                 ):
                     logger.warning("Skipping jargon_op missing valid term/meaning.")
                     continue
-                j_conf = _coerce_confidence(raw_jargon.get("confidence"), default=0.7)
+                raw_kind = str(raw_jargon.get("kind") or "group_term").strip()
+                cand_kind = "public_ref" if raw_kind == "public_ref" else "group_term"
+                raw_track = str(raw_jargon.get("track") or "usage").strip()
+                cand_track = "anchor" if raw_track == "anchor" else "usage"
+                raw_quotes = raw_jargon.get("quotes")
+                quotes = raw_quotes if isinstance(raw_quotes, list) else []
+                raw_aliases = raw_jargon.get("aliases")
+                aliases = (
+                    [str(a) for a in raw_aliases if isinstance(a, str)]
+                    if isinstance(raw_aliases, list)
+                    else []
+                )
+                anchor_msg = None
+                if cand_track == "anchor":
+                    raw_anchor_mid = raw_jargon.get("anchor_msg_id")
+                    if raw_anchor_mid is not None:
+                        for sm in kb_source_msgs:
+                            if sm.msg_id is not None and int(sm.msg_id) == int(
+                                raw_anchor_mid
+                            ):
+                                anchor_msg = sm
+                                break
                 try:
-                    await self._memory_store.upsert_jargon(
-                        episode.group_id,
-                        raw_term.strip(),
-                        raw_meaning.strip(),
-                        confidence=j_conf,
+                    kb_res = await self._kb.ingest_group_candidate(
+                        group_id=episode.group_id,
+                        term=raw_term.strip(),
+                        meaning=raw_meaning.strip(),
+                        kind=cand_kind,
+                        track=cand_track,
+                        source_messages=kb_source_msgs,
+                        quotes=quotes,
+                        anchor_msg=anchor_msg,
+                        aliases=aliases,
                         now=episode.closed_at,
                     )
-                    jargon_upserted += 1
+                    if kb_res.status in ("verified", "merged"):
+                        jargon_upserted += 1
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
                     logger.warning(
-                        "Failed to upsert jargon %r (group=%s): %s",
+                        "Failed to ingest KB candidate %r (group=%s): %s",
                         raw_term,
                         episode.group_id,
                         exc,

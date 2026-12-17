@@ -688,6 +688,7 @@ async def test_run_bot_starts_and_closes_webui_when_enabled(
             model_call_store: Any = None,
             usage_store: Any = None,
             character_kb: Any = None,
+            kb_store: Any = None,
             wd_tagger: Any = None,
             character_detective: Any = None,
             uptime_provider: Any = None,

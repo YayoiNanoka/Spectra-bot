@@ -251,6 +251,7 @@ async def _run_bot(
                 model_call_store=getattr(bot, "model_call_store", None),
                 usage_store=getattr(bot, "usage_store", None),
                 character_kb=getattr(bot, "character_kb", None),
+                kb_store=getattr(bot, "kb_store", None),
                 wd_tagger=getattr(bot, "wd_tagger", None),
                 character_detective=getattr(bot, "character_detective", None),
                 uptime_provider=(

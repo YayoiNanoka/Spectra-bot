@@ -54,6 +54,7 @@ from spectra.diary import (
     diary_date_for_dt,
 )
 from spectra.embedding import EmbeddingClient
+from spectra.kb import VALID_BASES, KnowledgeBase
 from spectra.log_system import RingBufferLogHandler, read_log_file_tail, redact_secrets
 from spectra.memory import MemoryStore
 from spectra.messages import MessageStore
@@ -1247,6 +1248,7 @@ def create_webui_app(
     model_call_store: ModelCallStore | None = None,
     usage_store: UsageStore | None = None,
     character_kb: CharacterKB | None = None,
+    kb_store: KnowledgeBase | None = None,
     wd_tagger: WdTaggerEngine | None = None,
     character_detective: CharacterDetective | None = None,
     uptime_provider: Callable[[], tuple[float | None, float | None]] | None = None,
@@ -1301,6 +1303,7 @@ def create_webui_app(
     owned_model_call_store: ModelCallStore | None = None
     owned_usage_store: UsageStore | None = None
     owned_character_kb: CharacterKB | None = None
+    owned_kb_store: KnowledgeBase | None = None
     owned_avatar_client: httpx.AsyncClient | None = None
     owned_napcat_webui: NapCatWebUIClient | None = None
     owned_napcat_webui_sig: tuple[str, str, float] | None = None
@@ -1634,6 +1637,48 @@ def create_webui_app(
             owned_character_kb = kb
             return kb
 
+    async def _get_kb_store() -> KnowledgeBase:
+        nonlocal owned_kb_store
+        if kb_store is not None:
+            return kb_store
+        if owned_kb_store is not None:
+            return owned_kb_store
+        async with store_lock:
+            if owned_kb_store is not None:
+                return owned_kb_store
+            shared_db: Database | None = None
+            for candidate in (
+                persona_store,
+                sticker_store,
+                diary_store,
+                memory_store,
+                message_store,
+                session_store,
+                trace_payload_store,
+                usage_store,
+                character_kb,
+            ):
+                cand_db = getattr(candidate, "_db", None)
+                if isinstance(cand_db, Database):
+                    shared_db = cand_db
+                    break
+            cfg = await asyncio.to_thread(
+                _load_standalone_app_config,
+                resolved_config_path,
+            )
+            if shared_db is not None:
+                db = shared_db
+            else:
+                db_path = _resolve_relative_path(
+                    cfg.db.path,
+                    resolved_config_path.parent,
+                )
+                db = await _ensure_owned_db(db_path)
+            store = KnowledgeBase(db, cfg.kb)
+            await store.init()
+            owned_kb_store = store
+            return store
+
     def _get_uptime_info() -> tuple[float | None, float | None]:
         if uptime_provider is None:
             return None, None
@@ -1721,7 +1766,7 @@ def create_webui_app(
         nonlocal owned_embedding_client, owned_sticker_store, owned_diary_store
         nonlocal owned_memory_store, owned_message_store, owned_session_store
         nonlocal owned_trace_payload_store, owned_usage_store, owned_avatar_client
-        nonlocal owned_model_call_store, owned_character_kb
+        nonlocal owned_model_call_store, owned_character_kb, owned_kb_store
         nonlocal import_task, owned_napcat_webui, owned_napcat_webui_sig
         task = import_task
         import_task = None
@@ -1749,6 +1794,7 @@ def create_webui_app(
             owned_model_call_store = None
             owned_usage_store = None
             owned_character_kb = None
+            owned_kb_store = None
             owned_persona_store = None
             owned_db = None
             avatar_cache.clear()
@@ -4587,6 +4633,197 @@ def create_webui_app(
             return _json_err(404, "Not Found", "未找到对应的角色记录。")
         return jsonify({"deleted": True, "id": char_id}), 200
 
+    # ------------------------------------------------------------------
+    # Knowledge Base (PR2) minimal management endpoints
+    # ------------------------------------------------------------------
+
+    @app.get("/api/kb/entities")
+    async def _list_kb_entities() -> Response | tuple[Response, int]:
+        if (denied := _check_auth()) is not None:
+            return denied
+        scope = request.args.get("scope", "").strip()
+        basis = request.args.get("basis", "").strip().lower()
+        if basis and basis not in VALID_BASES:
+            return _json_err(
+                400,
+                "Bad Request",
+                "无效的 basis 参数，必须是 anchor、usage、web 或 manual。",
+            )
+        ver_raw = request.args.get("verified", "").strip().lower()
+        verified: bool | None = None
+        if ver_raw in ("true", "1", "yes"):
+            verified = True
+        elif ver_raw in ("false", "0", "no"):
+            verified = False
+        q = request.args.get("q", "").strip()
+        try:
+            limit = max(1, min(500, int(request.args.get("limit", "100"))))
+            offset = max(0, int(request.args.get("offset", "0")))
+        except ValueError:
+            return _json_err(400, "Bad Request", "limit/offset 必须为整数。")
+
+        store = await _get_kb_store()
+        entities, total = await store.list_entities(
+            scope=scope,
+            basis=basis,
+            verified=verified,
+            q=q,
+            limit=limit,
+            offset=offset,
+        )
+        scopes = await store.list_scopes()
+        return (
+            jsonify(
+                {
+                    "entities": [e.to_dict() for e in entities],
+                    "total": total,
+                    "scopes": scopes,
+                }
+            ),
+            200,
+        )
+
+    @app.post("/api/kb/entities")
+    async def _create_kb_entity() -> Response | tuple[Response, int]:
+        if (denied := _check_auth()) is not None:
+            return denied
+        if (csrf_denied := _check_same_origin()) is not None:
+            return csrf_denied
+        payload, err_resp, err_status = await _parse_json_object()
+        if err_resp is not None or payload is None:
+            return err_resp, err_status  # type: ignore[return-value]
+        scope = str(payload.get("scope") or "global").strip()
+        name = str(payload.get("name") or "").strip()
+        card = str(payload.get("card") or "").strip()
+        raw_aliases = payload.get("aliases") or []
+        if isinstance(raw_aliases, str):
+            aliases = [
+                a.strip()
+                for a in raw_aliases.replace("，", ",").split(",")
+                if a.strip()
+            ]
+        elif isinstance(raw_aliases, list):
+            aliases = [str(a).strip() for a in raw_aliases if str(a).strip()]
+        else:
+            return _json_err(400, "Bad Request", "aliases 必须为数组或逗号分隔字符串。")
+        basis_raw = str(payload.get("basis") or "manual").strip().lower()
+        if basis_raw not in VALID_BASES:
+            basis_raw = "manual"
+        verified = bool(payload.get("verified", True))
+        if not scope or not name or not card:
+            return _json_err(400, "Bad Request", "scope、name、card 不能为空。")
+
+        store = await _get_kb_store()
+        try:
+            eid, merged = await store.upsert_entity(
+                scope=scope,
+                name=name,
+                card=card,
+                basis=basis_raw,  # type: ignore[arg-type]
+                aliases=aliases,
+                verified=verified,
+                allow_overwrite_manual=(basis_raw == "manual"),
+            )
+        except ValueError as exc:
+            return _json_err(400, "Bad Request", str(exc))
+        ent = await store.get_entity(eid)
+        return (
+            jsonify(
+                {
+                    "entity": ent.to_dict() if ent is not None else {"id": eid},
+                    "merged": merged,
+                }
+            ),
+            200 if merged else 201,
+        )
+
+    @app.put("/api/kb/entities/<int:entity_id>")
+    async def _update_kb_entity(entity_id: int) -> Response | tuple[Response, int]:
+        if (denied := _check_auth()) is not None:
+            return denied
+        if (csrf_denied := _check_same_origin()) is not None:
+            return csrf_denied
+        payload, err_resp, err_status = await _parse_json_object()
+        if err_resp is not None or payload is None:
+            return err_resp, err_status  # type: ignore[return-value]
+        name = str(payload["name"]).strip() if "name" in payload else None
+        card = str(payload["card"]).strip() if "card" in payload else None
+        scope = str(payload["scope"]).strip() if "scope" in payload else None
+        aliases: list[str] | None = None
+        if "aliases" in payload:
+            raw_aliases = payload["aliases"]
+            if isinstance(raw_aliases, str):
+                aliases = [
+                    a.strip()
+                    for a in raw_aliases.replace("，", ",").split(",")
+                    if a.strip()
+                ]
+            elif isinstance(raw_aliases, list):
+                aliases = [str(a).strip() for a in raw_aliases if str(a).strip()]
+            else:
+                return _json_err(400, "Bad Request", "aliases 必须为数组或字符串。")
+
+        store = await _get_kb_store()
+        try:
+            ent = await store.update_entity(
+                entity_id,
+                name=name,
+                card=card,
+                aliases=aliases,
+                scope=scope,
+            )
+        except ValueError as exc:
+            return _json_err(400, "Bad Request", str(exc))
+        if ent is None:
+            return _json_err(404, "Not Found", "未找到对应的知识卡片。")
+        return jsonify({"entity": ent.to_dict()}), 200
+
+    @app.post("/api/kb/entities/<int:entity_id>/verify")
+    async def _verify_kb_entity(entity_id: int) -> Response | tuple[Response, int]:
+        if (denied := _check_auth()) is not None:
+            return denied
+        if (csrf_denied := _check_same_origin()) is not None:
+            return csrf_denied
+        store = await _get_kb_store()
+        ent = await store.verify_entity(entity_id)
+        if ent is None:
+            return _json_err(404, "Not Found", "未找到对应的知识卡片。")
+        return jsonify({"entity": ent.to_dict()}), 200
+
+    @app.delete("/api/kb/entities/<int:entity_id>")
+    async def _delete_kb_entity(entity_id: int) -> Response | tuple[Response, int]:
+        if (denied := _check_auth()) is not None:
+            return denied
+        if (csrf_denied := _check_same_origin()) is not None:
+            return csrf_denied
+        store = await _get_kb_store()
+        deleted = await store.delete_entity(entity_id, write_veto=True)
+        if not deleted:
+            return _json_err(404, "Not Found", "未找到对应的知识卡片。")
+        return jsonify({"deleted": True, "id": entity_id, "vetoed": True}), 200
+
+    @app.get("/api/kb/vetoes")
+    async def _list_kb_vetoes() -> Response | tuple[Response, int]:
+        if (denied := _check_auth()) is not None:
+            return denied
+        group_id = request.args.get("group_id", "").strip()
+        q = request.args.get("q", "").strip()
+        store = await _get_kb_store()
+        vetoes = await store.list_vetoes(group_id=group_id, q=q)
+        return jsonify({"vetoes": [v.to_dict() for v in vetoes]}), 200
+
+    @app.delete("/api/kb/vetoes/<int:veto_id>")
+    async def _delete_kb_veto(veto_id: int) -> Response | tuple[Response, int]:
+        if (denied := _check_auth()) is not None:
+            return denied
+        if (csrf_denied := _check_same_origin()) is not None:
+            return csrf_denied
+        store = await _get_kb_store()
+        deleted = await store.delete_veto(veto_id)
+        if not deleted:
+            return _json_err(404, "Not Found", "未找到对应的屏蔽记录。")
+        return jsonify({"deleted": True, "id": veto_id}), 200
+
     @app.post("/api/character-kb/investigate")
     async def _investigate_character_kb() -> Response | tuple[Response, int]:
         if (denied := _check_auth()) is not None:
@@ -4851,6 +5088,7 @@ class WebUIServer:
         model_call_store: ModelCallStore | None = None,
         usage_store: UsageStore | None = None,
         character_kb: CharacterKB | None = None,
+        kb_store: KnowledgeBase | None = None,
         wd_tagger: WdTaggerEngine | None = None,
         character_detective: CharacterDetective | None = None,
         uptime_provider: Callable[[], tuple[float | None, float | None]] | None = None,
@@ -4887,6 +5125,7 @@ class WebUIServer:
             model_call_store=model_call_store,
             usage_store=usage_store,
             character_kb=character_kb,
+            kb_store=kb_store,
             wd_tagger=wd_tagger,
             character_detective=character_detective,
             uptime_provider=uptime_provider,

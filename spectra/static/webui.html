@@ -65,6 +65,10 @@
           <span class="rail-nav-icon" aria-hidden="true">&#127917;</span>
           <span class="rail-nav-label">角色知识库</span>
         </button>
+        <button id="mode-kb" class="rail-nav-item" type="button" role="tab" aria-selected="false" data-page="kb">
+          <span class="rail-nav-icon" aria-hidden="true">&#128218;</span>
+          <span class="rail-nav-label">知识库</span>
+        </button>
         <button id="mode-logs" class="rail-nav-item" type="button" role="tab" aria-selected="false">
           <span class="rail-nav-icon" aria-hidden="true">&#9776;</span>
           <span class="rail-nav-label">日志与遥测</span>
@@ -723,6 +727,76 @@
               <button id="btn-mc-load-more" class="btn btn-secondary hidden" type="button">加载更多</button>
             </div>
           </article>
+        </section>
+
+        <section id="page-kb" class="editor-view hidden" data-page="kb">
+          <div class="persona-header">
+            <div>
+              <h2 class="section-heading">知识库</h2>
+              <p class="section-desc">
+                管理群黑话与公开事实卡片（编辑正文自动升为 manual，删除写入 veto 防止复活）。
+              </p>
+            </div>
+            <div class="persona-header-actions">
+              <button id="btn-kb-new" type="button" class="btn btn-primary">+ 新建卡片</button>
+              <button id="btn-kb-refresh" type="button" class="btn btn-secondary">刷新</button>
+            </div>
+          </div>
+
+          <div class="memory-subtabs-row">
+            <div class="view-toggle" role="tablist" aria-label="知识库子视图">
+              <button id="kb-tab-entities" class="toggle-btn active" type="button" role="tab" aria-selected="true">知识卡片</button>
+              <button id="kb-tab-vetoes" class="toggle-btn" type="button" role="tab" aria-selected="false">已屏蔽 (Veto)</button>
+            </div>
+          </div>
+
+          <div id="kb-editor-panel" class="card hidden" style="padding: 16px; margin-bottom: 14px;">
+            <h3 id="kb-editor-title" style="margin-top: 0;">新建知识卡片</h3>
+            <input id="kb-edit-id" type="hidden" />
+            <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 10px;">
+              <label>词条名称<input id="kb-edit-name" class="text-input" type="text" placeholder="例如：塔2" /></label>
+              <label>作用域 (scope)<input id="kb-edit-scope" class="text-input" type="text" placeholder="global 或群号" value="global" /></label>
+            </div>
+            <label style="display: block; margin-bottom: 10px;">别名（逗号分隔）<input id="kb-edit-aliases" class="text-input" type="text" placeholder="sts2, 尖塔2" /></label>
+            <label style="display: block; margin-bottom: 10px;">释义正文（≤200字，修改后自动升为 manual）<textarea id="kb-edit-card" class="text-input" rows="3" maxlength="200"></textarea></label>
+            <div style="display: flex; gap: 8px;">
+              <button id="btn-kb-save" type="button" class="btn btn-primary">保存</button>
+              <button id="btn-kb-cancel" type="button" class="btn btn-secondary">取消</button>
+            </div>
+          </div>
+
+          <div id="kb-entities-pane">
+            <div class="logs-toolbar memory-toolbar">
+              <input id="kb-search-input" class="text-input" type="search" placeholder="搜索名称/别名/释义..." />
+              <select id="kb-scope-filter" class="select-input memory-select" aria-label="按作用域筛选">
+                <option value="">全部作用域</option>
+              </select>
+              <select id="kb-basis-filter" class="select-input memory-select" aria-label="按来源轨道筛选">
+                <option value="">全部 basis</option>
+                <option value="manual">manual</option>
+                <option value="anchor">anchor</option>
+                <option value="usage">usage</option>
+                <option value="web">web</option>
+              </select>
+              <select id="kb-verified-filter" class="select-input memory-select" aria-label="按核实状态筛选">
+                <option value="">全部状态</option>
+                <option value="true">已核实</option>
+                <option value="false">待核实候选</option>
+              </select>
+            </div>
+            <div id="kb-entities-list" class="memory-list">
+              <div class="loading-state">正在加载知识库...</div>
+            </div>
+          </div>
+
+          <div id="kb-vetoes-pane" class="hidden">
+            <div class="logs-toolbar memory-toolbar">
+              <input id="kb-veto-search" class="text-input" type="search" placeholder="搜索被屏蔽词条..." />
+            </div>
+            <div id="kb-vetoes-list" class="memory-list">
+              <div class="loading-state">正在加载屏蔽列表...</div>
+            </div>
+          </div>
         </section>
 
         <section id="page-character-kb" class="editor-view hidden" data-page="character-kb">

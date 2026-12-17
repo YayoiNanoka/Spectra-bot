@@ -243,6 +243,46 @@
       "private_profile_synthesis_prompt": "你是角色「{persona_name}」的每日画像综合整理器（私聊深度画像模式）。\n结合已有私聊深度画像、只读参考的公开简版画像、新增私聊观察与用户记忆，输出整合去重后的私聊深度画像，只输出合法 JSON：\n{\"detailed_profile\":\"私聊深度画像（≤ {detailed_max_chars} 字）\",\"affinity_delta\":0}\n格式：严格用 4 节：【称呼与基本底色】...【稳定兴趣与生活重心】...【沟通偏好与雷区】...【关系定位与专属默契】...\naffinity_delta 为可选整数（-3 到 3，默认 0）：仅在当日私聊出现明显升温/默契（+1~+3）或明显冒犯/疏远（-1~-3）时给分，无明显好恶变化填 0。"
     }
   },
+  "kb": {
+    "enabled": true,
+    "max_inject_cards": 3,
+    "max_inject_chars": 600,
+    "director_max_chars_per_card": 40,
+    "card_max_chars": 200,
+    "kb_vector_shadow_only": true,
+    "vector_min_score": 0.65,
+    "vector_min_margin": 0.05,
+    "merge_vector_threshold": 0.85,
+    "sticky_max_per_topic": 2,
+    "usage_min_users": 2,
+    "usage_min_days": 2,
+    "learner_window_days": 7,
+    "web_min_users": 2,
+    "web_min_days": 2,
+    "web_whitelist_domains": [
+      "steampowered.com",
+      "moegirl.org.cn",
+      "wiki.biligame.com",
+      "fandom.com",
+      "wiki.gg",
+      "wikipedia.org"
+    ],
+    "web_blacklist_domains": [
+      "baijiahao.baidu.com",
+      "sohu.com",
+      "dy.163.com",
+      "new.qq.com",
+      "kuaibao.qq.com",
+      "toutiao.com",
+      "k.sina.com.cn"
+    ],
+    "web_jaccard_threshold": 0.6,
+    "web_refresh_days": 30,
+    "web_active_window_days": 14,
+    "gc_candidate_days": 14,
+    "gc_entity_days": 45,
+    "gc_evidence_days": 45
+  },
   "logging": {
     "level": "INFO",
     "console_enabled": true,
