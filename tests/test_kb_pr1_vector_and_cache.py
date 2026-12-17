@@ -655,8 +655,8 @@ async def test_web_search_toolkit_cache_and_no_subject_param(tmp_path: Path) -> 
         assert "Example" in r1
         assert http_calls == 1
 
-        # Second call via tool handler with different punctuation/case hits cache.
-        r2 = await tools[0].handler(query="what is rust")
+        # Second call via tool handler with matching count/case hits cache.
+        r2 = await tools[0].handler(query="what is rust", max_results=5)
         assert r2 == r1
         assert http_calls == 1
 

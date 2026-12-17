@@ -24,6 +24,7 @@ from spectra.config import (
     DEFAULT_DIARY_SUBAGENT_SESSION_PROMPT,
     DEFAULT_DIARY_SUPERVISOR_SUMMARY_PROMPT,
     AppConfig,
+    render_bot_identity_placeholders,
 )
 from spectra.db import Database
 from spectra.jev import JevClient
@@ -200,7 +201,7 @@ def build_hourly_digest(
             continue
         dt = datetime.fromtimestamp(rec.created_at, tz=tz)
         if rec.role == "assistant":
-            self_label = bot_name.strip() or rec.sender_name.strip() or "小鲸鱼"
+            self_label = bot_name.strip() or rec.sender_name.strip() or "Spectra"
             who = f"{self_label}(你)"
         else:
             who = rec.sender_name.strip() or rec.user_id
@@ -751,7 +752,12 @@ class DiaryManager:
                 self._config.diary.prompts.subagent_session_prompt.strip()
                 or DEFAULT_DIARY_SUBAGENT_SESSION_PROMPT
             )
-            sys_parts = [p for p in (persona.system_prompt.strip(), task_prompt) if p]
+            rendered_persona = render_bot_identity_placeholders(
+                persona.system_prompt.strip(),
+                bot_name=self._config.napcat.bot_name,
+                bot_aliases=self._config.napcat.bot_aliases,
+            )
+            sys_parts = [p for p in (rendered_persona, task_prompt) if p]
             scene = "公开群聊" if gid is not None else "私密单聊"
             user_parts = [f"日期：{diary_date}", f"会话类型：{scene}（{skey}）"]
             if profile:
@@ -808,7 +814,12 @@ class DiaryManager:
             self._config.diary.prompts.supervisor_summary_prompt.strip()
             or DEFAULT_DIARY_SUPERVISOR_SUMMARY_PROMPT
         )
-        sys_parts = [p for p in (persona.system_prompt.strip(), sup_prompt) if p]
+        rendered_persona = render_bot_identity_placeholders(
+            persona.system_prompt.strip(),
+            bot_name=self._config.napcat.bot_name,
+            bot_aliases=self._config.napcat.bot_aliases,
+        )
+        sys_parts = [p for p in (rendered_persona, sup_prompt) if p]
         recent = await self._store.list_recent_daily_diaries(
             limit=3, before_date=diary_date
         )

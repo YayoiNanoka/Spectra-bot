@@ -1759,7 +1759,7 @@ class SessionStore:
     def _format_transcript_message(self, rec: MessageRecord, *, is_group: bool) -> str:
         """Format a message for plain-text transcript inputs (e.g. Jev continuity)."""
         if rec.role == "assistant":
-            self_label = rec.sender_name.strip() or "小鲸鱼"
+            self_label = rec.sender_name.strip() or "Spectra"
             if is_group:
                 hh_mm = datetime.fromtimestamp(rec.created_at, tz=self._tz).strftime(
                     "%H:%M"

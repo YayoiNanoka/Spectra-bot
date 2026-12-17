@@ -680,3 +680,381 @@ def test_gate_hydrate_backfills_last_proactive_at_and_p2_10_reminder() -> None:
         director_degraded=False,
     )
     assert "1 条气泡为主" in rem_ok
+
+
+# ---------------------------------------------------------------------------
+# Review round-2 regressions (P1-1..P1-3, P2-1..P2-4)
+# ---------------------------------------------------------------------------
+
+
+def test_p1_1_ascii_boundaries_and_longest_span_wins() -> None:
+    from spectra.bot import _resolve_identity_mentions
+
+    # Superstring member name wins over shorter bot alias/name.
+    mb, others = _resolve_identity_mentions(
+        "小星团刚才打完一把",
+        starts_with_at_other=False,
+        is_mentioned_bot=False,
+        bot_name="Spectra",
+        bot_aliases=["小星"],
+        active_other_members=["小星团"],
+    )
+    assert mb is False and others == ["小星团"]
+
+    mb2, others2 = _resolve_identity_mentions(
+        "SpectraFan 来了",
+        starts_with_at_other=False,
+        is_mentioned_bot=False,
+        bot_name="Spectra",
+        bot_aliases=[],
+        active_other_members=["SpectraFan"],
+    )
+    assert mb2 is False and others2 == ["SpectraFan"]
+
+    # Reverse: longer bot name wins over shorter member name.
+    mb3, others3 = _resolve_identity_mentions(
+        "小星河你好",
+        starts_with_at_other=False,
+        is_mentioned_bot=False,
+        bot_name="小星河",
+        bot_aliases=[],
+        active_other_members=["小星"],
+    )
+    assert mb3 is True and others3 == []
+
+    # Short ASCII word boundaries: Al/On in already/https://only.com, AI in main.
+    mb4, others4 = _resolve_identity_mentions(
+        "already checked https://only.com/main",
+        starts_with_at_other=False,
+        is_mentioned_bot=False,
+        bot_name="Spectra",
+        bot_aliases=["AI"],
+        active_other_members=["Al", "On"],
+    )
+    assert mb4 is False and others4 == []
+
+    # Standalone ASCII bot alias matches.
+    mb5, others5 = _resolve_identity_mentions(
+        "ask AI about this",
+        starts_with_at_other=False,
+        is_mentioned_bot=False,
+        bot_name="Spectra",
+        bot_aliases=["AI"],
+        active_other_members=["Al"],
+    )
+    assert mb5 is True and others5 == []
+
+    # 1-char bot_name is ignored (len >= 2 enforced).
+    mb6, _ = _resolve_identity_mentions(
+        "X is great",
+        starts_with_at_other=False,
+        is_mentioned_bot=False,
+        bot_name="X",
+        bot_aliases=[],
+        active_other_members=[],
+    )
+    assert mb6 is False
+
+
+@pytest.mark.asyncio
+async def test_p1_2_and_p2_4_web_search_toolkit_count_and_latest_lookup(
+    tmp_path: Path,
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from spectra.config import WebSearchConfig
+    from spectra.web_search import WebSearchToolkit
+
+    # English volatile words.
+    for kw in ("weather in Tokyo", "today news", "latest release", "BTC price", "live"):
+        assert is_time_sensitive_query(kw) is True
+
+    db = Database(tmp_path / "ws_tk.db")
+    await db.connect()
+    try:
+        cache = WebCache(db, wall_clock_fn=lambda: 1000.0)
+        await cache.init()
+        kit = WebSearchToolkit(
+            WebSearchConfig(enabled=True, provider="tavily"),
+            db=db,
+            wall_clock_fn=lambda: 1000.0,
+        )
+        fake_handler = AsyncMock(
+            side_effect=lambda *, query, max_results: f"q={query}|n={max_results}"
+        )
+        kit._web_search_tavily = fake_handler  # type: ignore[method-assign]
+
+        r2 = await kit.search("Python asyncio", max_results=2)
+        r2_hit = await kit.search("Python asyncio", max_results=2)
+        r5 = await kit.search("Python asyncio", max_results=5)
+        assert r2 == "q=Python asyncio|n=2"
+        assert r2_hit == r2
+        assert r5 == "q=Python asyncio|n=5"
+        assert fake_handler.await_count == 2
+
+        # get_latest_by_query returns the newest count-keyed or exact entry.
+        await cache.put("tavily", "Rust traits", "old", count=3, fetched_at=900)
+        await cache.put("tavily", "Rust traits", "new", count=10, fetched_at=950)
+        assert await cache.get_latest_by_query("tavily", "Rust traits") == "new"
+        await kit.close()
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_p2_2_forward_threshold_regex_and_p2_3_bot_name_hot_reload() -> None:
+    seg = SegmentedReplyConfig(words_count_threshold=150)
+    assert (
+        len(resolve_outbound_reply_segments("第一行\n第二行", seg, forward_threshold=4))
+        == 1
+    )
+    out, trimmed, _ = trim_initiation_tail_bubbles(
+        "第一行\n要不要看看", intent="react", seg_cfg=seg, forward_threshold=4
+    )
+    assert trimmed == [] and out == "第一行\n要不要看看"
+
+    # (?<!不知道)是哪[种个一] guard.
+    _, tr_safe, _ = trim_initiation_tail_bubbles(
+        "笑死。不知道是哪个天才想的", intent="react", seg_cfg=seg
+    )
+    assert tr_safe == []
+    _, tr_ask, _ = trim_initiation_tail_bubbles(
+        "看着不错。是哪一种方案？", intent="react", seg_cfg=seg
+    )
+    assert tr_ask == ["是哪一种方案？"]
+
+    # bot_name hot-reloadable.
+    assert "bot_name" in HOT_RELOAD_NAPCAT_FIELDS
+    cfg = AppConfig()
+    after = cfg.model_copy(deep=True)
+    after.napcat.bot_name = "Nova"
+    assert config_change_requires_restart(cfg, after) is False
+
+
+def test_p2_1_zero_hardcoded_persona_fallback_in_spectra() -> None:
+    spectra_dir = Path(__file__).resolve().parent.parent / "spectra"
+    for py_file in spectra_dir.rglob("*.py"):
+        text = py_file.read_text(encoding="utf-8")
+        assert "小鲸鱼" not in text, f"Found hardcoded name in {py_file}"
+        assert "鲸团" not in text, f"Found hardcoded name in {py_file}"
+
+
+@pytest.mark.asyncio
+async def test_p1_3_proactive_diary_signature_render_placeholders(
+    tmp_path: Path,
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from spectra.diary import DailyDiaryRecord
+    from spectra.signature import SignatureManager
+
+    cfg = AppConfig(
+        db={"path": tmp_path / "sig.db"},
+        napcat=NapCatConfig(bot_name="Nova", bot_aliases=["星辰", "小诺"]),
+    )
+    cfg.signature.enabled = True
+    persona = MagicMock(system_prompt="我是{bot_name}（别名：{bot_aliases}）")
+    p_store = MagicMock()
+    p_store.resolve_effective_persona = AsyncMock(return_value=persona)
+    captured: list[list[dict[str, Any]]] = []
+
+    class _CapLLM:
+        async def complete(self, msgs: list[dict[str, Any]], **kw: Any) -> Any:
+            _ = kw
+            captured.append(msgs)
+            return MagicMock(content="今天天气真好")
+
+    db = Database(tmp_path / "sig.db")
+    await db.connect()
+    try:
+        mgr = SignatureManager(
+            db,
+            cfg,
+            persona_store=p_store,
+            llm_client=_CapLLM(),  # type: ignore[arg-type]
+            diary_store=MagicMock(set_signature_text=AsyncMock()),
+            adapter=MagicMock(set_self_longnick=AsyncMock(return_value=True)),
+        )
+        await mgr.init()
+        rec = DailyDiaryRecord(
+            diary_date="2026-05-01",
+            title="晴天",
+            mood="开心",
+            tier="full",
+            public_diary="散步了",
+            private_diary="",
+            owner_brief="",
+            session_count=1,
+            brief_pushed_at=0,
+            signature_text="",
+            created_at=100,
+            updated_at=100,
+        )
+        await mgr.update_from_diary(rec)
+        assert captured
+        sys_msg = captured[0][0]["content"]
+        assert "我是Nova（别名：星辰 / 小诺）" in sys_msg
+        assert "{bot_name}" not in sys_msg and "{bot_aliases}" not in sys_msg
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_p2_1_poke_only_and_stale_gate_poke_accounting(tmp_path: Path) -> None:
+    from dataclasses import replace
+    from unittest.mock import AsyncMock
+
+    from spectra.bot import POKE_OUTBOUND_ACTION_TEXT, SpectraBot
+    from spectra.director import DirectorDecision, DirectorResult
+    from spectra.gate import GateDecision
+    from spectra.llm import AgentResult
+
+    cfg = AppConfig(db={"path": tmp_path / "p21.db"})
+    cfg.poke.enabled = True
+    cfg.poke.enable_send_poke_tool = True
+
+    now = 2000.0
+    adapter = MagicMock()
+    adapter.send_poke = AsyncMock(return_value=True)
+    adapter.is_dry_run = MagicMock(return_value=False)
+    adapter.consume_unmute_anchor = MagicMock(return_value=None)
+    adapter.shutdown = AsyncMock()
+
+    class _PokeOnlyLLM:
+        def __init__(self, *, inject_stale: bool = False) -> None:
+            self.inject_stale = inject_stale
+            self.bot_ref: SpectraBot | None = None
+
+        async def run_tool_loop(
+            self, msgs: list[dict[str, Any]], *, tools: Any = (), **kw: Any
+        ) -> AgentResult:
+            _ = kw
+            for t in tools:
+                if t.name == "send_poke":
+                    await t.handler(target_user_id="20001")
+            if self.inject_stale and self.bot_ref and self.bot_ref.message_store:
+                await self.bot_ref.message_store.append_message(
+                    group_id="g_p21",
+                    user_id="10000",
+                    sender_name="Spectra",
+                    role="assistant",
+                    content="插队消息",
+                    created_at=int(now) + 1,
+                )
+                return AgentResult(
+                    content="草稿会被过时闸拦掉",
+                    messages=msgs,
+                    steps=1,
+                    usage=MagicMock(input_other=1, input_cached=0, output=1),
+                )
+            return AgentResult(
+                content="",
+                messages=msgs,
+                steps=1,
+                usage=MagicMock(input_other=1, input_cached=0, output=0),
+            )
+
+    llm = _PokeOnlyLLM(inject_stale=False)
+    async with SpectraBot(
+        cfg,
+        llm_client=llm,  # type: ignore[arg-type]
+        director_client=MagicMock(is_configured=True, close=AsyncMock()),  # type: ignore[arg-type]
+        adapter=adapter,  # type: ignore[arg-type]
+        clock_fn=lambda: now,
+        wall_clock_fn=lambda: now,
+    ) as bot:
+        assert bot.message_store and bot.gate
+        mid1 = await bot.message_store.append_message(
+            group_id="g_p21",
+            user_id="20001",
+            sender_name="Alice",
+            role="user",
+            content="戳我一下",
+            created_at=int(now),
+        )
+        msg1 = replace(_make_msg(mid1, "戳我一下", user_id="20001"), group_id="g_p21")
+        dec1 = GateDecision(
+            session_key="group:g_p21",
+            group_id="g_p21",
+            user_id="20001",
+            self_id="10000",
+            reply_to_msg_id=str(mid1),
+            messages=(msg1,),
+            batch_mentioned=False,
+            should_reply=True,
+            shadow=False,
+            effort="default",
+            reason="director_reply",
+            jev=None,
+            decision_latency_ms=1.0,
+        )
+        dir_res = DirectorResult(
+            [],
+            DirectorDecision(
+                action="reply", target_msg_id=mid1, addressee="open_to_group"
+            ),
+            model="fake",
+        )
+        ok = await bot._handle_trigger_locked(
+            dec1,
+            director_ctx={
+                "target_msg": msg1,
+                "dir_res": dir_res,
+                "director_payload": {},
+                "recalled_memories": [],
+                "should_quote": False,
+                "reply_kind": "initiation",
+                "would_backoff": False,
+                "kb_recall": None,
+                "mentioned_other_names": [],
+            },
+        )
+        assert ok is True
+        assert bot.gate.get_group_rhythm("g_p21")["proactive_used_this_hour"] == 1
+
+        # Stale-gate cancel after send_poke persists assistant row & records reply.
+        llm.inject_stale = True
+        llm.bot_ref = bot
+        mid2 = await bot.message_store.append_message(
+            group_id="g_p21",
+            user_id="20001",
+            sender_name="Alice",
+            role="user",
+            content="再戳一下",
+            created_at=int(now) + 2,
+        )
+        msg2 = replace(_make_msg(mid2, "再戳一下", user_id="20001"), group_id="g_p21")
+        dec2 = GateDecision(
+            session_key="group:g_p21",
+            group_id="g_p21",
+            user_id="20001",
+            self_id="10000",
+            reply_to_msg_id=str(mid2),
+            messages=(msg2,),
+            batch_mentioned=False,
+            should_reply=True,
+            shadow=False,
+            effort="default",
+            reason="director_reply",
+            jev=None,
+            decision_latency_ms=1.0,
+        )
+        ok2 = await bot._handle_trigger_locked(
+            dec2,
+            director_ctx={
+                "target_msg": msg2,
+                "dir_res": dir_res,
+                "director_payload": {},
+                "recalled_memories": [],
+                "should_quote": False,
+                "reply_kind": "initiation",
+                "would_backoff": False,
+                "kb_recall": None,
+                "mentioned_other_names": [],
+            },
+        )
+        assert ok2 is False
+        rows = await bot.message_store.get_group_messages("g_p21", limit=20)
+        poke_rows = [r for r in rows if r.content == POKE_OUTBOUND_ACTION_TEXT]
+        assert len(poke_rows) == 2
+        assert bot.gate.get_group_rhythm("g_p21")["proactive_used_this_hour"] == 2

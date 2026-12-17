@@ -87,7 +87,10 @@ _CACHEABLE_SEARCH_TOOLS: dict[str, tuple[str, str, frozenset[str]]] = {
 
 
 _TIME_SENSITIVE_QUERY_RE = re.compile(
-    r"今天|今日|现在|目前|最新|实时|刚刚|比分|赛果|股价|价格|汇率|天气|热搜|新闻|几点|本周|本月|20\d{2}年\d{1,2}月"
+    r"今天|今日|现在|目前|最新|实时|刚刚|比分|赛果|股价|价格|汇率|天气|热搜|新闻|"
+    r"几点|本周|本月|20\d{2}年\d{1,2}月|"
+    r"\b(?:today|latest|live|weather|price|news)\b",
+    re.IGNORECASE,
 )
 
 
@@ -252,6 +255,44 @@ class WebCache:
             WHERE provider = ? AND query_norm = ?
             """,
             (prov, q_norm),
+        )
+        if row is None:
+            return None
+        ts = self._now(now)
+        if ts - int(row["fetched_at"]) > eff_ttl:
+            return None
+        return str(row["results_json"])
+
+    async def get_latest_by_query(
+        self,
+        provider: str,
+        query: str,
+        *,
+        ttl_sec: int | None = None,
+        now: int | None = None,
+    ) -> str | None:
+        """Return newest cached ``results_json`` for exact or ``\\x1fcount=*`` key."""
+        eff_ttl = self._ttl_sec if ttl_sec is None else max(0, int(ttl_sec))
+        if eff_ttl <= 0 or is_time_sensitive_query(query):
+            return None
+        prov = str(provider or "").strip()
+        q_base = norm_web_query(query)
+        if not prov or not q_base:
+            return None
+        escaped_base = (
+            q_base.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        )
+        prefix_pat = f"{escaped_base}\x1fcount=%"
+        row = await self._db.fetchone(
+            """
+            SELECT results_json, fetched_at
+            FROM web_cache
+            WHERE provider = ?
+              AND (query_norm = ? OR query_norm LIKE ? ESCAPE '\\')
+            ORDER BY fetched_at DESC
+            LIMIT 1
+            """,
+            (prov, q_base, prefix_pat),
         )
         if row is None:
             return None
@@ -969,6 +1010,7 @@ class WebSearchToolkit:
                     self._config.provider,
                     cleaned,
                     lambda: handler(query=cleaned, **{count_param: limit}),
+                    count=limit,
                 )
             else:
                 result = await handler(query=cleaned, **{count_param: limit})

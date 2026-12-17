@@ -280,26 +280,95 @@ def _collect_active_other_members(
     return names
 
 
+def _compile_identity_pattern(term: str) -> re.Pattern[str]:
+    """Compile an ASCII-word-boundary-safe, case-insensitive pattern for ``term``."""
+    escaped = re.escape(term)
+    prefix = (
+        r"(?<![A-Za-z0-9_])"
+        if (term[0].isascii() and (term[0].isalnum() or term[0] == "_"))
+        else ""
+    )
+    suffix = (
+        r"(?![A-Za-z0-9_])"
+        if (term[-1].isascii() and (term[-1].isalnum() or term[-1] == "_"))
+        else ""
+    )
+    return re.compile(f"{prefix}{escaped}{suffix}", re.IGNORECASE)
+
+
+def _resolve_identity_mentions(
+    text: str,
+    *,
+    starts_with_at_other: bool,
+    is_mentioned_bot: bool,
+    bot_name: str,
+    bot_aliases: Sequence[str] = (),
+    active_other_members: Sequence[str] = (),
+) -> tuple[bool, list[str]]:
+    """Resolve bot vs other-member mentions via ASCII boundaries & longest-span-wins."""
+    if not text:
+        return False, []
+    spans: list[tuple[int, int, bool, str]] = []
+    if not starts_with_at_other:
+        seen_bot: set[str] = set()
+        for raw in (bot_name, *bot_aliases):
+            cleaned = str(raw or "").strip()
+            if len(cleaned) < 2:
+                continue
+            cf = cleaned.casefold()
+            if cf in seen_bot:
+                continue
+            seen_bot.add(cf)
+            for m in _compile_identity_pattern(cleaned).finditer(text):
+                spans.append((m.start(), m.end(), True, cleaned))
+    for raw in active_other_members:
+        cleaned = str(raw or "").strip()
+        if len(cleaned) < 2:
+            continue
+        for m in _compile_identity_pattern(cleaned).finditer(text):
+            spans.append((m.start(), m.end(), False, cleaned))
+    if not spans:
+        return False, []
+    surviving = [
+        sp
+        for sp in spans
+        if not any(
+            os <= sp[0] and sp[1] <= oe and (oe - os) > (sp[1] - sp[0])
+            for os, oe, _, _ in spans
+        )
+    ]
+    mentions_bot = any(is_bot for _, _, is_bot, _ in surviving)
+    if is_mentioned_bot or mentions_bot:
+        return mentions_bot, []
+    other_names: list[str] = []
+    seen_other: set[str] = set()
+    for _, _, is_bot, name in surviving:
+        if is_bot:
+            continue
+        cf = name.casefold()
+        if cf not in seen_other:
+            seen_other.add(cf)
+            other_names.append(name)
+    return False, other_names
+
+
 def _compute_mentions_bot_name(
     msg: InboundMessage,
     *,
     bot_name: str,
     bot_aliases: Sequence[str] = (),
+    active_other_members: Sequence[str] = (),
 ) -> bool:
     """Return True if ``msg`` (not ``@other``) explicitly contains bot name/alias."""
-    if msg.starts_with_at_other:
-        return False
-    text_cf = str(msg.content or "").casefold()
-    if not text_cf:
-        return False
-    name_cf = str(bot_name or "").strip().casefold()
-    if name_cf and name_cf in text_cf:
-        return True
-    for raw in bot_aliases:
-        alias_cf = str(raw or "").strip().casefold()
-        if len(alias_cf) >= 2 and alias_cf in text_cf:
-            return True
-    return False
+    mentions_bot, _ = _resolve_identity_mentions(
+        str(msg.content or ""),
+        starts_with_at_other=bool(msg.starts_with_at_other),
+        is_mentioned_bot=bool(msg.is_mentioned_bot),
+        bot_name=bot_name,
+        bot_aliases=bot_aliases,
+        active_other_members=active_other_members,
+    )
+    return mentions_bot
 
 
 def _compute_mentioned_other_names(
@@ -307,14 +376,21 @@ def _compute_mentioned_other_names(
     *,
     mentions_bot_name: bool,
     active_other_members: Sequence[str],
+    bot_name: str = "",
+    bot_aliases: Sequence[str] = (),
 ) -> list[str]:
     """Return other active member names mentioned when not addressing bot."""
     if msg.is_mentioned_bot or mentions_bot_name or not active_other_members:
         return []
-    text_cf = str(msg.content or "").casefold()
-    if not text_cf:
-        return []
-    return [name for name in active_other_members if name.casefold() in text_cf]
+    _, other_names = _resolve_identity_mentions(
+        str(msg.content or ""),
+        starts_with_at_other=bool(msg.starts_with_at_other),
+        is_mentioned_bot=bool(msg.is_mentioned_bot),
+        bot_name=bot_name,
+        bot_aliases=bot_aliases,
+        active_other_members=active_other_members,
+    )
+    return other_names
 
 
 def _select_recall_queries(
@@ -400,7 +476,7 @@ def _is_speaker_no_reply(text: str) -> bool:
 _SERVICE_TAIL_RE = re.compile(
     r"要不要|要不(?!然|是)|(?:^|[，,；;。！？\s])不如|想(?!多了).{0,6}的话|"
     r"愿意.{0,6}吗|需要我|要我.{0,6}吗|"
-    r"我再.{0,4}[说讲]|卡在哪|是哪[种个一]|想停在哪|你那边.{0,8}[什哪]"
+    r"我再.{0,4}[说讲]|卡在哪|(?<!不知道)是哪[种个一]|想停在哪|你那边.{0,8}[什哪]"
 )
 _EITHER_OR_TAIL_RE = re.compile(r"是[^，。！？?\n]{1,12}还是[^，。！？?\n]{1,12}")
 _SHADOW_TAIL_QUESTION_RE = re.compile(r"[？?][~～!！…\s]*$")
@@ -411,6 +487,7 @@ def trim_initiation_tail_bubbles(
     *,
     intent: str | None,
     seg_cfg: Any,
+    forward_threshold: int | None = None,
 ) -> tuple[str, list[str], bool]:
     """Strip trailing customer-service solicitation bubbles for ``initiation`` turns.
 
@@ -419,7 +496,9 @@ def trim_initiation_tail_bubbles(
     """
     if not text or "```" in text:
         return text, [], bool(text and _SHADOW_TAIL_QUESTION_RE.search(text.strip()))
-    segments = resolve_outbound_reply_segments(text, seg_cfg)
+    segments = resolve_outbound_reply_segments(
+        text, seg_cfg, forward_threshold=forward_threshold
+    )
     if not segments:
         return text, [], False
     is_humor = (intent or "").strip().lower() == "humor"
@@ -916,6 +995,8 @@ class SpectraBot:
             if isinstance(val, list):
                 val = list(val)
             setattr(self._config.napcat, field_name, val)
+        if self._poke_manager is not None:
+            self._poke_manager._bot_name = self._config.napcat.bot_name
         self._config.access.owner_qq = new_config.access.owner_qq
         for field_name in HOT_RELOAD_AFFINITY_FIELDS:
             setattr(
@@ -2885,6 +2966,7 @@ class SpectraBot:
                         reply_text,
                         intent=brief_intent,
                         seg_cfg=self._config.napcat.segmented_reply,
+                        forward_threshold=self._config.napcat.forward_threshold,
                     )
                 )
                 final_reply_text = reply_text
@@ -2965,6 +3047,19 @@ class SpectraBot:
                             message_at=batch_ts,
                             message_id=poke_reply_db_id,
                         )
+                        if (
+                            is_director
+                            and decision.group_id is not None
+                            and self._gate is not None
+                        ):
+                            self._gate.record_group_reply(
+                                decision.group_id,
+                                reply_kind=reply_kind,
+                                proactive=not decision.batch_mentioned,
+                                target_user_id=decision.user_id,
+                                reply_db_id=poke_reply_db_id,
+                                dry_run=self._is_dry_run(decision.group_id),
+                            )
                         logger.warning(
                             "Pre-send deterministic stale gate cancelled reply "
                             "(%s) after send_poke (session=%s, group=%s, "
@@ -3191,7 +3286,9 @@ class SpectraBot:
                 and sticker_queries
                 and len(
                     resolve_outbound_reply_segments(
-                        reply_text, self._config.napcat.segmented_reply
+                        reply_text,
+                        self._config.napcat.segmented_reply,
+                        forward_threshold=self._config.napcat.forward_threshold,
                     )
                 )
                 >= 2
@@ -4369,14 +4466,12 @@ class SpectraBot:
                 "sender_name": m.sender_name,
                 "is_bot": False,
             }
-            m_mentions_bot = _compute_mentions_bot_name(
-                m,
+            m_mentions_bot, m_mentioned_others = _resolve_identity_mentions(
+                str(m.content or ""),
+                starts_with_at_other=bool(m.starts_with_at_other),
+                is_mentioned_bot=bool(m.is_mentioned_bot),
                 bot_name=self._config.napcat.bot_name,
                 bot_aliases=self._config.napcat.bot_aliases,
-            )
-            m_mentioned_others = _compute_mentioned_other_names(
-                m,
-                mentions_bot_name=m_mentions_bot,
                 active_other_members=active_other_members,
             )
             msg_identity_flags[m.db_id] = (m_mentions_bot, m_mentioned_others)

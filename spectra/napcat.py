@@ -467,8 +467,15 @@ def _split_text_by_words(text: str, split_words: list[str]) -> list[str]:
     return [content for _, content in _split_text_by_words_with_raw(text, split_words)]
 
 
-def should_segment_reply_text(text: str, seg_cfg: SegmentedReplyConfig) -> bool:
+def should_segment_reply_text(
+    text: str,
+    seg_cfg: SegmentedReplyConfig,
+    *,
+    forward_threshold: int | None = None,
+) -> bool:
     """Return True iff ``text`` qualifies for segmented outbound delivery."""
+    if forward_threshold is not None and len(text) > forward_threshold:
+        return False
     return (
         bool(seg_cfg.enable)
         and len(text) <= seg_cfg.words_count_threshold
@@ -538,12 +545,17 @@ def split_reply_segments(
 
 
 def resolve_outbound_reply_segments(
-    text: str, seg_cfg: SegmentedReplyConfig
+    text: str,
+    seg_cfg: SegmentedReplyConfig,
+    *,
+    forward_threshold: int | None = None,
 ) -> list[tuple[str, str]]:
     """Return actual outbound bubble segments honoring ``enable`` and length caps."""
     if not text:
         return []
-    if not should_segment_reply_text(text, seg_cfg):
+    if not should_segment_reply_text(
+        text, seg_cfg, forward_threshold=forward_threshold
+    ):
         return [(text, text.strip() or text)]
     return split_reply_segments(text, seg_cfg)
 

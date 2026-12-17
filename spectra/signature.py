@@ -11,7 +11,11 @@ from datetime import datetime
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from spectra.config import DEFAULT_DIARY_SIGNATURE_PROMPT, AppConfig
+from spectra.config import (
+    DEFAULT_DIARY_SIGNATURE_PROMPT,
+    AppConfig,
+    render_bot_identity_placeholders,
+)
 from spectra.db import Database
 from spectra.diary import DailyDiaryRecord, DiaryStore
 from spectra.llm import LLMClient, ToolSpec
@@ -171,9 +175,14 @@ class SignatureManager:
             cfg.prompts.diary_signature_prompt.strip() or DEFAULT_DIARY_SIGNATURE_PROMPT
         )
         instruction = prompt_tpl.replace("{max_length}", str(cfg.max_length))
+        rendered_persona = render_bot_identity_placeholders(
+            persona.system_prompt,
+            bot_name=self._config.napcat.bot_name,
+            bot_aliases=self._config.napcat.bot_aliases,
+        )
         system_content = (
-            f"{persona.system_prompt}\n\n{instruction}"
-            if persona.system_prompt.strip()
+            f"{rendered_persona}\n\n{instruction}"
+            if rendered_persona.strip()
             else instruction
         )
         user_content = (

@@ -4043,6 +4043,7 @@ HOT_RELOAD_NAPCAT_FIELDS: frozenset[str] = frozenset(
         "health_check_interval_sec",
         "dry_run",
         "dry_run_groups",
+        "bot_name",
         "bot_aliases",
     }
 )
