@@ -23,6 +23,7 @@ from spectra.config import (
     DirectorConfig,
     JevConfig,
     LLMConfig,
+    render_bot_identity_placeholders,
 )
 from spectra.model_transport import (
     ModelHttpTransport,
@@ -269,16 +270,24 @@ def build_director_system_prompt(
     system_prompt: str = "",
     reply_criteria_prompt: str = "",
     topic_promote_min_messages: int = 3,
+    bot_name: str = "Spectra",
+    bot_aliases: Sequence[str] = (),
 ) -> str:
     """Build a strictly deterministic, Prefix-Cache-friendly ``system`` prompt."""
     rules = (system_prompt or "").strip() or DEFAULT_DIRECTOR_SYSTEM_PROMPT
     rules = rules.replace(
         "{topic_promote_min_messages}", str(max(2, int(topic_promote_min_messages)))
     )
+    rules = render_bot_identity_placeholders(
+        rules, bot_name=bot_name, bot_aliases=bot_aliases
+    )
     criteria = (
         reply_criteria_prompt or ""
     ).strip() or DEFAULT_DIRECTOR_REPLY_CRITERIA_PROMPT
     card = (persona_card or "").strip() or DEFAULT_DIRECTOR_PERSONA_CARD
+    card = render_bot_identity_placeholders(
+        card, bot_name=bot_name, bot_aliases=bot_aliases
+    )
 
     sections: list[str] = [f"【角色内核卡】\n{card}"]
     if g := (group_profile or "").strip():
@@ -343,6 +352,7 @@ def build_director_user_payload(
     group_rhythm: Mapping[str, Any] | None = None,
     pending_messages: Sequence[Mapping[str, Any]] = (),
     just_sent_self_replies: Sequence[Mapping[str, Any]] = (),
+    active_other_members: Sequence[str] = (),
     extra_context: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Assemble the compact Stage-3 dynamic JSON payload for the final ``user`` turn."""
@@ -353,6 +363,10 @@ def build_director_user_payload(
         ],
         "pending_messages": [dict(m) for m in pending_messages],
     }
+    if active_other_members:
+        out["active_other_members"] = [
+            s for s in (str(x or "").strip() for x in active_other_members) if s
+        ]
     if just_sent_self_replies:
         out["just_sent_self_replies"] = [dict(r) for r in just_sent_self_replies]
     if unassigned_messages:
@@ -562,9 +576,12 @@ class DirectorClient:
         group_rhythm: Mapping[str, Any] | None = None,
         pending_messages: Sequence[Mapping[str, Any]] = (),
         just_sent_self_replies: Sequence[Mapping[str, Any]] = (),
+        active_other_members: Sequence[str] = (),
         extra_context: Mapping[str, Any] | None = None,
         session_key: str | None = None,
         tz: ZoneInfo | None = None,
+        bot_name: str = "Spectra",
+        bot_aliases: Sequence[str] = (),
     ) -> DirectorResult:
         """Run one structured 3-segment Director call with Fail-Closed fallback."""
         started = time.monotonic()
@@ -578,6 +595,8 @@ class DirectorClient:
             system_prompt=cfg.system_prompt,
             reply_criteria_prompt=cfg.reply_criteria_prompt,
             topic_promote_min_messages=cfg.topic_promote_min_messages,
+            bot_name=bot_name,
+            bot_aliases=bot_aliases,
         )
         history_turns = build_director_history_messages(history_messages, tz=tz)
         user_obj = build_director_user_payload(
@@ -589,6 +608,7 @@ class DirectorClient:
             group_rhythm=group_rhythm,
             pending_messages=pending_messages,
             just_sent_self_replies=just_sent_self_replies,
+            active_other_members=active_other_members,
             extra_context=extra_context,
         )
         try:

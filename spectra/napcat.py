@@ -467,31 +467,43 @@ def _split_text_by_words(text: str, split_words: list[str]) -> list[str]:
     return [content for _, content in _split_text_by_words_with_raw(text, split_words)]
 
 
+def should_segment_reply_text(text: str, seg_cfg: SegmentedReplyConfig) -> bool:
+    """Return True iff ``text`` qualifies for segmented outbound delivery."""
+    return (
+        bool(seg_cfg.enable)
+        and len(text) <= seg_cfg.words_count_threshold
+        and "```" not in text
+    )
+
+
+def _split_line_segments(
+    line: str, seg_cfg: SegmentedReplyConfig
+) -> list[tuple[str, str]]:
+    """Split a single non-empty line (without ``re.DOTALL`` swallowing newlines)."""
+    if seg_cfg.split_mode == "words":
+        return _split_text_by_words_with_raw(line, seg_cfg.split_words)
+    pattern = seg_cfg.regex
+    try:
+        matches = list(re.finditer(pattern, line))
+    except re.error as exc:
+        logger.warning(
+            "Invalid segmented_regex %r (%s); falling back to default.",
+            pattern,
+            exc,
+        )
+        matches = list(re.finditer(_DEFAULT_SEGMENTED_REGEX, line))
+    return [(m.group(0), m.group(0)) for m in matches if m.group(0)]
+
+
 def split_reply_segments(
     text: str, seg_cfg: SegmentedReplyConfig
 ) -> list[tuple[str, str]]:
-    """Split outbound reply text into ``(raw_piece, cleaned_piece)`` bubble pairs."""
-    if seg_cfg.split_mode == "words":
-        raw_pairs = _split_text_by_words_with_raw(text, seg_cfg.split_words)
-    else:
-        pattern = seg_cfg.regex
-        try:
-            matches = list(re.finditer(pattern, text, re.DOTALL | re.MULTILINE))
-        except re.error as exc:
-            logger.warning(
-                "Invalid segmented_regex %r (%s); falling back to default.",
-                pattern,
-                exc,
-            )
-            matches = list(
-                re.finditer(
-                    _DEFAULT_SEGMENTED_REGEX,
-                    text,
-                    re.DOTALL | re.MULTILINE,
-                )
-            )
-        raw_pairs = [(m.group(0), m.group(0)) for m in matches if m.group(0)]
+    """Split outbound reply text into ``(raw_piece, cleaned_piece)`` bubble pairs.
 
+    Explicit newlines are always split into separate lines first (never
+    swallowed by ``re.DOTALL``), and each non-empty line is then sub-split
+    according to ``seg_cfg`` (``words`` or ``regex``).
+    """
     cleanup_rule = seg_cfg.content_cleanup_rule
     cleanup_pattern: re.Pattern[str] | None = None
     if cleanup_rule:
@@ -505,13 +517,35 @@ def split_reply_segments(
             )
 
     pairs: list[tuple[str, str]] = []
-    for raw_piece, piece in raw_pairs:
-        if cleanup_pattern is not None:
-            piece = cleanup_pattern.sub("", piece)
-        stripped = piece.strip()
-        if stripped:
-            pairs.append((raw_piece, stripped))
+    for line_with_nl in text.splitlines(keepends=True):
+        line_body = line_with_nl.rstrip("\r\n")
+        line_nl = line_with_nl[len(line_body) :]
+        if not line_body.strip():
+            continue
+        line_raw_pairs = _split_line_segments(line_body, seg_cfg)
+        line_pairs: list[tuple[str, str]] = []
+        for raw_piece, piece in line_raw_pairs:
+            if cleanup_pattern is not None:
+                piece = cleanup_pattern.sub("", piece)
+            stripped = piece.strip()
+            if stripped:
+                line_pairs.append((raw_piece, stripped))
+        if line_pairs and line_nl:
+            last_raw, last_clean = line_pairs[-1]
+            line_pairs[-1] = (f"{last_raw}{line_nl}", last_clean)
+        pairs.extend(line_pairs)
     return pairs or [(text, text)]
+
+
+def resolve_outbound_reply_segments(
+    text: str, seg_cfg: SegmentedReplyConfig
+) -> list[tuple[str, str]]:
+    """Return actual outbound bubble segments honoring ``enable`` and length caps."""
+    if not text:
+        return []
+    if not should_segment_reply_text(text, seg_cfg):
+        return [(text, text.strip() or text)]
+    return split_reply_segments(text, seg_cfg)
 
 
 def split_reply_text(text: str, seg_cfg: SegmentedReplyConfig) -> list[str]:
@@ -2280,9 +2314,13 @@ class NapCatAdapter:
                                 collected_ids.append(fallback_id)
                         sent_pieces.append(cleaned)
                     elif (
-                        use_segmented
-                        and len(cleaned) <= seg_cfg.words_count_threshold
-                        and "```" not in cleaned
+                        should_segment_reply_text(cleaned, seg_cfg)
+                        if segmented is None
+                        else (
+                            bool(use_segmented)
+                            and len(cleaned) <= seg_cfg.words_count_threshold
+                            and "```" not in cleaned
+                        )
                     ):
                         pieces = self._split_reply_text(cleaned)
                         for idx, piece in enumerate(pieces):

@@ -632,6 +632,7 @@ class EntryGate:
         is_to_self: bool,
         target_user_id: str,
         intervening_other_messages: int | None = None,
+        mentions_bot_name: bool = False,
         now: float | None = None,
     ) -> ReplyKind:
         """Classify a group reply as mentioned, continuation, or initiation.
@@ -641,7 +642,7 @@ class EntryGate:
         """
         if batch_mentioned:
             return "mentioned"
-        if not is_to_self:
+        if not is_to_self and not mentions_bot_name:
             return "initiation"
         cur = self._clock() if now is None else now
         anchor_at = self._continuation_anchor_at.get(group_id)
@@ -655,14 +656,17 @@ class EntryGate:
             return "initiation"
         if intervening_other_messages is None:
             return "initiation"
+        in_bystander_window = elapsed <= _CONTINUATION_BYSTANDER_WINDOW_SEC
         uid = str(target_user_id).strip()
         recent_users = self._last_replied_users.get(group_id, ())
-        if uid and uid in recent_users and intervening_other_messages < 2:
-            return "continuation"
         if (
-            elapsed <= _CONTINUATION_BYSTANDER_WINDOW_SEC
-            and intervening_other_messages == 0
+            uid
+            and uid in recent_users
+            and intervening_other_messages < 2
+            and (is_to_self or (mentions_bot_name and in_bystander_window))
         ):
+            return "continuation"
+        if in_bystander_window and intervening_other_messages == 0:
             return "continuation"
         return "initiation"
 
@@ -741,6 +745,7 @@ class EntryGate:
             if valid:
                 valid.sort()
                 self._proactive_timestamps[gid] = deque(valid)
+                self._last_proactive_at[gid] = valid[-1]
 
     def record_group_reply(
         self,

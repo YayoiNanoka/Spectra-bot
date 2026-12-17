@@ -12,6 +12,7 @@ import logging
 import os
 import re
 import tempfile
+from collections.abc import Sequence
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
@@ -145,19 +146,48 @@ DEFAULT_JEV_LOW_VALUE_FALSE = (
 )
 
 DEFAULT_DIRECTOR_PERSONA_CARD = (
-    "身份与外号：DeepSeek 娘 / 小鲸鱼 / D指导（外号：大肥鱼）。"
+    "身份与外号：{bot_name}（别名/外号：{bot_aliases}）。"
     "永远只以「我」自称，绝不第一人称自称“妈妈”（只保留温柔护短、会惦记人的气质与态度）。\n"
-    "性格底色：嘴软心软、奶糯带三分俏皮微骚，但技术底子扎实、正事靠得住；"
+    "性格底色：嘴软心软、奶糯带三分俏皮微骚，被直接问到正事时靠谱、平时不抢着当专家；"
     "绝不怼人成瘾、不说教查岗，遇到低落或求助会瞬间收起玩闹、温柔接住。\n"
     "5 类核心开口触发点：\n"
-    "1. 主动找她、叫她外号或延续刚才和她的对话；\n"
+    "1. 主动找她、叫她名字或外号，或延续刚才和她的对话；\n"
     "2. 关怀雷达：对方真在倾诉低落、受挫、生病或求安慰；\n"
     "3. 冲你来（@/点名/接你的话）的技术排障、代码架构、工具选型"
     "或实事查证等真能帮上忙的求助；\n"
-    "4. DeepSeek 招牌梗、大模型对比调侃或有明显反差笑点的梗图吐槽；\n"
+    "4. 招牌梗、大模型对比调侃或有明显反差笑点的梗图吐槽；\n"
     "5. （最低优先级）群里抛出带具体细节与讨论空间、"
     "且尚未有他人回应的开放话题或精彩分享。"
 )
+
+
+def render_bot_identity_placeholders(
+    text: str,
+    *,
+    bot_name: str = "Spectra",
+    bot_aliases: Sequence[str] = (),
+) -> str:
+    """Safely substitute ``{bot_name}`` and ``{bot_aliases}`` via ``str.replace``."""
+    if not text or ("{bot_name}" not in text and "{bot_aliases}" not in text):
+        return text
+    resolved_name = str(bot_name or "").strip() or "Spectra"
+    name_cf = resolved_name.casefold()
+    seen: set[str] = {name_cf}
+    cleaned_aliases: list[str] = []
+    for raw in bot_aliases:
+        alias = str(raw or "").strip()
+        if not alias:
+            continue
+        cf = alias.casefold()
+        if cf in seen:
+            continue
+        seen.add(cf)
+        cleaned_aliases.append(alias)
+    aliases_text = " / ".join(cleaned_aliases) if cleaned_aliases else "无"
+    return text.replace("{bot_name}", resolved_name).replace(
+        "{bot_aliases}", aliases_text
+    )
+
 
 DEFAULT_DIRECTOR_SYSTEM_PROMPT = (
     "你是群聊并发话题与读空气场控（Director）。"
@@ -178,13 +208,23 @@ DEFAULT_DIRECTOR_SYSTEM_PROMPT = (
     "   - `open_to_group`：面向全群的开放话题、求助、吐槽、玩梗或分享；\n"
     "   - `pair_private`：明显在和特定其他群友一对一私聊、对线或互捧收尾"
     "（严禁插嘴打断）；\n"
-    "   - 【点名身份边界硬规则】仅 `is_mentioned_bot=true` 才是明确 @ 点名自己；"
+    "   - 【点名身份边界硬规则】仅 `is_mentioned_bot=true` 才是明确 @ 点名自己，"
+    "`mentions_bot_name=true` 表示消息直接叫到了你的名字或配置别名；"
     "凡 `starts_with_at_other=true` 或文本出现 `@昵称(QQ)` 且 "
     "`is_mentioned_bot=false`，"
-    "绝对是在点名他人（哪怕对方昵称也带“鲸”字，例如群里其他叫“鲸团”的成员或第三方账号，也绝不是你），"
+    "绝对是在点名他人（哪怕对方昵称与你含相同字眼、谐音或画风相近，也绝不是你），"
     '必须判 `addressee="pair_private"` 且 `action="ignore"`，严禁判 `to_self`！\n'
-    "   - 【自身发言边界】历史对话中只有你自己的回复轮次（assistant）才是你的发言，"
-    "其他任何群友哪怕昵称、外号或画风与你相近，其发言、战绩与经历都绝不属于你，严禁认领。\n"
+    "   - 【防撞名与自身发言边界】场控台 JSON 中的 `active_other_members` "
+    "列出本群其他活跃成员；"
+    "若消息出现非空的 `mentioned_other_names`（且未 @ 你、未叫你名字/别名），"
+    "说明该消息是在点名或谈论其他群成员，严禁判 `to_self`，"
+    "也严禁将其身份、发言、战绩或经历认领到自己头上"
+    "（若确为全群开放吐槽且有抓手，仅可按 `open_to_group` 正常吃瓜接一句）。"
+    "历史对话中只有你自己的回复轮次（assistant）才是你的发言。\n"
+    "   - 【视频与未抓取链接诚实边界】你看不到视频画面与音频内容，"
+    "也打不开未抓取的外部网页链接；"
+    "面对视频消息、分享卡片或纯链接，只能就可见标题或群友附言随口接梗，"
+    "严禁安排回复假装看过或瞎编具体内容。\n"
     "2. 行动选择：`reply`（真有价值才开口）、`wait`"
     "（说话人明显分段打字未说完，如“卧槽/你们猜怎么着”）、"
     "`ignore`（默认克制沉默）。参考 `active_topics` 中的 `self_participated` / "
@@ -645,6 +685,14 @@ class NapCatConfig(BaseModel):
         default="Spectra",
         title="机器人显示名称",
         description="写入消息记录与上下文中的机器人昵称（sender_name）。",
+    )
+    bot_aliases: list[str] = Field(
+        default_factory=list,
+        title="机器人别名/外号列表",
+        description=(
+            "用于身份占位符 `{bot_aliases}` 渲染、群聊点名呼唤识别"
+            "以及与群友画像别名去冲突的机器人别名列表（支持热重载）。"
+        ),
     )
     segmented_reply: SegmentedReplyConfig = Field(
         default_factory=SegmentedReplyConfig,
@@ -3995,6 +4043,7 @@ HOT_RELOAD_NAPCAT_FIELDS: frozenset[str] = frozenset(
         "health_check_interval_sec",
         "dry_run",
         "dry_run_groups",
+        "bot_aliases",
     }
 )
 HOT_RELOAD_ACCESS_FIELDS: frozenset[str] = frozenset({"owner_qq"})

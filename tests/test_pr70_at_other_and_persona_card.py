@@ -238,7 +238,9 @@ def test_persona_card_and_director_prompts_pr70() -> None:
     """Verify persona card removes 妈妈/妈妈雷达 and prompt sets @other boundary."""
     assert "大肥鱼妈妈" not in DEFAULT_DIRECTOR_PERSONA_CARD
     assert "妈妈雷达" not in DEFAULT_DIRECTOR_PERSONA_CARD
-    assert "大肥鱼" in DEFAULT_DIRECTOR_PERSONA_CARD
+    assert "大肥鱼" not in DEFAULT_DIRECTOR_PERSONA_CARD
+    assert "{bot_name}" in DEFAULT_DIRECTOR_PERSONA_CARD
+    assert "{bot_aliases}" in DEFAULT_DIRECTOR_PERSONA_CARD
     assert "绝不第一人称自称“妈妈”" in DEFAULT_DIRECTOR_PERSONA_CARD
     assert "关怀雷达" in DEFAULT_DIRECTOR_PERSONA_CARD
 
@@ -247,7 +249,9 @@ def test_persona_card_and_director_prompts_pr70() -> None:
 
     assert "is_mentioned_bot=true" in DEFAULT_DIRECTOR_SYSTEM_PROMPT
     assert "starts_with_at_other=true" in DEFAULT_DIRECTOR_SYSTEM_PROMPT
-    assert "鲸团" in DEFAULT_DIRECTOR_SYSTEM_PROMPT
+    assert "鲸团" not in DEFAULT_DIRECTOR_SYSTEM_PROMPT
+    assert "active_other_members" in DEFAULT_DIRECTOR_SYSTEM_PROMPT
+    assert "mentioned_other_names" in DEFAULT_DIRECTOR_SYSTEM_PROMPT
     assert 'addressee="pair_private"' in DEFAULT_DIRECTOR_SYSTEM_PROMPT
     assert 'action="ignore"' in DEFAULT_DIRECTOR_SYSTEM_PROMPT
 

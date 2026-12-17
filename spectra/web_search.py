@@ -81,10 +81,43 @@ _CACHEABLE_SEARCH_TOOLS: dict[str, tuple[str, str, frozenset[str]]] = {
     "web_search_anysearch": ("anysearch", "query", frozenset({"max_results"})),
     "web_search_deepseek": ("deepseek", "query", frozenset({"count"})),
     "web_search_serpapi": ("serpapi", "query", frozenset({"max_results"})),
-    "news_search_serpapi": ("serpapi_news", "query", frozenset({"max_results"})),
     "image_search_serpapi": ("serpapi_image", "query", frozenset({"max_results"})),
     "scholar_search_serpapi": ("serpapi_scholar", "query", frozenset({"max_results"})),
 }
+
+
+_TIME_SENSITIVE_QUERY_RE = re.compile(
+    r"今天|今日|现在|目前|最新|实时|刚刚|比分|赛果|股价|价格|汇率|天气|热搜|新闻|几点|本周|本月|20\d{2}年\d{1,2}月"
+)
+
+
+def is_time_sensitive_query(query: str) -> bool:
+    """Return True if ``query`` asks for volatile / real-time information."""
+    if not isinstance(query, str) or not query.strip():
+        return False
+    return bool(_TIME_SENSITIVE_QUERY_RE.search(query))
+
+
+def norm_web_query(text: str) -> str:
+    """Normalize a web_cache query while preserving ``#`` and ``+`` (e.g. C#/C++)."""
+    if not isinstance(text, str) or not text:
+        return ""
+    folded = unicodedata.normalize("NFKC", text).casefold()
+    return "".join(
+        ch
+        for ch in folded
+        if ch in {"#", "+"}
+        or not (ch.isspace() or unicodedata.category(ch).startswith("P"))
+    )
+
+
+def _web_cache_key(query: str, count: int | None = None) -> str:
+    q_norm = norm_web_query(query)
+    if not q_norm:
+        return ""
+    if count is not None and isinstance(count, int) and not isinstance(count, bool):
+        return f"{q_norm}\x1fcount={count}"
+    return q_norm
 
 
 def norm(text: str) -> str:
@@ -200,15 +233,16 @@ class WebCache:
         provider: str,
         query: str,
         *,
+        count: int | None = None,
         ttl_sec: int | None = None,
         now: int | None = None,
     ) -> str | None:
         """Return cached ``results_json`` if present and within TTL, else ``None``."""
         eff_ttl = self._ttl_sec if ttl_sec is None else max(0, int(ttl_sec))
-        if eff_ttl <= 0:
+        if eff_ttl <= 0 or is_time_sensitive_query(query):
             return None
         prov = str(provider or "").strip()
-        q_norm = norm(query)
+        q_norm = _web_cache_key(query, count=count)
         if not prov or not q_norm:
             return None
         row = await self._db.fetchone(
@@ -232,14 +266,17 @@ class WebCache:
         query: str,
         results_json: str,
         *,
+        count: int | None = None,
         fetched_at: int | None = None,
     ) -> bool:
         """Insert or update a cache row only if ``fetched_at`` is strictly newer.
 
         Returns ``True`` when the row was inserted or updated.
         """
+        if is_time_sensitive_query(query):
+            return False
         prov = str(provider or "").strip()
-        q_norm = norm(query)
+        q_norm = _web_cache_key(query, count=count)
         if not prov or not q_norm or not isinstance(results_json, str):
             return False
         ts = self._now(fetched_at)
@@ -279,16 +316,19 @@ class WebCache:
         query: str,
         fetcher: Callable[[], Awaitable[str]],
         *,
+        count: int | None = None,
         ttl_sec: int | None = None,
     ) -> str:
         """Return a fresh cached result or invoke ``fetcher`` under single-flight."""
+        if is_time_sensitive_query(query):
+            return await fetcher()
         prov = str(provider or "").strip()
-        q_norm = norm(query)
+        q_norm = _web_cache_key(query, count=count)
         if not prov or not q_norm:
             return await fetcher()
 
         async with self.single_flight(prov, q_norm):
-            cached = await self.get(prov, query, ttl_sec=ttl_sec)
+            cached = await self.get(prov, query, count=count, ttl_sec=ttl_sec)
             if cached is not None:
                 return cached
             result = await fetcher()
@@ -298,7 +338,7 @@ class WebCache:
                 and not result.lstrip().startswith("Error:")
             ):
                 try:
-                    await self.put(prov, query, result)
+                    await self.put(prov, query, result, count=count)
                 except Exception:
                     logger.warning(
                         "Failed to persist web_cache entry (provider=%s).",
@@ -788,7 +828,12 @@ class WebSearchToolkit:
                             exc_info=True,
                         )
 
-            if cache is None or not isinstance(raw_query, str) or not raw_query.strip():
+            if (
+                cache is None
+                or not isinstance(raw_query, str)
+                or not raw_query.strip()
+                or is_time_sensitive_query(raw_query)
+            ):
                 return await orig_handler(**kwargs)
             extra_keys = {
                 k
@@ -797,10 +842,20 @@ class WebSearchToolkit:
             }
             if extra_keys:
                 return await orig_handler(**kwargs)
+            count_val: int | None = None
+            for ck in sorted(count_args):
+                cv = kwargs.get(ck)
+                if cv is not None and not isinstance(cv, bool):
+                    try:
+                        count_val = int(cv)
+                        break
+                    except (TypeError, ValueError):
+                        pass
             return await cache.get_or_fetch(
                 provider_key,
                 raw_query,
                 lambda: orig_handler(**kwargs),
+                count=count_val,
             )
 
         return replace(spec, parameters=params, handler=_wrapped_handler)

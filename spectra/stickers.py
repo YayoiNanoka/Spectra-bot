@@ -22,7 +22,12 @@ from PIL import Image, ImageOps
 
 from spectra.config import DEFAULT_STICKER_TAGGING_PROMPT, StickerConfig
 from spectra.db import Database
-from spectra.embedding import EmbeddingClient, cosine_similarity, unpack_vector
+from spectra.embedding import (
+    EmbeddingClient,
+    EmbeddingResult,
+    cosine_similarity,
+    unpack_vector,
+)
 from spectra.jev import JevClient
 from spectra.llm import ToolSpec
 from spectra.vision import ImageCaptioner
@@ -76,6 +81,8 @@ _TRAILING_MARKER_RE = re.compile(r"[ \t]*&&([^&\r\n]{1,60})&&[ \t]*\Z")
 _ASCII_TOKEN_RE = re.compile(r"[a-z0-9_+#.-]{2,}")
 _CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]{2,}")
 _JSON_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
+_DEFAULT_REEMBED_BATCH_SIZE = 10
+_DEFAULT_REEMBED_CONCURRENCY = 2
 _SELECT_COLS = (
     "id, sha256, dhash, scope, enabled, pack_id, category, file_path, mime_type, "
     "is_animated, source, qq_res_id, qq_md5, description, emotion_tags, "
@@ -454,6 +461,210 @@ class StickerStore:
         self._config = config
         self._captioner = captioner
         self._embedding_client = embedding_client
+        self._reembed_task: asyncio.Task[tuple[int, int]] | None = None
+
+    async def close(self) -> None:
+        """Cancel and await any running background sticker re-embedding task."""
+        task = self._reembed_task
+        self._reembed_task = None
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    def _resolve_target_model_tag(self) -> str | None:
+        client = self._embedding_client
+        if client is None:
+            return None
+        resolver = getattr(client, "resolve_target_model_tag", None)
+        if callable(resolver):
+            tag = resolver(asymmetric=True)
+            return str(tag) if isinstance(tag, str) and tag else None
+        return None
+
+    def _resolve_target_dimensions(self) -> int | None:
+        client = self._embedding_client
+        if client is None:
+            return None
+        cfg = getattr(client, "_config", None)
+        dim = getattr(cfg, "dimensions", None)
+        return int(dim) if isinstance(dim, int) and not isinstance(dim, bool) else None
+
+    def start_reembed_task(
+        self,
+        *,
+        batch_size: int = _DEFAULT_REEMBED_BATCH_SIZE,
+        max_concurrency: int = _DEFAULT_REEMBED_CONCURRENCY,
+        target_model_tag: str | None = None,
+    ) -> asyncio.Task[tuple[int, int]] | None:
+        """Start a background task to re-embed stale enabled stickers.
+
+        Idempotent: returns the existing task if one is already running.
+        """
+        if not self._config.enabled or self._embedding_client is None:
+            return None
+        resolved_tag = target_model_tag or self._resolve_target_model_tag()
+        if not resolved_tag:
+            return None
+        if self._reembed_task is not None and not self._reembed_task.done():
+            return self._reembed_task
+
+        async def _runner() -> tuple[int, int]:
+            try:
+                return await self.reembed_stale_stickers(
+                    batch_size=batch_size,
+                    max_concurrency=max_concurrency,
+                    target_model_tag=resolved_tag,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.warning("Background sticker re-embedding failed.", exc_info=True)
+                return (0, 0)
+
+        task = asyncio.create_task(_runner(), name="spectra-sticker-reembed")
+        self._reembed_task = task
+        return task
+
+    async def reembed_stale_stickers(
+        self,
+        *,
+        batch_size: int = _DEFAULT_REEMBED_BATCH_SIZE,
+        max_concurrency: int = _DEFAULT_REEMBED_CONCURRENCY,
+        target_model_tag: str | None = None,
+    ) -> tuple[int, int]:
+        """Re-embed enabled ``stickers`` whose ``embedding_model`` differs.
+
+        HTTP calls run strictly outside any SQLite transaction with bounded
+        concurrency (default 2) and batch size (default 10). Write-backs use a
+        compare-and-swap (CAS) ``WHERE id = ? AND embedding_model IS ?`` guard.
+
+        Returns:
+            Tuple of ``(updated_count, failed_count)``.
+        """
+        if not self._config.enabled or self._embedding_client is None:
+            return (0, 0)
+        resolved_tag = target_model_tag or self._resolve_target_model_tag()
+        if not resolved_tag:
+            return (0, 0)
+
+        eff_batch = max(1, int(batch_size))
+        eff_conc = max(1, int(max_concurrency))
+        target_dim = self._resolve_target_dimensions()
+
+        rows = await self._db.fetchall(
+            """
+            SELECT id, description, emotion_tags, usage_scenarios, ocr_text,
+                   category, embedding_model
+            FROM stickers
+            WHERE enabled = 1
+              AND (
+                  embedding IS NULL
+                  OR embedding_model IS NULL
+                  OR embedding_model != ?
+              )
+            ORDER BY id ASC
+            """,
+            (resolved_tag,),
+        )
+        if not rows:
+            return (0, 0)
+
+        batches: list[list[tuple[int, str, str | None]]] = []
+        current: list[tuple[int, str, str | None]] = []
+        for row in rows:
+            searchable = _join_searchable(
+                str(row["description"] or ""),
+                _parse_str_tuple(row["emotion_tags"]),
+                _parse_str_tuple(row["usage_scenarios"]),
+                str(row["ocr_text"] or ""),
+                str(row["category"] or ""),
+            )
+            if not searchable:
+                continue
+            old_model = row["embedding_model"]
+            current.append(
+                (
+                    int(row["id"]),
+                    searchable,
+                    str(old_model) if old_model is not None else None,
+                )
+            )
+            if len(current) >= eff_batch:
+                batches.append(current)
+                current = []
+        if current:
+            batches.append(current)
+        if not batches:
+            return (0, 0)
+
+        sem = asyncio.Semaphore(eff_conc)
+        updated_total = 0
+        failed_total = 0
+
+        async def _process_batch(
+            batch: list[tuple[int, str, str | None]],
+        ) -> tuple[int, int]:
+            async with sem:
+                texts = [item[1] for item in batch]
+                try:
+                    embeddings = await self._embedding_client.embed_texts(  # type: ignore[union-attr]
+                        texts,
+                        scene="embedding_sticker_reembed",
+                        text_type="document",
+                        dimensions=target_dim,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.warning(
+                        "Sticker re-embed batch (%d item(s)) failed; keeping old tags.",
+                        len(batch),
+                        exc_info=True,
+                    )
+                    return (0, len(batch))
+
+            to_write: list[tuple[int, str | None, EmbeddingResult]] = []
+            batch_failed = 0
+            for (sticker_id, _text, old_model), emb in zip(
+                batch, embeddings, strict=True
+            ):
+                if emb is None:
+                    batch_failed += 1
+                    continue
+                to_write.append((sticker_id, old_model, emb))
+
+            if not to_write:
+                return (0, batch_failed)
+
+            batch_updated = 0
+            async with self._db.transaction() as tx:
+                for sticker_id, old_model, emb in to_write:
+                    res = await tx.execute(
+                        """
+                        UPDATE stickers
+                        SET embedding = ?, embedding_model = ?
+                        WHERE id = ?
+                          AND embedding_model IS ?
+                        """,
+                        (emb.blob, emb.model_tag, sticker_id, old_model),
+                    )
+                    if res.rowcount == 1:
+                        batch_updated += 1
+            return (batch_updated, batch_failed)
+
+        outcomes = await asyncio.gather(*(_process_batch(b) for b in batches))
+        for upd, fail in outcomes:
+            updated_total += upd
+            failed_total += fail
+
+        if updated_total > 0 or failed_total > 0:
+            logger.info(
+                "Sticker re-embedding completed for tag %r: updated=%d, failed=%d.",
+                resolved_tag,
+                updated_total,
+                failed_total,
+            )
+        return (updated_total, failed_total)
 
     async def init(self) -> None:
         """Apply SQLite migrations for the ``stickers`` table."""
@@ -527,7 +738,12 @@ class StickerStore:
     async def _embed(self, text: str) -> tuple[bytes | None, str]:
         if self._embedding_client is None or not text.strip():
             return None, ""
-        res = await self._embedding_client.embed_one(text, scene="embedding_sticker")
+        res = await self._embedding_client.embed_one(
+            text,
+            scene="embedding_sticker",
+            text_type="document",
+            dimensions=self._resolve_target_dimensions(),
+        )
         return (res.blob, res.model_tag) if res is not None else (None, "")
 
     async def add_sticker_bytes(
@@ -884,6 +1100,8 @@ class StickerStore:
             await self._embedding_client.embed_one(
                 cleaned,
                 scene="embedding_sticker",
+                text_type="query",
+                dimensions=self._resolve_target_dimensions(),
             )
             if self._embedding_client is not None
             else None
