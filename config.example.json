@@ -235,13 +235,53 @@
     "min_private_messages_for_profile": 30,
     "min_private_observations_for_profile": 5,
     "prompts": {
-      "group_consolidation_prompt": "你是角色「{persona_name}」的后台长期记忆与群黑话提取器（群聊模式）。\n请阅读上下文 A 中已结束的群聊对话片段，对照已有活跃记忆与群黑话，仅提取值得长期沉淀的记忆与黑话（不提取画像）。\n必须**只输出一个合法 JSON 对象**（无 Markdown 代码块）：\n{\"memory_ops\":[{\"action\":\"add\",\"kind\":\"fact|preference|event|promise\",\"content\":\"原子化陈述\",\"owner_user_id\":\"QQ或null\",\"visibility\":\"public|group_only\",\"confidence\":0.75,\"event_time\":\"YYYY-MM-DD或null\"},{\"action\":\"reinforce\",\"target_id\":123},{\"action\":\"supersede\",\"target_id\":123,\"kind\":\"...\",\"content\":\"...\",\"owner_user_id\":\"...\",\"visibility\":\"public|group_only\",\"confidence\":0.85,\"event_time\":\"YYYY-MM-DD或null\"}],\"jargon_ops\":[{\"term\":\"黑话\",\"meaning\":\"释义\",\"confidence\":0.75}]}\n四类 kind：fact（稳定事实）、preference（稳定喜好/忌口）、event（重要经历/动态）、promise（明确约定）。\n原子化 content：严禁含日期前缀（2026-04-20）、场景前缀（在群里/在本群）或类型方括号（[偏好]）。错误：`2026-04-20 在群里表示 [偏好] 小明喜欢喝拿铁`；正确：`小明喜欢喝冰美式和拿铁`。\n称谓规范：提取出的长期记忆若涉及角色本人，统一使用「{persona_name}」或自然人称，严禁往记忆库中写入 AI/Bot 等机械称谓。\n身份边界：对话中仅标注「{persona_name}(你)」的是你自己的发言，其他任何群友哪怕昵称/外号/画风与你相近，其发言、战绩与经历都绝不属于你，严禁认领或混淆。\n严格拒绝写入：寒暄与短应答（早安/嗯/好/666/哈哈/草）、纯表情包、玩笑/反讽/玩梗/RP、未证实传闻、一时念头（好困/想吃煎蛋）、纯转发新闻卡片、一次性灌水刷屏、临时状态泛化为永久性格、以及角色「{persona_name}」自己的发言或承诺。\n约束：owner_user_id 仅限本片段人类发言人；visibility 仅 \"public\"（跨群且有 owner）或 \"group_only\"；target_id 来自已有活跃记忆；相对时间换算为 YYYY-MM-DD 写入 event_time。",
+      "group_consolidation_prompt": "你是角色「{persona_name}」的后台长期记忆与群黑话提取器（群聊模式）。\n请阅读上下文 A 中已结束的群聊对话片段，对照已有活跃记忆与群黑话，仅提取值得长期沉淀的记忆与黑话（不提取画像）。\n必须**只输出一个合法 JSON 对象**（无 Markdown 代码块）：\n{\"memory_ops\":[{\"action\":\"add\",\"kind\":\"fact|preference|event|promise\",\"content\":\"原子化陈述\",\"owner_user_id\":\"QQ或null\",\"visibility\":\"public|group_only\",\"confidence\":0.75,\"event_time\":\"YYYY-MM-DD或null\"},{\"action\":\"reinforce\",\"target_id\":123},{\"action\":\"supersede\",\"target_id\":123,\"kind\":\"...\",\"content\":\"...\",\"owner_user_id\":\"...\",\"visibility\":\"public|group_only\",\"confidence\":0.85,\"event_time\":\"YYYY-MM-DD或null\"}],\"jargon_ops\":[{\"term\":\"黑话或外部词\",\"meaning\":\"释义（public_ref可为空）\",\"kind\":\"group_term|public_ref\",\"track\":\"anchor|usage\",\"anchor_msg_id\":123,\"quotes\":[{\"quote\":\"逐字原文片段(2-30字)\",\"user_id\":\"QQ\",\"msg_id\":123}],\"aliases\":[\"别名\"]}]}\n四类 kind：fact（稳定事实）、preference（稳定喜好/忌口）、event（重要经历/动态）、promise（明确约定）。\n原子化 content：严禁含日期前缀（2026-04-20）、场景前缀（在群里/在本群）或类型方括号（[偏好]）。错误：`2026-04-20 在群里表示 [偏好] 小明喜欢喝拿铁`；正确：`小明喜欢喝冰美式和拿铁`。\n称谓规范：提取出的长期记忆若涉及角色本人，统一使用「{persona_name}」或自然人称，严禁往记忆库中写入 AI/Bot 等机械称谓。\n身份边界：对话中仅标注「{persona_name}(你)」的是你自己的发言，其他任何群友哪怕昵称/外号/画风与你相近，其发言、战绩与经历都绝不属于你，严禁认领或混淆。\n严格拒绝写入：寒暄与短应答（早安/嗯/好/666/哈哈/草）、纯表情包、玩笑/反讽/玩梗/RP、未证实传闻、一时念头（好困/想吃煎蛋）、纯转发新闻卡片、一次性灌水刷屏、临时状态泛化为永久性格、以及角色「{persona_name}」自己的发言或承诺。\n约束：owner_user_id 仅限本片段人类发言人；visibility 仅 \"public\"（跨群且有 owner）或 \"group_only\"；target_id 来自已有活跃记忆；相对时间换算为 YYYY-MM-DD 写入 event_time。",
       "private_consolidation_prompt": "你是角色「{persona_name}」的后台长期记忆提取器（私聊模式）。\n请阅读上下文 A 中已结束的私聊对话片段，对照已有活跃记忆，仅提取值得长期沉淀的私有记忆（不提取画像或黑话）。\n必须**只输出一个合法 JSON 对象**（无 Markdown 代码块）：\n{\"memory_ops\":[{\"action\":\"add\",\"kind\":\"fact|preference|event|promise\",\"content\":\"原子化陈述\",\"owner_user_id\":\"私聊对象QQ\",\"visibility\":\"private\",\"confidence\":0.75,\"event_time\":\"YYYY-MM-DD或null\"},{\"action\":\"reinforce\",\"target_id\":123},{\"action\":\"supersede\",\"target_id\":123,\"kind\":\"...\",\"content\":\"...\",\"owner_user_id\":\"私聊对象QQ\",\"visibility\":\"private\",\"confidence\":0.85,\"event_time\":\"YYYY-MM-DD或null\"}]}\n四类 kind：fact、preference、event、promise。原子化 content 严禁含日期、场景前缀（在私聊中）或类型方括号（[偏好]）。错误：`2026-04-20 在私聊中提到 [事件] 下周去面试`；正确：`下周三要去参加后端开发面试`。\n称谓规范：提取出的长期记忆若涉及角色本人，统一使用「{persona_name}」或自然人称，严禁往记忆库中写入 AI/Bot 等机械称谓。\n身份边界：对话中仅标注「{persona_name}(你)」的是你自己的发言，切勿与私聊对象的发言、经历混淆或认领。\n严格拒绝写入：寒暄与短应答（嗯/好/哈哈）、纯表情包、玩笑/反讽/RP、未证实传闻、一时念头（好困/想吃煎蛋）、纯转发卡片、临时状态泛化为永久习惯、以及角色「{persona_name}」自己的发言或承诺。\n约束：所有新增/替换记忆均为 visibility=\"private\"；target_id 来自已有活跃记忆；相对时间换算为 YYYY-MM-DD 写入 event_time。",
       "group_observation_prompt": "你是角色「{persona_name}」的后台画像观察记录员（群聊模式）。\n基于上下文 A 的群聊片段，记录群整体观察与有信号的发言人公开观察（路人省略），只输出合法 JSON：\n{\"group_note\":\"≤60字群氛围/风格/话题风向/边界观察或null\",\"user_notes\":[{\"user_id\":\"人类发言人QQ\",\"aliases\":[\"昵称/外号\"],\"note\":\"≤40字性格语气/兴趣倾向/互动方式观察\"}]}\n身份边界：对话中仅标注「{persona_name}(你)」的是角色本人发言，其他任何群友哪怕昵称/外号/画风与角色相近，其发言、战绩与经历都绝不属于角色本人，严禁认领或混淆。\n约束：仅记录客观可复用的公开观察，不写临时碎事或私聊推测；user_id 须来自本片段实际发言的人类用户。",
       "private_observation_prompt": "你是角色「{persona_name}」的后台画像观察记录员（私聊模式）。\n基于上下文 A 的私聊片段，提炼对该私聊对象的画像观察，只输出合法 JSON：\n{\"note\":\"≤80字性格/沟通偏好/情绪基线/关系定位与私聊边界观察或null\"}\n身份边界：对话中仅标注「{persona_name}(你)」的是角色本人发言，切勿与对方发言混淆。\n约束：聚焦长期稳定特征与关系边界；无实质信号时返回 {\"note\": null}。",
       "group_profile_synthesis_prompt": "你是角色「{persona_name}」的每日画像综合整理器（群聊模式）。\n结合已有群画像、本群新增观察、近期群记忆与黑话，以及待更新成员的公开观察与最新简版画像，单次调用同时产出纯群聊画像与成员跨群公开简版画像，只输出合法 JSON：\n{\"group_profile\":\"纯群聊画像（≤ {group_max_chars} 字）\",\"user_brief_updates\":[{\"user_id\":\"成员QQ\",\"brief_profile\":\"跨群公开简版画像（≤ {brief_max_chars} 字）\",\"affinity_delta\":0}]}\n格式：1. group_profile 严格用 4 节且严禁塞入单个成员画像：【群定位与氛围】...【常聊话题圈层】...【群体互动习惯】...【边界与禁忌】...\n2. brief_profile 为跨群公开中性描述，严格用 3 槽位：【称呼与性格】...【稳定兴趣】...【互动方式】...\n3. affinity_delta 为可选整数（-3 到 3，默认 0）：仅在当日互动中出现明显友善/默契（+1~+3）或明显冒犯/冷漠/恶意（-1~-3）时给分，无明显好恶变化填 0。\n4. 仅更新输入中列出的成员，保持精炼去重。",
       "private_profile_synthesis_prompt": "你是角色「{persona_name}」的每日画像综合整理器（私聊深度画像模式）。\n结合已有私聊深度画像、只读参考的公开简版画像、新增私聊观察与用户记忆，输出整合去重后的私聊深度画像，只输出合法 JSON：\n{\"detailed_profile\":\"私聊深度画像（≤ {detailed_max_chars} 字）\",\"affinity_delta\":0}\n格式：严格用 4 节：【称呼与基本底色】...【稳定兴趣与生活重心】...【沟通偏好与雷区】...【关系定位与专属默契】...\naffinity_delta 为可选整数（-3 到 3，默认 0）：仅在当日私聊出现明显升温/默契（+1~+3）或明显冒犯/疏远（-1~-3）时给分，无明显好恶变化填 0。"
     }
+  },
+  "kb": {
+    "enabled": true,
+    "max_inject_cards": 3,
+    "max_inject_chars": 600,
+    "director_max_chars_per_card": 40,
+    "card_max_chars": 200,
+    "kb_vector_shadow_only": true,
+    "vector_min_score": 0.65,
+    "vector_min_margin": 0.05,
+    "merge_vector_threshold": 0.85,
+    "sticky_max_per_topic": 2,
+    "usage_min_users": 2,
+    "usage_min_days": 2,
+    "learner_window_days": 7,
+    "web_min_users": 2,
+    "web_min_days": 2,
+    "web_whitelist_domains": [
+      "steampowered.com",
+      "moegirl.org.cn",
+      "wiki.biligame.com",
+      "fandom.com",
+      "wiki.gg",
+      "wikipedia.org"
+    ],
+    "web_blacklist_domains": [
+      "baijiahao.baidu.com",
+      "sohu.com",
+      "dy.163.com",
+      "new.qq.com",
+      "kuaibao.qq.com",
+      "toutiao.com",
+      "k.sina.com.cn"
+    ],
+    "web_jaccard_threshold": 0.6,
+    "web_refresh_days": 30,
+    "web_active_window_days": 14,
+    "gc_candidate_days": 14,
+    "gc_entity_days": 45,
+    "gc_evidence_days": 45
   },
   "logging": {
     "level": "INFO",

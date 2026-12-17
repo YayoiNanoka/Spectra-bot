@@ -332,7 +332,7 @@ async def test_group_episode_consolidation_full_pipeline_and_privacy_guardrails(
                 memories_added=2,
                 memories_reinforced=1,
                 memories_superseded=1,
-                jargon_upserted=1,
+                jargon_upserted=0,
                 degraded=False,
                 observations_added=2,
             )
@@ -344,9 +344,9 @@ async def test_group_episode_consolidation_full_pipeline_and_privacy_guardrails(
             )
             prompt_text = llm_requests[0][0]["messages"][0]["content"]
             call1_user = llm_requests[0][0]["messages"][1]["content"]
-            assert "[2026-05-04 20:00] 小明卡片(u1):" in prompt_text
+            assert f"[2026-05-04 20:00] #{id1} 小明卡片(u1):" in prompt_text
             assert "[2026-05-04 20:00] Spectra(你): 美式提神呀！" in prompt_text
-            assert "[2026-05-04 20:01] 小红(u2):" in prompt_text
+            assert f"[2026-05-04 20:01] #{id3} 小红(u2):" in prompt_text
             assert "绝密私聊心事_DO_NOT_LEAK" not in prompt_text
             assert "小明私聊秘密" not in prompt_text
             assert f'"id": {m_private}' not in call1_user
@@ -392,11 +392,9 @@ async def test_group_episode_consolidation_full_pipeline_and_privacy_guardrails(
             assert by_content["小红打算下个月学 Rust"].owner_user_id == "u2"
             assert by_content["小红打算下个月学 Rust"].source_group_id == "g1"
 
-            # Verify group jargon upserted.
+            # Legacy jargon_ops no longer writes to group_jargon without KB (PR2).
             jargon = await mem_store.list_group_jargon("g1")
-            assert len(jargon) == 1
-            assert jargon[0].term == "鸽王"
-            assert jargon[0].meaning == "经常放大家鸽子的群友"
+            assert len(jargon) == 0
 
             # Verify extracted cursor advanced.
             sess = await sess_store.get_or_create("group:g1")

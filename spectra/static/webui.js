@@ -516,7 +516,7 @@ export const SETTINGS_CATEGORY_GROUPS = [
     label: "模型与服务",
     keys: ["llm", "vision", "embedding", "jev", "director", "web_search"],
   },
-  { id: "conversation", label: "对话与记忆", keys: ["gate", "session", "memory"] },
+  { id: "conversation", label: "对话与记忆", keys: ["gate", "session", "memory", "kb"] },
   {
     id: "companion",
     label: "陪伴与主动行为",
@@ -989,6 +989,7 @@ function initElements() {
     modeDiaries: document.getElementById("mode-diaries"),
     modeMemories: document.getElementById("mode-memories"),
     modeCharacterKb: document.getElementById("mode-character-kb"),
+    modeKb: document.getElementById("mode-kb"),
     modeLogs: document.getElementById("mode-logs"),
     modeUsage: document.getElementById("mode-usage"),
     modeModelCalls: document.getElementById("mode-model-calls"),
@@ -1016,6 +1017,7 @@ function initElements() {
     usageView: document.getElementById("page-usage"),
     modelCallsView: document.getElementById("page-model-calls"),
     characterKbView: document.getElementById("page-character-kb"),
+    kbView: document.getElementById("page-kb"),
     settingsView: document.getElementById("settings-view"),
     visualView: document.getElementById("visual-view"),
     rawView: document.getElementById("raw-view"),
@@ -3108,6 +3110,7 @@ function applyPageDom() {
     ["diaries", els.modeDiaries, els.diariesView],
     ["memories", els.modeMemories, els.memoriesView],
     ["character-kb", els.modeCharacterKb, els.characterKbView],
+    ["kb", els.modeKb, els.kbView],
     ["logs", els.modeLogs, els.logsView],
     ["usage", els.modeUsage, els.usageView],
     ["model-calls", els.modeModelCalls, els.modelCallsView],
@@ -3259,6 +3262,8 @@ function switchPage(targetPage) {
     void loadModelCallsPage({ reset: true });
   } else if (targetPage === "character-kb") {
     void loadCharacterKb();
+  } else if (targetPage === "kb") {
+    void loadKbPage();
   }
 }
 
@@ -12337,6 +12342,10 @@ function bindEvents() {
   if (els.modeCharacterKb) {
     els.modeCharacterKb.addEventListener("click", () => switchPage("character-kb"));
   }
+  if (els.modeKb) {
+    els.modeKb.addEventListener("click", () => switchPage("kb"));
+    bindKbEvents();
+  }
   if (els.btnCharKbRefresh) {
     els.btnCharKbRefresh.addEventListener("click", () => {
       void loadCharacterKb();
@@ -13236,6 +13245,267 @@ async function bootstrap() {
       err instanceof Error ? err.message : String(err)
     }`;
     els.formRoot.appendChild(box);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Knowledge Base (PR2) minimal management UI
+// ---------------------------------------------------------------------------
+let _kbSubTab = "entities";
+let _kbEventsBound = false;
+
+function _kbEl(id) {
+  return document.getElementById(id);
+}
+
+function bindKbEvents() {
+  if (_kbEventsBound) return;
+  _kbEventsBound = true;
+  const tabEnt = _kbEl("kb-tab-entities");
+  const tabVet = _kbEl("kb-tab-vetoes");
+  if (tabEnt) tabEnt.addEventListener("click", () => setKbSubTab("entities"));
+  if (tabVet) tabVet.addEventListener("click", () => setKbSubTab("vetoes"));
+  const btnRefresh = _kbEl("btn-kb-refresh");
+  if (btnRefresh) btnRefresh.addEventListener("click", () => void loadKbPage());
+  const btnNew = _kbEl("btn-kb-new");
+  if (btnNew) btnNew.addEventListener("click", () => openKbEditor(null));
+  const btnSave = _kbEl("btn-kb-save");
+  if (btnSave) btnSave.addEventListener("click", () => void saveKbEditor());
+  const btnCancel = _kbEl("btn-kb-cancel");
+  if (btnCancel) btnCancel.addEventListener("click", closeKbEditor);
+  for (const id of ["kb-search-input", "kb-scope-filter", "kb-basis-filter", "kb-verified-filter"]) {
+    const el = _kbEl(id);
+    if (el) el.addEventListener("change", () => void loadKbEntities());
+    if (el && id === "kb-search-input") {
+      el.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") void loadKbEntities();
+      });
+    }
+  }
+  const vetoSearch = _kbEl("kb-veto-search");
+  if (vetoSearch) {
+    vetoSearch.addEventListener("change", () => void loadKbVetoes());
+    vetoSearch.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") void loadKbVetoes();
+    });
+  }
+}
+
+function setKbSubTab(tab) {
+  _kbSubTab = tab === "vetoes" ? "vetoes" : "entities";
+  const isEnt = _kbSubTab === "entities";
+  const tabEnt = _kbEl("kb-tab-entities");
+  const tabVet = _kbEl("kb-tab-vetoes");
+  const paneEnt = _kbEl("kb-entities-pane");
+  const paneVet = _kbEl("kb-vetoes-pane");
+  if (tabEnt) {
+    tabEnt.classList.toggle("active", isEnt);
+    tabEnt.setAttribute("aria-selected", String(isEnt));
+  }
+  if (tabVet) {
+    tabVet.classList.toggle("active", !isEnt);
+    tabVet.setAttribute("aria-selected", String(!isEnt));
+  }
+  if (paneEnt) paneEnt.classList.toggle("hidden", !isEnt);
+  if (paneVet) paneVet.classList.toggle("hidden", isEnt);
+  void loadKbPage();
+}
+
+function openKbEditor(entity) {
+  const panel = _kbEl("kb-editor-panel");
+  if (!panel) return;
+  _kbEl("kb-editor-title").textContent = entity ? `编辑知识卡片 #${entity.id}` : "新建知识卡片";
+  _kbEl("kb-edit-id").value = entity ? String(entity.id) : "";
+  _kbEl("kb-edit-name").value = entity ? entity.name || "" : "";
+  _kbEl("kb-edit-scope").value = entity ? entity.scope || "global" : "global";
+  _kbEl("kb-edit-aliases").value = entity && Array.isArray(entity.aliases) ? entity.aliases.join(", ") : "";
+  _kbEl("kb-edit-card").value = entity ? entity.card || "" : "";
+  panel.classList.remove("hidden");
+}
+
+function closeKbEditor() {
+  const panel = _kbEl("kb-editor-panel");
+  if (panel) panel.classList.add("hidden");
+}
+
+async function saveKbEditor() {
+  const idStr = (_kbEl("kb-edit-id")?.value || "").trim();
+  const payload = {
+    name: (_kbEl("kb-edit-name")?.value || "").trim(),
+    scope: (_kbEl("kb-edit-scope")?.value || "global").trim(),
+    aliases: (_kbEl("kb-edit-aliases")?.value || "").trim(),
+    card: (_kbEl("kb-edit-card")?.value || "").trim(),
+  };
+  if (!payload.name || !payload.card) return;
+  const path = idStr ? `/api/kb/entities/${encodeURIComponent(idStr)}` : "/api/kb/entities";
+  const method = idStr ? "PUT" : "POST";
+  const res = await apiFetch(path, { method, body: JSON.stringify(payload) });
+  if (res && res.ok) {
+    closeKbEditor();
+    await loadKbEntities();
+  } else {
+    showToast((res && res.data && res.data.detail) || "保存知识卡片失败。", "error");
+  }
+}
+
+async function loadKbPage() {
+  if (_kbSubTab === "vetoes") {
+    await loadKbVetoes();
+  } else {
+    await loadKbEntities();
+  }
+}
+
+async function loadKbEntities() {
+  const root = _kbEl("kb-entities-list");
+  if (!root) return;
+  const params = new URLSearchParams();
+  const q = (_kbEl("kb-search-input")?.value || "").trim();
+  const scope = (_kbEl("kb-scope-filter")?.value || "").trim();
+  const basis = (_kbEl("kb-basis-filter")?.value || "").trim();
+  const verified = (_kbEl("kb-verified-filter")?.value || "").trim();
+  if (q) params.set("q", q);
+  if (scope) params.set("scope", scope);
+  if (basis) params.set("basis", basis);
+  if (verified) params.set("verified", verified);
+  const res = await apiFetch(`/api/kb/entities?${params.toString()}`);
+  if (!res || !res.ok || !res.data) {
+    root.textContent = "加载知识库失败。";
+    return;
+  }
+  const data = res.data;
+  const scopeSel = _kbEl("kb-scope-filter");
+  if (scopeSel && Array.isArray(data.scopes)) {
+    const prev = scopeSel.value;
+    scopeSel.textContent = "";
+    const optAll = document.createElement("option");
+    optAll.value = "";
+    optAll.textContent = "全部作用域";
+    scopeSel.appendChild(optAll);
+    for (const sc of data.scopes) {
+      const opt = document.createElement("option");
+      opt.value = sc;
+      opt.textContent = sc === "global" ? "global (全局)" : sc;
+      scopeSel.appendChild(opt);
+    }
+    scopeSel.value = prev;
+  }
+  root.textContent = "";
+  const items = Array.isArray(data.entities) ? data.entities : [];
+  if (items.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "empty-state";
+    empty.textContent = "暂无知识卡片。";
+    root.appendChild(empty);
+    return;
+  }
+  for (const ent of items) {
+    const card = document.createElement("div");
+    card.className = "memory-card";
+    const head = document.createElement("div");
+    head.style.cssText = "display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;";
+    const title = document.createElement("strong");
+    title.textContent = `${ent.name} [${ent.scope}]`;
+    const badges = document.createElement("span");
+    badges.className = "pill";
+    badges.textContent = `${ent.basis} · ${ent.verified ? "已核实" : "候选"}`;
+    const left = document.createElement("div");
+    left.style.cssText = "display:flex;align-items:center;gap:8px;";
+    left.appendChild(title);
+    left.appendChild(badges);
+    const actions = document.createElement("div");
+    actions.style.cssText = "display:flex;gap:6px;";
+    const btnEdit = document.createElement("button");
+    btnEdit.className = "btn btn-secondary btn-sm";
+    btnEdit.type = "button";
+    btnEdit.textContent = "编辑";
+    btnEdit.addEventListener("click", () => openKbEditor(ent));
+    actions.appendChild(btnEdit);
+    if (!ent.verified) {
+      const btnVer = document.createElement("button");
+      btnVer.className = "btn btn-primary btn-sm";
+      btnVer.type = "button";
+      btnVer.textContent = "核实";
+      btnVer.addEventListener("click", async () => {
+        const r = await apiFetch(`/api/kb/entities/${ent.id}/verify`, { method: "POST" });
+        if (r && r.ok) {
+          await loadKbEntities();
+        } else {
+          showToast((r && r.data && r.data.detail) || "核实知识卡片失败。", "error");
+        }
+      });
+      actions.appendChild(btnVer);
+    }
+    const btnDel = document.createElement("button");
+    btnDel.className = "btn btn-danger btn-sm";
+    btnDel.type = "button";
+    btnDel.textContent = "删除(Veto)";
+    btnDel.addEventListener("click", async () => {
+      const r = await apiFetch(`/api/kb/entities/${ent.id}`, { method: "DELETE" });
+      if (r && r.ok) {
+        await loadKbEntities();
+      } else {
+        showToast((r && r.data && r.data.detail) || "删除知识卡片失败。", "error");
+      }
+    });
+    actions.appendChild(btnDel);
+    head.appendChild(left);
+    head.appendChild(actions);
+    const body = document.createElement("p");
+    body.style.margin = "8px 0 4px";
+    body.textContent = ent.card || "";
+    const meta = document.createElement("div");
+    meta.style.cssText = "font-size:12px;opacity:0.75;";
+    meta.textContent = `别名：${(ent.aliases || []).join("、") || "无"}`;
+    card.appendChild(head);
+    card.appendChild(body);
+    card.appendChild(meta);
+    root.appendChild(card);
+  }
+}
+
+async function loadKbVetoes() {
+  const root = _kbEl("kb-vetoes-list");
+  if (!root) return;
+  const q = (_kbEl("kb-veto-search")?.value || "").trim();
+  const params = new URLSearchParams();
+  if (q) params.set("q", q);
+  const res = await apiFetch(`/api/kb/vetoes?${params.toString()}`);
+  if (!res || !res.ok || !res.data) {
+    root.textContent = "加载屏蔽列表失败。";
+    return;
+  }
+  const data = res.data;
+  root.textContent = "";
+  const vetoes = Array.isArray(data.vetoes) ? data.vetoes : [];
+  if (vetoes.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "empty-state";
+    empty.textContent = "暂无已屏蔽词条。";
+    root.appendChild(empty);
+    return;
+  }
+  for (const v of vetoes) {
+    const row = document.createElement("div");
+    row.className = "memory-card";
+    row.style.cssText = "display:flex;justify-content:space-between;align-items:center;";
+    const label = document.createElement("span");
+    label.textContent = `${v.term_norm}  (${v.group_id === "*" ? "全局 *" : v.group_id})`;
+    const btnUndo = document.createElement("button");
+    btnUndo.className = "btn btn-secondary btn-sm";
+    btnUndo.type = "button";
+    btnUndo.textContent = "取消屏蔽";
+    btnUndo.addEventListener("click", async () => {
+      const r = await apiFetch(`/api/kb/vetoes/${v.id}`, { method: "DELETE" });
+      if (r && r.ok) {
+        await loadKbVetoes();
+      } else {
+        showToast((r && r.data && r.data.detail) || "取消屏蔽失败。", "error");
+      }
+    });
+    row.appendChild(label);
+    row.appendChild(btnUndo);
+    root.appendChild(row);
   }
 }
 

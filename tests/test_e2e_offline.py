@@ -1532,6 +1532,15 @@ async def test_e2e_multi_episode_consolidation_jargon_and_recall_lifecycle(
 
             # Deterministically wait for Topic 1 background consolidation to complete.
             await bot.consolidator.flush()
+            # PR2: un-anchored jargon_ops cannot bypass KB gate; seed verified card.
+            assert bot.kb_store is not None
+            await bot.kb_store.upsert_entity(
+                scope="80001",
+                name="摸鱼茶话会",
+                card="下午三点群里一起点奶茶聊天的固定节目",
+                basis="anchor",
+                verified=True,
+            )
             assert len(consolidation_requests) == 2
             assert bot.memory_store is not None
             await ProfileSynthesisManager(

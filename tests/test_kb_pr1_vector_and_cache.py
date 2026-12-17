@@ -647,7 +647,8 @@ async def test_web_search_toolkit_cache_and_no_subject_param(tmp_path: Path) -> 
         tools = tk.build_tools()
         assert len(tools) == 1
         for spec in tools:
-            assert "subject" not in spec.parameters.get("properties", {})
+            assert "subject" in spec.parameters.get("properties", {})
+            assert "subject" in spec.parameters.get("required", [])
 
         # First call via search() populates cache.
         r1 = await tk.search("What is Rust?")

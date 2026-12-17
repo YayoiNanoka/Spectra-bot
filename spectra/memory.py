@@ -733,6 +733,11 @@ class MemoryStore:
         self._vector_index = VectorIndex()
         self._query_emb_cache: OrderedDict[str, EmbeddingResult] = OrderedDict()
         self._reembed_task: asyncio.Task[tuple[int, int]] | None = None
+        self._kb_store: Any = None
+
+    def set_kb_store(self, kb_store: Any) -> None:
+        """Attach active :class:`KnowledgeBase` so jargon fallbacks share its cache."""
+        self._kb_store = kb_store
 
     async def init(self) -> None:
         """Apply schema migrations for the ``memory`` module."""
@@ -2434,8 +2439,15 @@ class MemoryStore:
         ]
 
     # ------------------------------------------------------------------
-    # Group jargon
+    # Group jargon (delegates to kb_entity once group_jargon is renamed)
     # ------------------------------------------------------------------
+
+    async def _table_exists(self, name: str) -> bool:
+        row = await self._db.fetchone(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1",
+            (name,),
+        )
+        return row is not None
 
     async def upsert_jargon(
         self,
@@ -2454,6 +2466,32 @@ class MemoryStore:
         norm_conf = _validate_unit_float(confidence, "confidence")
         boost = _validate_non_negative_float(confidence_boost, "confidence_boost")
         ts = _resolve_timestamp(now)
+
+        if not await self._table_exists("group_jargon"):
+            if self._kb_store is not None:
+                eid, _ = await self._kb_store.upsert_entity(
+                    scope=norm_gid,
+                    name=norm_term,
+                    card=norm_meaning,
+                    basis="manual",
+                    verified=norm_conf >= self._config.jargon_min_confidence,
+                    now=ts,
+                )
+                return int(eid)
+            if await self._table_exists("kb_entity"):
+                from spectra.kb import KnowledgeBase
+
+                kb = KnowledgeBase(self._db)
+                eid, _ = await kb.upsert_entity(
+                    scope=norm_gid,
+                    name=norm_term,
+                    card=norm_meaning,
+                    basis="manual",
+                    verified=norm_conf >= self._config.jargon_min_confidence,
+                    now=ts,
+                )
+                return eid
+            return 0
 
         async with self._db.transaction() as tx:
             await tx.execute(
@@ -2497,6 +2535,36 @@ class MemoryStore:
         norm_gid = _normalize_optional_id(group_id)
         if norm_gid is None or norm_limit == 0:
             return []
+        if not await self._table_exists("group_jargon"):
+            if not await self._table_exists("kb_entity"):
+                return []
+            where = ["scope IN (?, 'global')"]
+            params: list[Any] = [norm_gid]
+            if norm_min >= self._config.jargon_min_confidence:
+                where.append("verified_at IS NOT NULL")
+            params.append(norm_limit)
+            rows = await self._db.fetchall(
+                f"""
+                SELECT id, scope, name, card, updated_at, verified_at
+                FROM kb_entity
+                WHERE {" AND ".join(where)}
+                ORDER BY (scope != 'global') DESC, updated_at DESC, id ASC
+                LIMIT ?
+                """,
+                tuple(params),
+            )
+            return [
+                JargonEntry(
+                    id=int(r["id"]),
+                    group_id=str(r["scope"]),
+                    term=str(r["name"]),
+                    meaning=str(r["card"]),
+                    confidence=1.0 if r["verified_at"] is not None else 0.0,
+                    evidence_count=1,
+                    updated_at=int(r["updated_at"]),
+                )
+                for r in rows
+            ]
         rows = await self._db.fetchall(
             f"""
             SELECT {_JARGON_COLUMNS}
@@ -2525,6 +2593,22 @@ class MemoryStore:
         norm_gid = _normalize_optional_id(group_id)
         if norm_gid is None:
             return []
+        if not await self._table_exists("group_jargon"):
+            if not await self._table_exists("kb_entity"):
+                return []
+            entries = await self.list_group_jargon(
+                norm_gid,
+                min_confidence=self._config.jargon_min_confidence,
+                limit=500,
+            )
+            matched_kb: list[JargonEntry] = []
+            max_matches = self._config.jargon_max_matches
+            for entry in entries:
+                if _compile_jargon_pattern(entry.term).search(text) is not None:
+                    matched_kb.append(entry)
+                    if len(matched_kb) >= max_matches:
+                        break
+            return matched_kb
 
         rows = await self._db.fetchall(
             f"""
@@ -2550,8 +2634,15 @@ class MemoryStore:
 
     async def get_summary_counts(self) -> dict[str, int]:
         """Return aggregate row counts across memory tables for the WebUI."""
+        has_jargon = await self._table_exists("group_jargon")
+        has_kb = (not has_jargon) and await self._table_exists("kb_entity")
+        jargon_sub = (
+            "(SELECT COUNT(*) FROM group_jargon)"
+            if has_jargon
+            else ("(SELECT COUNT(*) FROM kb_entity)" if has_kb else "0")
+        )
         row = await self._db.fetchone(
-            """
+            f"""
             SELECT
                 (SELECT COUNT(*) FROM memory_items WHERE status = 'active')
                     AS active_items,
@@ -2559,7 +2650,7 @@ class MemoryStore:
                     AS superseded_items,
                 (SELECT COUNT(*) FROM group_profiles) AS groups_count,
                 (SELECT COUNT(*) FROM user_profiles) AS users_count,
-                (SELECT COUNT(*) FROM group_jargon) AS jargon_count
+                {jargon_sub} AS jargon_count
             """
         )
         if row is None:
@@ -2603,13 +2694,23 @@ class MemoryStore:
         like_pat = f"%{escaped_q}%" if escaped_q else ""
 
         counts = await self.get_summary_counts()
+        has_jargon = await self._table_exists("group_jargon")
+        has_kb = (not has_jargon) and await self._table_exists("kb_entity")
 
+        jargon_gid_union = (
+            "UNION SELECT group_id AS gid FROM group_jargon"
+            if has_jargon
+            else (
+                "UNION SELECT scope AS gid FROM kb_entity WHERE scope != 'global'"
+                if has_kb
+                else ""
+            )
+        )
         gid_rows = await self._db.fetchall(
-            """
+            f"""
             SELECT DISTINCT gid FROM (
                 SELECT group_id AS gid FROM group_profiles
-                UNION
-                SELECT group_id AS gid FROM group_jargon
+                {jargon_gid_union}
                 UNION
                 SELECT source_group_id AS gid FROM memory_items
                 WHERE source_group_id IS NOT NULL AND length(trim(source_group_id)) > 0
@@ -2733,37 +2834,74 @@ class MemoryStore:
             for r in grp_rows
         ]
 
-        # 3. group_jargon
-        jrg_where: list[str] = []
-        jrg_params: list[Any] = []
-        if norm_gid:
-            jrg_where.append("group_id = ?")
-            jrg_params.append(norm_gid)
-        if like_pat:
-            jrg_where.append(
-                "(LOWER(group_id) LIKE ? ESCAPE '\\' "
-                "OR LOWER(term) LIKE ? ESCAPE '\\' "
-                "OR LOWER(meaning) LIKE ? ESCAPE '\\')"
+        # 3. group_jargon (or kb_entity after PR2 migration)
+        jargon: list[dict[str, Any]] = []
+        if has_jargon:
+            jrg_where: list[str] = []
+            jrg_params: list[Any] = []
+            if norm_gid:
+                jrg_where.append("group_id = ?")
+                jrg_params.append(norm_gid)
+            if like_pat:
+                jrg_where.append(
+                    "(LOWER(group_id) LIKE ? ESCAPE '\\' "
+                    "OR LOWER(term) LIKE ? ESCAPE '\\' "
+                    "OR LOWER(meaning) LIKE ? ESCAPE '\\')"
+                )
+                jrg_params.extend([like_pat] * 3)
+            jrg_sql = f"SELECT {_JARGON_COLUMNS} FROM group_jargon"
+            if jrg_where:
+                jrg_sql += " WHERE " + " AND ".join(jrg_where)
+            jrg_sql += " ORDER BY updated_at DESC, confidence DESC LIMIT ?"
+            jrg_params.append(norm_limit)
+            jrg_rows = await self._db.fetchall(jrg_sql, tuple(jrg_params))
+            jargon = [
+                {
+                    "id": int(r["id"]),
+                    "group_id": str(r["group_id"]),
+                    "term": str(r["term"]),
+                    "meaning": str(r["meaning"]),
+                    "confidence": float(r["confidence"]),
+                    "evidence_count": int(r["evidence_count"]),
+                    "updated_at": int(r["updated_at"]),
+                }
+                for r in jrg_rows
+            ]
+        elif has_kb:
+            jrg_where = []
+            jrg_params = []
+            if norm_gid:
+                jrg_where.append("scope = ?")
+                jrg_params.append(norm_gid)
+            if like_pat:
+                jrg_where.append(
+                    "(LOWER(scope) LIKE ? ESCAPE '\\' "
+                    "OR LOWER(name) LIKE ? ESCAPE '\\' "
+                    "OR LOWER(card) LIKE ? ESCAPE '\\')"
+                )
+                jrg_params.extend([like_pat] * 3)
+            jrg_sql = (
+                "SELECT id, scope, name, card, basis, verified_at, updated_at "
+                "FROM kb_entity"
             )
-            jrg_params.extend([like_pat] * 3)
-        jrg_sql = f"SELECT {_JARGON_COLUMNS} FROM group_jargon"
-        if jrg_where:
-            jrg_sql += " WHERE " + " AND ".join(jrg_where)
-        jrg_sql += " ORDER BY updated_at DESC, confidence DESC LIMIT ?"
-        jrg_params.append(norm_limit)
-        jrg_rows = await self._db.fetchall(jrg_sql, tuple(jrg_params))
-        jargon = [
-            {
-                "id": int(r["id"]),
-                "group_id": str(r["group_id"]),
-                "term": str(r["term"]),
-                "meaning": str(r["meaning"]),
-                "confidence": float(r["confidence"]),
-                "evidence_count": int(r["evidence_count"]),
-                "updated_at": int(r["updated_at"]),
-            }
-            for r in jrg_rows
-        ]
+            if jrg_where:
+                jrg_sql += " WHERE " + " AND ".join(jrg_where)
+            jrg_sql += " ORDER BY updated_at DESC LIMIT ?"
+            jrg_params.append(norm_limit)
+            jrg_rows = await self._db.fetchall(jrg_sql, tuple(jrg_params))
+            jargon = [
+                {
+                    "id": int(r["id"]),
+                    "group_id": str(r["scope"]),
+                    "term": str(r["name"]),
+                    "meaning": str(r["card"]),
+                    "basis": str(r["basis"]),
+                    "confidence": 1.0 if r["verified_at"] is not None else 0.0,
+                    "evidence_count": 1,
+                    "updated_at": int(r["updated_at"]),
+                }
+                for r in jrg_rows
+            ]
 
         # 4. user_profiles
         usr_where: list[str] = []

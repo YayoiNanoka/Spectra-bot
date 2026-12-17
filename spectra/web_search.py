@@ -9,6 +9,8 @@ and concurrency-safe per-provider API key rotation with failover.
 from __future__ import annotations
 
 import asyncio
+import copy
+import inspect
 import json
 import logging
 import re
@@ -17,6 +19,7 @@ import unicodedata
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from typing import Any, Self
 from urllib.parse import quote, quote_plus, urlsplit
@@ -98,6 +101,48 @@ def norm(text: str) -> str:
         for ch in folded
         if not (ch.isspace() or unicodedata.category(ch).startswith("P"))
     )
+
+
+SEARCH_SUBJECT_MIN_CHARS = 2
+SEARCH_SUBJECT_MAX_CHARS = 12
+
+
+@dataclass(slots=True, frozen=True)
+class WebSearchContext:
+    """Per-turn context attached via ContextVar for KB search evidence logging."""
+
+    group_id: str | None = None
+    user_id: str = ""
+    msg_id: int | None = None
+
+
+web_search_context: ContextVar[WebSearchContext | None] = ContextVar(
+    "spectra_web_search_context",
+    default=None,
+)
+
+
+def resolve_search_subject(raw_subject: Any, query: str) -> str:
+    """Validate required ``subject`` (2–12 chars); fallback to ``query`` with log."""
+    cleaned_q = str(query or "").strip()
+    if isinstance(raw_subject, str):
+        cleaned_s = raw_subject.strip()
+        if SEARCH_SUBJECT_MIN_CHARS <= len(cleaned_s) <= SEARCH_SUBJECT_MAX_CHARS:
+            return cleaned_s
+        logger.warning(
+            "Invalid web_search subject %r (len=%d, expected %d..%d); "
+            "falling back to query.",
+            cleaned_s,
+            len(cleaned_s),
+            SEARCH_SUBJECT_MIN_CHARS,
+            SEARCH_SUBJECT_MAX_CHARS,
+        )
+    else:
+        logger.warning(
+            "Missing/non-string web_search subject (type=%s); falling back to query.",
+            type(raw_subject).__name__,
+        )
+    return cleaned_q
 
 
 class WebCache:
@@ -623,11 +668,13 @@ class WebSearchToolkit:
         cache_ttl_sec: int = DEFAULT_WEB_CACHE_TTL_SEC,
         cache_retention_sec: int = DEFAULT_WEB_CACHE_RETENTION_SEC,
         wall_clock_fn: Callable[[], float] | None = None,
+        on_search_evidence: Callable[..., Any] | None = None,
     ) -> None:
         self._config = config
         self._http_client = http_client
         self._owns_client = http_client is None
         self._closed = False
+        self._on_search_evidence = on_search_evidence
         self._cache: WebCache | None = (
             WebCache(
                 db,
@@ -675,9 +722,11 @@ class WebSearchToolkit:
             return 0
         return await self._cache.cleanup(retention_sec=retention_sec, now=now)
 
+    def set_search_evidence_callback(self, callback: Callable[..., Any] | None) -> None:
+        """Attach or replace the callback invoked to record KB ``search`` evidence."""
+        self._on_search_evidence = callback
+
     def _wrap_search_tool(self, spec: ToolSpec) -> ToolSpec:
-        if self._cache is None:
-            return spec
         meta = _CACHEABLE_SEARCH_TOOLS.get(spec.name)
         if meta is None:
             return spec
@@ -685,9 +734,61 @@ class WebSearchToolkit:
         orig_handler = spec.handler
         cache = self._cache
 
-        async def _cached_handler(**kwargs: Any) -> Any:
+        # Inject required short `subject` parameter (2-12 chars) into tool schema.
+        params = (
+            copy.deepcopy(spec.parameters) if isinstance(spec.parameters, dict) else {}
+        )
+        props = params.setdefault("properties", {})
+        if isinstance(props, dict) and "subject" not in props:
+            props["subject"] = {
+                "type": "string",
+                "description": (
+                    "2–12 字的核心查询词条（用于知识库证据归档，如“杀戮尖塔2”“煤球”）。"
+                ),
+                "minLength": SEARCH_SUBJECT_MIN_CHARS,
+                "maxLength": SEARCH_SUBJECT_MAX_CHARS,
+            }
+        req = params.get("required")
+        if isinstance(req, list):
+            if "subject" not in req:
+                req.append("subject")
+        else:
+            params["required"] = [query_arg, "subject"]
+
+        async def _wrapped_handler(**kwargs: Any) -> Any:
+            raw_subject = kwargs.pop("subject", None)
             raw_query = kwargs.get(query_arg)
-            if not isinstance(raw_query, str) or not raw_query.strip():
+            query_str = str(raw_query).strip() if isinstance(raw_query, str) else ""
+            if query_str:
+                resolved_subject = resolve_search_subject(raw_subject, query_str)
+                cb = self._on_search_evidence
+                ctx = web_search_context.get()
+                if (
+                    cb is not None
+                    and ctx is not None
+                    and ctx.group_id
+                    and resolved_subject
+                ):
+                    try:
+                        maybe = cb(
+                            group_id=ctx.group_id,
+                            subject=resolved_subject,
+                            user_id=ctx.user_id,
+                            msg_id=ctx.msg_id,
+                            provider=provider_key,
+                        )
+                        if inspect.isawaitable(maybe):
+                            await maybe
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        logger.warning(
+                            "Failed to record KB search evidence (provider=%s).",
+                            provider_key,
+                            exc_info=True,
+                        )
+
+            if cache is None or not isinstance(raw_query, str) or not raw_query.strip():
                 return await orig_handler(**kwargs)
             extra_keys = {
                 k
@@ -702,7 +803,7 @@ class WebSearchToolkit:
                 lambda: orig_handler(**kwargs),
             )
 
-        return replace(spec, handler=_cached_handler)
+        return replace(spec, parameters=params, handler=_wrapped_handler)
 
     def _get_http_client(self) -> httpx.AsyncClient:
         if self._closed:
@@ -777,7 +878,7 @@ class WebSearchToolkit:
                 self._build_serpapi_finance_search_tool(),
                 self._build_serpapi_scholar_search_tool(),
             )
-        if not tools or self._cache is None:
+        if not tools:
             return tools
         return tuple(self._wrap_search_tool(spec) for spec in tools)
 

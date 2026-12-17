@@ -1303,7 +1303,7 @@ async def test_fullstack_e2e_four_act_lifecycle(tmp_path: Path) -> None:
             assert private_shanghai_mem.source_group_id is None
             assert private_shanghai_mem.embedding is not None
             assert await count_rows("SELECT COUNT(*) FROM group_profiles") == 0
-            assert await count_rows("SELECT COUNT(*) FROM group_jargon") == 0
+            assert await count_rows("SELECT COUNT(*) FROM kb_entity") == 0
 
             # DM Episode 3 (> 60m idle) freezes private profile into system prompt.
             t_dm_3 = t_dm_2 + 70 * 60
@@ -1485,6 +1485,16 @@ async def test_fullstack_e2e_four_act_lifecycle(tmp_path: Path) -> None:
             assert kyoto_mem.embedding is not None
             assert gaming_mem.evidence_count == 1
 
+            # PR2: un-anchored jargon_ops cannot bypass KB gate; seed anchor card.
+            assert bot.kb_store is not None
+            assert await bot.memory_store.list_group_jargon(str(GROUP_ID)) == []
+            await bot.kb_store.upsert_entity(
+                scope=str(GROUP_ID),
+                name="拉满",
+                card="通宵排位上分",
+                basis="anchor",
+                verified=True,
+            )
             jargon_list = await bot.memory_store.list_group_jargon(str(GROUP_ID))
             assert len(jargon_list) == 1
             assert jargon_list[0].term == "拉满"
