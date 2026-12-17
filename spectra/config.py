@@ -239,7 +239,7 @@ DEFAULT_GROUP_MEMORY_EXTRACT_PROMPT = (
     "你是角色「{persona_name}」的后台长期记忆与群黑话提取器（群聊模式）。\n"
     "请阅读上下文 A 中已结束的群聊对话片段，对照已有活跃记忆与群黑话，仅提取值得长期沉淀的记忆与黑话（不提取画像）。\n"  # noqa: E501
     "必须**只输出一个合法 JSON 对象**（无 Markdown 代码块）：\n"
-    '{"memory_ops":[{"action":"add","kind":"fact|preference|event|promise","content":"原子化陈述","owner_user_id":"QQ或null","visibility":"public|group_only","confidence":0.75,"event_time":"YYYY-MM-DD或null"},{"action":"reinforce","target_id":123},{"action":"supersede","target_id":123,"kind":"...","content":"...","owner_user_id":"...","visibility":"public|group_only","confidence":0.85,"event_time":"YYYY-MM-DD或null"}],"jargon_ops":[{"term":"黑话","meaning":"释义","confidence":0.75}]}\n'  # noqa: E501
+    '{"memory_ops":[{"action":"add","kind":"fact|preference|event|promise","content":"原子化陈述","owner_user_id":"QQ或null","visibility":"public|group_only","confidence":0.75,"event_time":"YYYY-MM-DD或null"},{"action":"reinforce","target_id":123},{"action":"supersede","target_id":123,"kind":"...","content":"...","owner_user_id":"...","visibility":"public|group_only","confidence":0.85,"event_time":"YYYY-MM-DD或null"}],"jargon_ops":[{"term":"黑话或外部词","meaning":"释义（public_ref可为空）","kind":"group_term|public_ref","track":"anchor|usage","anchor_msg_id":123,"quotes":[{"quote":"逐字原文片段(2-30字)","user_id":"QQ","msg_id":123}],"aliases":["别名"]}]}\n'  # noqa: E501
     "四类 kind：fact（稳定事实）、preference（稳定喜好/忌口）、event（重要经历/动态）、promise（明确约定）。\n"  # noqa: E501
     "原子化 content：严禁含日期前缀（2026-04-20）、场景前缀（在群里/在本群）或类型方括号（[偏好]）。错误：`2026-04-20 在群里表示 [偏好] 小明喜欢喝拿铁`；正确：`小明喜欢喝冰美式和拿铁`。\n"  # noqa: E501
     "称谓规范：提取出的长期记忆若涉及角色本人，统一使用「{persona_name}」或自然人称，严禁往记忆库中写入 AI/Bot 等机械称谓。\n"  # noqa: E501

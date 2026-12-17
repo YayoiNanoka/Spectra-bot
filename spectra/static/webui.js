@@ -13343,6 +13343,8 @@ async function saveKbEditor() {
   if (res && res.ok) {
     closeKbEditor();
     await loadKbEntities();
+  } else {
+    showToast((res && res.data && res.data.detail) || "保存知识卡片失败。", "error");
   }
 }
 
@@ -13426,7 +13428,11 @@ async function loadKbEntities() {
       btnVer.textContent = "核实";
       btnVer.addEventListener("click", async () => {
         const r = await apiFetch(`/api/kb/entities/${ent.id}/verify`, { method: "POST" });
-        if (r && r.ok) await loadKbEntities();
+        if (r && r.ok) {
+          await loadKbEntities();
+        } else {
+          showToast((r && r.data && r.data.detail) || "核实知识卡片失败。", "error");
+        }
       });
       actions.appendChild(btnVer);
     }
@@ -13436,7 +13442,11 @@ async function loadKbEntities() {
     btnDel.textContent = "删除(Veto)";
     btnDel.addEventListener("click", async () => {
       const r = await apiFetch(`/api/kb/entities/${ent.id}`, { method: "DELETE" });
-      if (r && r.ok) await loadKbEntities();
+      if (r && r.ok) {
+        await loadKbEntities();
+      } else {
+        showToast((r && r.data && r.data.detail) || "删除知识卡片失败。", "error");
+      }
     });
     actions.appendChild(btnDel);
     head.appendChild(left);
@@ -13487,7 +13497,11 @@ async function loadKbVetoes() {
     btnUndo.textContent = "取消屏蔽";
     btnUndo.addEventListener("click", async () => {
       const r = await apiFetch(`/api/kb/vetoes/${v.id}`, { method: "DELETE" });
-      if (r && r.ok) await loadKbVetoes();
+      if (r && r.ok) {
+        await loadKbVetoes();
+      } else {
+        showToast((r && r.data && r.data.detail) || "取消屏蔽失败。", "error");
+      }
     });
     row.appendChild(label);
     row.appendChild(btnUndo);

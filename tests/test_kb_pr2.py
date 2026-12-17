@@ -935,3 +935,449 @@ async def test_webui_kb_crud_auto_manual_and_veto(tmp_path: Path) -> None:
             vid = vetoes[0]["id"]
             r_unveto = await client.delete(f"/api/kb/vetoes/{vid}", headers=headers)
             assert r_unveto.status_code == 200
+
+            # P1-4: update_entity same-scope alias conflict returns 400.
+            ra = await client.post(
+                "/api/kb/entities",
+                json={"scope": "g1", "name": "甲词", "card": "释义甲"},
+                headers=headers,
+            )
+            rb = await client.post(
+                "/api/kb/entities",
+                json={"scope": "g1", "name": "乙词", "card": "释义乙"},
+                headers=headers,
+            )
+            assert ra.status_code == 201 and rb.status_code == 201
+            id_b = (await rb.get_json())["entity"]["id"]
+            r_conf = await client.put(
+                f"/api/kb/entities/{id_b}",
+                json={"aliases": ["甲词"]},
+                headers=headers,
+            )
+            assert r_conf.status_code == 400
+
+
+# ---------------------------------------------------------------------------
+# 7. PR #77 Review Regressions (P0-1, P0-2, P1-1..P1-5)
+# ---------------------------------------------------------------------------
+
+
+async def test_p0_1_real_embedding_client_model_filter_and_layer3_margin() -> None:
+    import json as _json
+
+    from spectra.config import EmbeddingConfig
+    from spectra.embedding import EmbeddingClient, pack_normalized_vector
+    from spectra.kb import parse_msg_id
+
+    assert parse_msg_id(42) == 42
+    assert parse_msg_id("#42") == 42
+    assert parse_msg_id("not-an-id") is None
+
+    embed_calls: list[dict[str, Any]] = []
+
+    def _emb_handler(request: httpx.Request) -> httpx.Response:
+        body = _json.loads(request.content)
+        embed_calls.append(body)
+        inputs = body["input"]
+        if isinstance(inputs, str):
+            inputs = [inputs]
+        data = []
+        for i, txt in enumerate(inputs):
+            if "更新后" in txt or "语义甲" in txt:
+                vec = [1.0, 0.0, 0.0, 0.0]
+            else:
+                vec = [0.0, 1.0, 0.0, 0.0]
+            data.append({"index": i, "embedding": vec})
+        return httpx.Response(200, json={"data": data})
+
+    emb_cfg = EmbeddingConfig(
+        base_url="https://embed.example.test/v1",
+        api_key="sk-test",
+        model="text-embedding-v4",
+        dimensions=4,
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_emb_handler)) as http:
+        client = EmbeddingClient(emb_cfg, http_client=http)
+        async with Database(":memory:") as db:
+            kb = KnowledgeBase(
+                db,
+                KBConfig(
+                    kb_vector_shadow_only=True,
+                    vector_min_score=0.5,
+                    vector_min_margin=0.05,
+                    max_inject_cards=1,
+                ),
+                embedding_client=client,
+            )
+            await kb.init()
+
+            # Insert stale old-dimension/old-model vector directly (must be filtered).
+            old_blob, _ = pack_normalized_vector([1.0, 0.0, 0.0])
+            await kb.upsert_entity(
+                scope="g1",
+                name="旧维度卡",
+                card="旧模型",
+                basis="web",
+                embedding=old_blob,
+                embedding_model="legacy:3",
+                now=100,
+            )
+
+            # Create verified entity with compute_embedding=True -> calls embed_one.
+            eid, _ = await kb.upsert_entity(
+                scope="g1",
+                name="语义甲",
+                card="初始",
+                basis="anchor",
+                verified=True,
+                compute_embedding=True,
+                now=200,
+            )
+            ent = await kb.get_entity(eid)
+            assert ent is not None and ent.embedding is not None
+            assert ent.embedding_model == "text-embedding-v4:4:asym"
+
+            # Query with real EmbeddingClient.embed_one -> .blob works end-to-end.
+            q_res = await client.embed_one("语义甲查询", text_type="query")
+            assert q_res is not None
+            rec = await kb.recall("g1", "无关文本", query_embedding=q_res.blob)
+            assert rec.entities == ()
+            assert len(rec.vector_shadow_trace) == 1
+            assert rec.vector_shadow_trace[0]["entity_id"] == eid
+            assert rec.vector_shadow_trace[0]["would_inject"] is True
+
+            # Ambiguous tie: rank 1 (0.707) vs rank 2 (0.707) -> neither injected!
+            v_a, _ = pack_normalized_vector([1.0, 0.0, 0.0, 0.0])
+            v_b, _ = pack_normalized_vector([0.0, 1.0, 0.0, 0.0])
+            await kb.upsert_entity(
+                scope="g2",
+                name="并列甲",
+                card="甲",
+                basis="web",
+                embedding=v_a,
+                embedding_model="text-embedding-v4:4:asym",
+                now=300,
+            )
+            await kb.upsert_entity(
+                scope="g2",
+                name="并列乙",
+                card="乙",
+                basis="web",
+                embedding=v_b,
+                embedding_model="text-embedding-v4:4:asym",
+                now=300,
+            )
+            rec_tie = await kb.recall(
+                "g2", "无关", query_embedding=[0.7071, 0.7071, 0.0, 0.0]
+            )
+            assert len(rec_tie.vector_shadow_trace) == 2
+            assert all(not t["would_inject"] for t in rec_tie.vector_shadow_trace)
+
+            # Edit card clears & recomputes embedding outside tx.
+            upd = await kb.update_entity(eid, card="更新后正文", now=400)
+            assert upd is not None and upd.embedding is not None
+            assert upd.basis == "manual"
+
+
+async def test_p0_2_consolidator_to_kb_anchor_usage_public_ref() -> None:
+    import json as _json
+
+    from spectra.config import LLMConfig
+    from spectra.consolidation import MemoryConsolidator
+    from spectra.llm import LLMClient
+    from spectra.messages import MessageStore
+    from spectra.sessions import ClosedEpisode, SessionStore
+
+    # validate_usage_quotes must not match msg with msg_id=None when req_mid is set.
+    ok, _, _ = validate_usage_quotes(
+        [{"quote": "测试片段", "msg_id": 10}],
+        [KBSourceMessage(None, "u1", "user", "测试片段原文", 100)],
+        term="测试",
+    )
+    assert not ok
+
+    cfg = AppConfig(
+        llm=LLMConfig(
+            base_url="https://llm.example.test/v1",
+            api_key="sk-test",
+            model="gpt-4o",
+        )
+    )
+    t0 = _ts(2026, 12, 10, 12)
+    t1 = _ts(2026, 12, 11, 12)
+    seen_prompts: list[str] = []
+    call_idx = 0
+
+    def _llm_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal call_idx
+        body = _json.loads(request.content)
+        seen_prompts.append(body["messages"][0]["content"])
+        call_idx += 1
+        if call_idx == 1:
+            content = _json.dumps(
+                {
+                    "memory_ops": [],
+                    "jargon_ops": [
+                        {
+                            "term": "锚点词",
+                            "meaning": "群内显式定义的词",
+                            "kind": "group_term",
+                            "track": "anchor",
+                            "anchor_msg_id": "#1",
+                        },
+                        {
+                            "term": "外部词",
+                            "meaning": "",
+                            "kind": "public_ref",
+                        },
+                        {
+                            "term": "用法词",
+                            "meaning": "群内习惯用语",
+                            "kind": "group_term",
+                            "track": "usage",
+                            "quotes": [
+                                {
+                                    "quote": "今天又用用法词了",
+                                    "user_id": "u1",
+                                    "msg_id": 1,
+                                },
+                                {
+                                    "quote": "用法词确实顺口",
+                                    "user_id": "u2",
+                                    "msg_id": "#2",
+                                },
+                            ],
+                        },
+                    ],
+                },
+                ensure_ascii=False,
+            )
+        else:
+            content = '{"observations":[]}'
+        return httpx.Response(
+            200,
+            json={
+                "id": "c1",
+                "object": "chat.completion",
+                "created": t0,
+                "model": "gpt-4o",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": content},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 10},
+            },
+        )
+
+    async with Database(":memory:") as db:
+        ms = MessageStore(db)
+        await ms.init()
+        ss = SessionStore(db, ms, cfg.session)
+        await ss.init()
+        mem = MemoryStore(db, cfg.memory)
+        await mem.init()
+        kb = KnowledgeBase(db, cfg.kb)
+        await kb.init()
+
+        m1 = await ms.append_message(
+            group_id="g1",
+            user_id="u1",
+            sender_name="甲",
+            role="user",
+            content="锚点词就是群内显式定义的词，今天又用用法词了",
+            created_at=t0,
+        )
+        m2 = await ms.append_message(
+            group_id="g1",
+            user_id="u2",
+            sender_name="乙",
+            role="user",
+            content="外部词挺火的，用法词确实顺口",
+            created_at=t1,
+        )
+        from openai import AsyncOpenAI
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(_llm_handler)
+        ) as http:
+            sdk_client = AsyncOpenAI(
+                api_key=cfg.llm.api_key,
+                base_url=cfg.llm.base_url,
+                http_client=http,
+                max_retries=0,
+            )
+            llm = LLMClient(cfg.llm, openai_client=sdk_client)
+            cons = MemoryConsolidator(
+                config=cfg,
+                message_store=ms,
+                session_store=ss,
+                memory_store=mem,
+                llm_client=llm,
+                kb=kb,
+            )
+            ep = ClosedEpisode(
+                session_key="group:g1",
+                group_id="g1",
+                user_id="u1",
+                episode_id=1,
+                start_msg_id=m1,
+                end_msg_id=m2,
+                closed_at=t1 + 60,
+            )
+            res = await cons.consolidate_episode(ep)
+        assert f"#{m1}" in seen_prompts[0]
+        assert f"#{m2}" in seen_prompts[0]
+        assert res.jargon_upserted == 2
+        ents, total = await kb.list_entities(scope="g1", verified=True)
+        assert total == 2
+        assert {e.name for e in ents} == {"锚点词", "用法词"}
+        ev_pub = await db.fetchone(
+            "SELECT kind, ref FROM kb_evidence WHERE term_norm = ?",
+            (norm("外部词"),),
+        )
+        assert ev_pub is not None and ev_pub["kind"] == "search"
+
+
+async def test_p1_1_to_p1_3_guardrails() -> None:
+    async with Database(":memory:") as db:
+        kb = KnowledgeBase(db)
+        await kb.init()
+        t0 = _ts(2026, 12, 10, 12)
+
+        # P1-1: unverified candidate cannot overwrite verified web card.
+        wid, _ = await kb.upsert_entity(
+            scope="g1", name="权威词", card="百科原义", basis="web", now=t0
+        )
+        await kb.upsert_entity(
+            scope="g1",
+            name="权威词",
+            card="单人瞎猜",
+            basis="usage",
+            verified=False,
+            now=t0 + 1,
+        )
+        ent = await kb.get_entity(wid)
+        assert ent is not None and ent.card == "百科原义" and ent.basis == "web"
+
+        # Verified usage also cannot downgrade verified web card.
+        await kb.upsert_entity(
+            scope="g1",
+            name="权威词",
+            card="用法降级尝试",
+            basis="usage",
+            verified=True,
+            now=t0 + 2,
+        )
+        ent = await kb.get_entity(wid)
+        assert ent is not None and ent.basis == "web"
+
+        # P1-2: anchor rejects hedged & learner original human message.
+        r_hedge = await kb.ingest_group_candidate(
+            group_id="g1",
+            term="猜测词",
+            meaning="去掉猜测词后的断言",
+            track="anchor",
+            anchor_msg=KBSourceMessage(1, "u1", "user", "大概是某个梗吧我不确定", t0),
+            now=t0,
+        )
+        assert r_hedge.status == "rejected" and r_hedge.reason == "anchor_source_hedged"
+
+        r_learn = await kb.ingest_group_candidate(
+            group_id="g1",
+            term="生词",
+            meaning="断言",
+            track="anchor",
+            anchor_msg=KBSourceMessage(2, "u1", "user", "我不懂生词的意思", t0),
+            now=t0,
+        )
+        assert r_learn.status == "rejected" and r_learn.reason == "anchor_from_learner"
+
+        # P1-3: empty snippets do NOT pass check_web_sources_gate.
+        ok, _, _, _ = check_web_sources_gate(
+            [
+                WebSource("https://a.example.com/1", "", ""),
+                WebSource("https://b.example.org/2", "", ""),
+            ],
+            whitelist=[],
+            blacklist=[],
+        )
+        assert not ok
+
+        # P1-3: empty filter_web_aliases rejected (no_valid_aliases).
+        wl_src = [WebSource("https://store.steampowered.com/app/1", "游戏", "简介")]
+        r_alias = await kb.ingest_web_entity(
+            trigger_group_id="g1",
+            query="游戏",
+            canonical_name="A",
+            card="通用词",
+            sources=wl_src,
+            same_referent="yes",
+            now=t0,
+        )
+        assert r_alias.status == "rejected" and r_alias.reason == "no_valid_aliases"
+
+        # P1-3: veto checked on canonical_name (not just query).
+        await kb.add_veto("*", "被禁规范名", now=t0)
+        r_veto = await kb.ingest_web_entity(
+            trigger_group_id="g1",
+            query="新查询词",
+            canonical_name="被禁规范名",
+            card="说明",
+            sources=wl_src,
+            same_referent="yes",
+            now=t0 + 1,
+        )
+        assert r_veto.status == "rejected" and r_veto.reason == "vetoed"
+
+        # P1-3: non-authoritative single-group web does NOT overwrite global.
+        gid_ent, _ = await kb.upsert_entity(
+            scope="global", name="共享词", card="全局权威释义", basis="web", now=t0
+        )
+        indep = [
+            WebSource("https://alpha.example.com/1", "A", "独立摘要甲内容完全不同"),
+            WebSource("https://beta.example.org/2", "B", "另一篇评测乙讲述全新角度"),
+        ]
+        r_local = await kb.ingest_web_entity(
+            trigger_group_id="g1",
+            query="共享词",
+            canonical_name="共享词",
+            card="单群非权威覆写",
+            sources=indep,
+            same_referent="yes",
+            now=t0 + 2,
+        )
+        assert r_local.entity_id != gid_ent
+        glob_after = await kb.get_entity(gid_ent)
+        assert glob_after is not None and glob_after.card == "全局权威释义"
+
+        # P1-3: vector merge must NOT cross into another group g2.
+        from spectra.embedding import pack_normalized_vector
+
+        v_same, _ = pack_normalized_vector([1.0, 0.0, 0.0, 0.0])
+        g2_id, _ = await kb.upsert_entity(
+            scope="g2",
+            name="他群私有",
+            card="私有",
+            basis="web",
+            embedding=v_same,
+            now=t0,
+        )
+
+        async def _always_same(_ent: Any) -> bool:
+            return True
+
+        r_cross = await kb.ingest_web_entity(
+            trigger_group_id="g1",
+            query="本群新词",
+            canonical_name="本群新词",
+            card="本群说明",
+            sources=indep,
+            same_referent="yes",
+            embedding=[1.0, 0.0, 0.0, 0.0],
+            same_referent_merge_fn=_always_same,
+            now=t0 + 3,
+        )
+        assert r_cross.entity_id != g2_id

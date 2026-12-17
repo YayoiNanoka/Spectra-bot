@@ -461,7 +461,8 @@ class MemoryConsolidator:
                 lines.append(f"[{ts_str}] {persona_name}(你): {rec.content}")
             elif is_group:
                 lines.append(
-                    f"[{ts_str}] {rec.sender_name}({rec.user_id}): {rec.content}"
+                    f"[{ts_str}] #{rec.id} {rec.sender_name}({rec.user_id}): "
+                    f"{rec.content}"
                 )
             else:
                 lines.append(f"[{ts_str}] User({rec.user_id}): {rec.content}")
@@ -948,7 +949,7 @@ class MemoryConsolidator:
 
         if is_group and self._kb is not None and self._config.kb.enabled:
             assert episode.group_id is not None
-            from spectra.kb import KBSourceMessage
+            from spectra.kb import KBSourceMessage, parse_msg_id
 
             kb_source_msgs = [
                 KBSourceMessage(
@@ -975,16 +976,17 @@ class MemoryConsolidator:
                     continue
                 raw_term = raw_jargon.get("term")
                 raw_meaning = raw_jargon.get("meaning")
-                if (
-                    not isinstance(raw_term, str)
-                    or not raw_term.strip()
-                    or not isinstance(raw_meaning, str)
-                    or not raw_meaning.strip()
-                ):
-                    logger.warning("Skipping jargon_op missing valid term/meaning.")
-                    continue
                 raw_kind = str(raw_jargon.get("kind") or "group_term").strip()
                 cand_kind = "public_ref" if raw_kind == "public_ref" else "group_term"
+                meaning_str = (
+                    raw_meaning.strip() if isinstance(raw_meaning, str) else ""
+                )
+                if not isinstance(raw_term, str) or not raw_term.strip():
+                    logger.warning("Skipping jargon_op missing valid term.")
+                    continue
+                if cand_kind != "public_ref" and not meaning_str:
+                    logger.warning("Skipping jargon_op missing valid meaning.")
+                    continue
                 raw_track = str(raw_jargon.get("track") or "usage").strip()
                 cand_track = "anchor" if raw_track == "anchor" else "usage"
                 raw_quotes = raw_jargon.get("quotes")
@@ -997,11 +999,11 @@ class MemoryConsolidator:
                 )
                 anchor_msg = None
                 if cand_track == "anchor":
-                    raw_anchor_mid = raw_jargon.get("anchor_msg_id")
-                    if raw_anchor_mid is not None:
+                    parsed_anchor_mid = parse_msg_id(raw_jargon.get("anchor_msg_id"))
+                    if parsed_anchor_mid is not None:
                         for sm in kb_source_msgs:
-                            if sm.msg_id is not None and int(sm.msg_id) == int(
-                                raw_anchor_mid
+                            if sm.msg_id is not None and int(sm.msg_id) == (
+                                parsed_anchor_mid
                             ):
                                 anchor_msg = sm
                                 break
@@ -1009,7 +1011,7 @@ class MemoryConsolidator:
                     kb_res = await self._kb.ingest_group_candidate(
                         group_id=episode.group_id,
                         term=raw_term.strip(),
-                        meaning=raw_meaning.strip(),
+                        meaning=meaning_str,
                         kind=cand_kind,
                         track=cand_track,
                         source_messages=kb_source_msgs,

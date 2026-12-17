@@ -476,6 +476,19 @@ def is_rebuttal_text(text: str) -> bool:
     return _REBUTTAL_RE.search(str(text or "")) is not None
 
 
+def parse_msg_id(raw: Any) -> int | None:
+    """Safely parse a message ID (int, ``'123'``, or ``'#123'``) without raising."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw if raw >= 0 else None
+    if isinstance(raw, str):
+        cleaned = raw.strip().lstrip("#").strip()
+        if cleaned.isdigit():
+            return int(cleaned)
+    return None
+
+
 def validate_usage_quotes(
     quotes: Sequence[Mapping[str, Any]],
     source_messages: Sequence[KBSourceMessage],
@@ -517,12 +530,18 @@ def validate_usage_quotes(
             continue
 
         req_uid = str(raw_q.get("user_id") or "").strip()
-        req_mid = raw_q.get("msg_id")
+        raw_mid = raw_q.get("msg_id")
+        req_mid: int | None = None
+        if raw_mid is not None:
+            req_mid = parse_msg_id(raw_mid)
+            if req_mid is None:
+                last_reject = "quote_invalid_msg_id"
+                continue
 
         matched_msg: KBSourceMessage | None = None
         for msg in human_msgs:
-            if req_mid is not None and msg.msg_id is not None:
-                if int(msg.msg_id) != int(req_mid):
+            if req_mid is not None:
+                if msg.msg_id is None or int(msg.msg_id) != req_mid:
                     continue
             if req_uid and str(msg.user_id).strip() != req_uid:
                 continue
@@ -683,13 +702,16 @@ def check_web_sources_gate(
     if len(dom_sources) < 2:
         return False, False, "insufficient_distinct_domains", []
 
-    # Find at least one pair with independent snippets (Jaccard < threshold).
+    # Find at least one pair with non-empty, independent snippets (Jaccard < threshold).
     for i in range(len(dom_sources)):
+        text_i = dom_sources[i].snippet or dom_sources[i].title
+        if not norm(text_i):
+            continue
         for j in range(i + 1, len(dom_sources)):
-            sim = char_3gram_jaccard(
-                dom_sources[i].snippet or dom_sources[i].title,
-                dom_sources[j].snippet or dom_sources[j].title,
-            )
+            text_j = dom_sources[j].snippet or dom_sources[j].title
+            if not norm(text_j):
+                continue
+            sim = char_3gram_jaccard(text_i, text_j)
             if sim < jaccard_threshold:
                 return True, False, "multi_domain_independent", dom_sources
 
@@ -1119,31 +1141,49 @@ class KnowledgeBase:
     async def _compute_doc_embedding(
         self, name: str, card: str
     ) -> tuple[bytes | None, str | None]:
+        """Compute document embedding via ``EmbeddingClient.embed_one`` (outside tx)."""
         client = self._embedding_client
         if client is None:
             return None, None
-        embed_fn = getattr(client, "embed_text", None)
+        cfg = getattr(client, "_config", None)
+        if cfg is not None and hasattr(cfg, "is_configured") and not cfg.is_configured:
+            return None, None
+        embed_fn = getattr(client, "embed_one", None)
         if not callable(embed_fn):
             return None, None
         text = f"{name}：{card}".strip("：")
+        if not text:
+            return None, None
         try:
             res = await embed_fn(text, text_type="document", scene="embedding_kb")
-        except TypeError:
-            try:
-                res = await embed_fn(text)
-            except Exception:
-                return None, None
         except Exception:
             logger.debug("KB document embedding failed for %r.", name, exc_info=True)
             return None, None
         if res is None:
             return None, None
-        vec = getattr(res, "vector", None)
-        if vec is None:
+        blob = getattr(res, "blob", None)
+        if not isinstance(blob, (bytes, bytearray, memoryview)) or len(blob) == 0:
             return None, None
-        blob, _dim = pack_normalized_vector(vec)
         tag = getattr(res, "model_tag", None) or self._resolve_target_model_tag()
-        return blob, (str(tag) if tag else None)
+        return bytes(blob), (str(tag) if tag else None)
+
+    async def _refresh_entity_embedding_cas(
+        self, entity_id: int, name: str, card: str, expected_updated_at: int
+    ) -> None:
+        """Compute embedding outside SQLite tx and write with CAS on ``updated_at``."""
+        blob, model_tag = await self._compute_doc_embedding(name, card)
+        if blob is None:
+            return
+        res = await self._db.execute(
+            """
+            UPDATE kb_entity
+            SET embedding = ?, embedding_model = ?
+            WHERE id = ? AND updated_at = ?
+            """,
+            (blob, model_tag, int(entity_id), int(expected_updated_at)),
+        )
+        if res.rowcount > 0:
+            self._invalidate_caches()
 
     async def upsert_entity(
         self,
@@ -1184,7 +1224,7 @@ class KnowledgeBase:
 
         emb_blob = embedding
         emb_model = embedding_model
-        if emb_blob is None and compute_embedding:
+        if emb_blob is None and compute_embedding and verified:
             emb_blob, emb_model = await self._compute_doc_embedding(nm, cd)
 
         ts = self._now(now)
@@ -1207,15 +1247,22 @@ class KnowledgeBase:
                     else None
                 )
 
+                old_card = str(existing["card"])
                 if old_basis == "manual" and not allow_overwrite_manual:
                     # Only merge aliases and sources; do not overwrite manual card.
-                    new_card = str(existing["card"])
+                    new_card = old_card
                     new_basis = old_basis
                     new_name = str(existing["name"])
                     new_ver = old_ver
-                elif old_basis == "anchor" and basis == "usage":
-                    # Do not downgrade anchor to usage.
-                    new_card = str(existing["card"])
+                elif old_ver is not None and not verified:
+                    # Unverified candidate must NEVER overwrite a verified card.
+                    new_card = old_card
+                    new_basis = old_basis
+                    new_name = str(existing["name"])
+                    new_ver = old_ver
+                elif old_basis in ("anchor", "web") and basis == "usage":
+                    # Do not downgrade anchor or web to usage.
+                    new_card = old_card
                     new_basis = old_basis
                     new_name = str(existing["name"])
                     new_ver = old_ver if old_ver is not None else ver_ts
@@ -1228,10 +1275,18 @@ class KnowledgeBase:
                     else:
                         new_ver = old_ver if old_ver is not None else ver_ts
 
-                final_emb = emb_blob if emb_blob is not None else existing["embedding"]
-                final_model = (
-                    emb_model if emb_blob is not None else existing["embedding_model"]
-                )
+                if new_card != old_card:
+                    final_emb = emb_blob
+                    final_model = emb_model if emb_blob is not None else None
+                else:
+                    final_emb = (
+                        emb_blob if emb_blob is not None else existing["embedding"]
+                    )
+                    final_model = (
+                        emb_model
+                        if emb_blob is not None
+                        else existing["embedding_model"]
+                    )
                 await tx.execute(
                     """
                     UPDATE kb_entity
@@ -1293,6 +1348,9 @@ class KnowledgeBase:
     ) -> KBEntity | None:
         """Update an entity. Editing ``card`` promotes ``basis`` to ``'manual'``."""
         ts = self._now(now)
+        need_reembed = False
+        reembed_name = ""
+        reembed_card = ""
         async with self._db.transaction() as tx:
             row = await tx.fetchone(
                 "SELECT id, scope, name, card, basis, sources_json, embedding, "
@@ -1301,12 +1359,13 @@ class KnowledgeBase:
             )
             if row is None:
                 return None
+            old_name = str(row["name"])
+            old_card = str(row["card"])
             new_scope = str(scope).strip() if scope is not None else str(row["scope"])
-            new_name = str(name).strip() if name is not None else str(row["name"])
+            new_name = str(name).strip() if name is not None else old_name
             if not new_scope or not new_name:
                 raise ValueError("scope and name must be non-empty.")
 
-            old_card = str(row["card"])
             new_basis = str(row["basis"])
             if card is not None:
                 new_card = _truncate_card(card, self._config.card_max_chars)
@@ -1317,34 +1376,77 @@ class KnowledgeBase:
             else:
                 new_card = old_card
 
-            await tx.execute(
-                """
-                UPDATE kb_entity
-                SET scope = ?, name = ?, card = ?, basis = ?, updated_at = ?
-                WHERE id = ?
-                """,
-                (new_scope, new_name, new_card, new_basis, ts, int(entity_id)),
-            )
             if aliases is not None:
                 new_norms = {norm(new_name)} | {norm(a) for a in aliases if norm(a)}
-                new_norms.discard("")
+            else:
+                existing_alias_rows = await tx.fetchall(
+                    "SELECT alias_norm FROM kb_alias WHERE entity_id = ?",
+                    (int(entity_id),),
+                )
+                new_norms = {str(r["alias_norm"]) for r in existing_alias_rows}
+                if norm(new_name):
+                    new_norms.add(norm(new_name))
+            new_norms.discard("")
+            if not new_norms:
+                raise ValueError("Entity must have at least one normalized alias.")
+
+            # Enforce same-scope uniqueness invariant (no duplicate cards).
+            ph = ",".join("?" for _ in new_norms)
+            conflict = await tx.fetchone(
+                f"""
+                SELECT e.id FROM kb_entity e
+                JOIN kb_alias a ON a.entity_id = e.id
+                WHERE e.scope = ? AND e.id != ? AND a.alias_norm IN ({ph})
+                LIMIT 1
+                """,
+                (new_scope, int(entity_id), *new_norms),
+            )
+            if conflict is not None:
+                raise ValueError(
+                    "Same-scope conflict: another entity shares the same alias."
+                )
+
+            text_changed = (new_card != old_card) or (new_name != old_name)
+            if text_changed:
+                await tx.execute(
+                    """
+                    UPDATE kb_entity
+                    SET scope = ?, name = ?, card = ?, basis = ?,
+                        embedding = NULL, embedding_model = NULL, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (new_scope, new_name, new_card, new_basis, ts, int(entity_id)),
+                )
+                if row["verified_at"] is not None:
+                    need_reembed = True
+                    reembed_name = new_name
+                    reembed_card = new_card
+            else:
+                await tx.execute(
+                    """
+                    UPDATE kb_entity
+                    SET scope = ?, name = ?, card = ?, basis = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (new_scope, new_name, new_card, new_basis, ts, int(entity_id)),
+                )
+
+            if aliases is not None:
                 await tx.execute(
                     "DELETE FROM kb_alias WHERE entity_id = ?",
                     (int(entity_id),),
                 )
-                for an in new_norms:
-                    await tx.execute(
-                        "INSERT OR IGNORE INTO kb_alias (alias_norm, entity_id) "
-                        "VALUES (?, ?)",
-                        (an, int(entity_id)),
-                    )
-            elif norm(new_name):
+            for an in new_norms:
                 await tx.execute(
                     "INSERT OR IGNORE INTO kb_alias (alias_norm, entity_id) "
                     "VALUES (?, ?)",
-                    (norm(new_name), int(entity_id)),
+                    (an, int(entity_id)),
                 )
         self._invalidate_caches()
+        if need_reembed:
+            await self._refresh_entity_embedding_cas(
+                int(entity_id), reembed_name, reembed_card, ts
+            )
         return await self.get_entity(int(entity_id))
 
     async def verify_entity(
@@ -1359,7 +1461,15 @@ class KnowledgeBase:
         if res.rowcount <= 0:
             return None
         self._invalidate_caches()
-        return await self.get_entity(int(entity_id))
+        ent = await self.get_entity(int(entity_id))
+        if ent is not None and ent.is_verified:
+            target_tag = self._resolve_target_model_tag()
+            if ent.embedding is None or (
+                target_tag is not None and ent.embedding_model != target_tag
+            ):
+                await self._refresh_entity_embedding_cas(ent.id, ent.name, ent.card, ts)
+                ent = await self.get_entity(int(entity_id))
+        return ent
 
     async def delete_entity(
         self,
@@ -1585,6 +1695,10 @@ class KnowledgeBase:
                 return KBIngestResult("rejected", "anchor_from_assistant")
             if is_question_text(anchor_msg.content):
                 return KBIngestResult("rejected", "anchor_is_question")
+            if is_learner_text(anchor_msg.content, t):
+                return KBIngestResult("rejected", "anchor_from_learner")
+            if is_hedge_or_uncertain(anchor_msg.content):
+                return KBIngestResult("rejected", "anchor_source_hedged")
             if is_hedge_or_uncertain(meaning):
                 return KBIngestResult("rejected", "anchor_meaning_hedged")
             # Check for rebuttal in window after anchor_msg.
@@ -1615,6 +1729,7 @@ class KnowledgeBase:
                 basis="anchor",
                 aliases=aliases,
                 verified=True,
+                compute_embedding=True,
                 now=ts,
             )
             return KBIngestResult(
@@ -1682,6 +1797,7 @@ class KnowledgeBase:
                 basis="usage",
                 aliases=aliases,
                 verified=True,
+                compute_embedding=True,
                 now=ts,
             )
             return KBIngestResult(
@@ -1860,14 +1976,19 @@ class KnowledgeBase:
             common_words=common_words,
         )
         if not aliases:
-            aliases = [cname] if len(norm(cname)) > 1 else [q]
+            return KBIngestResult("rejected", "no_valid_aliases")
 
         # Scope determination
         group_cnt = await self._count_distinct_search_groups(tn)
         target_scope = "global" if (is_auth or group_cnt >= 2) else gid
 
-        if await self.is_vetoed("*" if target_scope == "global" else gid, tn):
-            return KBIngestResult("rejected", "vetoed")
+        # Check veto across query, canonical_name, and all filtered aliases.
+        veto_scope = "*" if target_scope == "global" else gid
+        terms_to_check = {norm(q), norm(cname)} | {norm(a) for a in aliases if norm(a)}
+        terms_to_check.discard("")
+        for check_tn in terms_to_check:
+            if await self.is_vetoed(veto_scope, check_tn):
+                return KBIngestResult("rejected", "vetoed")
 
         source_domains = list(
             dict.fromkeys(
@@ -1877,32 +1998,30 @@ class KnowledgeBase:
             )
         )
 
-        # Prepare embedding blob if provided
+        # Prepare embedding blob (outside SQLite tx)
         emb_blob: bytes | None = None
         emb_model: str | None = None
         if embedding is not None:
             emb_blob, _ = pack_normalized_vector(embedding)
             emb_model = self._resolve_target_model_tag()
+        else:
+            emb_blob, emb_model = await self._compute_doc_embedding(cname, card)
 
-        # Pre-write entity resolution step 1: exact alias match in target_scope
-        # (and global if target_scope is group).
+        # Pre-write entity resolution step 1: exact alias match in target_scope only
+        # (never let non-authoritative single-group web overwrite global).
         search_norms = {norm(cname)} | {norm(a) for a in aliases if norm(a)}
         search_norms.discard("")
         if search_norms:
             placeholders = ",".join("?" for _ in search_norms)
-            scopes_to_check = (
-                ("global",) if target_scope == "global" else (target_scope, "global")
-            )
-            sc_ph = ",".join("?" for _ in scopes_to_check)
             match_row = await self._db.fetchone(
                 f"""
                 SELECT e.id, e.scope FROM kb_entity e
                 JOIN kb_alias a ON a.entity_id = e.id
-                WHERE e.scope IN ({sc_ph}) AND a.alias_norm IN ({placeholders})
-                ORDER BY (e.scope = 'global') DESC, e.id ASC
+                WHERE e.scope = ? AND a.alias_norm IN ({placeholders})
+                ORDER BY (e.verified_at IS NOT NULL) DESC, e.id ASC
                 LIMIT 1
                 """,
-                (*scopes_to_check, *search_norms),
+                (target_scope, *search_norms),
             )
             if match_row is not None:
                 eid, _ = await self.upsert_entity(
@@ -1921,35 +2040,48 @@ class KnowledgeBase:
                     "merged", "exact_alias_merge", entity_id=eid, basis="web"
                 )
 
-        # Pre-write entity resolution step 2: vector similarity + same_referent merge.
+        # Pre-write entity resolution step 2: scoped vector + same_referent merge.
         if emb_blob is not None and same_referent_merge_fn is not None:
-            hits = await self._vector_index.search(
-                emb_blob,
-                top_k=1,
-                min_score=self._config.merge_vector_threshold,
+            scope_rows = await self._db.fetchall(
+                "SELECT id FROM kb_entity "
+                "WHERE scope = ? AND verified_at IS NOT NULL AND embedding IS NOT NULL",
+                (target_scope,),
             )
-            if hits:
-                cand_id, _score = hits[0]
-                cand_ent = await self.get_entity(cand_id)
-                if cand_ent is not None and await same_referent_merge_fn(cand_ent):
-                    eid, _ = await self.upsert_entity(
-                        scope=cand_ent.scope,
-                        name=cand_ent.name,
-                        card=card,
-                        basis="web",
-                        aliases=[*cand_ent.aliases, *aliases],
-                        sources=source_domains,
-                        verified=True,
-                        embedding=emb_blob,
-                        embedding_model=emb_model,
-                        now=ts,
-                    )
-                    return KBIngestResult(
-                        "merged",
-                        "vector_same_referent_merge",
-                        entity_id=eid,
-                        basis="web",
-                    )
+            allowed_merge_ids = {int(r["id"]) for r in scope_rows}
+            if target_scope == "global":
+                # Also allow merging into non-shadowed/non-vetoed global only.
+                _, shadowed_ids = await self._get_shadowing_state(gid)
+                allowed_merge_ids -= shadowed_ids
+            if allowed_merge_ids:
+                hits = await self._vector_index.search(
+                    emb_blob,
+                    top_k=1,
+                    min_score=self._config.merge_vector_threshold,
+                    allowed_ids=allowed_merge_ids,
+                    model_tag=self._resolve_target_model_tag(),
+                )
+                if hits:
+                    cand_id, _score = hits[0]
+                    cand_ent = await self.get_entity(cand_id)
+                    if cand_ent is not None and await same_referent_merge_fn(cand_ent):
+                        eid, _ = await self.upsert_entity(
+                            scope=cand_ent.scope,
+                            name=cand_ent.name,
+                            card=card,
+                            basis="web",
+                            aliases=[*cand_ent.aliases, *aliases],
+                            sources=source_domains,
+                            verified=True,
+                            embedding=emb_blob,
+                            embedding_model=emb_model,
+                            now=ts,
+                        )
+                        return KBIngestResult(
+                            "merged",
+                            "vector_same_referent_merge",
+                            entity_id=eid,
+                            basis="web",
+                        )
 
         eid, merged = await self.upsert_entity(
             scope=target_scope,
@@ -2002,16 +2134,26 @@ class KnowledgeBase:
                 if extract_registered_domain(s.url)
             )
         )
+        trunc_card = _truncate_card(new_card, self._config.card_max_chars)
         ts = self._now(now)
+        card_changed = trunc_card != ent.card
+        emb_blob, emb_model = (
+            await self._compute_doc_embedding(ent.name, trunc_card)
+            if card_changed
+            else (ent.embedding, ent.embedding_model)
+        )
         await self._db.execute(
             """
             UPDATE kb_entity
-            SET card = ?, sources_json = ?, verified_at = ?, updated_at = ?
+            SET card = ?, sources_json = ?, embedding = ?, embedding_model = ?,
+                verified_at = ?, updated_at = ?
             WHERE id = ?
             """,
             (
-                _truncate_card(new_card, self._config.card_max_chars),
+                trunc_card,
                 json.dumps(domains, ensure_ascii=False),
+                emb_blob,
+                emb_model if emb_blob is not None else None,
                 ts,
                 ts,
                 int(entity_id),
@@ -2197,10 +2339,19 @@ class KnowledgeBase:
     # ------------------------------------------------------------------
 
     async def _load_verified_vectors(self) -> list[tuple[int, bytes]]:
-        rows = await self._db.fetchall(
-            "SELECT id, embedding FROM kb_entity "
-            "WHERE verified_at IS NOT NULL AND embedding IS NOT NULL"
-        )
+        target_tag = self._resolve_target_model_tag()
+        if target_tag is not None:
+            rows = await self._db.fetchall(
+                "SELECT id, embedding FROM kb_entity "
+                "WHERE verified_at IS NOT NULL AND embedding IS NOT NULL "
+                "AND embedding_model = ?",
+                (target_tag,),
+            )
+        else:
+            rows = await self._db.fetchall(
+                "SELECT id, embedding FROM kb_entity "
+                "WHERE verified_at IS NOT NULL AND embedding IS NOT NULL"
+            )
         return [(int(r["id"]), bytes(r["embedding"])) for r in rows]
 
     async def _ensure_matcher_fresh(self) -> None:
@@ -2384,13 +2535,19 @@ class KnowledgeBase:
                     allowed_ids=allowed_ids,
                     model_tag=model_tag,
                 )
+                projected_selected = len(selected)
+                blocked_by_ambiguity = False
                 for idx, (eid, score) in enumerate(vec_hits):
                     runner_up = vec_hits[idx + 1][1] if idx + 1 < len(vec_hits) else 0.0
                     margin = score - runner_up
-                    would_inject = len(selected) + len(l3_ids) < card_cap and (
-                        idx > 0
-                        or len(vec_hits) == 1
-                        or margin >= self._config.vector_min_margin
+                    is_ambiguous = (
+                        idx + 1 < len(vec_hits)
+                        and margin < self._config.vector_min_margin
+                    )
+                    if is_ambiguous:
+                        blocked_by_ambiguity = True
+                    would_inject = (
+                        not blocked_by_ambiguity and projected_selected < card_cap
                     )
                     ent = visible_by_id.get(eid)
                     if ent is None:
@@ -2405,10 +2562,12 @@ class KnowledgeBase:
                             "shadow_only": bool(self._config.kb_vector_shadow_only),
                         }
                     )
-                    if not self._config.kb_vector_shadow_only and would_inject:
-                        selected.append(ent)
-                        selected_ids.add(eid)
-                        l3_ids.append(eid)
+                    if would_inject:
+                        projected_selected += 1
+                        if not self._config.kb_vector_shadow_only:
+                            selected.append(ent)
+                            selected_ids.add(eid)
+                            l3_ids.append(eid)
 
         if shadow_trace:
             logger.debug(

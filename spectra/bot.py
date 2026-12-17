@@ -2490,6 +2490,48 @@ class SpectraBot:
                     is_owner=self._config.access.is_owner(decision.user_id),
                 )
                 turn_tools = _merge_tools(turn_tools, (sig_tool,))
+            dir_jargon_text = ""
+            dir_newcomer_text = ""
+            speaker_kb_res: KBRecallResult | None = None
+            if (
+                decision.group_id is not None
+                and self._kb is not None
+                and self._config.kb.enabled
+            ):
+                batch_text = "\n".join(m.content for m in decision.messages)
+                cached_kb: KBRecallResult | None = (
+                    director_ctx.get("kb_recall")
+                    if isinstance(director_ctx, Mapping)
+                    else None
+                )
+                if cached_kb is not None:
+                    speaker_kb_res = cached_kb
+                    if not is_director and speaker_kb_res.entities:
+                        from spectra.kb import format_kb_for_speaker
+
+                        dir_jargon_text = format_kb_for_speaker(
+                            speaker_kb_res.entities,
+                            max_cards=self._config.kb.max_inject_cards,
+                            max_chars=self._config.kb.max_inject_chars,
+                            wrap_tag=True,
+                        )
+                    else:
+                        dir_jargon_text = speaker_kb_res.speaker_text
+                else:
+                    topic_key = (
+                        f"{decision.group_id}:{dir_target_topic_id}"
+                        if is_director and dir_target_topic_id
+                        else decision.group_id
+                    )
+                    speaker_kb_res = await self._kb.recall(
+                        decision.group_id,
+                        batch_text,
+                        topic_key=topic_key,
+                        wrap_speaker_tag=not is_director,
+                    )
+                    dir_jargon_text = speaker_kb_res.speaker_text
+                matched_jargon_list = list(speaker_kb_res.director_items)
+
             if self._config.memory.enabled and self._memory_store is not None:
                 active_speaker_ids = await self._collect_active_speaker_ids(
                     decision=decision,
@@ -2504,44 +2546,9 @@ class SpectraBot:
                 )
                 turn_tools = _merge_tools(turn_tools, (recall_tool,))
 
-                dir_jargon_text = ""
-                dir_newcomer_text = ""
                 if decision.group_id is not None:
-                    batch_text = "\n".join(m.content for m in decision.messages)
-                    if self._kb is not None and self._config.kb.enabled:
-                        cached_kb: KBRecallResult | None = (
-                            director_ctx.get("kb_recall")
-                            if isinstance(director_ctx, Mapping)
-                            else None
-                        )
-                        if cached_kb is not None:
-                            kb_res = cached_kb
-                            if not is_director and kb_res.entities:
-                                from spectra.kb import format_kb_for_speaker
-
-                                dir_jargon_text = format_kb_for_speaker(
-                                    kb_res.entities,
-                                    max_cards=self._config.kb.max_inject_cards,
-                                    max_chars=self._config.kb.max_inject_chars,
-                                    wrap_tag=True,
-                                )
-                            else:
-                                dir_jargon_text = kb_res.speaker_text
-                        else:
-                            topic_key = (
-                                f"{decision.group_id}:{dir_target_topic_id}"
-                                if is_director and dir_target_topic_id
-                                else decision.group_id
-                            )
-                            kb_res = await self._kb.recall(
-                                decision.group_id,
-                                batch_text,
-                                topic_key=topic_key,
-                                wrap_speaker_tag=not is_director,
-                            )
-                            dir_jargon_text = kb_res.speaker_text
-                        matched_jargon_list = list(kb_res.director_items)
-                    else:
+                    if self._kb is None or not self._config.kb.enabled:
+                        batch_text = "\n".join(m.content for m in decision.messages)
                         matched_jargon = await self._memory_store.match_jargon_in_text(
                             decision.group_id,
                             batch_text,
@@ -2594,7 +2601,6 @@ class SpectraBot:
                                 )
                             ]
             else:
-                dir_jargon_text = ""
                 dir_newcomer_text = ""
 
             dir_unmute_text = ""
@@ -3311,6 +3317,20 @@ class SpectraBot:
                                 else {}
                             ),
                             "matched_jargon": matched_jargon_list,
+                            **(
+                                {
+                                    "kb_layer_hits": dict(speaker_kb_res.layer_hits),
+                                    "kb_vector_shadow_trace": list(
+                                        speaker_kb_res.vector_shadow_trace
+                                    ),
+                                }
+                                if speaker_kb_res is not None
+                                and (
+                                    speaker_kb_res.layer_hits
+                                    or speaker_kb_res.vector_shadow_trace
+                                )
+                                else {}
+                            ),
                             "newcomer_profiles_injected": newcomer_profiles_injected,
                             "llm_input_messages": llm_input_messages,
                         },
@@ -4031,11 +4051,11 @@ class SpectraBot:
         matched_jargon: list[dict[str, str]] = []
         recalled_memories: list[str] = []
         kb_recall: KBRecallResult | None = None
-        focus_query_vec: Sequence[float] | None = None
+        focus_query_vec: bytes | None = None
+        q_txt = "\n".join(m.content for m in batch if m.content.strip())
 
         if self._config.memory.enabled and self._memory_store is not None:
             group_profile = await self._memory_store.render_group_profile(group_id)
-            q_txt = "\n".join(m.content for m in batch if m.content.strip())
             if cfg.recall_top_k > 0 and self._config.embedding.is_configured and q_txt:
                 spk = list(
                     dict.fromkeys(u for m in batch if (u := str(m.user_id).strip()))
@@ -4048,7 +4068,7 @@ class SpectraBot:
                             scene="embedding_memory",
                         )
                         if query_embs and query_embs[0] is not None:
-                            focus_query_vec = getattr(query_embs[0], "vector", None)
+                            focus_query_vec = getattr(query_embs[0], "blob", None)
                         merged_hits: dict[int, MemorySearchHit] = {}
                         for rq, q_emb in zip(recall_queries, query_embs, strict=True):
                             sub_hits = await self._memory_store.search_memories(
@@ -4084,23 +4104,21 @@ class SpectraBot:
                             exc_info=True,
                         )
 
-            if self._kb is not None and self._config.kb.enabled and q_txt:
-                kb_topic_key = (
-                    f"{group_id}:{active_topics[0].id}" if active_topics else group_id
-                )
-                kb_recall = await self._kb.recall(
-                    group_id,
-                    q_txt,
-                    topic_key=kb_topic_key,
-                    query_embedding=focus_query_vec,
-                    wrap_speaker_tag=False,
-                )
-                matched_jargon = list(kb_recall.director_items)
-            elif q_txt:
-                jargon = await self._memory_store.match_jargon_in_text(group_id, q_txt)
-                matched_jargon = [
-                    {"term": j.term, "meaning": j.meaning} for j in jargon
-                ]
+        if self._kb is not None and self._config.kb.enabled and q_txt:
+            kb_topic_key = (
+                f"{group_id}:{active_topics[0].id}" if active_topics else group_id
+            )
+            kb_recall = await self._kb.recall(
+                group_id,
+                q_txt,
+                topic_key=kb_topic_key,
+                query_embedding=focus_query_vec,
+                wrap_speaker_tag=False,
+            )
+            matched_jargon = list(kb_recall.director_items)
+        elif self._config.memory.enabled and self._memory_store is not None and q_txt:
+            jargon = await self._memory_store.match_jargon_in_text(group_id, q_txt)
+            matched_jargon = [{"term": j.term, "meaning": j.meaning} for j in jargon]
 
         history_rows = await self._resolve_director_history_rows(
             group_id=group_id,
@@ -4407,6 +4425,11 @@ class SpectraBot:
         )
         director_payload["reply_kind"] = reply_kind
         director_payload["would_backoff"] = would_backoff
+        if kb_recall is not None:
+            director_payload["kb_layer_hits"] = dict(kb_recall.layer_hits)
+            director_payload["kb_vector_shadow_trace"] = list(
+                kb_recall.vector_shadow_trace
+            )
         dec_latency_ms = max(0.0, (self._clock_fn() - started) * 1000.0)
 
         if post_director_block is not None:

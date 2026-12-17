@@ -1674,7 +1674,11 @@ def create_webui_app(
                     resolved_config_path.parent,
                 )
                 db = await _ensure_owned_db(db_path)
-            store = KnowledgeBase(db, cfg.kb)
+            emb_client = (
+                getattr(memory_store, "_embedding_client", None)
+                or owned_embedding_client
+            )
+            store = KnowledgeBase(db, cfg.kb, embedding_client=emb_client)
             await store.init()
             owned_kb_store = store
             return store
@@ -4722,6 +4726,7 @@ def create_webui_app(
                 basis=basis_raw,  # type: ignore[arg-type]
                 aliases=aliases,
                 verified=verified,
+                compute_embedding=verified,
                 allow_overwrite_manual=(basis_raw == "manual"),
             )
         except ValueError as exc:
