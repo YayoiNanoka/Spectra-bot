@@ -24,6 +24,7 @@ from spectra.config import (
     DEFAULT_PROACTIVE_TURN_PROMPT,
     DEFAULT_STICKER_USAGE_PROMPT,
     AppConfig,
+    render_bot_identity_placeholders,
 )
 from spectra.db import Database
 from spectra.diary import (
@@ -567,7 +568,11 @@ class ProactiveChatScheduler:
             user_id=uid,
             default_persona_id=self._config.session.default_persona_id,
         )
-        effective_system_prompt = persona.system_prompt
+        effective_system_prompt = render_bot_identity_placeholders(
+            persona.system_prompt,
+            bot_name=self._config.napcat.bot_name,
+            bot_aliases=self._config.napcat.bot_aliases,
+        )
         if (
             self._config.stickers.enabled
             and self._config.stickers.inject_system_prompt
@@ -591,7 +596,13 @@ class ProactiveChatScheduler:
             session = await self._session_store.get_or_create(session_key, now=now_ts)
             if not session.profile_snapshot.strip():
                 rendered_profile = (
-                    await self._memory_store.render_private_profile(uid)
+                    await self._memory_store.render_private_profile(
+                        uid,
+                        excluded_aliases=(
+                            self._config.napcat.bot_name,
+                            *self._config.napcat.bot_aliases,
+                        ),
+                    )
                 ).strip()
                 if rendered_profile:
                     effective_system_prompt = (

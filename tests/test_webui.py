@@ -1676,7 +1676,14 @@ class _FakeStickerEmbeddingClient:
     def __init__(self) -> None:
         self.calls: list[str] = []
 
-    async def embed_one(self, text: str, *, scene: str = "") -> EmbeddingResult:
+    async def embed_one(
+        self,
+        text: str,
+        *,
+        scene: str = "",
+        text_type: str | None = None,
+        dimensions: int | None = None,
+    ) -> EmbeddingResult:
         self.calls.append(text)
         val = float(len(self.calls))
         blob, dim = pack_normalized_vector([val, 1.0])

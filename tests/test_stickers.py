@@ -46,7 +46,14 @@ class _FakeEmbedder:
     def __init__(self) -> None:
         self.calls: list[str] = []
 
-    async def embed_one(self, text: str, *, scene: str = "") -> EmbeddingResult:
+    async def embed_one(
+        self,
+        text: str,
+        *,
+        scene: str = "",
+        text_type: str | None = None,
+        dimensions: int | None = None,
+    ) -> EmbeddingResult:
         self.calls.append(text)
         vec = [1.0, 0.0] if ("害羞" in text or "脸红" in text) else [0.0, 1.0]
         blob, dim = pack_normalized_vector(vec)

@@ -285,6 +285,8 @@ def format_director_dynamic_reminder(
     reply_aspects: Sequence[str] = (),
     recalled_memories: Sequence[str] = (),
     reply_kind: str | None = None,
+    mentioned_other_names: Sequence[str] = (),
+    director_degraded: bool = False,
 ) -> str:
     """Assemble the Stage D dynamic ``<system-reminder>`` block for the last turn."""
 
@@ -335,6 +337,13 @@ def format_director_dynamic_reminder(
                 brief_lines.append(f"- 切入方向：{b_dir}")
             if b_avoid:
                 brief_lines.append(f"- 避雷提示：{b_avoid}")
+    other_names = [s for raw in mentioned_other_names if (s := str(raw or "").strip())]
+    if other_names:
+        names_label = ", ".join(other_names)
+        brief_lines.append(
+            f"- 身份边界警告：本条提到了其他群成员 [{names_label}]，"
+            "绝不是在说你，严禁认领其身份或替其辩解。"
+        )
     if brief_lines:
         sections.append("【本轮回复交接单】\n" + "\n".join(brief_lines))
     elif aspects := [str(a).strip() for a in reply_aspects if str(a).strip()]:
@@ -344,17 +353,18 @@ def format_director_dynamic_reminder(
     if reply_kind is not None:
         solicited = reply_kind in {"mentioned", "continuation"}
         question_allowed = solicited and b_intent == "help"
-        budget_lines = [
-            (
+        budget_lines: list[str] = []
+        if not (director_degraded and reply_kind == "mentioned"):
+            budget_lines.append(
                 "篇幅与收尾：对方在直接向你求助，可按需展开说明，"
                 "保持口语自然、不列清单；最多允许 1 个必要澄清问句。"
                 if question_allowed
                 else "篇幅：1 条气泡为主，最多 2 条；说完就停，不提问、不以问句收尾。"
             )
-        ]
         if reply_kind == "initiation":
             budget_lines.append("如果觉得没什么特别想说的，直接只输出 `[NO_REPLY]`。")
-        sections.append("\n".join(budget_lines))
+        if budget_lines:
+            sections.append("\n".join(budget_lines))
     return (
         "<system-reminder>\n" + "\n\n".join(sections) + "\n</system-reminder>"
         if sections
@@ -1749,7 +1759,7 @@ class SessionStore:
     def _format_transcript_message(self, rec: MessageRecord, *, is_group: bool) -> str:
         """Format a message for plain-text transcript inputs (e.g. Jev continuity)."""
         if rec.role == "assistant":
-            self_label = rec.sender_name.strip() or "小鲸鱼"
+            self_label = rec.sender_name.strip() or "Spectra"
             if is_group:
                 hh_mm = datetime.fromtimestamp(rec.created_at, tz=self._tz).strftime(
                     "%H:%M"

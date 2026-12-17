@@ -286,7 +286,7 @@ class ProfileSynthesisManager:
         }
         gl, bl = m.group_profile_max_chars, m.user_brief_profile_max_chars
         persona_name = (
-            str(getattr(self._cfg.napcat, "bot_name", "") or "").strip() or "小鲸鱼"
+            str(getattr(self._cfg.napcat, "bot_name", "") or "").strip() or "Spectra"
         )
         tpl = m.prompts.group_profile_synthesis_prompt.strip() or _DEF_GRP
         sys_p = (
@@ -373,7 +373,7 @@ class ProfileSynthesisManager:
         }
         dl = m.user_detailed_profile_max_chars
         persona_name = (
-            str(getattr(self._cfg.napcat, "bot_name", "") or "").strip() or "小鲸鱼"
+            str(getattr(self._cfg.napcat, "bot_name", "") or "").strip() or "Spectra"
         )
         tpl = m.prompts.private_profile_synthesis_prompt.strip() or _DEF_PRIV
         with model_call_scope(trace_id=None, session_key=f"private:{uid}"):

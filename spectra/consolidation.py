@@ -505,7 +505,7 @@ class MemoryConsolidator:
         if self._persona_name:
             return self._persona_name
         bot_name = str(getattr(self._config.napcat, "bot_name", "") or "").strip()
-        return bot_name or "小鲸鱼"
+        return bot_name or "Spectra"
 
     def _build_memory_extract_messages(
         self,

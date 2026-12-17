@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import gzip
 import json
 import logging
+import queue
 import sqlite3
 import threading
+import time
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -47,12 +50,29 @@ _META_COLS = (
     "input_tokens, cached_tokens, output_tokens, reasoning_tokens, error_code"
 )
 _INSERT_SQL = (
+    f"INSERT INTO model_calls ({_META_COLS}, payload_gz) "
+    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+)
+_INSERT_AUTO_SQL = (
     f"INSERT INTO model_calls ({_META_COLS[4:]}, payload_gz) "
     "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
 )
+_DEFAULT_QUEUE_MAXSIZE = 2048
+_DEFAULT_BUSY_TIMEOUT_MS = 2000
+_CLOSE_JOIN_TIMEOUT_SEC = 5.0
+_FLUSH_TIMEOUT_SEC = 2.5
+_STOP_SENTINEL = object()
 _CAPTURED_CALL_IDS_VAR: ContextVar[list[int] | None] = ContextVar(
     "spectra_captured_model_call_ids", default=None
 )
+
+
+def _in_running_event_loop() -> bool:
+    try:
+        asyncio.get_running_loop()
+        return True
+    except RuntimeError:
+        return False
 
 
 @contextmanager
@@ -111,26 +131,132 @@ class ModelCallStore:
     """Thread-safe SQLite ledger for unified model call telemetry and payloads."""
 
     def __init__(
-        self, db_path: str | Path, *, max_rows: int = 5000, prune_every: int = 50
+        self,
+        db_path: str | Path,
+        *,
+        max_rows: int = 5000,
+        prune_every: int = 50,
+        queue_maxsize: int = _DEFAULT_QUEUE_MAXSIZE,
+        busy_timeout_ms: int = _DEFAULT_BUSY_TIMEOUT_MS,
     ) -> None:
         raw = str(db_path).strip()
         self._is_memory = raw == ":memory:"
         self._db_path = raw if self._is_memory else str(Path(raw))
         self._max_rows = max(1, int(max_rows))
         self._prune_every = max(1, int(prune_every))
+        self._queue_maxsize = max(1, int(queue_maxsize))
+        self._busy_timeout_ms = max(
+            1, min(_DEFAULT_BUSY_TIMEOUT_MS, int(busy_timeout_ms))
+        )
         self._lock = threading.Lock()
+        self._id_lock = threading.Lock()
         self._write_count = 0
+        self._pending_writes = 0
+        self._next_id = 0
+        self._closed = False
         self._mem_conn: sqlite3.Connection | None = None
         self._initialized = False
         try:
             with self._lock, self._connection() as conn:
                 conn.executescript(_SCHEMA_SQL)
                 conn.commit()
+                self._seed_next_id(conn)
                 self._initialized = True
         except Exception:
             logger.warning("Failed to init model_calls table.", exc_info=True)
+        self._queue: queue.Queue[Any] = queue.Queue(maxsize=self._queue_maxsize)
+        self._writer_thread = threading.Thread(
+            target=self._writer_loop,
+            name="spectra-model-calls-writer",
+            daemon=True,
+        )
+        self._writer_thread.start()
 
-    def close(self) -> None:
+    def _seed_next_id(self, conn: sqlite3.Connection) -> None:
+        row = conn.execute("SELECT COALESCE(MAX(id), 0) FROM model_calls").fetchone()
+        max_id = int(row[0]) if row and row[0] is not None else 0
+        try:
+            seq_row = conn.execute(
+                "SELECT seq FROM sqlite_sequence WHERE name = 'model_calls'"
+            ).fetchone()
+            if seq_row and seq_row[0] is not None:
+                max_id = max(max_id, int(seq_row[0]))
+        except sqlite3.OperationalError:
+            pass
+        with self._id_lock:
+            if max_id > self._next_id:
+                self._next_id = max_id
+
+    def flush(self, timeout: float = _FLUSH_TIMEOUT_SEC) -> bool:
+        """Wait for currently queued writes to finish (up to ``timeout`` seconds)."""
+        with self._id_lock:
+            if self._pending_writes <= 0:
+                return True
+        if not self._writer_thread.is_alive():
+            return False
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        done = threading.Event()
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            try:
+                self._queue.put(("flush", done), timeout=min(0.1, remaining))
+                break
+            except queue.Full:
+                if not self._writer_thread.is_alive():
+                    return False
+        remaining = max(0.0, deadline - time.monotonic())
+        return done.wait(timeout=remaining)
+
+    def close(self, *, timeout: float = _CLOSE_JOIN_TIMEOUT_SEC) -> None:
+        """Drain queued writes, stop the background writer thread, and close DB."""
+        with self._id_lock:
+            if self._closed:
+                return
+            self._closed = True
+        deadline = time.monotonic() + max(0.1, float(timeout))
+        enqueued = False
+        while time.monotonic() < deadline:
+            try:
+                self._queue.put(_STOP_SENTINEL, timeout=0.1)
+                enqueued = True
+                break
+            except queue.Full:
+                try:
+                    dropped = self._queue.get_nowait()
+                    if isinstance(dropped, tuple) and dropped:
+                        if dropped[0] == "flush" and isinstance(
+                            dropped[1], threading.Event
+                        ):
+                            dropped[1].set()
+                        else:
+                            if (
+                                dropped[0] == "attach"
+                                and len(dropped) >= 5
+                                and isinstance(dropped[4], threading.Event)
+                            ):
+                                dropped[4].set()
+                            with self._id_lock:
+                                self._pending_writes = max(0, self._pending_writes - 1)
+                    self._queue.task_done()
+                    logger.warning(
+                        "Dropped queued model_calls write while closing full queue."
+                    )
+                except queue.Empty:
+                    pass
+        if not enqueued:
+            logger.warning(
+                "Timed out enqueuing stop sentinel for ModelCallStore writer."
+            )
+        remaining = max(0.0, deadline - time.monotonic())
+        if self._writer_thread.is_alive():
+            self._writer_thread.join(timeout=remaining)
+            if self._writer_thread.is_alive():
+                logger.warning(
+                    "ModelCallStore writer thread did not exit within %.1fs.",
+                    timeout,
+                )
         with self._lock:
             if self._mem_conn is not None:
                 conn, self._mem_conn = self._mem_conn, None
@@ -146,6 +272,10 @@ class ModelCallStore:
     def _connection(self) -> Iterator[sqlite3.Connection]:
         if self._is_memory:
             if self._mem_conn is None:
+                if self._closed:
+                    raise sqlite3.ProgrammingError(
+                        "Cannot operate on a closed database."
+                    )
                 self._mem_conn = sqlite3.connect(":memory:", check_same_thread=False)
                 self._mem_conn.row_factory = sqlite3.Row
             yield self._mem_conn
@@ -153,10 +283,13 @@ class ModelCallStore:
         path = Path(self._db_path)
         if path.parent and not path.parent.exists():
             path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(self._db_path, timeout=30.0, check_same_thread=False)
+        timeout_sec = self._busy_timeout_ms / 1000.0
+        conn = sqlite3.connect(
+            self._db_path, timeout=timeout_sec, check_same_thread=False
+        )
         conn.row_factory = sqlite3.Row
         try:
-            conn.execute("PRAGMA busy_timeout=30000")
+            conn.execute(f"PRAGMA busy_timeout={self._busy_timeout_ms}")
             if not self._initialized:
                 conn.execute("PRAGMA journal_mode=WAL")
                 conn.execute("PRAGMA synchronous=NORMAL")
@@ -164,104 +297,120 @@ class ModelCallStore:
         finally:
             conn.close()
 
-    def record(self, event: ModelCallEvent) -> int | None:
-        """Persist a :class:`ModelCallEvent` and return its new row ID."""
+    def _writer_loop(self) -> None:
+        while True:
+            item = self._queue.get()
+            if item is _STOP_SENTINEL:
+                self._queue.task_done()
+                break
+            is_write = not (isinstance(item, tuple) and item and item[0] == "flush")
+            try:
+                self._handle_write_item(item)
+            except Exception:
+                logger.warning("Failed to process model_calls write.", exc_info=True)
+            finally:
+                if is_write:
+                    with self._id_lock:
+                        self._pending_writes = max(0, self._pending_writes - 1)
+                self._queue.task_done()
+
+    def _handle_write_item(self, item: Any) -> None:
+        if not isinstance(item, tuple) or not item:
+            return
+        kind = item[0]
+        if kind == "flush":
+            ev: threading.Event = item[1]
+            ev.set()
+            return
+        if kind == "insert":
+            _, row_id, event = item
+            self._exec_insert(row_id, event)
+            return
+        if kind == "attach":
+            _, ids, tid, sk, ev_opt, result_box = item
+            updated = self._exec_attach(ids, tid, sk)
+            if result_box is not None:
+                result_box.append(updated)
+            if ev_opt is not None:
+                ev_opt.set()
+
+    def _exec_insert(self, row_id: int, event: ModelCallEvent) -> None:
+        res_p = (
+            sanitize_payload_for_trace(event.response_payload)
+            if event.response_payload is not None
+            else None
+        )
+        raw_tc = (
+            event.tool_calls
+            if event.tool_calls is not None
+            else _extract_response_tool_calls(res_p)
+        )
+        payload_obj = {
+            "request": sanitize_payload_for_trace(event.request_payload),
+            "response": res_p,
+            "reasoning_content": sanitize_text_for_trace(event.reasoning_content or ""),
+            "output_text": sanitize_text_for_trace(event.output_text or ""),
+            "tool_calls": (
+                sanitize_payload_for_trace(raw_tc) if raw_tc is not None else None
+            ),
+            "error_body": sanitize_error_body(event.error_body or ""),
+        }
+        gz = gzip.compress(
+            json.dumps(payload_obj, ensure_ascii=False, separators=(",", ":")).encode(
+                "utf-8"
+            ),
+            compresslevel=6,
+        )
+        u = event.usage
+        base_params = (
+            (event.trace_id or "").strip() or None,
+            (event.session_key or "").strip() or None,
+            str(event.scene or "unknown"),
+            str(event.role_label or event.scene or "unknown"),
+            str(event.protocol or "openai_chat"),
+            str(event.provider_host or ""),
+            str(event.endpoint_path or ""),
+            str(event.model or ""),
+            str(event.status or "ok"),
+            event.http_status,
+            float(event.started_at),
+            float(event.latency_ms),
+            int(u.input_tokens),
+            int(u.cached_tokens),
+            int(u.output_tokens),
+            int(u.reasoning_tokens),
+            str(event.error_code or ""),
+            sqlite3.Binary(gz),
+        )
+        with self._lock, self._connection() as conn:
+            if not self._initialized:
+                conn.executescript(_SCHEMA_SQL)
+                self._initialized = True
+            try:
+                conn.execute(_INSERT_SQL, (row_id, *base_params))
+            except sqlite3.IntegrityError:
+                cur = conn.execute(_INSERT_AUTO_SQL, base_params)
+                if cur.lastrowid is not None:
+                    with self._id_lock:
+                        self._next_id = max(self._next_id, int(cur.lastrowid))
+            self._write_count += 1
+            if self._write_count % self._prune_every == 0:
+                cnt = conn.execute("SELECT COUNT(*) FROM model_calls").fetchone()[0]
+                if (excess := int(cnt) - self._max_rows) > 0:
+                    conn.execute(
+                        "DELETE FROM model_calls WHERE id IN ("
+                        "SELECT id FROM model_calls ORDER BY id ASC LIMIT ?)",
+                        (excess,),
+                    )
+            conn.commit()
+
+    def _exec_attach(self, ids: list[int], tid: str, sk: str | None) -> int:
+        updated = 0
         try:
-            res_p = (
-                sanitize_payload_for_trace(event.response_payload)
-                if event.response_payload is not None
-                else None
-            )
-            raw_tc = (
-                event.tool_calls
-                if event.tool_calls is not None
-                else _extract_response_tool_calls(res_p)
-            )
-            payload_obj = {
-                "request": sanitize_payload_for_trace(event.request_payload),
-                "response": res_p,
-                "reasoning_content": sanitize_text_for_trace(
-                    event.reasoning_content or ""
-                ),
-                "output_text": sanitize_text_for_trace(event.output_text or ""),
-                "tool_calls": (
-                    sanitize_payload_for_trace(raw_tc) if raw_tc is not None else None
-                ),
-                "error_body": sanitize_error_body(event.error_body or ""),
-            }
-            gz = gzip.compress(
-                json.dumps(
-                    payload_obj, ensure_ascii=False, separators=(",", ":")
-                ).encode("utf-8"),
-                compresslevel=6,
-            )
-            u = event.usage
             with self._lock, self._connection() as conn:
                 if not self._initialized:
                     conn.executescript(_SCHEMA_SQL)
                     self._initialized = True
-                cur = conn.execute(
-                    _INSERT_SQL,
-                    (
-                        (event.trace_id or "").strip() or None,
-                        (event.session_key or "").strip() or None,
-                        str(event.scene or "unknown"),
-                        str(event.role_label or event.scene or "unknown"),
-                        str(event.protocol or "openai_chat"),
-                        str(event.provider_host or ""),
-                        str(event.endpoint_path or ""),
-                        str(event.model or ""),
-                        str(event.status or "ok"),
-                        event.http_status,
-                        float(event.started_at),
-                        float(event.latency_ms),
-                        int(u.input_tokens),
-                        int(u.cached_tokens),
-                        int(u.output_tokens),
-                        int(u.reasoning_tokens),
-                        str(event.error_code or ""),
-                        sqlite3.Binary(gz),
-                    ),
-                )
-                row_id = int(cur.lastrowid) if cur.lastrowid is not None else None
-                self._write_count += 1
-                if self._write_count % self._prune_every == 0:
-                    cnt = conn.execute("SELECT COUNT(*) FROM model_calls").fetchone()[0]
-                    if (excess := int(cnt) - self._max_rows) > 0:
-                        conn.execute(
-                            "DELETE FROM model_calls WHERE id IN ("
-                            "SELECT id FROM model_calls ORDER BY id ASC LIMIT ?)",
-                            (excess,),
-                        )
-                conn.commit()
-            if (
-                row_id is not None
-                and (bucket := _CAPTURED_CALL_IDS_VAR.get()) is not None
-            ):
-                bucket.append(row_id)
-            return row_id
-        except Exception:
-            logger.warning("Failed to record model call.", exc_info=True)
-            return None
-
-    def attach_trace_id(
-        self,
-        call_ids: Sequence[int],
-        trace_id: str,
-        session_key: str | None = None,
-    ) -> int:
-        tid = (trace_id or "").strip()
-        ids = [
-            int(c)
-            for c in dict.fromkeys(call_ids)
-            if isinstance(c, int) and not isinstance(c, bool) and c > 0
-        ]
-        if not tid or not ids:
-            return 0
-        sk = (session_key or "").strip() or None
-        updated = 0
-        try:
-            with self._lock, self._connection() as conn:
                 for i in range(0, len(ids), 500):
                     chunk = ids[i : i + 500]
                     ph = ",".join("?" for _ in chunk)
@@ -284,6 +433,76 @@ class ModelCallStore:
             logger.warning("Failed to attach trace_id=%s.", tid, exc_info=True)
             return 0
 
+    def record(self, event: ModelCallEvent) -> int | None:
+        """Enqueue a :class:`ModelCallEvent` for async persistence and return its ID.
+
+        Never blocks on SQLite I/O; drops the event with a warning if the bounded
+        write queue is full or the store is already closed.
+        """
+        try:
+            with self._id_lock:
+                if self._closed:
+                    return None
+                candidate_id = self._next_id + 1
+                try:
+                    self._queue.put_nowait(("insert", candidate_id, event))
+                except queue.Full:
+                    logger.warning(
+                        "ModelCallStore write queue full (maxsize=%d); "
+                        "dropping event scene=%s.",
+                        self._queue_maxsize,
+                        getattr(event, "scene", "unknown"),
+                    )
+                    return None
+                self._next_id = candidate_id
+                self._pending_writes += 1
+                row_id = candidate_id
+            if (bucket := _CAPTURED_CALL_IDS_VAR.get()) is not None:
+                bucket.append(row_id)
+            return row_id
+        except Exception:
+            logger.warning("Failed to enqueue model call.", exc_info=True)
+            return None
+
+    def attach_trace_id(
+        self,
+        call_ids: Sequence[int],
+        trace_id: str,
+        session_key: str | None = None,
+    ) -> int:
+        tid = (trace_id or "").strip()
+        ids = [
+            int(c)
+            for c in dict.fromkeys(call_ids)
+            if isinstance(c, int) and not isinstance(c, bool) and c > 0
+        ]
+        if not tid or not ids:
+            return 0
+        sk = (session_key or "").strip() or None
+        in_loop = _in_running_event_loop()
+        done_ev = None if in_loop else threading.Event()
+        result_box: list[int] | None = None if in_loop else []
+        with self._id_lock:
+            if self._closed:
+                return 0
+            try:
+                self._queue.put_nowait(("attach", ids, tid, sk, done_ev, result_box))
+            except queue.Full:
+                logger.warning(
+                    "ModelCallStore write queue full (maxsize=%d); "
+                    "dropping attach_trace_id=%s.",
+                    self._queue_maxsize,
+                    tid,
+                )
+                return 0
+            self._pending_writes += 1
+        if in_loop:
+            return len(ids)
+        assert done_ev is not None and result_box is not None
+        if done_ev.wait(timeout=_FLUSH_TIMEOUT_SEC) and result_box:
+            return result_box[0]
+        return 0
+
     def get_calls_by_trace_id(
         self, trace_id: str, *, include_payload: bool = True
     ) -> list[dict[str, Any]]:
@@ -291,6 +510,7 @@ class ModelCallStore:
         if not tid:
             return []
         cols = f"{_META_COLS}, payload_gz" if include_payload else _META_COLS
+        self.flush()
         try:
             with self._lock, self._connection() as conn:
                 rows = conn.execute(
@@ -316,6 +536,7 @@ class ModelCallStore:
         if not tids:
             return {}
         res: dict[str, list[dict[str, Any]]] = {t: [] for t in tids}
+        self.flush()
         try:
             with self._lock, self._connection() as conn:
                 for i in range(0, len(tids), 500):
@@ -363,6 +584,7 @@ class ModelCallStore:
             params.append(int(before_id))
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         params.append(max(1, min(500, int(limit))))
+        self.flush()
         try:
             with self._lock, self._connection() as conn:
                 rows = conn.execute(
@@ -375,6 +597,7 @@ class ModelCallStore:
             return []
 
     def get_call_detail(self, call_id: int) -> dict[str, Any] | None:
+        self.flush()
         try:
             with self._lock, self._connection() as conn:
                 row = conn.execute(

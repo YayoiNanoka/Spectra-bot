@@ -182,7 +182,8 @@ def test_director_stage1_persona_card_zero_bot_words_and_hot_reload() -> None:
     assert "【这个群的氛围与熟人】" in sys_prompt
     assert "【机器人人设精简卡】" not in sys_prompt
     assert "【本群核心黑话】" not in sys_prompt
-    assert "大肥鱼" in sys_prompt
+    assert "Spectra" in sys_prompt
+    assert "大肥鱼" not in sys_prompt
     assert "大肥鱼妈妈" not in sys_prompt
     assert "关怀雷达" in sys_prompt
     assert "华莱士" in sys_prompt and "ConnectTimeout" in sys_prompt
@@ -530,7 +531,8 @@ async def test_bot_director_v2_60_to_20_anchor_stage3_and_noreply_e2e(
         # active_topics self_participated & msgs_since_self_reply, session_key.
         call1 = d.calls[-1]
         assert "UNIQUE_FULL_PERSONA_MARKER" not in call1["persona_card"]
-        assert "大肥鱼" in call1["persona_card"]
+        assert "Spectra" in call1["persona_card"]
+        assert "大肥鱼" not in call1["persona_card"]
         assert "大肥鱼妈妈" not in call1["persona_card"]
         assert call1["session_key"] == "spectra:director:group:g63"
         assert call1["matched_jargon"] == [{"term": "鸽王", "meaning": "爱放鸽子"}]

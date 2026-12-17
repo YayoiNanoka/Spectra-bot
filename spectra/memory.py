@@ -372,6 +372,21 @@ def _validate_optional_int(value: int | None, field_name: str) -> int | None:
 _BIDI_CONTROL_RE = re.compile(r"[\u200e\u200f\u202a-\u202e\u2066-\u2069]+")
 
 
+def _filter_conflicting_aliases(
+    aliases: Sequence[str],
+    excluded_aliases: Sequence[str] = (),
+) -> list[str]:
+    """Remove aliases that collide (case-insensitively) with ``excluded_aliases``."""
+    if not aliases:
+        return []
+    excluded_cf = {
+        s.casefold() for raw in excluded_aliases if (s := str(raw or "").strip())
+    }
+    if not excluded_cf:
+        return list(aliases)
+    return [a for a in aliases if a.strip().casefold() not in excluded_cf]
+
+
 def _dedupe_aliases(raw_aliases: Sequence[str]) -> list[str]:
     seen: set[str] = set()
     result: list[str] = []
@@ -1574,7 +1589,12 @@ class MemoryStore:
         )
         return [str(r["user_id"]) for r in rows]
 
-    async def render_private_profile(self, user_id: str) -> str:
+    async def render_private_profile(
+        self,
+        user_id: str,
+        *,
+        excluded_aliases: Sequence[str] = (),
+    ) -> str:
         """Render a compact Chinese Markdown section for a DM user profile."""
         profile = await self.get_user_profile(user_id)
         if profile is None:
@@ -1582,8 +1602,9 @@ class MemoryStore:
         if profile.detailed_profile:
             return f"## 当前私聊对象画像\n{profile.detailed_profile}"
         lines: list[str] = []
-        if profile.aliases:
-            lines.append(f"- 昵称/别名：{'、'.join(profile.aliases)}")
+        safe_aliases = _filter_conflicting_aliases(profile.aliases, excluded_aliases)
+        if safe_aliases:
+            lines.append(f"- 昵称/别名：{'、'.join(safe_aliases)}")
         if profile.brief_profile:
             lines.append(f"- 公开简版画像：{profile.brief_profile}")
         if profile.interaction_style:
@@ -1607,6 +1628,7 @@ class MemoryStore:
         user_id: str,
         *,
         fallback_name: str = "",
+        excluded_aliases: Sequence[str] = (),
     ) -> tuple[str, str] | None:
         """Return ``(display_label, brief_text)`` using public SQL columns only.
 
@@ -1619,8 +1641,9 @@ class MemoryStore:
         brief_text = _extract_public_brief_text(profile)
         if not brief_text:
             return None
+        safe_aliases = _filter_conflicting_aliases(profile.aliases, excluded_aliases)
         display_name = (
-            profile.aliases[0] if profile.aliases else (fallback_name.strip() or "用户")
+            safe_aliases[0] if safe_aliases else (fallback_name.strip() or "用户")
         )
         return (f"{display_name}({profile.user_id})", brief_text)
 
@@ -1628,6 +1651,8 @@ class MemoryStore:
         self,
         group_id: str,
         top_user_ids: Sequence[str],
+        *,
+        excluded_aliases: Sequence[str] = (),
     ) -> tuple[str, tuple[str, ...]]:
         """Render group profile plus public briefs for top active members.
 
@@ -1639,7 +1664,9 @@ class MemoryStore:
         member_lines: list[str] = []
         included_ids: list[str] = []
         for uid in _normalize_speaker_ids(top_user_ids):
-            entry = await self.get_public_user_brief_entry(uid)
+            entry = await self.get_public_user_brief_entry(
+                uid, excluded_aliases=excluded_aliases
+            )
             if entry is None:
                 continue
             label, brief_text = entry
@@ -1653,17 +1680,23 @@ class MemoryStore:
             sections.append("## 本群核心活跃成员印象\n" + "\n".join(member_lines))
         return "\n\n".join(sections), tuple(included_ids)
 
-    async def render_public_user_hint(self, user_id: str) -> str:
+    async def render_public_user_hint(
+        self,
+        user_id: str,
+        *,
+        excluded_aliases: Sequence[str] = (),
+    ) -> str:
         """Render a public user hint using :meth:`get_public_user_profile` only."""
         profile = await self.get_public_user_profile(user_id)
         if profile is None:
             return ""
+        safe_aliases = _filter_conflicting_aliases(profile.aliases, excluded_aliases)
         if profile.brief_profile:
-            alias_s = f"（{'、'.join(profile.aliases)}）" if profile.aliases else ""
+            alias_s = f"（{'、'.join(safe_aliases)}）" if safe_aliases else ""
             return f"- 用户 {profile.user_id}{alias_s}：{profile.brief_profile}"
         parts: list[str] = []
-        if profile.aliases:
-            parts.append(f"别名：{'、'.join(profile.aliases)}")
+        if safe_aliases:
+            parts.append(f"别名：{'、'.join(safe_aliases)}")
         if profile.interaction_style:
             parts.append(f"相处风格：{profile.interaction_style}")
         if profile.topic_preferences:

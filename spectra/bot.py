@@ -30,6 +30,7 @@ from spectra.config import (
     HOT_RELOAD_SLEEP_FIELDS,
     AppConfig,
     parse_hhmm,
+    render_bot_identity_placeholders,
 )
 from spectra.consolidation import MemoryConsolidator
 from spectra.db import Database
@@ -77,9 +78,8 @@ from spectra.napcat import (
     NapCatAdapter,
     OutboundSticker,
     UnmuteAnchor,
+    resolve_outbound_reply_segments,
     sanitize_outbound_reply_text,
-    split_reply_segments,
-    split_reply_text,
 )
 from spectra.napcat_webui import NapCatWebUIClient
 from spectra.owner_channel import (
@@ -221,9 +221,12 @@ _GROUP_SPEAKER_NO_EMPTY_TALK_PROMPT = (
     "你只须紧扣交接单（`reply_brief`）聚焦回应目标消息，"
     "绝不要把别人互 `@` 或引用第三方的对话揽到自己头上。"
     "上下文中只有你自己的回复轮次（assistant）才是你说的话，"
-    "其他任何群友哪怕昵称、外号或画风与你相近，其发言、战绩与经历都绝不属于你，严禁认领。\n"
+    "其他任何群友哪怕昵称、外号或画风与你相近，其发言、战绩与经历都绝不属于你，"
+    "严禁认领其身份、冒认他人或替其辩解。\n"
     "你只在群里文字聊天，绝不假装能上语音连麦、进游戏联机、替人代打或线下赴约；"
     "真被点名拉着玩时，自然当云观众/军师接梗即可。\n"
+    "你看不到视频画面与音频内容，也打不开未抓取的外部网页链接；"
+    "面对视频消息、分享卡片或纯链接，只能就可见标题或群友附言随口接梗，严禁假装看过或瞎编具体内容。\n"
     "聊到游戏卡牌/机制/数值/剧情/新游情报等客观事实时，不确定的绝不硬编，"
     "若当前配备了联网搜索工具（如 `web_search_anysearch`）应先查证再说；"
     "查不到就直说记不清。\n"
@@ -241,6 +244,158 @@ _NO_REPLY_STRIP_CHARS = " \t\r\n`\"'“”‘’.,。!！?？*"
 def _is_msg_at_other_only(msg: InboundMessage) -> bool:
     """Return True iff ``msg`` starts with ``@other`` without mentioning bot."""
     return bool(msg.starts_with_at_other) and not bool(msg.is_mentioned_bot)
+
+
+def _collect_active_other_members(
+    history_rows: Sequence[MessageRecord],
+    batch: Sequence[InboundMessage],
+    *,
+    self_id: str,
+    bot_name: str,
+    bot_aliases: Sequence[str] = (),
+) -> list[str]:
+    """Extract deduplicated other-member names (len >= 2) from recent messages."""
+    sid = str(self_id or "").strip()
+    excluded_cf = {
+        s.casefold()
+        for raw in (bot_name, *bot_aliases)
+        if (s := str(raw or "").strip())
+    }
+    seen_cf: set[str] = set()
+    names: list[str] = []
+
+    def _add(role: str, user_id: str, sender_name: str) -> None:
+        if role != "user":
+            return
+        if sid and str(user_id or "").strip() == sid:
+            return
+        name = str(sender_name or "").strip()
+        if len(name) < 2:
+            return
+        cf = name.casefold()
+        if cf in excluded_cf or cf in seen_cf:
+            return
+        seen_cf.add(cf)
+        names.append(name)
+
+    for r in history_rows:
+        _add(r.role, r.user_id, r.sender_name)
+    for m in batch:
+        _add("user", m.user_id, m.sender_name)
+    return names
+
+
+def _compile_identity_pattern(term: str) -> re.Pattern[str]:
+    """Compile an ASCII-word-boundary-safe, case-insensitive pattern for ``term``."""
+    escaped = re.escape(term)
+    prefix = (
+        r"(?<![A-Za-z0-9_])"
+        if (term[0].isascii() and (term[0].isalnum() or term[0] == "_"))
+        else ""
+    )
+    suffix = (
+        r"(?![A-Za-z0-9_])"
+        if (term[-1].isascii() and (term[-1].isalnum() or term[-1] == "_"))
+        else ""
+    )
+    return re.compile(f"{prefix}{escaped}{suffix}", re.IGNORECASE)
+
+
+def _resolve_identity_mentions(
+    text: str,
+    *,
+    starts_with_at_other: bool,
+    is_mentioned_bot: bool,
+    bot_name: str,
+    bot_aliases: Sequence[str] = (),
+    active_other_members: Sequence[str] = (),
+) -> tuple[bool, list[str]]:
+    """Resolve bot vs other-member mentions via ASCII boundaries & longest-span-wins."""
+    if not text:
+        return False, []
+    spans: list[tuple[int, int, bool, str]] = []
+    if not starts_with_at_other:
+        seen_bot: set[str] = set()
+        for raw in (bot_name, *bot_aliases):
+            cleaned = str(raw or "").strip()
+            if len(cleaned) < 2:
+                continue
+            cf = cleaned.casefold()
+            if cf in seen_bot:
+                continue
+            seen_bot.add(cf)
+            for m in _compile_identity_pattern(cleaned).finditer(text):
+                spans.append((m.start(), m.end(), True, cleaned))
+    for raw in active_other_members:
+        cleaned = str(raw or "").strip()
+        if len(cleaned) < 2:
+            continue
+        for m in _compile_identity_pattern(cleaned).finditer(text):
+            spans.append((m.start(), m.end(), False, cleaned))
+    if not spans:
+        return False, []
+    surviving = [
+        sp
+        for sp in spans
+        if not any(
+            os <= sp[0] and sp[1] <= oe and (oe - os) > (sp[1] - sp[0])
+            for os, oe, _, _ in spans
+        )
+    ]
+    mentions_bot = any(is_bot for _, _, is_bot, _ in surviving)
+    if is_mentioned_bot or mentions_bot:
+        return mentions_bot, []
+    other_names: list[str] = []
+    seen_other: set[str] = set()
+    for _, _, is_bot, name in surviving:
+        if is_bot:
+            continue
+        cf = name.casefold()
+        if cf not in seen_other:
+            seen_other.add(cf)
+            other_names.append(name)
+    return False, other_names
+
+
+def _compute_mentions_bot_name(
+    msg: InboundMessage,
+    *,
+    bot_name: str,
+    bot_aliases: Sequence[str] = (),
+    active_other_members: Sequence[str] = (),
+) -> bool:
+    """Return True if ``msg`` (not ``@other``) explicitly contains bot name/alias."""
+    mentions_bot, _ = _resolve_identity_mentions(
+        str(msg.content or ""),
+        starts_with_at_other=bool(msg.starts_with_at_other),
+        is_mentioned_bot=bool(msg.is_mentioned_bot),
+        bot_name=bot_name,
+        bot_aliases=bot_aliases,
+        active_other_members=active_other_members,
+    )
+    return mentions_bot
+
+
+def _compute_mentioned_other_names(
+    msg: InboundMessage,
+    *,
+    mentions_bot_name: bool,
+    active_other_members: Sequence[str],
+    bot_name: str = "",
+    bot_aliases: Sequence[str] = (),
+) -> list[str]:
+    """Return other active member names mentioned when not addressing bot."""
+    if msg.is_mentioned_bot or mentions_bot_name or not active_other_members:
+        return []
+    _, other_names = _resolve_identity_mentions(
+        str(msg.content or ""),
+        starts_with_at_other=bool(msg.starts_with_at_other),
+        is_mentioned_bot=bool(msg.is_mentioned_bot),
+        bot_name=bot_name,
+        bot_aliases=bot_aliases,
+        active_other_members=active_other_members,
+    )
+    return other_names
 
 
 def _select_recall_queries(
@@ -324,8 +479,9 @@ def _is_speaker_no_reply(text: str) -> bool:
 
 
 _SERVICE_TAIL_RE = re.compile(
-    r"要不要|要不(?!然)|不如|想.{0,6}的话|愿意.{0,6}吗|需要我|要我.{0,6}吗|"
-    r"我再.{0,4}[说讲]|卡在哪|是哪[种个一]|想停在哪|你那边.{0,8}[什哪]"
+    r"要不要|要不(?!然|是)|(?:^|[，,；;。！？\s])不如|想(?!多了).{0,6}的话|"
+    r"愿意.{0,6}吗|需要我|要我.{0,6}吗|"
+    r"我再.{0,4}[说讲]|卡在哪|(?<!不知道)是哪[种个一]|想停在哪|你那边.{0,8}[什哪]"
 )
 _EITHER_OR_TAIL_RE = re.compile(r"是[^，。！？?\n]{1,12}还是[^，。！？?\n]{1,12}")
 _SHADOW_TAIL_QUESTION_RE = re.compile(r"[？?][~～!！…\s]*$")
@@ -336,6 +492,7 @@ def trim_initiation_tail_bubbles(
     *,
     intent: str | None,
     seg_cfg: Any,
+    forward_threshold: int | None = None,
 ) -> tuple[str, list[str], bool]:
     """Strip trailing customer-service solicitation bubbles for ``initiation`` turns.
 
@@ -344,7 +501,9 @@ def trim_initiation_tail_bubbles(
     """
     if not text or "```" in text:
         return text, [], bool(text and _SHADOW_TAIL_QUESTION_RE.search(text.strip()))
-    segments = split_reply_segments(text, seg_cfg)
+    segments = resolve_outbound_reply_segments(
+        text, seg_cfg, forward_threshold=forward_threshold
+    )
     if not segments:
         return text, [], False
     is_humor = (intent or "").strip().lower() == "humor"
@@ -668,6 +827,28 @@ class SpectraBot:
         """Return the active :class:`TracePayloadStore`, if initialized."""
         return self._trace_payload_store
 
+    def _bot_identity_names(self) -> tuple[str, ...]:
+        """Return deduplicated configured bot name and aliases (stripped)."""
+        seen: set[str] = set()
+        out: list[str] = []
+        for raw in (self._config.napcat.bot_name, *self._config.napcat.bot_aliases):
+            s = str(raw or "").strip()
+            if not s:
+                continue
+            cf = s.casefold()
+            if cf not in seen:
+                seen.add(cf)
+                out.append(s)
+        return tuple(out)
+
+    def _render_identity_text(self, text: str) -> str:
+        """Substitute ``{bot_name}`` and ``{bot_aliases}`` safely in ``text``."""
+        return render_bot_identity_placeholders(
+            text,
+            bot_name=self._config.napcat.bot_name,
+            bot_aliases=self._config.napcat.bot_aliases,
+        )
+
     @property
     def model_call_store(self) -> ModelCallStore | None:
         """Return the active :class:`ModelCallStore`, if initialized."""
@@ -821,6 +1002,8 @@ class SpectraBot:
             if isinstance(val, list):
                 val = list(val)
             setattr(self._config.napcat, field_name, val)
+        if self._poke_manager is not None:
+            self._poke_manager._bot_name = self._config.napcat.bot_name
         self._config.access.owner_qq = new_config.access.owner_qq
         for field_name in HOT_RELOAD_AFFINITY_FIELDS:
             setattr(
@@ -1095,6 +1278,12 @@ class SpectraBot:
                     embedding_client=self._embedding_client,
                 )
             await self._sticker_store.init()
+            if (
+                self._config.stickers.enabled
+                and self._config.embedding.is_configured
+                and hasattr(self._sticker_store, "start_reembed_task")
+            ):
+                self._sticker_store.start_reembed_task()
             if (
                 self._consolidator is None
                 and self._on_episode_closed is None
@@ -1553,7 +1742,7 @@ class SpectraBot:
                 user_id=owner_qq,
                 default_persona_id=self._config.session.default_persona_id,
             )
-            effective_system_prompt = persona.system_prompt
+            effective_system_prompt = self._render_identity_text(persona.system_prompt)
             if (
                 self._config.stickers.enabled
                 and self._config.stickers.inject_system_prompt
@@ -1579,7 +1768,10 @@ class SpectraBot:
                 )
                 if not session.profile_snapshot.strip():
                     rendered_profile = (
-                        await self._memory_store.render_private_profile(owner_qq)
+                        await self._memory_store.render_private_profile(
+                            owner_qq,
+                            excluded_aliases=self._bot_identity_names(),
+                        )
                     ).strip()
                     if rendered_profile:
                         effective_system_prompt = (
@@ -2275,10 +2467,19 @@ class SpectraBot:
                         await self._memory_store.render_group_snapshot_with_top_users(
                             decision.group_id,
                             top_ids,
+                            excluded_aliases=self._bot_identity_names(),
                         )
                     )
+                dm_excluded = (
+                    self._bot_identity_names()
+                    if str(decision.user_id).strip() != str(decision.self_id).strip()
+                    else ()
+                )
                 return (
-                    await self._memory_store.render_private_profile(decision.user_id),
+                    await self._memory_store.render_private_profile(
+                        decision.user_id,
+                        excluded_aliases=dm_excluded,
+                    ),
                     (),
                 )
 
@@ -2382,7 +2583,7 @@ class SpectraBot:
                 user_id=decision.user_id,
                 default_persona_id=self._config.session.default_persona_id,
             )
-            effective_system_prompt = persona.system_prompt
+            effective_system_prompt = self._render_identity_text(persona.system_prompt)
             if is_director:
                 effective_system_prompt = (
                     f"{effective_system_prompt}\n\n{_GROUP_SPEAKER_NO_EMPTY_TALK_PROMPT}"
@@ -2614,6 +2815,7 @@ class SpectraBot:
                         entry = await self._memory_store.get_public_user_brief_entry(
                             uid,
                             fallback_name=newcomer_names.get(uid, ""),
+                            excluded_aliases=self._bot_identity_names(),
                         )
                         if entry is not None:
                             newcomer_entries.append(entry)
@@ -2671,6 +2873,14 @@ class SpectraBot:
                         else ()
                     ),
                     reply_kind=reply_kind,
+                    mentioned_other_names=(
+                        director_ctx.get("mentioned_other_names", ())
+                        if director_ctx is not None
+                        else ()
+                    ),
+                    director_degraded=(
+                        bool(dir_res.degraded) if dir_res is not None else False
+                    ),
                 )
                 context_messages = (
                     await self._session_store.build_director_group_messages(
@@ -2788,6 +2998,7 @@ class SpectraBot:
                         reply_text,
                         intent=brief_intent,
                         seg_cfg=self._config.napcat.segmented_reply,
+                        forward_threshold=self._config.napcat.forward_threshold,
                     )
                 )
                 final_reply_text = reply_text
@@ -2850,6 +3061,37 @@ class SpectraBot:
                     }
                     if poke_sent_targets:
                         stale_check_payload["poke_already_sent"] = True
+                        assistant_uid = (
+                            decision.self_id
+                            if decision.group_id is not None
+                            else decision.user_id
+                        )
+                        poke_reply_db_id = await self._message_store.append_message(
+                            group_id=decision.group_id,
+                            user_id=assistant_uid,
+                            sender_name=self._config.napcat.bot_name,
+                            role="assistant",
+                            content=POKE_OUTBOUND_ACTION_TEXT,
+                            created_at=batch_ts,
+                        )
+                        await self._session_store.record_turn(
+                            decision.session_key,
+                            message_at=batch_ts,
+                            message_id=poke_reply_db_id,
+                        )
+                        if (
+                            is_director
+                            and decision.group_id is not None
+                            and self._gate is not None
+                        ):
+                            self._gate.record_group_reply(
+                                decision.group_id,
+                                reply_kind=reply_kind,
+                                proactive=not decision.batch_mentioned,
+                                target_user_id=decision.user_id,
+                                reply_db_id=poke_reply_db_id,
+                                dry_run=self._is_dry_run(decision.group_id),
+                            )
                         logger.warning(
                             "Pre-send deterministic stale gate cancelled reply "
                             "(%s) after send_poke (session=%s, group=%s, "
@@ -3075,7 +3317,11 @@ class SpectraBot:
                 and reply_text
                 and sticker_queries
                 and len(
-                    split_reply_text(reply_text, self._config.napcat.segmented_reply)
+                    resolve_outbound_reply_segments(
+                        reply_text,
+                        self._config.napcat.segmented_reply,
+                        forward_threshold=self._config.napcat.forward_threshold,
+                    )
                 )
                 >= 2
             ):
@@ -3145,6 +3391,19 @@ class SpectraBot:
                         message_at=batch_ts,
                         message_id=reply_db_id,
                     )
+                    if (
+                        is_director
+                        and decision.group_id is not None
+                        and self._gate is not None
+                    ):
+                        self._gate.record_group_reply(
+                            decision.group_id,
+                            reply_kind=reply_kind,
+                            proactive=not decision.batch_mentioned,
+                            target_user_id=decision.user_id,
+                            reply_db_id=reply_db_id,
+                            dry_run=self._is_dry_run(decision.group_id),
+                        )
                     if pending_injected_ids:
                         await self._session_store.record_injected_speakers(
                             decision.session_key,
@@ -4078,7 +4337,9 @@ class SpectraBot:
             user_id=target.user_id,
             default_persona_id=self._config.session.default_persona_id,
         )
-        persona_card = cfg.persona_card.strip() or DEFAULT_DIRECTOR_PERSONA_CARD
+        persona_card = self._render_identity_text(
+            cfg.persona_card.strip() or DEFAULT_DIRECTOR_PERSONA_CARD
+        )
         group_profile = ""
         matched_jargon: list[dict[str, str]] = []
         recalled_memories: list[str] = []
@@ -4245,7 +4506,16 @@ class SpectraBot:
                 unassigned_msg_ids.append(r.id)
         unassigned_older = [r for r in unassigned_prior if r.id not in history_id_set]
 
-        # Fetch group_seq for pending batch messages from DB.
+        # Fetch group_seq for pending batch messages from DB and compute identity flags.
+        batch_self_id = str(target.self_id or "").strip()
+        active_other_members = _collect_active_other_members(
+            history_rows,
+            batch,
+            self_id=batch_self_id,
+            bot_name=self._config.napcat.bot_name,
+            bot_aliases=self._config.napcat.bot_aliases,
+        )
+        msg_identity_flags: dict[int, tuple[bool, list[str]]] = {}
         msg_meta: dict[int, dict[str, Any]] = {}
         pending_payload: list[dict[str, Any]] = []
         for m in batch:
@@ -4256,6 +4526,15 @@ class SpectraBot:
                 "sender_name": m.sender_name,
                 "is_bot": False,
             }
+            m_mentions_bot, m_mentioned_others = _resolve_identity_mentions(
+                str(m.content or ""),
+                starts_with_at_other=bool(m.starts_with_at_other),
+                is_mentioned_bot=bool(m.is_mentioned_bot),
+                bot_name=self._config.napcat.bot_name,
+                bot_aliases=self._config.napcat.bot_aliases,
+                active_other_members=active_other_members,
+            )
+            msg_identity_flags[m.db_id] = (m_mentions_bot, m_mentioned_others)
             pending_payload.append(
                 {
                     "id": m.db_id,
@@ -4265,6 +4544,8 @@ class SpectraBot:
                     "content": m.content,
                     "is_mentioned_bot": m.is_mentioned_bot,
                     "starts_with_at_other": bool(m.starts_with_at_other),
+                    "mentions_bot_name": m_mentions_bot,
+                    "mentioned_other_names": m_mentioned_others,
                     "reply_to_message_id": m.reply_to_message_id,
                 }
             )
@@ -4335,9 +4616,12 @@ class SpectraBot:
             group_rhythm=self._gate.get_group_rhythm(group_id),
             pending_messages=pending_payload,
             just_sent_self_replies=just_sent_self_replies,
+            active_other_members=active_other_members,
             extra_context=extra_context,
             session_key=f"spectra:director:{session_key}",
             tz=ZoneInfo(self._config.session.timezone),
+            bot_name=self._config.napcat.bot_name,
+            bot_aliases=self._config.napcat.bot_aliases,
         )
 
         batch_by_id = {m.db_id: m for m in batch}
@@ -4401,12 +4685,26 @@ class SpectraBot:
             batch_mentioned
             or (not dir_res.degraded and dir_res.decision.action == "reply")
         )
+        target_mentions_bot, target_mentioned_others = msg_identity_flags.get(
+            target_msg.db_id, (False, [])
+        )
+        addressee_overridden = False
         if should_check_guardrail:
-            is_to_self = (
+            raw_is_to_self = (
                 not dir_res.degraded and dir_res.decision.addressee == "to_self"
             )
+            if (
+                raw_is_to_self
+                and target_mentioned_others
+                and not batch_mentioned
+                and not target_mentions_bot
+            ):
+                is_to_self = False
+                addressee_overridden = True
+            else:
+                is_to_self = raw_is_to_self
             intervening_count: int | None = None
-            if not batch_mentioned and is_to_self:
+            if not batch_mentioned and (is_to_self or target_mentions_bot):
                 last_bot_db_id = self._gate.get_last_bot_reply_db_id(group_id)
                 intervening_count = await self._count_intervening_other_messages(
                     group_id,
@@ -4421,6 +4719,7 @@ class SpectraBot:
                 is_to_self=is_to_self,
                 target_user_id=target_msg.user_id,
                 intervening_other_messages=intervening_count,
+                mentions_bot_name=target_mentions_bot,
             )
             recent_share_hit = False
             if reply_kind == "initiation":
@@ -4532,6 +4831,12 @@ class SpectraBot:
         )
         director_payload["reply_kind"] = reply_kind
         director_payload["would_backoff"] = would_backoff
+        if target_mentions_bot:
+            director_payload["mentions_bot_name"] = True
+        if target_mentioned_others:
+            director_payload["mentioned_other_names"] = list(target_mentioned_others)
+        if addressee_overridden:
+            director_payload["addressee_overridden_from_to_self"] = True
         if kb_recall is not None:
             director_payload["kb_layer_hits"] = dict(kb_recall.layer_hits)
             director_payload["kb_vector_shadow_trace"] = list(
@@ -4621,6 +4926,7 @@ class SpectraBot:
                 "reply_kind": reply_kind,
                 "would_backoff": would_backoff,
                 "kb_recall": kb_recall,
+                "mentioned_other_names": list(target_mentioned_others),
             },
         )
         return False
@@ -4734,7 +5040,7 @@ class SpectraBot:
                 if self._persona_store is not None
                 else None
             )
-            system_prompt = (
+            system_prompt = self._render_identity_text(
                 persona.system_prompt
                 if persona is not None
                 else (
@@ -5447,6 +5753,8 @@ class SpectraBot:
             steps.append(("profile_synthesizer", self._profile_synthesizer.close))
         if self._owns_consolidator and self._consolidator is not None:
             steps.append(("consolidator", self._consolidator.close))
+        if self._sticker_store is not None and hasattr(self._sticker_store, "close"):
+            steps.append(("sticker_store", self._sticker_store.close))
         if self._memory_store is not None and hasattr(self._memory_store, "close"):
             steps.append(("memory_store", self._memory_store.close))
         if self._owns_captioner and self._captioner is not None:
