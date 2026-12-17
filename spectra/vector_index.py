@@ -63,6 +63,24 @@ def _coerce_unit_float32(raw: VectorInput) -> np.ndarray | None:
     return arr
 
 
+def _freeze_snapshot(
+    ids: np.ndarray,
+    matrix: np.ndarray,
+    id_to_pos: dict[int, int],
+) -> tuple[np.ndarray, np.ndarray, dict[int, int]]:
+    ids.setflags(write=False)
+    matrix.setflags(write=False)
+    return ids, matrix, id_to_pos
+
+
+def _empty_snapshot() -> tuple[np.ndarray, np.ndarray, dict[int, int]]:
+    return _freeze_snapshot(
+        np.empty(0, dtype=np.int64),
+        np.empty((0, 0), dtype=np.float32),
+        {},
+    )
+
+
 class VectorIndex:
     """Lazy-rebuilding ``float32`` unit-vector matrix index.
 
@@ -88,9 +106,7 @@ class VectorIndex:
     ) -> None:
         self._loader = loader
         self._offload_threshold = max(1, int(offload_threshold))
-        self._ids: np.ndarray = np.empty(0, dtype=np.int64)
-        self._id_to_pos: dict[int, int] = {}
-        self._matrix: np.ndarray = np.empty((0, 0), dtype=np.float32)
+        self._ids, self._matrix, self._id_to_pos = _empty_snapshot()
         self._model_tag: str | None = None
         self._version: int = 0
         self._built_version: int = -1
@@ -158,9 +174,7 @@ class VectorIndex:
 
     def clear(self, *, model_tag: str | None = None) -> None:
         """Reset the matrix to empty and mark it clean at the current version."""
-        self._ids = np.empty(0, dtype=np.int64)
-        self._id_to_pos = {}
-        self._matrix = np.empty((0, 0), dtype=np.float32)
+        self._ids, self._matrix, self._id_to_pos = _empty_snapshot()
         self._model_tag = model_tag
         self._invalid_ids = set()
         self._built_version = self._version
@@ -208,17 +222,14 @@ class VectorIndex:
             deduped[item_id] = vec
 
         if not deduped or expected_dim is None:
-            self._ids = np.empty(0, dtype=np.int64)
-            self._id_to_pos = {}
-            self._matrix = np.empty((0, 0), dtype=np.float32)
+            new_ids, new_matrix, new_map = _empty_snapshot()
         else:
             ids_arr = np.fromiter(deduped.keys(), dtype=np.int64, count=len(deduped))
-            matrix = np.vstack(list(deduped.values())).astype(np.float32, copy=False)
-            self._ids = ids_arr
-            self._id_to_pos = {
-                int(item_id): pos for pos, item_id in enumerate(ids_arr.tolist())
-            }
-            self._matrix = matrix
+            matrix = np.vstack(list(deduped.values())).astype(np.float32, copy=True)
+            id_map = {int(item_id): pos for pos, item_id in enumerate(ids_arr.tolist())}
+            new_ids, new_matrix, new_map = _freeze_snapshot(ids_arr, matrix, id_map)
+
+        self._ids, self._matrix, self._id_to_pos = new_ids, new_matrix, new_map
 
         self._model_tag = model_tag
         self._invalid_ids = invalid
@@ -266,48 +277,61 @@ class VectorIndex:
         if self._model_tag is None and model_tag is not None:
             self._model_tag = model_tag
 
+        # Copy-on-Write: build fresh read-only arrays & mapping so concurrent
+        # worker-thread searches never observe torn state or mutate shared buffers.
         pos = self._id_to_pos.get(iid)
         if pos is not None:
-            self._matrix[pos] = vec
+            new_ids = self._ids.copy()
+            new_matrix = self._matrix.copy()
+            new_matrix[pos] = vec
+            new_map = dict(self._id_to_pos)
         elif self._ids.size == 0:
-            self._ids = np.array([iid], dtype=np.int64)
-            self._matrix = vec.reshape(1, dim)
-            self._id_to_pos[iid] = 0
+            new_ids = np.array([iid], dtype=np.int64)
+            new_matrix = vec.reshape(1, dim).copy()
+            new_map = {iid: 0}
         else:
             new_pos = int(self._ids.size)
-            self._ids = np.append(self._ids, np.int64(iid))
-            self._matrix = np.vstack([self._matrix, vec.reshape(1, dim)])
-            self._id_to_pos[iid] = new_pos
+            new_ids = np.append(self._ids, np.int64(iid))
+            new_matrix = np.vstack([self._matrix, vec.reshape(1, dim)])
+            new_map = dict(self._id_to_pos)
+            new_map[iid] = new_pos
 
+        self._ids, self._matrix, self._id_to_pos = _freeze_snapshot(
+            new_ids, new_matrix, new_map
+        )
         self._invalid_ids.discard(iid)
         self._version += 1
         self._built_version = self._version
         return True
 
     def remove(self, item_id: int) -> bool:
-        """Remove ``item_id`` in place if present and clean, else return ``False``."""
+        """Remove ``item_id`` via CoW snapshot if present and clean, else ``False``."""
         if self.is_dirty:
             return False
         iid = int(item_id)
         self._invalid_ids.discard(iid)
-        pos = self._id_to_pos.pop(iid, None)
+        pos = self._id_to_pos.get(iid)
         if pos is None:
             return False
 
         last_pos = int(self._ids.size) - 1
-        if pos != last_pos:
-            moved_id = int(self._ids[last_pos])
-            self._ids[pos] = moved_id
-            self._matrix[pos] = self._matrix[last_pos]
-            self._id_to_pos[moved_id] = pos
-
         if last_pos == 0:
-            self._ids = np.empty(0, dtype=np.int64)
-            self._matrix = np.empty((0, 0), dtype=np.float32)
+            new_ids, new_matrix, new_map = _empty_snapshot()
         else:
-            self._ids = self._ids[:last_pos]
-            self._matrix = self._matrix[:last_pos]
+            new_ids = self._ids[:last_pos].copy()
+            new_matrix = self._matrix[:last_pos].copy()
+            new_map = dict(self._id_to_pos)
+            del new_map[iid]
+            if pos != last_pos:
+                moved_id = int(self._ids[last_pos])
+                new_ids[pos] = moved_id
+                new_matrix[pos] = self._matrix[last_pos]
+                new_map[moved_id] = pos
+            new_ids, new_matrix, new_map = _freeze_snapshot(
+                new_ids, new_matrix, new_map
+            )
 
+        self._ids, self._matrix, self._id_to_pos = new_ids, new_matrix, new_map
         self._version += 1
         self._built_version = self._version
         return True
@@ -380,11 +404,16 @@ class VectorIndex:
         elif allowed_ids is not None:
             if not allowed_ids:
                 return []
-            if len(allowed_ids) == n_rows and all(i in id_to_pos for i in allowed_ids):
+            allowed_set = (
+                allowed_ids
+                if isinstance(allowed_ids, (set, frozenset))
+                else set(allowed_ids)
+            )
+            if len(allowed_set) == n_rows and all(i in id_to_pos for i in allowed_set):
                 sub_matrix = matrix
                 sub_ids = ids
             else:
-                positions = [id_to_pos[iid] for iid in allowed_ids if iid in id_to_pos]
+                positions = [id_to_pos[iid] for iid in allowed_set if iid in id_to_pos]
                 if not positions:
                     return []
                 pos_arr = np.asarray(positions, dtype=np.intp)

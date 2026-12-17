@@ -762,9 +762,25 @@ class MemoryStore:
             return str(tag) if isinstance(tag, str) and tag else None
         return None
 
-    @staticmethod
-    def _query_cache_key(text: str) -> str:
-        return hashlib.blake2b(text.encode("utf-8"), digest_size=16).hexdigest()
+    def _embedding_scope_signature(self) -> str:
+        """Return a stable signature of the active embedding client configuration."""
+        client = self._embedding_client
+        if client is None:
+            return ""
+        cfg = getattr(client, "_config", None)
+        if cfg is not None:
+            model = str(getattr(cfg, "model", "")).strip()
+            dims = getattr(cfg, "dimensions", None)
+            dim_mode = str(getattr(cfg, "dimensions_mode", ""))
+            tt_mode = str(getattr(cfg, "text_type_mode", ""))
+            return f"{model}|{dims}|{dim_mode}|{tt_mode}"
+        tag = self._resolve_target_model_tag()
+        return tag or type(client).__name__
+
+    def _query_cache_key(self, text: str) -> str:
+        scope = self._embedding_scope_signature()
+        payload = f"{scope}\0{text}".encode()
+        return hashlib.blake2b(payload, digest_size=16).hexdigest()
 
     def _get_cached_query_embedding(self, text: str) -> EmbeddingResult | None:
         key = self._query_cache_key(text)
@@ -2228,11 +2244,13 @@ class MemoryStore:
         elif query_embedding is not None:
             q_vec = query_embedding
             q_dim = len(query_embedding)
-            q_model_tag = (
-                query_embedding_model_tag
-                if query_embedding_model_tag is not None
-                else self._resolve_target_model_tag()
-            )
+            if query_embedding_model_tag is not None:
+                q_model_tag = query_embedding_model_tag
+            else:
+                inferred = self._resolve_target_model_tag()
+                cfg = getattr(self._embedding_client, "_config", None)
+                cfg_dim = getattr(cfg, "dimensions", None) if cfg is not None else None
+                q_model_tag = inferred if (inferred and cfg_dim == q_dim) else None
         elif self._embedding_client is not None and allow_embed_fetch:
             cached = self._get_cached_query_embedding(cleaned_query)
             if cached is not None:

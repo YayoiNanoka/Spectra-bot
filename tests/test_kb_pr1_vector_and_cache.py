@@ -670,3 +670,190 @@ def test_app_config_embedding_defaults() -> None:
     cfg = AppConfig()
     assert cfg.embedding.dimensions == 512
     assert cfg.embedding.text_type_mode == "auto"
+
+
+async def test_vector_index_immutable_snapshot_and_concurrent_offload() -> None:
+    idx = VectorIndex(offload_threshold=1)
+    assert idx.matrix.flags.writeable is False
+
+    idx.rebuild([(i, [float(i), 1.0]) for i in range(1, 20)], model_tag="m:2")
+    assert idx.matrix.flags.writeable is False
+    snap_before = idx.matrix
+
+    idx.upsert(1, [0.0, 1.0], model_tag="m:2")
+    assert idx.matrix is not snap_before
+    assert idx.matrix.flags.writeable is False
+
+    idx.remove(2)
+    assert idx.matrix.flags.writeable is False
+    assert idx.matrix.base is None  # copy released old buffer
+
+    async def _search_loop() -> None:
+        for _ in range(40):
+            res = await idx.search([1.0, 0.0], top_k=5)
+            assert all(isinstance(r[0], int) for r in res)
+
+    async def _mutate_loop() -> None:
+        for step in range(40):
+            idx.upsert(100 + step, [1.0, float(step)], model_tag="m:2")
+            idx.remove(100 + step)
+            await asyncio.sleep(0)
+
+    await asyncio.gather(_search_loop(), _mutate_loop())
+
+
+def test_vector_index_allowed_ids_dedup_prevents_bypass() -> None:
+    idx = VectorIndex()
+    idx.rebuild([(1, [1.0, 0.0]), (2, [0.99, 0.01])], model_tag="m:2")
+
+    # Duplicate allowed_ids=[1, 1] has len == n_rows but must NOT expose id 2.
+    hits = idx.search_sync([1.0, 0.0], top_k=5, allowed_ids=[1, 1])
+    assert [h[0] for h in hits] == [1]
+
+    # Larger index: duplicates must not produce duplicate hits.
+    idx.rebuild([(1, [1.0, 0.0]), (2, [0.9, 0.1]), (3, [0.0, 1.0])], model_tag="m:2")
+    hits2 = idx.search_sync([1.0, 0.0], top_k=5, allowed_ids=[1, 1, 1])
+    assert [h[0] for h in hits2] == [1]
+
+
+async def test_memory_lru_cache_scoped_by_model_and_dimensions(
+    tmp_path: Path,
+) -> None:
+    db = Database(tmp_path / "lru_scope.db")
+    await db.connect()
+
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        body = json.loads(request.content.decode("utf-8"))
+        dim = int(body.get("dimensions") or 2)
+        return httpx.Response(
+            200,
+            json=_emb_resp([[1.0] + [0.0] * (dim - 1) for _ in body["input"]]),
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        cfg_a = EmbeddingConfig(model="text-embedding-v4", api_key="sk", dimensions=2)
+        client_a = EmbeddingClient(cfg_a, http_client=http, retry_wait=wait_none())
+        store = MemoryStore(db, MemoryConfig(), embedding_client=client_a)
+        await store.init()
+
+        r1 = await store.embed_query_texts(["hello"])
+        assert calls == 1
+        assert r1[0] is not None and r1[0].model_tag == "text-embedding-v4:2:asym"
+
+        # Same config hits LRU.
+        await store.embed_query_texts(["hello"])
+        assert calls == 1
+
+        # Switching dimensions misses LRU.
+        cfg_b = EmbeddingConfig(model="text-embedding-v4", api_key="sk", dimensions=3)
+        store._embedding_client = EmbeddingClient(
+            cfg_b, http_client=http, retry_wait=wait_none()
+        )
+        r2 = await store.embed_query_texts(["hello"])
+        assert calls == 2
+        assert r2[0] is not None and r2[0].model_tag == "text-embedding-v4:3:asym"
+
+        # Switching text_type_mode misses LRU.
+        cfg_c = EmbeddingConfig(
+            model="text-embedding-v4",
+            api_key="sk",
+            dimensions=3,
+            text_type_mode="never",
+        )
+        store._embedding_client = EmbeddingClient(
+            cfg_c, http_client=http, retry_wait=wait_none()
+        )
+        r3 = await store.embed_query_texts(["hello"])
+        assert calls == 3
+        assert r3[0] is not None and r3[0].model_tag == "text-embedding-v4:3"
+
+        # P2-2: Raw Sequence[float] with q_dim != cfg.dimensions matches by length.
+        b2, _ = pack_normalized_vector([1.0, 0.0])
+        mid = await store.add_memory(
+            kind="fact",
+            content="two dim fact",
+            visibility="group_only",
+            source_group_id="100",
+            embedding=EmbeddingResult(b2, 2, "legacy:2"),
+        )
+        hits = await store.search_memories(
+            "unrelated",
+            group_id="100",
+            query_embedding=[1.0, 0.0],
+        )
+        assert [h.item.id for h in hits] == [mid]
+        assert calls == 3
+
+    await db.close()
+
+
+async def test_web_cache_error_punctuation_exception_and_no_finance_cache(
+    tmp_path: Path,
+) -> None:
+    db = Database(tmp_path / "ws_edge.db")
+    await db.connect()
+
+    cache = WebCache(db)
+    await cache.init()
+
+    # Error: (with leading whitespace) is never cached.
+    err_calls = 0
+
+    async def err_fetcher() -> str:
+        nonlocal err_calls
+        err_calls += 1
+        return "  Error: upstream timeout"
+
+    assert (
+        (await cache.get_or_fetch("anysearch", "q-err", err_fetcher))
+        .lstrip()
+        .startswith("Error:")
+    )
+    assert (
+        (await cache.get_or_fetch("anysearch", "q-err", err_fetcher))
+        .lstrip()
+        .startswith("Error:")
+    )
+    assert err_calls == 2
+    assert await cache.get("anysearch", "q-err") is None
+
+    # Punctuation-only query normalizes to "" and bypasses cache.
+    punct_calls = 0
+
+    async def punct_fetcher() -> str:
+        nonlocal punct_calls
+        punct_calls += 1
+        return '{"results": []}'
+
+    await cache.get_or_fetch("anysearch", "！！！???", punct_fetcher)
+    await cache.get_or_fetch("anysearch", "   ", punct_fetcher)
+    assert punct_calls == 2
+
+    # Exception in fetcher releases single-flight lock and leaves _locks empty.
+    async def boom_fetcher() -> str:
+        raise RuntimeError("boom")
+
+    with pytest.raises(RuntimeError, match="boom"):
+        await cache.get_or_fetch("anysearch", "q-boom", boom_fetcher)
+    assert cache._locks == {}
+
+    # Subsequent call after exception succeeds cleanly.
+    async def ok_fetcher() -> str:
+        return '{"results": ["ok"]}'
+
+    assert (
+        await cache.get_or_fetch("anysearch", "q-boom", ok_fetcher)
+        == '{"results": ["ok"]}'
+    )
+    assert cache._locks == {}
+
+    # finance_search_serpapi (real-time quotes) is NOT cached.
+    from spectra.web_search import _CACHEABLE_SEARCH_TOOLS
+
+    assert "finance_search_serpapi" not in _CACHEABLE_SEARCH_TOOLS
+
+    await db.close()

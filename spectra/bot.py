@@ -4677,6 +4677,19 @@ class SpectraBot:
                             ep.session_key,
                             ep.episode_id,
                         )
+            if self._web_search is not None and hasattr(
+                self._web_search, "cleanup_cache"
+            ):
+                try:
+                    await self._web_search.cleanup_cache(now=ts)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.warning(
+                        "Failed to clean up expired web_cache entries during "
+                        "nightly reset.",
+                        exc_info=True,
+                    )
             logger.info(
                 "Nightly group context reset completed "
                 "(date=%s, reset_time=%s, groups_reset=%d, episodes_closed=%d)",

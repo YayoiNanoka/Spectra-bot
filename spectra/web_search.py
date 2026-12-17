@@ -80,7 +80,6 @@ _CACHEABLE_SEARCH_TOOLS: dict[str, tuple[str, str, frozenset[str]]] = {
     "web_search_serpapi": ("serpapi", "query", frozenset({"max_results"})),
     "news_search_serpapi": ("serpapi_news", "query", frozenset({"max_results"})),
     "image_search_serpapi": ("serpapi_image", "query", frozenset({"max_results"})),
-    "finance_search_serpapi": ("serpapi_finance", "query", frozenset({"max_results"})),
     "scholar_search_serpapi": ("serpapi_scholar", "query", frozenset({"max_results"})),
 }
 
@@ -251,7 +250,7 @@ class WebCache:
             if (
                 isinstance(result, str)
                 and result.strip()
-                and not result.startswith("Error:")
+                and not result.lstrip().startswith("Error:")
             ):
                 try:
                     await self.put(prov, query, result)
