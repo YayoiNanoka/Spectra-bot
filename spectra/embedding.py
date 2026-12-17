@@ -15,7 +15,7 @@ import math
 import struct
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Self
+from typing import Any, Literal, Self
 
 import httpx
 from tenacity import wait_exponential_jitter
@@ -32,6 +32,7 @@ from spectra.providers import (
     EmbeddingEndpointProfile,
     resolve_embedding_profile,
     should_send_embedding_dimensions,
+    should_send_embedding_text_type,
 )
 from spectra.usage import UsageCallback, UsageRecord, emit_usage
 
@@ -39,6 +40,10 @@ logger = logging.getLogger(__name__)
 
 _FLOAT32_BYTES = 4
 _MIN_VECTOR_NORM = 1e-12
+DEFAULT_EMBEDDING_DIMENSIONS = 512
+
+EmbeddingTextType = Literal["document", "query"]
+_VALID_TEXT_TYPES: frozenset[str] = frozenset({"document", "query"})
 
 
 def _extract_embedding_usage(data: Mapping[str, Any]) -> TokenUsage:
@@ -57,15 +62,22 @@ def _float32_struct(dimension: int) -> struct.Struct:
     return struct.Struct(f"<{dimension}f")
 
 
-def format_embedding_model_tag(model: str, dimension: int) -> str:
-    """Format a canonical ``<model>:<dimension>`` tag for persisted embeddings.
+def format_embedding_model_tag(
+    model: str,
+    dimension: int,
+    *,
+    asymmetric: bool = False,
+) -> str:
+    """Format a canonical ``<model>:<dimension>[:asym]`` tag for persisted embeddings.
 
     Args:
         model: Non-empty embedding model identifier.
         dimension: Positive integer vector dimension.
+        asymmetric: When ``True``, appends ``:asym`` to distinguish asymmetric
+            ``text_type`` embeddings from legacy symmetric vectors.
 
     Returns:
-        Canonical model tag string in ``"{model}:{dimension}"`` format.
+        Canonical model tag string.
 
     Raises:
         ValueError: If ``model`` is blank or ``dimension`` is not a positive int.
@@ -76,7 +88,8 @@ def format_embedding_model_tag(model: str, dimension: int) -> str:
         raise ValueError(
             f"Embedding dimension must be an integer >= 1, got {dimension!r}."
         )
-    return f"{model.strip()}:{dimension}"
+    base = f"{model.strip()}:{dimension}"
+    return f"{base}:asym" if asymmetric else base
 
 
 def pack_normalized_vector(values: Sequence[float]) -> tuple[bytes, int]:
@@ -284,6 +297,41 @@ class EmbeddingClient:
         """Return the resolved embedding POST endpoint URL."""
         return self._endpoint
 
+    @property
+    def supports_text_type(self) -> bool:
+        """Return whether this client sends ``text_type`` for asymmetric calls."""
+        return should_send_embedding_text_type(
+            self._profile.model,
+            self._config.text_type_mode,
+        )
+
+    def resolve_target_model_tag(
+        self,
+        *,
+        asymmetric: bool = False,
+        dimensions: int | None = None,
+    ) -> str | None:
+        """Derive the canonical model tag when the output dimension is known.
+
+        Returns ``None`` when the client is unconfigured or the effective
+        target dimension cannot be inferred statically (e.g. ``dimensions=None``
+        or ``dimensions_mode="never"``).
+        """
+        if not self._config.is_configured or not self._profile.model:
+            return None
+        target_dim = self._config.dimensions if dimensions is None else dimensions
+        if target_dim is None or not should_send_embedding_dimensions(
+            self._profile.model,
+            self._config.dimensions_mode,
+        ):
+            return None
+        use_asym = bool(asymmetric and self.supports_text_type)
+        return format_embedding_model_tag(
+            self._profile.model,
+            target_dim,
+            asymmetric=use_asym,
+        )
+
     def _redact(self, text: str) -> str:
         if self._api_key and self._api_key in text:
             return text.replace(self._api_key, "[REDACTED]")
@@ -303,21 +351,40 @@ class EmbeddingClient:
     async def __aexit__(self, *args: object) -> None:
         await self.close()
 
-    def _build_batch_payload(self, batch_texts: Sequence[str]) -> dict[str, Any]:
+    def _build_batch_payload(
+        self,
+        batch_texts: Sequence[str],
+        *,
+        text_type: EmbeddingTextType | None = None,
+        dimensions: int | None = None,
+    ) -> tuple[dict[str, Any], bool]:
         payload: dict[str, Any] = copy.deepcopy(self._profile.extra_body)
         payload["model"] = self._profile.model
         payload["input"] = list(batch_texts)
-        if self._config.dimensions is not None and should_send_embedding_dimensions(
+        target_dim = self._config.dimensions if dimensions is None else dimensions
+        if target_dim is not None and should_send_embedding_dimensions(
             self._profile.model,
             self._config.dimensions_mode,
         ):
-            payload["dimensions"] = self._config.dimensions
-        return payload
+            payload["dimensions"] = target_dim
+        sent_text_type = False
+        if text_type is not None:
+            if text_type not in _VALID_TEXT_TYPES:
+                raise ValueError(
+                    "text_type must be 'document', 'query', or None, "
+                    f"got {text_type!r}."
+                )
+            if self.supports_text_type:
+                payload["text_type"] = text_type
+                sent_text_type = True
+        return payload, sent_text_type
 
     def _parse_batch_response(
         self,
         data: Any,
         expected_count: int,
+        *,
+        asymmetric: bool = False,
     ) -> list[EmbeddingResult]:
         if not isinstance(data, Mapping):
             raise _NonRetryableEmbeddingError(
@@ -374,7 +441,11 @@ class EmbeddingClient:
                     f"{expected_dim}, index {idx} has {dim}."
                 )
 
-        model_tag = format_embedding_model_tag(self._profile.model, expected_dim)
+        model_tag = format_embedding_model_tag(
+            self._profile.model,
+            expected_dim,
+            asymmetric=asymmetric,
+        )
         return [
             EmbeddingResult(blob=blob, dimension=dim, model_tag=model_tag)
             for blob, dim in packed
@@ -385,13 +456,19 @@ class EmbeddingClient:
         batch_texts: Sequence[str],
         *,
         scene: str = "embedding",
+        text_type: EmbeddingTextType | None = None,
+        dimensions: int | None = None,
     ) -> list[EmbeddingResult]:
         resolved_scene = (scene or "").strip() or "embedding"
         headers = dict(self._profile.headers)
         if "content-type" not in {k.lower() for k in headers}:
             headers["Content-Type"] = "application/json"
 
-        payload = self._build_batch_payload(batch_texts)
+        payload, sent_text_type = self._build_batch_payload(
+            batch_texts,
+            text_type=text_type,
+            dimensions=dimensions,
+        )
         resp = await self._transport.post_json(
             self._endpoint,
             payload,
@@ -423,7 +500,11 @@ class EmbeddingClient:
             raise _NonRetryableEmbeddingError(self._redact(detail))
 
         try:
-            parsed = self._parse_batch_response(resp.data, len(batch_texts))
+            parsed = self._parse_batch_response(
+                resp.data,
+                len(batch_texts),
+                asymmetric=sent_text_type,
+            )
         except Exception:
             await emit_usage(
                 self._usage_callback,
@@ -455,6 +536,8 @@ class EmbeddingClient:
         texts: Sequence[str],
         *,
         scene: str = "embedding",
+        text_type: EmbeddingTextType | None = None,
+        dimensions: int | None = None,
     ) -> list[EmbeddingResult | None]:
         """Embed a sequence of texts, preserving 1:1 input indices.
 
@@ -471,6 +554,18 @@ class EmbeddingClient:
         Returns:
             List of :class:`EmbeddingResult` or ``None`` aligned 1:1 with ``texts``.
         """
+        if text_type is not None and text_type not in _VALID_TEXT_TYPES:
+            raise ValueError(
+                f"text_type must be 'document', 'query', or None, got {text_type!r}."
+            )
+        if dimensions is not None and (
+            isinstance(dimensions, bool)
+            or not isinstance(dimensions, int)
+            or dimensions < 1
+        ):
+            raise ValueError(
+                f"dimensions must be an integer >= 1 or None, got {dimensions!r}."
+            )
         if not texts:
             return []
 
@@ -498,7 +593,12 @@ class EmbeddingClient:
             chunk = non_blank[start : start + batch_size]
             chunk_texts = [text for _, text in chunk]
             try:
-                batch_results = await self._embed_batch(chunk_texts, scene=scene)
+                batch_results = await self._embed_batch(
+                    chunk_texts,
+                    scene=scene,
+                    text_type=text_type,
+                    dimensions=dimensions,
+                )
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -520,6 +620,15 @@ class EmbeddingClient:
         text: str,
         *,
         scene: str = "embedding",
+        text_type: EmbeddingTextType | None = None,
+        dimensions: int | None = None,
     ) -> EmbeddingResult | None:
         """Embed a single text string, returning ``None`` on blank input or error."""
-        return (await self.embed_texts([text], scene=scene))[0]
+        return (
+            await self.embed_texts(
+                [text],
+                scene=scene,
+                text_type=text_type,
+                dimensions=dimensions,
+            )
+        )[0]

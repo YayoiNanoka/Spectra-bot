@@ -45,6 +45,7 @@ from spectra.gate import EntryGate, GateDecision
 from spectra.jev import JevClient
 from spectra.llm import LLMClient, ToolSpec
 from spectra.memory import (
+    MemorySearchHit,
     MemoryStore,
     build_recall_memory_tool,
     format_jargon_reminder,
@@ -227,6 +228,77 @@ _NO_REPLY_STRIP_CHARS = " \t\r\n`\"'“”‘’.,。!！?？*"
 def _is_msg_at_other_only(msg: InboundMessage) -> bool:
     """Return True iff ``msg`` starts with ``@other`` without mentioning bot."""
     return bool(msg.starts_with_at_other) and not bool(msg.is_mentioned_bot)
+
+
+def _select_recall_queries(
+    target: InboundMessage,
+    batch: Sequence[InboundMessage],
+) -> list[str]:
+    """Select the focus message plus at most one distinct-topic/speaker query.
+
+    Avoids concatenating an entire multi-topic group batch into a single
+    embedding query (which dilutes cosine similarity across unrelated threads).
+    """
+    focus_msg: InboundMessage | None = target if target.content.strip() else None
+    if focus_msg is None:
+        for msg in reversed(batch):
+            if msg.content.strip():
+                focus_msg = msg
+                break
+    if focus_msg is None:
+        return []
+
+    focus_text = focus_msg.content.strip()
+    focus_key = focus_text.casefold()
+    focus_user = str(focus_msg.user_id).strip()
+    focus_reply = focus_msg.reply_to_message_id
+
+    # Prefer a message from a different speaker or replying to a different thread,
+    # skipping pure stickers when substantive text is available.
+    secondary_diff_thread: str | None = None
+    secondary_diff_speaker: str | None = None
+    for msg in reversed(batch):
+        if msg.db_id == focus_msg.db_id:
+            continue
+        text = msg.content.strip()
+        if not text or text.casefold() == focus_key:
+            continue
+        if msg.is_pure_sticker:
+            continue
+        user = str(msg.user_id).strip()
+        is_diff_speaker = bool(user and user != focus_user)
+        is_diff_reply = bool(
+            msg.reply_to_message_id
+            and msg.reply_to_message_id != focus_reply
+            and msg.reply_to_message_id != focus_msg.message_id
+        )
+        if is_diff_speaker and is_diff_reply and secondary_diff_thread is None:
+            secondary_diff_thread = text
+            break
+        if is_diff_reply and secondary_diff_thread is None:
+            secondary_diff_thread = text
+        elif is_diff_speaker and secondary_diff_speaker is None:
+            secondary_diff_speaker = text
+
+    secondary = secondary_diff_thread or secondary_diff_speaker
+    if secondary:
+        return [focus_text, secondary]
+    return [focus_text]
+
+
+def _recall_hit_sort_key(
+    hit: MemorySearchHit,
+) -> tuple[int, float, float, int, int]:
+    """Ranking key for deduplicating merged multi-query memory recall hits."""
+    has_vec = 1 if hit.vector_score is not None else 0
+    score = hit.vector_score if hit.vector_score is not None else 0.0
+    return (
+        has_vec,
+        score,
+        hit.item.confidence,
+        hit.item.updated_at,
+        hit.item.id,
+    )
 
 
 def _is_speaker_no_reply(text: str) -> bool:
@@ -805,7 +877,13 @@ class SpectraBot:
             await self._topic_store.init()
 
             if self._web_search is None and self._config.web_search.enabled:
-                self._web_search = WebSearchToolkit(self._config.web_search)
+                self._web_search = WebSearchToolkit(
+                    self._config.web_search,
+                    db=self._db,
+                    wall_clock_fn=self._wall_clock_fn,
+                )
+            if self._web_search is not None and hasattr(self._web_search, "init"):
+                await self._web_search.init()
 
             if self._character_kb is None:
                 self._character_kb = CharacterKB(self._db)
@@ -915,6 +993,12 @@ class SpectraBot:
                     jev_client=self._jev_client,
                 )
             await self._memory_store.init()
+            if (
+                self._config.memory.enabled
+                and self._config.embedding.is_configured
+                and hasattr(self._memory_store, "start_reembed_task")
+            ):
+                self._memory_store.start_reembed_task()
             if self._sticker_store is None:
                 self._sticker_store = StickerStore(
                     self._db,
@@ -3659,24 +3743,47 @@ class SpectraBot:
                 spk = list(
                     dict.fromkeys(u for m in batch if (u := str(m.user_id).strip()))
                 )
-                try:
-                    hits = await self._memory_store.search_memories(
-                        q_txt,
-                        group_id=group_id,
-                        active_speaker_ids=spk,
-                        limit=cfg.recall_top_k,
-                        now=batch_ts,
-                        skip_rerank=True,
-                    )
-                    recalled_memories = [
-                        f"[{h.item.kind}] {h.item.content}" for h in hits
-                    ]
-                except asyncio.CancelledError:
-                    raise
-                except Exception:
-                    logger.warning(
-                        "Director recall failed (group=%s).", group_id, exc_info=True
-                    )
+                recall_queries = _select_recall_queries(target, batch)
+                if recall_queries:
+                    try:
+                        query_embs = await self._memory_store.embed_query_texts(
+                            recall_queries,
+                            scene="embedding_memory",
+                        )
+                        merged_hits: dict[int, MemorySearchHit] = {}
+                        for rq, q_emb in zip(recall_queries, query_embs, strict=True):
+                            sub_hits = await self._memory_store.search_memories(
+                                rq,
+                                group_id=group_id,
+                                active_speaker_ids=spk,
+                                limit=cfg.recall_top_k,
+                                now=batch_ts,
+                                skip_rerank=True,
+                                query_embedding=q_emb,
+                                allow_embed_fetch=False,
+                            )
+                            for h in sub_hits:
+                                prev = merged_hits.get(h.item.id)
+                                if prev is None or _recall_hit_sort_key(
+                                    h
+                                ) > _recall_hit_sort_key(prev):
+                                    merged_hits[h.item.id] = h
+                        ranked_hits = sorted(
+                            merged_hits.values(),
+                            key=_recall_hit_sort_key,
+                            reverse=True,
+                        )[: cfg.recall_top_k]
+                        recalled_memories = [
+                            f"[{h.item.kind}] {h.item.content}" for h in ranked_hits
+                        ]
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        logger.warning(
+                            "Director recall failed (group=%s).",
+                            group_id,
+                            exc_info=True,
+                        )
 
         history_rows = await self._resolve_director_history_rows(
             group_id=group_id,
@@ -4723,6 +4830,8 @@ class SpectraBot:
             steps.append(("profile_synthesizer", self._profile_synthesizer.close))
         if self._owns_consolidator and self._consolidator is not None:
             steps.append(("consolidator", self._consolidator.close))
+        if self._memory_store is not None and hasattr(self._memory_store, "close"):
+            steps.append(("memory_store", self._memory_store.close))
         if self._owns_captioner and self._captioner is not None:
             steps.append(("captioner", self._captioner.close))
         if self._owns_character_detective and self._character_detective is not None:

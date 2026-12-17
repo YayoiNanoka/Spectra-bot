@@ -8,11 +8,14 @@ and never holds SQLite transactions open across network calls.
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import json
 import logging
 import math
 import re
 import time
+from collections import OrderedDict
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from typing import Any, Literal
@@ -25,11 +28,11 @@ from spectra.db import Database
 from spectra.embedding import (
     EmbeddingClient,
     EmbeddingResult,
-    cosine_similarity,
     unpack_vector,
 )
 from spectra.jev import JevClient
 from spectra.llm import ToolSpec
+from spectra.vector_index import VectorIndex
 
 logger = logging.getLogger(__name__)
 
@@ -45,6 +48,9 @@ _VALID_VISIBILITIES: frozenset[str] = frozenset({"public", "group_only", "privat
 _VALID_OBS_SCOPES: frozenset[str] = frozenset({"group", "user_public", "user_private"})
 
 _ASCII_WORD_CHAR_RE = re.compile(r"^[A-Za-z0-9_]$")
+_QUERY_EMBEDDING_CACHE_MAXSIZE = 128
+_DEFAULT_REEMBED_BATCH_SIZE = 10
+_DEFAULT_REEMBED_CONCURRENCY = 2
 _ASCII_TOKEN_RE = re.compile(r"[a-z0-9_+#]{2,}")
 _CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]{2,}")
 
@@ -724,10 +730,283 @@ class MemoryStore:
         self._config = config
         self._embedding_client = embedding_client
         self._jev_client = jev_client
+        self._vector_index = VectorIndex()
+        self._query_emb_cache: OrderedDict[str, EmbeddingResult] = OrderedDict()
+        self._reembed_task: asyncio.Task[tuple[int, int]] | None = None
 
     async def init(self) -> None:
         """Apply schema migrations for the ``memory`` module."""
         await self._db.migrate("memory", _MIGRATIONS)
+        self._vector_index.invalidate()
+
+    async def close(self) -> None:
+        """Cancel and await any running background re-embedding task."""
+        task = self._reembed_task
+        self._reembed_task = None
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    @property
+    def vector_index(self) -> VectorIndex:
+        """Return the internal domain-agnostic :class:`VectorIndex`."""
+        return self._vector_index
+
+    def _resolve_target_model_tag(self) -> str | None:
+        client = self._embedding_client
+        if client is None:
+            return None
+        resolver = getattr(client, "resolve_target_model_tag", None)
+        if callable(resolver):
+            tag = resolver(asymmetric=True)
+            return str(tag) if isinstance(tag, str) and tag else None
+        return None
+
+    @staticmethod
+    def _query_cache_key(text: str) -> str:
+        return hashlib.blake2b(text.encode("utf-8"), digest_size=16).hexdigest()
+
+    def _get_cached_query_embedding(self, text: str) -> EmbeddingResult | None:
+        key = self._query_cache_key(text)
+        cached = self._query_emb_cache.get(key)
+        if cached is not None:
+            self._query_emb_cache.move_to_end(key)
+        return cached
+
+    def _put_cached_query_embedding(self, text: str, emb: EmbeddingResult) -> None:
+        key = self._query_cache_key(text)
+        self._query_emb_cache[key] = emb
+        self._query_emb_cache.move_to_end(key)
+        while len(self._query_emb_cache) > _QUERY_EMBEDDING_CACHE_MAXSIZE:
+            self._query_emb_cache.popitem(last=False)
+
+    async def embed_query_texts(
+        self,
+        texts: Sequence[str],
+        *,
+        scene: str = "embedding_memory",
+    ) -> list[EmbeddingResult | None]:
+        """Embed query strings in a single batched API call with text-hash LRU cache.
+
+        Returns a list aligned 1:1 with ``texts``. Blank inputs or failed calls
+        yield ``None`` at those positions.
+        """
+        if not texts:
+            return []
+        results: list[EmbeddingResult | None] = [None] * len(texts)
+        missing_indices: list[int] = []
+        missing_texts: list[str] = []
+
+        for idx, raw in enumerate(texts):
+            cleaned = raw.strip() if isinstance(raw, str) else ""
+            if not cleaned:
+                continue
+            cached = self._get_cached_query_embedding(cleaned)
+            if cached is not None:
+                results[idx] = cached
+            else:
+                missing_indices.append(idx)
+                missing_texts.append(cleaned)
+
+        if not missing_texts or self._embedding_client is None:
+            return results
+
+        # Deduplicate identical cache-miss texts within the same batch.
+        unique_texts: list[str] = list(dict.fromkeys(missing_texts))
+        batch_embs = await self._embedding_client.embed_texts(
+            unique_texts,
+            scene=scene,
+            text_type="query",
+        )
+        by_text: dict[str, EmbeddingResult] = {}
+        for txt, emb in zip(unique_texts, batch_embs, strict=True):
+            if emb is not None:
+                by_text[txt] = emb
+                self._put_cached_query_embedding(txt, emb)
+
+        for idx, txt in zip(missing_indices, missing_texts, strict=True):
+            results[idx] = by_text.get(txt)
+        return results
+
+    def start_reembed_task(
+        self,
+        *,
+        batch_size: int = _DEFAULT_REEMBED_BATCH_SIZE,
+        max_concurrency: int = _DEFAULT_REEMBED_CONCURRENCY,
+        target_model_tag: str | None = None,
+    ) -> asyncio.Task[tuple[int, int]] | None:
+        """Start a background task to re-embed stale active memory items.
+
+        Idempotent: returns the existing task if one is already running.
+        """
+        if not self._config.enabled or self._embedding_client is None:
+            return None
+        resolved_tag = target_model_tag or self._resolve_target_model_tag()
+        if not resolved_tag:
+            return None
+        if self._reembed_task is not None and not self._reembed_task.done():
+            return self._reembed_task
+
+        async def _runner() -> tuple[int, int]:
+            try:
+                return await self.reembed_stale_memories(
+                    batch_size=batch_size,
+                    max_concurrency=max_concurrency,
+                    target_model_tag=resolved_tag,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.warning("Background memory re-embedding failed.", exc_info=True)
+                return (0, 0)
+
+        task = asyncio.create_task(_runner(), name="spectra-memory-reembed")
+        self._reembed_task = task
+        return task
+
+    async def reembed_stale_memories(
+        self,
+        *,
+        batch_size: int = _DEFAULT_REEMBED_BATCH_SIZE,
+        max_concurrency: int = _DEFAULT_REEMBED_CONCURRENCY,
+        target_model_tag: str | None = None,
+    ) -> tuple[int, int]:
+        """Re-embed active ``memory_items`` whose ``embedding_model`` differs.
+
+        HTTP calls run strictly outside any SQLite transaction with bounded
+        concurrency (default 2) and batch size (default 10). Write-backs use a
+        compare-and-swap (CAS) ``WHERE`` predicate so concurrent consolidation
+        updates are never overwritten. Failed batches preserve the old tag and
+        never alter or drop memory text.
+
+        Returns:
+            Tuple of ``(updated_count, failed_count)``.
+        """
+        if not self._config.enabled or self._embedding_client is None:
+            return (0, 0)
+        resolved_tag = target_model_tag or self._resolve_target_model_tag()
+        if not resolved_tag:
+            return (0, 0)
+
+        eff_batch = max(1, int(batch_size))
+        eff_conc = max(1, int(max_concurrency))
+
+        rows = await self._db.fetchall(
+            """
+            SELECT id, content, embedding_model
+            FROM memory_items
+            WHERE status = 'active'
+              AND (
+                  embedding IS NULL
+                  OR embedding_model IS NULL
+                  OR embedding_model != ?
+              )
+            ORDER BY id ASC
+            """,
+            (resolved_tag,),
+        )
+        if not rows:
+            return (0, 0)
+
+        batches: list[list[tuple[int, str, str | None]]] = []
+        current: list[tuple[int, str, str | None]] = []
+        for row in rows:
+            old_model = row["embedding_model"]
+            current.append(
+                (
+                    int(row["id"]),
+                    str(row["content"]),
+                    str(old_model) if old_model is not None else None,
+                )
+            )
+            if len(current) >= eff_batch:
+                batches.append(current)
+                current = []
+        if current:
+            batches.append(current)
+
+        sem = asyncio.Semaphore(eff_conc)
+        updated_total = 0
+        failed_total = 0
+
+        async def _process_batch(
+            batch: list[tuple[int, str, str | None]],
+        ) -> tuple[int, int]:
+            async with sem:
+                texts = [item[1] for item in batch]
+                try:
+                    embeddings = await self._embedding_client.embed_texts(  # type: ignore[union-attr]
+                        texts,
+                        scene="embedding_reembed",
+                        text_type="document",
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.warning(
+                        "Memory re-embed batch (%d item(s)) failed; keeping old tags.",
+                        len(batch),
+                        exc_info=True,
+                    )
+                    return (0, len(batch))
+
+            to_write: list[tuple[int, str, str | None, EmbeddingResult]] = []
+            batch_failed = 0
+            for (item_id, content, old_model), emb in zip(
+                batch, embeddings, strict=True
+            ):
+                if emb is None:
+                    batch_failed += 1
+                    continue
+                to_write.append((item_id, content, old_model, emb))
+
+            if not to_write:
+                return (0, batch_failed)
+
+            batch_updated = 0
+            refreshed: list[tuple[int, bytes, str]] = []
+            async with self._db.transaction() as tx:
+                for item_id, content, old_model, emb in to_write:
+                    res = await tx.execute(
+                        """
+                        UPDATE memory_items
+                        SET embedding = ?, embedding_model = ?
+                        WHERE id = ?
+                          AND status = 'active'
+                          AND embedding_model IS ?
+                          AND content = ?
+                        """,
+                        (emb.blob, emb.model_tag, item_id, old_model, content),
+                    )
+                    if res.rowcount == 1:
+                        batch_updated += 1
+                        refreshed.append((item_id, emb.blob, emb.model_tag))
+
+            if refreshed:
+                for item_id, blob, tag in refreshed:
+                    if not self._vector_index.is_dirty and (
+                        self._vector_index.model_tag == tag
+                    ):
+                        self._vector_index.upsert(item_id, blob, model_tag=tag)
+                    else:
+                        self._vector_index.invalidate()
+                        break
+
+            return (batch_updated, batch_failed)
+
+        outcomes = await asyncio.gather(*(_process_batch(b) for b in batches))
+        for upd, fail in outcomes:
+            updated_total += upd
+            failed_total += fail
+
+        if updated_total > 0 or failed_total > 0:
+            logger.info(
+                "Memory re-embedding completed for tag %r: updated=%d, failed=%d.",
+                resolved_tag,
+                updated_total,
+                failed_total,
+            )
+        return (updated_total, failed_total)
 
     # ------------------------------------------------------------------
     # Group profiles
@@ -1572,6 +1851,7 @@ class MemoryStore:
             resolved_embedding = await self._embedding_client.embed_one(
                 norm_content,
                 scene="embedding_memory",
+                text_type="document",
             )
 
         emb_blob = resolved_embedding.blob if resolved_embedding is not None else None
@@ -1620,6 +1900,7 @@ class MemoryStore:
                 ts,
             ),
         )
+        self._vector_index.invalidate()
         return result.lastrowid
 
     async def get_memory(self, memory_id: int) -> MemoryItem | None:
@@ -1744,6 +2025,7 @@ class MemoryStore:
             resolved_embedding = await self._embedding_client.embed_one(
                 norm_content,
                 scene="embedding_memory",
+                text_type="document",
             )
 
         emb_blob = resolved_embedding.blob if resolved_embedding is not None else None
@@ -1818,7 +2100,8 @@ class MemoryStore:
                 raise RuntimeError(
                     f"Failed to mark memory item {old_id} as superseded."
                 )
-            return new_id
+        self._vector_index.invalidate()
+        return new_id
 
     async def delete_memory(
         self,
@@ -1837,7 +2120,39 @@ class MemoryStore:
             """,
             (ts, int(memory_id)),
         )
+        if result.rowcount > 0:
+            self._vector_index.invalidate()
         return result.rowcount > 0
+
+    async def _load_vector_entries(
+        self,
+        model_tag: str | None,
+        expected_bytes: int,
+    ) -> list[tuple[int, bytes]]:
+        if model_tag is not None:
+            rows = await self._db.fetchall(
+                """
+                SELECT id, embedding
+                FROM memory_items
+                WHERE status = 'active'
+                  AND embedding IS NOT NULL
+                  AND embedding_model = ?
+                  AND length(embedding) = ?
+                """,
+                (model_tag, expected_bytes),
+            )
+        else:
+            rows = await self._db.fetchall(
+                """
+                SELECT id, embedding
+                FROM memory_items
+                WHERE status = 'active'
+                  AND embedding IS NOT NULL
+                  AND length(embedding) = ?
+                """,
+                (expected_bytes,),
+            )
+        return [(int(r["id"]), bytes(r["embedding"])) for r in rows]
 
     async def search_memories(
         self,
@@ -1849,11 +2164,29 @@ class MemoryStore:
         limit: int | None = None,
         now: int | None = None,
         skip_rerank: bool = False,
+        query_embedding: Sequence[float] | EmbeddingResult | None = None,
+        query_embedding_model_tag: str | None = None,
+        allow_embed_fetch: bool = True,
     ) -> list[MemorySearchHit]:
         """Search visible active memories using vector/lexical recall + Jev rerank.
 
         Never performs HTTP requests inside a SQLite transaction. Updates
         ``last_accessed_at`` for the returned memory items.
+
+        Args:
+            query: Natural-language query text (also used for lexical fallback
+                and optional Jev reranking).
+            group_id: Target group ID, or ``None`` for private chat.
+            user_id: Target user ID for private chat scope.
+            active_speaker_ids: Active speaker user IDs in group scope.
+            limit: Optional maximum number of hits to return.
+            now: Optional Unix timestamp override for ``last_accessed_at``.
+            skip_rerank: When ``True``, skips Stage-2 Jev reranking.
+            query_embedding: Optional precomputed query vector (either an
+                :class:`EmbeddingResult` or a numeric sequence) to avoid
+                redundant embedding API calls.
+            query_embedding_model_tag: Optional model tag paired with a raw
+                sequence ``query_embedding``.
         """
         if not self._config.enabled:
             return []
@@ -1882,52 +2215,107 @@ class MemoryStore:
         if not rows:
             return []
         visible_items = [_row_to_memory_item(row) for row in rows]
+        items_by_id = {item.id: item for item in visible_items}
 
-        # Stage 1: Vector similarity + lexical fallback (outside any DB tx).
-        q_emb: EmbeddingResult | None = None
-        if self._embedding_client is not None:
-            q_emb = await self._embedding_client.embed_one(
-                cleaned_query,
-                scene="embedding_memory",
+        # Stage 1: Resolve query vector (precomputed, LRU cache, or API outside tx).
+        q_vec: Sequence[float] | None = None
+        q_dim: int = 0
+        q_model_tag: str | None = None
+        if isinstance(query_embedding, EmbeddingResult):
+            q_vec = unpack_vector(query_embedding.blob)
+            q_dim = query_embedding.dimension
+            q_model_tag = query_embedding.model_tag
+        elif query_embedding is not None:
+            q_vec = query_embedding
+            q_dim = len(query_embedding)
+            q_model_tag = (
+                query_embedding_model_tag
+                if query_embedding_model_tag is not None
+                else self._resolve_target_model_tag()
             )
+        elif self._embedding_client is not None and allow_embed_fetch:
+            cached = self._get_cached_query_embedding(cleaned_query)
+            if cached is not None:
+                q_emb: EmbeddingResult | None = cached
+            else:
+                q_emb = await self._embedding_client.embed_one(
+                    cleaned_query,
+                    scene="embedding_memory",
+                    text_type="query",
+                )
+                if q_emb is not None:
+                    self._put_cached_query_embedding(cleaned_query, q_emb)
+            if q_emb is not None:
+                q_vec = unpack_vector(q_emb.blob)
+                q_dim = q_emb.dimension
+                q_model_tag = q_emb.model_tag
 
         stage1: list[_Stage1Candidate] = []
-        if q_emb is not None:
-            q_vec = unpack_vector(q_emb.blob)
-            expected_bytes = q_emb.dimension * 4
+        if q_vec is not None and q_dim > 0:
+            expected_bytes = q_dim * 4
+            eligible_ids: set[int] = set()
             for item in visible_items:
                 if (
                     item.embedding is not None
-                    and item.embedding_model == q_emb.model_tag
                     and len(item.embedding) == expected_bytes
+                    and (q_model_tag is None or item.embedding_model == q_model_tag)
                 ):
-                    try:
-                        item_vec = unpack_vector(item.embedding)
-                        sim = cosine_similarity(q_vec, item_vec)
-                    except (TypeError, ValueError) as exc:
-                        logger.warning(
-                            "Invalid stored embedding on memory %d; falling back to "
-                            "lexical matching: %s",
-                            item.id,
-                            exc,
-                        )
-                    else:
-                        if sim >= self._config.min_vector_similarity:
-                            stage1.append(
-                                _Stage1Candidate(
-                                    item=item,
-                                    vector_score=sim,
-                                    sort_key=(
-                                        1,
-                                        sim,
-                                        item.confidence,
-                                        item.updated_at,
-                                        item.id,
-                                    ),
-                                )
-                            )
-                        continue
+                    eligible_ids.add(item.id)
 
+            # Force rebuild if index is missing any eligible row not known invalid
+            # (handles out-of-band direct SQL edits in tests/migrations) or if an
+            # untagged query's dimension differs.
+            if (
+                not self._vector_index.is_dirty
+                and self._vector_index.dimension not in (0, q_dim)
+            ) or (
+                not self._vector_index.is_dirty
+                and q_model_tag == self._vector_index.model_tag
+                and any(
+                    iid not in self._vector_index
+                    and iid not in self._vector_index.invalid_ids
+                    for iid in eligible_ids
+                )
+            ):
+                self._vector_index.invalidate()
+
+            vec_hits = await self._vector_index.search(
+                q_vec,
+                top_k=len(eligible_ids),
+                min_score=self._config.min_vector_similarity,
+                allowed_ids=eligible_ids,
+                loader=lambda: self._load_vector_entries(q_model_tag, expected_bytes),
+                model_tag=q_model_tag,
+            )
+            for iid, sim in vec_hits:
+                item = items_by_id[iid]
+                stage1.append(
+                    _Stage1Candidate(
+                        item=item,
+                        vector_score=sim,
+                        sort_key=(
+                            1,
+                            sim,
+                            item.confidence,
+                            item.updated_at,
+                            item.id,
+                        ),
+                    )
+                )
+
+            # Lexical fallback for visible items lacking a valid indexed vector.
+            for item in visible_items:
+                if item.id in eligible_ids and item.id in self._vector_index:
+                    continue
+                if (
+                    item.id in eligible_ids
+                    and item.id in self._vector_index.invalid_ids
+                ):
+                    logger.warning(
+                        "Invalid stored embedding on memory %d; falling back to "
+                        "lexical matching.",
+                        item.id,
+                    )
                 lex = _lexical_match_score(cleaned_query, item.content)
                 if lex > 0.0:
                     stage1.append(
