@@ -436,27 +436,87 @@ def _calc_segment_interval(piece: str, seg_cfg: SegmentedReplyConfig) -> float:
     return random.uniform(low, high)
 
 
-def _split_text_by_words(text: str, split_words: list[str]) -> list[str]:
-    """Split text using delimiter words matching AstrBot's ``_split_text_by_words``."""
+def _split_text_by_words_with_raw(
+    text: str, split_words: list[str]
+) -> list[tuple[str, str]]:
+    """Split text using delimiter words, preserving ``(raw, stripped)`` pairs."""
     words = [w for w in split_words if w]
     if not words:
-        return [text]
+        return [(text, text)]
     ordered = sorted(words, key=len, reverse=True)
     escaped = [re.escape(word) for word in ordered]
     pattern = re.compile(f"(.*?({'|'.join(escaped)})|.+$)", re.DOTALL)
     segments = pattern.findall(text)
-    result: list[str] = []
+    result: list[tuple[str, str]] = []
     for seg in segments:
-        content = seg[0] if isinstance(seg, tuple) else seg
-        if not isinstance(content, str):
+        raw = seg[0] if isinstance(seg, tuple) else seg
+        if not isinstance(raw, str):
             continue
+        content = raw
         for word in ordered:
             if content.endswith(word):
                 content = content[: -len(word)]
                 break
         if content.strip():
-            result.append(content)
-    return result or [text]
+            result.append((raw, content))
+    return result or [(text, text)]
+
+
+def _split_text_by_words(text: str, split_words: list[str]) -> list[str]:
+    """Split text using delimiter words matching AstrBot's ``_split_text_by_words``."""
+    return [content for _, content in _split_text_by_words_with_raw(text, split_words)]
+
+
+def split_reply_segments(
+    text: str, seg_cfg: SegmentedReplyConfig
+) -> list[tuple[str, str]]:
+    """Split outbound reply text into ``(raw_piece, cleaned_piece)`` bubble pairs."""
+    if seg_cfg.split_mode == "words":
+        raw_pairs = _split_text_by_words_with_raw(text, seg_cfg.split_words)
+    else:
+        pattern = seg_cfg.regex
+        try:
+            matches = list(re.finditer(pattern, text, re.DOTALL | re.MULTILINE))
+        except re.error as exc:
+            logger.warning(
+                "Invalid segmented_regex %r (%s); falling back to default.",
+                pattern,
+                exc,
+            )
+            matches = list(
+                re.finditer(
+                    _DEFAULT_SEGMENTED_REGEX,
+                    text,
+                    re.DOTALL | re.MULTILINE,
+                )
+            )
+        raw_pairs = [(m.group(0), m.group(0)) for m in matches if m.group(0)]
+
+    cleanup_rule = seg_cfg.content_cleanup_rule
+    cleanup_pattern: re.Pattern[str] | None = None
+    if cleanup_rule:
+        try:
+            cleanup_pattern = re.compile(cleanup_rule)
+        except re.error as exc:
+            logger.warning(
+                "Invalid content_cleanup_rule %r (%s); skipping cleanup.",
+                cleanup_rule,
+                exc,
+            )
+
+    pairs: list[tuple[str, str]] = []
+    for raw_piece, piece in raw_pairs:
+        if cleanup_pattern is not None:
+            piece = cleanup_pattern.sub("", piece)
+        stripped = piece.strip()
+        if stripped:
+            pairs.append((raw_piece, stripped))
+    return pairs or [(text, text)]
+
+
+def split_reply_text(text: str, seg_cfg: SegmentedReplyConfig) -> list[str]:
+    """Split outbound reply text into logical bubbles using ``seg_cfg``."""
+    return [cleaned for _, cleaned in split_reply_segments(text, seg_cfg)]
 
 
 class NapCatAdapter:
@@ -2043,48 +2103,7 @@ class NapCatAdapter:
         return segments
 
     def _split_reply_text(self, text: str) -> list[str]:
-        seg_cfg = self._config.napcat.segmented_reply
-        if seg_cfg.split_mode == "words":
-            raw_pieces = _split_text_by_words(text, seg_cfg.split_words)
-        else:
-            pattern = seg_cfg.regex
-            try:
-                matches = list(re.finditer(pattern, text, re.DOTALL | re.MULTILINE))
-            except re.error as exc:
-                logger.warning(
-                    "Invalid segmented_regex %r (%s); falling back to default.",
-                    pattern,
-                    exc,
-                )
-                matches = list(
-                    re.finditer(
-                        _DEFAULT_SEGMENTED_REGEX,
-                        text,
-                        re.DOTALL | re.MULTILINE,
-                    )
-                )
-            raw_pieces = [m.group(0) for m in matches if m.group(0)]
-
-        cleanup_rule = seg_cfg.content_cleanup_rule
-        cleanup_pattern: re.Pattern[str] | None = None
-        if cleanup_rule:
-            try:
-                cleanup_pattern = re.compile(cleanup_rule)
-            except re.error as exc:
-                logger.warning(
-                    "Invalid content_cleanup_rule %r (%s); skipping cleanup.",
-                    cleanup_rule,
-                    exc,
-                )
-
-        pieces: list[str] = []
-        for piece in raw_pieces:
-            if cleanup_pattern is not None:
-                piece = cleanup_pattern.sub("", piece)
-            stripped = piece.strip()
-            if stripped:
-                pieces.append(stripped)
-        return pieces or [text]
+        return split_reply_text(text, self._config.napcat.segmented_reply)
 
     async def send_reply(
         self,

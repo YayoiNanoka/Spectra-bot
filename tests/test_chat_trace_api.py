@@ -257,11 +257,24 @@ async def test_bot_proactive_and_poke_trace_payload_capture(tmp_path: Path) -> N
             "private_debounce_sec": 0.0,
         },
     )
+    from spectra.director import DirectorDecision, DirectorResult
+    from tests.helpers_director import FakeDirectorClient
+
     adapter = _FakeAdapter()
     bot = SpectraBot(
         cfg,
         llm_client=_FakeLLM(),
         adapter=adapter,
+        director_client=FakeDirectorClient(
+            lambda kw: DirectorResult(
+                [],
+                DirectorDecision(
+                    "reply",
+                    target_msg_id=int(kw["pending_messages"][-1]["id"]),
+                    reason="test",
+                ),
+            )
+        ),
         rand_fn=lambda: 0.0,  # type: ignore[arg-type]
     )
     await bot.start()

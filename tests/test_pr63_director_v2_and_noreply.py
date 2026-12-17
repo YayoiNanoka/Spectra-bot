@@ -312,7 +312,7 @@ def test_director_stage2_history_and_slim_schema_parsing() -> None:
     assert ups_leg[1].addressee == "to_self"
     assert dec_leg.addressee == "to_self" and dec_leg.effort == "high"
     assert dec_leg.reply_brief == ReplyBrief(
-        intent="engage", direction="排查代理；检查防火墙", avoid=""
+        intent="react", direction="排查代理；检查防火墙", avoid=""
     )
 
 

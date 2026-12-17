@@ -269,7 +269,13 @@ async def test_director_full_pipeline_batch_quote_trace_archive(tmp_path: Path) 
             )
             return DirectorResult(
                 [upd],
-                DirectorDecision("reply", last["id"], True, ("回应BOSS难度",)),
+                DirectorDecision(
+                    "reply",
+                    last["id"],
+                    True,
+                    ("回应BOSS难度",),
+                    addressee="to_self",
+                ),
                 model="fake-dir",
             )
         return DirectorResult(

@@ -222,6 +222,7 @@ async def test_per_group_hourly_cap_overrides_and_silent_group(tmp_path: Path) -
         cfg = AppConfig(
             gate={
                 "proactive_max_per_hour": 2,
+                "proactive_cooldown_sec": 0.0,
                 "group_hourly_cap_overrides": {
                     "g_high": 4,
                     "g_low": 1,
@@ -312,6 +313,7 @@ async def test_unanswered_backoff_dry_run_safety_and_expiry(tmp_path: Path) -> N
         cfg = AppConfig(
             gate={
                 "proactive_max_per_hour": 10,
+                "proactive_cooldown_sec": 0.0,
                 "unanswered_backoff_threshold": 2,
                 "unanswered_backoff_minutes": 20,
                 "density_limit_enabled": False,
@@ -413,6 +415,7 @@ async def test_two_layer_engagement_reset_and_director_rhythm_and_hot_reload(
         napcat={"dry_run": False},
         gate={
             "proactive_max_per_hour": 10,
+            "proactive_cooldown_sec": 0.0,
             "unanswered_backoff_threshold": 2,
             "unanswered_backoff_minutes": 20,
             "density_limit_enabled": False,
@@ -478,8 +481,8 @@ async def test_two_layer_engagement_reset_and_director_rhythm_and_hot_reload(
         assert len(adapter.sent) == 0
         assert bot.gate.get_group_rate_snapshot("g1")["in_unanswered_backoff"] is True
 
-        # 3. Director semantic to_self breaks ice BEFORE guardrails and allows reply!
-        db_id_3 = await bot.message_store.append_message(
+        # 3a. Semantic to_self WITHOUT valid continuation anchor does NOT break ice.
+        db_id_3a = await bot.message_store.append_message(
             group_id="g1",
             user_id="u1",
             sender_name="Alice",
@@ -489,13 +492,46 @@ async def test_two_layer_engagement_reset_and_director_rhythm_and_hot_reload(
         )
         addressee_box[0] = "to_self"
         await bot._process_director_batch_body(
-            "g1", (_msg(db_id_3, "g1", "u1", "小鲸鱼刚才说得对"),), trace_id="t3"
+            "g1", (_msg(db_id_3a, "g1", "u1", "小鲸鱼刚才说得对"),), trace_id="t3a"
+        )
+        assert len(adapter.sent) == 0
+        assert bot.gate.get_group_rate_snapshot("g1")["in_unanswered_backoff"] is True
+
+        # 3b. Code-verified continuation (recent bot reply to u1) breaks ice.
+        bot_anchor_id = await bot.message_store.append_message(
+            group_id="g1",
+            user_id="bot1",
+            sender_name="小鲸鱼",
+            role="assistant",
+            content="前面那句",
+            created_at=int(wall_ts[0]) + 3,
+        )
+        bot.gate.record_group_reply(
+            "g1",
+            reply_kind="initiation",
+            target_user_id="u1",
+            reply_db_id=bot_anchor_id,
+            dry_run=False,
+        )
+        assert bot.gate.get_group_rate_snapshot("g1")["in_unanswered_backoff"] is True
+        db_id_3 = await bot.message_store.append_message(
+            group_id="g1",
+            user_id="u1",
+            sender_name="Alice",
+            role="user",
+            content="对呀就是这个",
+            created_at=int(wall_ts[0]) + 4,
+        )
+        addressee_box[0] = "to_self"
+        await bot._process_director_batch_body(
+            "g1", (_msg(db_id_3, "g1", "u1", "对呀就是这个"),), trace_id="t3"
         )
         assert len(adapter.sent) == 1
-        # After that 1 reply, streak is 1 (< 2), so still not in backoff.
+        # Continuation cleared streak (0) and does not increment it.
         assert bot.gate.get_group_rate_snapshot("g1")["in_unanswered_backoff"] is False
 
-        # Trigger backoff again, then break ice with inbound group poke (hard signal).
+        # Trigger backoff again (2 unanswered initiations), then break ice via poke.
+        bot.gate.record_group_reply("g1", proactive=True, dry_run=False)
         bot.gate.record_group_reply("g1", proactive=True, dry_run=False)
         assert bot.gate.get_group_rate_snapshot("g1")["in_unanswered_backoff"] is True
         await bot._handle_poke(
