@@ -20,6 +20,7 @@ Implements:
 
 from __future__ import annotations
 
+import asyncio
 import functools
 import json
 import logging
@@ -59,8 +60,12 @@ HARD_MAX_INJECT_CARDS = 3
 HARD_MAX_INJECT_CHARS = 600
 MAX_USAGE_QUOTE_CHARS = 30
 MIN_USAGE_QUOTE_CHARS = 2
-MIN_ECHO_NORM_CHARS = 4
+MIN_ECHO_NORM_CHARS = 2
 _MAX_STICKY_TOPICS = 512
+_STICKY_TTL_SECONDS = 30 * 60
+LEARNER_EVIDENCE_REF = "learner"
+BOT_ASK_EVIDENCE_REF = "bot_ask"
+HIT_EVIDENCE_REF = "hit"
 
 _KB_MIGRATIONS: tuple[str, ...] = (
     """
@@ -114,18 +119,24 @@ _DATE_OR_VERSION_RE = re.compile(
 _NUMBER_TOKEN_RE = re.compile(r"\d+(?:\.\d+)?")
 _DECIMAL_VERSION_RE = re.compile(r"\d+\.\d+")
 
-# Question / learner / hedge / rebuttal patterns.
+# Question / learner / hedge / rebuttal / definition patterns.
 _QUESTION_RE = re.compile(
     r"[?？]"
     r"|[吗呢](?:$|[！!。…\s,，])"
-    r"|还是说|是不是|难道|什么意思|啥意思|啥梗|什么梗|啥玩意|是谁|是什么",
+    r"|还是说|是不是|难道|什么意思|啥意思|啥梗|什么梗|啥玩意|什么玩意|啥是"
+    r"|是啥(?:$|[！!。…\s,，呀啊呢吧]|玩意|东西|意思)"
+    r"|(?:(?<!就)是什么|是谁)(?:$|[！!。…\s,，呀啊呢吧]|来着|东西|玩意|意思|人(?:$|[！!。…\s,，]))",
 )
 _LEARNER_RE = re.compile(
-    r"不懂|没见过|没听过|没听说|什么意思|啥意思|啥梗|什么梗"
-    r"|不太懂|看不懂|没看懂|求科普|求解|啥玩意|没玩过|没接住|不认识",
+    r"不懂|没见过|没听过|没听说|什么意思|啥意思|啥梗|什么梗|啥是|是啥"
+    r"|不太懂|看不懂|没看懂|求科普|求解|啥玩意|什么玩意|没玩过|没接住|不认识",
 )
 _HEDGE_RE = re.compile(
     r"可能|疑似|大概|或许|好像|似乎|不确定|猜测|推测|疑为|未知|不明|暂不确定"
+    r"|待考|未明|存疑|待确认|待核实|尚不清楚|有待考证"
+)
+_DEFINITION_RE = re.compile(
+    r"就是|意思是|简称|俗称|外号|代指|谐音|叫做|叫作|[=＝]|是|指"
 )
 _REBUTTAL_RE = re.compile(
     r"不对|不是吧|不是的|错了吧|胡说|搞错了|不是这个意思|认错了|认混|不是指|并非|别瞎说|瞎编|不是那个"
@@ -403,6 +414,21 @@ class KBGCReport:
 
 
 @dataclass(slots=True, frozen=True)
+class KBWebDistillReport:
+    """Summary returned by :meth:`KBWebDistiller.run_web_distillation_once`."""
+
+    attempted: int = 0
+    created: int = 0
+    merged: int = 0
+    refreshed: int = 0
+    fallback_usage: int = 0
+    shadowed: int = 0
+    skipped: int = 0
+    failed: int = 0
+    searches_used: int = 0
+
+
+@dataclass(slots=True, frozen=True)
 class KBRecallResult:
     """Result of online 3-layer KB recall."""
 
@@ -476,6 +502,27 @@ def is_rebuttal_text(text: str) -> bool:
     return _REBUTTAL_RE.search(str(text or "")) is not None
 
 
+def has_definition_pattern(text: str) -> bool:
+    """Return ``True`` if ``text`` contains an explicit definition phrase."""
+    return _DEFINITION_RE.search(str(text or "")) is not None
+
+
+def is_valid_kb_term_norm(
+    term_norm: str,
+    *,
+    common_words: Collection[str] = (),
+) -> bool:
+    """Return ``True`` if ``term_norm`` is not empty, single-char, or a stopword."""
+    tn = str(term_norm or "").strip()
+    if not tn or len(tn) <= 1:
+        return False
+    if tn in _DEFAULT_COMMON_WORDS:
+        return False
+    if common_words and tn in {norm(w) for w in common_words if norm(w)}:
+        return False
+    return True
+
+
 def parse_msg_id(raw: Any) -> int | None:
     """Safely parse a message ID (int, ``'123'``, or ``'#123'``) without raising."""
     if raw is None or isinstance(raw, bool):
@@ -494,17 +541,21 @@ def validate_usage_quotes(
     source_messages: Sequence[KBSourceMessage],
     *,
     term: str,
+    aliases: Sequence[str] = (),
     learner_user_ids: Collection[str] = (),
 ) -> tuple[bool, str, list[dict[str, Any]]]:
     """Validate LLM-supplied usage quotes against hard code rules.
 
     Rules:
     1. Exclude ``role == 'assistant'`` from both quotes and context.
-    2. Each quote is 2–30 chars, not a question (nor is its source message).
+    2. Each quote is 2–30 chars, not a question (nor is its source message),
+       and substantive (``len(norm(q)) >= max(3, len(norm(term)) + 2)``).
     3. Author ``user_id`` must not be in ``learner_user_ids`` (learners who
        asked about ``term`` or said "不懂/没见过" within the learner window).
-    4. Verbatim substring match against a human source message, AND must not
-       be an echo substring of an earlier message from a different user.
+    4. Verbatim substring match against a human source message that contains
+       ``norm(term)`` (or a valid alias), AND must not be an echo substring
+       (length ``>= max(2, len(norm(term)))``) of an earlier message from a
+       different user.
     """
     human_msgs = sorted(
         (m for m in source_messages if str(m.role).strip().lower() != "assistant"),
@@ -512,6 +563,12 @@ def validate_usage_quotes(
     )
     if not human_msgs:
         return False, "no_human_messages", []
+
+    t_norm = norm(term)
+    term_norms = {t_norm} | {norm(a) for a in aliases if norm(a)}
+    term_norms.discard("")
+    min_clue_norm_len = max(3, len(t_norm) + 2) if t_norm else 3
+    echo_min_norm_len = max(MIN_ECHO_NORM_CHARS, len(t_norm)) if t_norm else 2
 
     learners = {str(u).strip() for u in learner_user_ids if str(u).strip()}
     accepted: list[dict[str, Any]] = []
@@ -527,6 +584,11 @@ def validate_usage_quotes(
             continue
         if is_question_text(q_text):
             last_reject = "quote_is_question"
+            continue
+
+        q_norm = norm(q_text)
+        if len(q_norm) < min_clue_norm_len:
+            last_reject = "quote_too_short_for_clue"
             continue
 
         req_uid = str(raw_q.get("user_id") or "").strip()
@@ -553,6 +615,12 @@ def validate_usage_quotes(
             last_reject = "quote_not_verbatim"
             continue
 
+        if term_norms:
+            msg_norm = norm(matched_msg.content)
+            if not any(an in msg_norm for an in term_norms):
+                last_reject = "source_msg_missing_term"
+                continue
+
         uid = str(matched_msg.user_id).strip()
         if not uid:
             last_reject = "quote_missing_user"
@@ -565,9 +633,8 @@ def validate_usage_quotes(
             continue
 
         # Check echo substring of any earlier message from another user.
-        q_norm = norm(q_text)
         is_echo = False
-        if len(q_norm) >= MIN_ECHO_NORM_CHARS:
+        if len(q_norm) >= echo_min_norm_len:
             for earlier in human_msgs:
                 earlier_key = (int(earlier.created_at), int(earlier.msg_id or 0))
                 curr_key = (
@@ -904,17 +971,25 @@ class KnowledgeBase:
         *,
         embedding_client: EmbeddingClient | None = None,
         wall_clock_fn: Callable[[], float] | None = None,
+        on_layer1_hit: (
+            Callable[[str, tuple[KBEntity, ...], str, int], Any] | None
+        ) = None,
     ) -> None:
         self._db = db
         self._config = config or KBConfig()
         self._embedding_client = embedding_client
         self._wall_clock_fn = wall_clock_fn or time.time
+        self._on_layer1_hit = on_layer1_hit
+        self._same_referent_checker: (
+            Callable[[str, str, KBEntity], Awaitable[str]] | None
+        ) = None
         self._vector_index = VectorIndex(loader=self._load_verified_vectors)
         self._matcher_version: int = 0
         self._matcher_built_version: int = -1
         self._matcher_entries: tuple[_CompiledMatcherEntry, ...] = ()
         self._entities_by_id: dict[int, KBEntity] = {}
-        self._topic_sticky: OrderedDict[str, list[int]] = OrderedDict()
+        self._topic_sticky: OrderedDict[str, tuple[list[int], float]] = OrderedDict()
+        self._hit_tasks: set[asyncio.Task[Any]] = set()
 
     @property
     def config(self) -> KBConfig:
@@ -926,6 +1001,13 @@ class KnowledgeBase:
 
     def _now(self, now: int | None = None) -> int:
         return int(self._wall_clock_fn()) if now is None else int(now)
+
+    def set_same_referent_checker(
+        self,
+        checker: Callable[[str, str, KBEntity], Awaitable[str]] | None,
+    ) -> None:
+        """Attach async checker ``(term, local_meaning, global_entity) -> verdict``."""
+        self._same_referent_checker = checker
 
     def _invalidate_caches(self) -> None:
         self._matcher_version += 1
@@ -1248,18 +1330,21 @@ class KnowledgeBase:
                 )
 
                 old_card = str(existing["card"])
+                allow_insert_aliases = True
                 if old_basis == "manual" and not allow_overwrite_manual:
-                    # Only merge aliases and sources; do not overwrite manual card.
+                    # Do not overwrite manual card or inject unverified aliases.
                     new_card = old_card
                     new_basis = old_basis
                     new_name = str(existing["name"])
                     new_ver = old_ver
+                    allow_insert_aliases = False
                 elif old_ver is not None and not verified:
-                    # Unverified candidate must NEVER overwrite a verified card.
+                    # Unverified candidate must not overwrite verified card or aliases.
                     new_card = old_card
                     new_basis = old_basis
                     new_name = str(existing["name"])
                     new_ver = old_ver
+                    allow_insert_aliases = False
                 elif old_basis in ("anchor", "web") and basis == "usage":
                     # Do not downgrade anchor or web to usage.
                     new_card = old_card
@@ -1307,12 +1392,23 @@ class KnowledgeBase:
                         eid,
                     ),
                 )
-                for an in all_alias_norms:
-                    await tx.execute(
-                        "INSERT OR IGNORE INTO kb_alias (alias_norm, entity_id) "
-                        "VALUES (?, ?)",
-                        (an, eid),
+                if allow_insert_aliases and all_alias_norms:
+                    ph = ",".join("?" for _ in all_alias_norms)
+                    conflict_rows = await tx.fetchall(
+                        f"""
+                        SELECT a.alias_norm FROM kb_alias a
+                        JOIN kb_entity e ON e.id = a.entity_id
+                        WHERE e.scope = ? AND e.id != ? AND a.alias_norm IN ({ph})
+                        """,
+                        (sc, eid, *all_alias_norms),
                     )
+                    taken = {str(r["alias_norm"]) for r in conflict_rows}
+                    for an in all_alias_norms - taken:
+                        await tx.execute(
+                            "INSERT OR IGNORE INTO kb_alias (alias_norm, entity_id) "
+                            "VALUES (?, ?)",
+                            (an, eid),
+                        )
                 self._invalidate_caches()
                 return eid, True
 
@@ -1367,12 +1463,17 @@ class KnowledgeBase:
                 raise ValueError("scope and name must be non-empty.")
 
             new_basis = str(row["basis"])
+            new_verified_at = (
+                int(row["verified_at"]) if row["verified_at"] is not None else None
+            )
             if card is not None:
                 new_card = _truncate_card(card, self._config.card_max_chars)
                 if not new_card:
                     raise ValueError("card must be non-empty.")
                 if new_card != old_card:
                     new_basis = "manual"
+                    if new_verified_at is None:
+                        new_verified_at = ts
             else:
                 new_card = old_card
 
@@ -1412,12 +1513,21 @@ class KnowledgeBase:
                     """
                     UPDATE kb_entity
                     SET scope = ?, name = ?, card = ?, basis = ?,
-                        embedding = NULL, embedding_model = NULL, updated_at = ?
+                        embedding = NULL, embedding_model = NULL,
+                        verified_at = ?, updated_at = ?
                     WHERE id = ?
                     """,
-                    (new_scope, new_name, new_card, new_basis, ts, int(entity_id)),
+                    (
+                        new_scope,
+                        new_name,
+                        new_card,
+                        new_basis,
+                        new_verified_at,
+                        ts,
+                        int(entity_id),
+                    ),
                 )
-                if row["verified_at"] is not None:
+                if new_verified_at is not None:
                     need_reembed = True
                     reembed_name = new_name
                     reembed_card = new_card
@@ -1425,10 +1535,19 @@ class KnowledgeBase:
                 await tx.execute(
                     """
                     UPDATE kb_entity
-                    SET scope = ?, name = ?, card = ?, basis = ?, updated_at = ?
+                    SET scope = ?, name = ?, card = ?, basis = ?,
+                        verified_at = ?, updated_at = ?
                     WHERE id = ?
                     """,
-                    (new_scope, new_name, new_card, new_basis, ts, int(entity_id)),
+                    (
+                        new_scope,
+                        new_name,
+                        new_card,
+                        new_basis,
+                        new_verified_at,
+                        ts,
+                        int(entity_id),
+                    ),
                 )
 
             if aliases is not None:
@@ -1600,23 +1719,122 @@ class KnowledgeBase:
             "asked",
             user_id=user_id,
             msg_id=msg_id,
-            ref="learner",
+            ref=LEARNER_EVIDENCE_REF,
             now=now,
         )
 
+    async def has_recent_bot_ask(
+        self,
+        group_id: str,
+        term: str,
+        *,
+        days: int = 7,
+        now: int | None = None,
+    ) -> bool:
+        """Return whether the bot itself already asked about ``term`` recently.
+
+        Strictly checks ``ref = 'bot_ask'`` so learner signals (``ref = 'learner'``)
+        are never mistaken for bot-initiated asks (PR3).
+        """
+        tn = norm(term)
+        if not group_id or not tn:
+            return False
+        ts = self._now(now)
+        cutoff = ts - max(1, int(days)) * _SECONDS_PER_DAY
+        row = await self._db.fetchone(
+            """
+            SELECT 1 FROM kb_evidence
+            WHERE group_id = ? AND term_norm = ? AND kind = 'asked'
+              AND ref = ? AND created_at >= ?
+            LIMIT 1
+            """,
+            (group_id, tn, BOT_ASK_EVIDENCE_REF, cutoff),
+        )
+        return row is not None
+
     async def _get_recent_learners(
-        self, group_id: str, term_norm: str, *, now: int
+        self, group_id: str, term: str, *, now: int
     ) -> set[str]:
+        tn = norm(term)
+        if not group_id or not tn:
+            return set()
         cutoff = now - self._config.learner_window_days * _SECONDS_PER_DAY
         rows = await self._db.fetchall(
             """
             SELECT DISTINCT user_id FROM kb_evidence
             WHERE group_id = ? AND term_norm = ? AND kind = 'asked'
-              AND user_id != '' AND created_at >= ?
+              AND ref = ? AND user_id != '' AND created_at >= ?
             """,
-            (group_id, term_norm, cutoff),
+            (group_id, tn, LEARNER_EVIDENCE_REF, cutoff),
         )
-        return {str(r["user_id"]) for r in rows}
+        learners = {
+            str(r["user_id"]).strip() for r in rows if str(r["user_id"]).strip()
+        }
+
+        # Also scan recent group messages directly so learner signals are caught
+        # even if the earlier episode LLM did not emit an op for this term.
+        try:
+            msg_rows = await self._db.fetchall(
+                """
+                SELECT user_id, content FROM messages
+                WHERE group_id = ? AND role != 'assistant' AND user_id != ''
+                  AND created_at >= ? AND created_at <= ?
+                ORDER BY id DESC
+                LIMIT 5000
+                """,
+                (group_id, cutoff, int(now)),
+            )
+        except aiosqlite.OperationalError:
+            msg_rows = []
+        for mr in msg_rows:
+            uid = str(mr["user_id"]).strip()
+            if (
+                uid
+                and uid not in learners
+                and is_learner_text(str(mr["content"]), term)
+            ):
+                learners.add(uid)
+        return learners
+
+    async def find_verified_global_by_terms(
+        self, terms: Collection[str]
+    ) -> KBEntity | None:
+        """Return the first verified ``global`` entity matching any normalized term."""
+        norms = {norm(t) for t in terms if norm(t)}
+        if not norms:
+            return None
+        ph = ",".join("?" for _ in norms)
+        row = await self._db.fetchone(
+            f"""
+            SELECT e.id, e.scope, e.name, e.card, e.basis, e.sources_json,
+                   e.embedding, e.embedding_model, e.verified_at, e.updated_at
+            FROM kb_entity e
+            JOIN kb_alias a ON a.entity_id = e.id
+            WHERE e.scope = 'global' AND e.verified_at IS NOT NULL
+              AND a.alias_norm IN ({ph})
+            ORDER BY e.id ASC
+            LIMIT 1
+            """,
+            tuple(norms),
+        )
+        if row is None:
+            return None
+        eid = int(row["id"])
+        amap = await self._fetch_aliases_map([eid])
+        return _row_to_entity(row, amap.get(eid, ()))
+
+    async def is_global_shadowed(self, group_id: str, global_entity_id: int) -> bool:
+        """Return whether ``global_entity_id`` is shadowed in ``group_id``."""
+        row = await self._db.fetchone(
+            """
+            SELECT 1 FROM kb_evidence
+            WHERE group_id = ? AND kind = 'shadow' AND ref = ?
+              AND day = 0 AND user_id = ''
+            LIMIT 1
+            """,
+            (group_id, str(int(global_entity_id))),
+        )
+        return row is not None
 
     async def ingest_group_candidate(
         self,
@@ -1630,6 +1848,9 @@ class KnowledgeBase:
         quotes: Sequence[Mapping[str, Any]] = (),
         anchor_msg: KBSourceMessage | None = None,
         aliases: Sequence[str] = (),
+        same_referent_fn: (
+            Callable[[str, str, KBEntity], Awaitable[str]] | None
+        ) = None,
         now: int | None = None,
     ) -> KBIngestResult:
         """Ingest a Channel A candidate through all anti-poisoning gates.
@@ -1646,8 +1867,27 @@ class KnowledgeBase:
         if not gid or not t or not tn:
             return KBIngestResult("rejected", "empty_group_or_term")
 
+        # Reject single-character terms and high-frequency stopwords.
+        if not is_valid_kb_term_norm(tn):
+            return KBIngestResult("rejected", "invalid_or_common_term")
+
         if await self.is_vetoed(gid, tn):
             return KBIngestResult("rejected", "vetoed")
+
+        # Filter Channel A aliases: reject single-char, stopwords, and vetoed aliases.
+        clean_aliases: list[str] = []
+        seen_alias_norms: set[str] = {tn}
+        for raw_a in aliases:
+            a_str = str(raw_a or "").strip()
+            an = norm(a_str)
+            if not an or an in seen_alias_norms:
+                continue
+            if not is_valid_kb_term_norm(an):
+                continue
+            if await self.is_vetoed(gid, an):
+                continue
+            clean_aliases.append(a_str)
+            seen_alias_norms.add(an)
 
         # Filter out assistant messages up front.
         human_msgs = [
@@ -1701,6 +1941,11 @@ class KnowledgeBase:
                 return KBIngestResult("rejected", "anchor_source_hedged")
             if is_hedge_or_uncertain(meaning):
                 return KBIngestResult("rejected", "anchor_meaning_hedged")
+            anchor_norm = norm(anchor_msg.content)
+            if not any(an in anchor_norm for an in seen_alias_norms):
+                return KBIngestResult("rejected", "anchor_missing_term")
+            if not has_definition_pattern(anchor_msg.content):
+                return KBIngestResult("rejected", "anchor_missing_definition_pattern")
             # Check for rebuttal in window after anchor_msg.
             anchor_key = (int(anchor_msg.created_at), int(anchor_msg.msg_id or 0))
             for msg in human_msgs:
@@ -1727,7 +1972,7 @@ class KnowledgeBase:
                 name=t,
                 card=meaning,
                 basis="anchor",
-                aliases=aliases,
+                aliases=clean_aliases,
                 verified=True,
                 compute_embedding=True,
                 now=ts,
@@ -1741,7 +1986,7 @@ class KnowledgeBase:
             )
 
         # Track: usage
-        learners = await self._get_recent_learners(gid, tn, now=ts)
+        learners = await self._get_recent_learners(gid, t, now=ts)
         for msg in human_msgs:
             uid = str(msg.user_id).strip()
             if uid and is_learner_text(msg.content, t):
@@ -1751,6 +1996,7 @@ class KnowledgeBase:
             quotes,
             human_msgs,
             term=t,
+            aliases=clean_aliases,
             learner_user_ids=learners,
         )
         if not q_ok:
@@ -1771,13 +2017,15 @@ class KnowledgeBase:
             if ok:
                 written += 1
 
-        # Count distinct non-learner users & kb_day from persisted use evidence.
+        # Count distinct non-learner users & kb_day from extraction use evidence.
+        # Layer-1 keepalive hits (ref='hit') MUST NOT count toward promotion.
         ev_rows = await self._db.fetchall(
             """
             SELECT user_id, day FROM kb_evidence
-            WHERE group_id = ? AND term_norm = ? AND kind = 'use' AND user_id != ''
+            WHERE group_id = ? AND term_norm = ? AND kind = 'use'
+              AND user_id != '' AND ref != ?
             """,
-            (gid, tn),
+            (gid, tn, HIT_EVIDENCE_REF),
         )
         valid_users = {
             str(r["user_id"]) for r in ev_rows if str(r["user_id"]) not in learners
@@ -1785,6 +2033,31 @@ class KnowledgeBase:
         valid_days = {
             int(r["day"]) for r in ev_rows if str(r["user_id"]) not in learners
         }
+
+        # Homonym shadowing check: if this group usage term collides with a verified
+        # global card and LLM determines same_referent == 'no', shadow the global card.
+        checker = same_referent_fn or self._same_referent_checker
+        if checker is not None:
+            global_ent = await self.find_verified_global_by_terms([t, *clean_aliases])
+            if global_ent is not None and not await self.is_global_shadowed(
+                gid, global_ent.id
+            ):
+                try:
+                    verdict = str(await checker(t, meaning, global_ent)).strip().lower()
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.warning(
+                        "KB same_referent check failed "
+                        "(group=%s, term=%r, global_id=%d).",
+                        gid,
+                        t,
+                        global_ent.id,
+                        exc_info=True,
+                    )
+                    verdict = "unclear"
+                if verdict == "no":
+                    await self.add_shadow(gid, t, global_ent.id, now=ts)
 
         if (
             len(valid_users) >= self._config.usage_min_users
@@ -1795,7 +2068,7 @@ class KnowledgeBase:
                 name=t,
                 card=meaning,
                 basis="usage",
-                aliases=aliases,
+                aliases=clean_aliases,
                 verified=True,
                 compute_embedding=True,
                 now=ts,
@@ -1814,7 +2087,7 @@ class KnowledgeBase:
             name=t,
             card=meaning,
             basis="usage",
-            aliases=aliases,
+            aliases=clean_aliases,
             verified=False,
             now=ts,
         )
@@ -2171,6 +2444,7 @@ class KnowledgeBase:
         entity_id: int,
         *,
         since_ts: int | None = None,
+        include_hits: bool = False,
     ) -> KBEvidenceStats | None:
         """Compute scoped evidence union across all aliases of ``entity_id``.
 
@@ -2218,6 +2492,9 @@ class KnowledgeBase:
                 where.append(f"group_id NOT IN ({ex_ph})")
                 params.extend(excluded)
 
+        if not include_hits:
+            where.append("ref != ?")
+            params.append(HIT_EVIDENCE_REF)
         if since_ts is not None:
             where.append("created_at >= ?")
             params.append(int(since_ts))
@@ -2267,7 +2544,9 @@ class KnowledgeBase:
         due: list[KBEntity] = []
         for r in rows:
             eid = int(r["id"])
-            stats = await self.get_entity_evidence_stats(eid, since_ts=active_cutoff)
+            stats = await self.get_entity_evidence_stats(
+                eid, since_ts=active_cutoff, include_hits=True
+            )
             if stats is not None and stats.total_rows > 0:
                 amap = await self._fetch_aliases_map([eid])
                 due.append(_row_to_entity(r, amap.get(eid, ())))
@@ -2301,7 +2580,7 @@ class KnowledgeBase:
             eid = int(r["id"])
             ver = r["verified_at"]
             upd = int(r["updated_at"])
-            stats = await self.get_entity_evidence_stats(eid)
+            stats = await self.get_entity_evidence_stats(eid, include_hits=True)
             latest_ev = stats.latest_created_at if stats is not None else 0
             last_activity = max(upd, latest_ev)
             if ver is None:
@@ -2428,30 +2707,150 @@ class KnowledgeBase:
                 return False
         return True
 
-    def _get_sticky_ids(self, topic_key: str) -> list[int]:
+    def _get_sticky_ids(self, topic_key: str, *, now: float | None = None) -> list[int]:
         if not topic_key or self._config.sticky_max_per_topic <= 0:
             return []
-        ids = self._topic_sticky.get(topic_key)
-        if ids is None:
+        entry = self._topic_sticky.get(topic_key)
+        if entry is None:
+            return []
+        ids, updated_ts = entry
+        cur = float(self._wall_clock_fn()) if now is None else float(now)
+        if cur - updated_ts > _STICKY_TTL_SECONDS:
+            del self._topic_sticky[topic_key]
             return []
         self._topic_sticky.move_to_end(topic_key)
         return list(ids)
 
-    def _update_sticky_ids(self, topic_key: str, matched_ids: Sequence[int]) -> None:
+    def _update_sticky_ids(
+        self,
+        topic_key: str,
+        matched_ids: Sequence[int],
+        *,
+        now: float | None = None,
+    ) -> None:
         cap = self._config.sticky_max_per_topic
         if not topic_key or cap <= 0 or not matched_ids:
             return
-        existing = self._topic_sticky.get(topic_key, [])
+        cur = float(self._wall_clock_fn()) if now is None else float(now)
+        existing_entry = self._topic_sticky.get(topic_key)
+        if (
+            existing_entry is not None
+            and (cur - existing_entry[1]) <= _STICKY_TTL_SECONDS
+        ):
+            existing = existing_entry[0]
+        else:
+            existing = []
         combined: list[int] = []
         for eid in (*matched_ids, *existing):
             if eid not in combined:
                 combined.append(eid)
             if len(combined) >= cap:
                 break
-        self._topic_sticky[topic_key] = combined
+        self._topic_sticky[topic_key] = (combined, cur)
         self._topic_sticky.move_to_end(topic_key)
         while len(self._topic_sticky) > _MAX_STICKY_TOPICS:
             self._topic_sticky.popitem(last=False)
+
+    def update_topic_sticky(
+        self,
+        topic_key: str,
+        entity_ids: Sequence[int],
+        *,
+        now: float | None = None,
+    ) -> None:
+        """Public wrapper to refresh Layer-2 sticky cache for a resolved topic."""
+        self._update_sticky_ids(topic_key, entity_ids, now=now)
+
+    async def record_layer1_hits(
+        self,
+        group_id: str,
+        entities: Sequence[KBEntity],
+        *,
+        user_id: str = "",
+        now: int | None = None,
+    ) -> int:
+        """Persist ``kind='use', ref='hit'`` keepalive rows for Layer-1 hits.
+
+        ``INSERT OR IGNORE`` guarantees at most one row per (group, term, user, day).
+        These rows extend GC ``last_activity`` and NEVER count toward promotion.
+        """
+        gid = str(group_id or "").strip()
+        if not gid or not entities:
+            return 0
+        ts = self._now(now)
+        uid = str(user_id or "").strip()
+        written = 0
+        for ent in entities:
+            try:
+                ok = await self.record_evidence(
+                    gid,
+                    ent.name,
+                    "use",
+                    user_id=uid,
+                    ref=HIT_EVIDENCE_REF,
+                    now=ts,
+                )
+                if ok:
+                    written += 1
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.debug(
+                    "Failed to record Layer-1 hit keepalive (group=%s, entity=%d).",
+                    gid,
+                    ent.id,
+                    exc_info=True,
+                )
+        return written
+
+    def _schedule_layer1_hits(
+        self,
+        group_id: str,
+        entities: Sequence[KBEntity],
+        *,
+        user_id: str = "",
+        now: int | None = None,
+    ) -> None:
+        """Schedule non-blocking Layer-1 hit keepalive recording."""
+        if not entities or not group_id:
+            return
+        ents_tuple = tuple(entities)
+        ts = self._now(now)
+        if self._on_layer1_hit is not None:
+            try:
+                maybe = self._on_layer1_hit(group_id, ents_tuple, user_id, ts)
+                if asyncio.iscoroutine(maybe):
+                    task = asyncio.create_task(maybe, name="kb-l1-hit-cb")
+                    self._hit_tasks.add(task)
+                    task.add_done_callback(self._on_hit_task_done)
+            except Exception:
+                logger.debug("on_layer1_hit callback failed.", exc_info=True)
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        task = loop.create_task(
+            self.record_layer1_hits(group_id, ents_tuple, user_id=user_id, now=ts),
+            name="kb-l1-hit-keepalive",
+        )
+        self._hit_tasks.add(task)
+        task.add_done_callback(self._on_hit_task_done)
+
+    def _on_hit_task_done(self, task: asyncio.Task[Any]) -> None:
+        self._hit_tasks.discard(task)
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            logger.debug("KB Layer-1 hit task failed: %s", exc)
+
+    async def flush_hit_tasks(self) -> None:
+        """Await all pending background Layer-1 hit keepalive tasks."""
+        if not self._hit_tasks:
+            return
+        pending = list(self._hit_tasks)
+        await asyncio.gather(*pending, return_exceptions=True)
 
     async def recall(
         self,
@@ -2459,9 +2858,12 @@ class KnowledgeBase:
         text: str,
         *,
         topic_key: str = "",
+        user_id: str = "",
         query_embedding: Sequence[float] | bytes | None = None,
         update_sticky: bool = True,
         wrap_speaker_tag: bool = True,
+        record_hits: bool = True,
+        now: int | None = None,
     ) -> KBRecallResult:
         """Run online 3-layer recall and format Director & Speaker payloads."""
         gid = str(group_id or "").strip()
@@ -2497,6 +2899,7 @@ class KnowledgeBase:
         l2_ids: list[int] = []
         l3_ids: list[int] = []
 
+        l1_entities: list[KBEntity] = []
         # Layer 1: exact boundary matcher over verified visible entities.
         if text and text.strip():
             for entry in visible_entries:
@@ -2506,12 +2909,16 @@ class KnowledgeBase:
                     selected.append(entry.entity)
                     selected_ids.add(entry.entity.id)
                     l1_ids.append(entry.entity.id)
+                    l1_entities.append(entry.entity)
                     if len(selected) >= card_cap:
                         break
 
-        # Layer 2: topic sticky memory (zero DB changes).
+        if record_hits and l1_entities and str(user_id or "").strip():
+            self._schedule_layer1_hits(gid, l1_entities, user_id=user_id, now=now)
+
+        # Layer 2: topic sticky memory (zero DB changes, 30-min TTL).
         if topic_key and len(selected) < card_cap:
-            for sid in self._get_sticky_ids(topic_key):
+            for sid in self._get_sticky_ids(topic_key, now=now):
                 if sid in selected_ids:
                     continue
                 ent = visible_by_id.get(sid)
@@ -2578,7 +2985,7 @@ class KnowledgeBase:
             )
 
         if update_sticky and topic_key and (l1_ids or l3_ids):
-            self._update_sticky_ids(topic_key, [*l1_ids, *l3_ids])
+            self._update_sticky_ids(topic_key, [*l1_ids, *l3_ids], now=now)
 
         final_entities = tuple(selected[:card_cap])
         director_items = tuple(
@@ -2601,3 +3008,680 @@ class KnowledgeBase:
             director_items=director_items,
             speaker_text=speaker_text,
         )
+
+
+# ---------------------------------------------------------------------------
+# Channel B: Nightly Web Distiller & Homonym Shadowing
+# ---------------------------------------------------------------------------
+
+_JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
+
+
+def _parse_json_object(raw: str) -> dict[str, Any] | None:
+    """Best-effort parse of a JSON object from LLM text."""
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    text = raw.strip()
+    m = _JSON_FENCE_RE.search(text)
+    if m is not None:
+        text = m.group(1).strip()
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, dict):
+            return parsed
+    except (ValueError, TypeError):
+        pass
+    start = text.find("{")
+    end = text.rfind("}")
+    if start >= 0 and end > start:
+        try:
+            parsed = json.loads(text[start : end + 1])
+            if isinstance(parsed, dict):
+                return parsed
+        except (ValueError, TypeError):
+            pass
+    return None
+
+
+def _parse_web_sources(raw: str) -> list[WebSource]:
+    """Parse ``web_cache.results_json`` or ``WebSearchToolkit.search`` payload."""
+    if not isinstance(raw, str) or not raw.strip() or raw.startswith("Error:"):
+        return []
+    try:
+        parsed = json.loads(raw)
+    except (ValueError, TypeError):
+        return []
+    items: Any = parsed.get("results") if isinstance(parsed, dict) else parsed
+    if not isinstance(items, list):
+        return []
+    out: list[WebSource] = []
+    for item in items:
+        if not isinstance(item, Mapping):
+            continue
+        url = str(item.get("url") or "").strip()
+        if not url:
+            continue
+        title = str(item.get("title") or "").strip()
+        snippet = str(item.get("snippet") or item.get("content") or "").strip()
+        out.append(WebSource(url=url, title=title, snippet=snippet))
+    return out
+
+
+def _extract_verbatim_quote(
+    content: str, term_norm: str, *, max_chars: int = MAX_USAGE_QUOTE_CHARS
+) -> str:
+    """Return a trimmed verbatim slice of ``content`` (<= max_chars) near term."""
+    cleaned = str(content or "").strip()
+    if len(cleaned) <= max_chars:
+        return cleaned
+    lower_c = cleaned.casefold()
+    idx = lower_c.find(term_norm.casefold()) if term_norm else -1
+    if idx < 0:
+        return cleaned[:max_chars].strip()
+    half = max(0, (max_chars - len(term_norm)) // 2)
+    start = max(0, idx - half)
+    end = min(len(cleaned), start + max_chars)
+    start = max(0, end - max_chars)
+    return cleaned[start:end].strip()
+
+
+def _normalize_same_referent(raw: Any) -> Literal["yes", "no", "unclear"]:
+    val = str(raw or "").strip().lower()
+    if val == "yes":
+        return "yes"
+    if val == "no":
+        return "no"
+    return "unclear"
+
+
+class KBWebDistiller:
+    """Nightly Channel B consumer: promotes ``search`` evidence to ``web`` cards.
+
+    Also handles:
+    - ``public_ref`` fallback to ``group/usage`` when web misses or mismatches.
+    - Refreshing stale (``>= web_refresh_days``) active ``web`` cards via
+      :meth:`KnowledgeBase.refresh_web_entity`.
+    - Homonym shadowing when a group ``usage`` term collides with a verified
+      ``global`` card and LLM judges ``same_referent == 'no'``.
+    """
+
+    def __init__(
+        self,
+        kb: KnowledgeBase,
+        db: Database,
+        *,
+        llm_client: Any = None,
+        web_search: Any = None,
+        max_searches_per_run: int = 10,
+        max_candidates_per_run: int = 30,
+        wall_clock_fn: Callable[[], float] | None = None,
+    ) -> None:
+        self._kb = kb
+        self._db = db
+        self._llm_client = llm_client
+        self._web_search = web_search
+        self._max_searches_per_run = max(0, int(max_searches_per_run))
+        self._max_candidates_per_run = max(1, int(max_candidates_per_run))
+        self._wall_clock_fn = wall_clock_fn or time.time
+
+    def _now(self, now: int | None = None) -> int:
+        return int(self._wall_clock_fn()) if now is None else int(now)
+
+    async def _read_cached_sources(self, term_norm: str) -> list[WebSource]:
+        if not term_norm:
+            return []
+        try:
+            row = await self._db.fetchone(
+                """
+                SELECT results_json FROM web_cache
+                WHERE query_norm = ?
+                ORDER BY fetched_at DESC
+                LIMIT 1
+                """,
+                (term_norm,),
+            )
+        except aiosqlite.OperationalError:
+            return []
+        if row is None:
+            return []
+        return _parse_web_sources(str(row["results_json"] or ""))
+
+    async def _fetch_sources(
+        self,
+        query: str,
+        *,
+        searches_used: list[int],
+        force_refresh: bool = False,
+    ) -> list[WebSource]:
+        qn = norm(query)
+        if not force_refresh and qn:
+            cached = await self._read_cached_sources(qn)
+            if cached:
+                return cached
+        if self._web_search is None or searches_used[0] >= self._max_searches_per_run:
+            return []
+        search_fn = getattr(self._web_search, "search", None)
+        if not callable(search_fn):
+            return []
+        searches_used[0] += 1
+        try:
+            raw = await search_fn(query, max_results=5)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning(
+                "KBWebDistiller web search failed (query=%r).", query, exc_info=True
+            )
+            return []
+        return _parse_web_sources(str(raw or ""))
+
+    async def _fetch_context_messages(
+        self, group_id: str, term_norm: str, *, limit: int = 3
+    ) -> list[KBSourceMessage]:
+        """Fetch up to ``limit`` recent human trigger messages for a term."""
+        if not term_norm:
+            return []
+        out: list[KBSourceMessage] = []
+        seen_ids: set[int] = set()
+        try:
+            if group_id and group_id != "global":
+                ev_rows = await self._db.fetchall(
+                    """
+                    SELECT DISTINCT msg_id FROM kb_evidence
+                    WHERE group_id = ? AND term_norm = ? AND kind = 'search'
+                      AND msg_id IS NOT NULL
+                    ORDER BY created_at DESC
+                    LIMIT ?
+                    """,
+                    (group_id, term_norm, limit),
+                )
+            else:
+                ev_rows = await self._db.fetchall(
+                    """
+                    SELECT DISTINCT msg_id FROM kb_evidence
+                    WHERE term_norm = ? AND kind = 'search' AND msg_id IS NOT NULL
+                    ORDER BY created_at DESC
+                    LIMIT ?
+                    """,
+                    (term_norm, limit),
+                )
+            msg_ids = [int(r["msg_id"]) for r in ev_rows if r["msg_id"] is not None]
+            if msg_ids:
+                ph = ",".join("?" for _ in msg_ids)
+                m_rows = await self._db.fetchall(
+                    f"""
+                    SELECT id, user_id, role, content, created_at
+                    FROM messages
+                    WHERE id IN ({ph}) AND role != 'assistant'
+                    ORDER BY created_at ASC, id ASC
+                    """,
+                    tuple(msg_ids),
+                )
+                for r in m_rows:
+                    mid = int(r["id"])
+                    seen_ids.add(mid)
+                    out.append(
+                        KBSourceMessage(
+                            msg_id=mid,
+                            user_id=str(r["user_id"]),
+                            role=str(r["role"]),
+                            content=str(r["content"]),
+                            created_at=int(r["created_at"]),
+                        )
+                    )
+            if len(out) < limit and group_id and group_id != "global":
+                recent_rows = await self._db.fetchall(
+                    """
+                    SELECT id, user_id, role, content, created_at
+                    FROM messages
+                    WHERE group_id = ? AND role != 'assistant'
+                    ORDER BY id DESC
+                    LIMIT 200
+                    """,
+                    (group_id,),
+                )
+                for r in recent_rows:
+                    mid = int(r["id"])
+                    if mid in seen_ids:
+                        continue
+                    content = str(r["content"])
+                    if term_norm in norm(content):
+                        seen_ids.add(mid)
+                        out.append(
+                            KBSourceMessage(
+                                msg_id=mid,
+                                user_id=str(r["user_id"]),
+                                role=str(r["role"]),
+                                content=content,
+                                created_at=int(r["created_at"]),
+                            )
+                        )
+                        if len(out) >= limit:
+                            break
+        except aiosqlite.OperationalError:
+            return out
+        out.sort(key=lambda m: (int(m.created_at), int(m.msg_id or 0)))
+        return out[:limit]
+
+    async def _is_already_covered(
+        self,
+        group_id: str,
+        term_norm: str,
+        *,
+        now: int,
+        include_unverified_local: bool = False,
+    ) -> bool:
+        """Return whether ``term_norm`` is covered by a local or fresh global card."""
+        local_filter = (
+            "" if include_unverified_local else "AND e.verified_at IS NOT NULL"
+        )
+        local_row = await self._db.fetchone(
+            f"""
+            SELECT 1 FROM kb_entity e
+            JOIN kb_alias a ON a.entity_id = e.id
+            WHERE e.scope = ? AND a.alias_norm = ? {local_filter}
+            LIMIT 1
+            """,
+            (group_id, term_norm),
+        )
+        if local_row is not None:
+            return True
+        global_ent = await self._kb.find_verified_global_by_terms([term_norm])
+        if global_ent is not None and not await self._kb.is_global_shadowed(
+            group_id, global_ent.id
+        ):
+            stale_cutoff = now - self._kb.config.web_refresh_days * _SECONDS_PER_DAY
+            if (
+                global_ent.verified_at is not None
+                and global_ent.verified_at > stale_cutoff
+            ):
+                return True
+        return False
+
+    async def _call_llm_json(
+        self, system_prompt: str, user_prompt: str, *, scene: str
+    ) -> dict[str, Any] | None:
+        if self._llm_client is None:
+            return None
+        complete_fn = getattr(self._llm_client, "complete", None)
+        if not callable(complete_fn):
+            return None
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ]
+        try:
+            resp = await complete_fn(messages, effort="default", scene=scene)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning(
+                "KBWebDistiller LLM call failed (scene=%s).", scene, exc_info=True
+            )
+            return None
+        content = getattr(resp, "content", resp)
+        if not isinstance(content, str):
+            return None
+        return _parse_json_object(content)
+
+    async def _distill_term(
+        self,
+        term: str,
+        sources: Sequence[WebSource],
+        context_msgs: Sequence[KBSourceMessage],
+    ) -> dict[str, Any] | None:
+        ctx_lines = [
+            f"- {m.content.strip()[:160]}" for m in context_msgs if m.content.strip()
+        ]
+        src_lines = [
+            f"- [{s.title[:80]}]({s.url})：{s.snippet[:220]}" for s in sources[:5]
+        ]
+        sys_prompt = (
+            "你是知识库提炼器。根据网页搜索结果与群聊上下文，提炼一条简洁准确的中文词条卡片，"
+            "并严格判断搜索结果与群聊中所指是否为同一事物（same_referent）。\n"
+            "只输出合法 JSON，不要输出其他文字，字段如下：\n"
+            '{"canonical_name": "规范名", "card": "≤120字客观释义，不含日期/版本号", '
+            '"same_referent": "yes|no|unclear", "aliases": ["常见别名"]}'
+        )
+        user_prompt = (
+            f"词条：{term}\n\n"
+            f"群聊触发上下文：\n{chr(10).join(ctx_lines) or '（无）'}\n\n"
+            f"搜索结果：\n{chr(10).join(src_lines)}"
+        )
+        return await self._call_llm_json(
+            sys_prompt, user_prompt, scene="kb_web_distill"
+        )
+
+    async def _infer_local_meaning(
+        self, term: str, context_msgs: Sequence[KBSourceMessage]
+    ) -> str:
+        ctx_lines = [
+            f"- {m.content.strip()[:160]}" for m in context_msgs if m.content.strip()
+        ]
+        if not ctx_lines:
+            return ""
+        sys_prompt = (
+            "你是群黑话语境推断器。根据群聊片段，用一句话简洁概括该词在群里的用法或含义"
+            '（≤60字，不含日期或版本号）。只输出 JSON：{"meaning": "..."}。'
+        )
+        user_prompt = f"词条：{term}\n\n群聊片段：\n{chr(10).join(ctx_lines)}"
+        parsed = await self._call_llm_json(
+            sys_prompt, user_prompt, scene="kb_public_ref_fallback"
+        )
+        if parsed is None:
+            return ""
+        return str(parsed.get("meaning") or "").strip()
+
+    async def check_same_referent(
+        self, term: str, local_meaning: str, global_entity: KBEntity
+    ) -> Literal["yes", "no", "unclear"]:
+        """Ask the LLM whether a group ``usage`` term matches a global card."""
+        if self._llm_client is None:
+            return "unclear"
+        sys_prompt = (
+            "判断群聊中的词条含义与全局知识卡是否指代同一事物。"
+            '只输出 JSON：{"same_referent": "yes|no|unclear"}。'
+        )
+        user_prompt = (
+            f"词条：{term}\n"
+            f"群聊推断含义：{local_meaning}\n"
+            f"全局卡片（{global_entity.name}）：{global_entity.card}"
+        )
+        parsed = await self._call_llm_json(
+            sys_prompt, user_prompt, scene="kb_same_referent"
+        )
+        if parsed is None:
+            return "unclear"
+        return _normalize_same_referent(parsed.get("same_referent"))
+
+    async def _try_fallback_public_ref(
+        self,
+        group_id: str,
+        term_norm: str,
+        context_msgs: Sequence[KBSourceMessage],
+        *,
+        now: int,
+        hint_meaning: str = "",
+    ) -> bool:
+        if not context_msgs:
+            return False
+        meaning = hint_meaning.strip()
+        if not meaning:
+            meaning = await self._infer_local_meaning(term_norm, context_msgs)
+        if not meaning:
+            return False
+        quotes = [
+            {
+                "quote": _extract_verbatim_quote(m.content, term_norm),
+                "user_id": m.user_id,
+                "msg_id": m.msg_id,
+            }
+            for m in context_msgs
+            if m.user_id and term_norm in norm(m.content)
+        ]
+        if not quotes:
+            return False
+        res = await self._kb.fallback_public_ref_to_usage(
+            group_id=group_id,
+            term=term_norm,
+            meaning=meaning,
+            source_messages=context_msgs,
+            quotes=quotes,
+            now=now,
+        )
+        return res.status in ("candidate", "verified", "merged")
+
+    async def _maybe_shadow_global(
+        self, group_id: str, term_norm: str, *, now: int
+    ) -> bool:
+        global_ent = await self._kb.find_verified_global_by_terms([term_norm])
+        if global_ent is None:
+            return False
+        if await self._kb.is_global_shadowed(group_id, global_ent.id):
+            return False
+        return await self._kb.add_shadow(group_id, term_norm, global_ent.id, now=now)
+
+    async def _scan_usage_homonym_shadows(self, *, now: int) -> int:
+        """Detect unshadowed ``usage`` entities colliding with global cards."""
+        if self._llm_client is None:
+            return 0
+        rows = await self._db.fetchall(
+            """
+            SELECT DISTINCT le.scope AS group_id, le.name AS local_name,
+                            le.card AS local_card, ge.id AS global_id
+            FROM kb_entity le
+            JOIN kb_alias la ON la.entity_id = le.id
+            JOIN kb_alias ga ON ga.alias_norm = la.alias_norm
+            JOIN kb_entity ge ON ge.id = ga.entity_id
+            WHERE le.scope != 'global'
+              AND le.basis = 'usage'
+              AND ge.scope = 'global'
+              AND ge.verified_at IS NOT NULL
+              AND NOT EXISTS (
+                  SELECT 1 FROM kb_evidence ev
+                  WHERE ev.group_id = le.scope
+                    AND ev.kind = 'shadow'
+                    AND ev.ref = CAST(ge.id AS TEXT)
+                    AND ev.day = 0
+                    AND ev.user_id = ''
+              )
+            LIMIT 20
+            """
+        )
+        shadowed = 0
+        for r in rows:
+            gid = str(r["group_id"])
+            local_name = str(r["local_name"])
+            local_card = str(r["local_card"])
+            global_ent = await self._kb.get_entity(int(r["global_id"]))
+            if global_ent is None:
+                continue
+            verdict = await self.check_same_referent(local_name, local_card, global_ent)
+            if verdict == "no":
+                ok = await self._kb.add_shadow(gid, local_name, global_ent.id, now=now)
+                if ok:
+                    shadowed += 1
+        return shadowed
+
+    async def run_web_distillation_once(
+        self, *, now: int | None = None
+    ) -> KBWebDistillReport:
+        """Run one bounded pass of Channel B distillation, refresh, and shadowing."""
+        ts = self._now(now)
+        attempted = 0
+        created = 0
+        merged = 0
+        refreshed = 0
+        fallback_usage = 0
+        shadowed = 0
+        skipped = 0
+        failed = 0
+        searches_used = [0]
+
+        if not self._kb.config.enabled:
+            return KBWebDistillReport()
+
+        # 1. Scan search evidence grouped by (group_id, term_norm).
+        cand_rows = await self._db.fetchall(
+            """
+            SELECT group_id, term_norm,
+                   MAX(CASE WHEN ref = 'public_ref' THEN 1 ELSE 0 END) AS has_public_ref
+            FROM kb_evidence
+            WHERE kind = 'search' AND group_id != '*' AND user_id != ''
+            GROUP BY group_id, term_norm
+            ORDER BY MAX(created_at) DESC
+            LIMIT ?
+            """,
+            (self._max_candidates_per_run * 3,),
+        )
+
+        for r in cand_rows:
+            if attempted >= self._max_candidates_per_run:
+                break
+            gid = str(r["group_id"])
+            tn = str(r["term_norm"])
+            has_public_ref = bool(r["has_public_ref"])
+            if not gid or not tn or await self._kb.is_vetoed(gid, tn):
+                skipped += 1
+                continue
+            if await self._is_already_covered(gid, tn, now=ts):
+                skipped += 1
+                continue
+
+            eligible, _d_cnt, _u_cnt = await self._kb.check_web_promotion_eligible(
+                gid, tn
+            )
+            if not eligible:
+                if not has_public_ref:
+                    skipped += 1
+                    continue
+                if await self._is_already_covered(
+                    gid, tn, now=ts, include_unverified_local=True
+                ):
+                    skipped += 1
+                    continue
+                ctx_msgs = await self._fetch_context_messages(gid, tn)
+                sources = await self._fetch_sources(tn, searches_used=searches_used)
+                if not sources:
+                    if await self._try_fallback_public_ref(gid, tn, ctx_msgs, now=ts):
+                        fallback_usage += 1
+                    else:
+                        skipped += 1
+                    continue
+                distilled = await self._distill_term(tn, sources, ctx_msgs)
+                if distilled is None:
+                    skipped += 1
+                    continue
+                sr = _normalize_same_referent(distilled.get("same_referent"))
+                if sr == "no" and await self._maybe_shadow_global(gid, tn, now=ts):
+                    shadowed += 1
+                if sr != "yes":
+                    if await self._try_fallback_public_ref(gid, tn, ctx_msgs, now=ts):
+                        fallback_usage += 1
+                    else:
+                        skipped += 1
+                else:
+                    skipped += 1
+                continue
+
+            # Eligible for web promotion (>=2 kb_day and >=2 distinct users).
+            attempted += 1
+            ctx_msgs = await self._fetch_context_messages(gid, tn)
+            sources = await self._fetch_sources(tn, searches_used=searches_used)
+            if not sources:
+                if has_public_ref and await self._try_fallback_public_ref(
+                    gid, tn, ctx_msgs, now=ts
+                ):
+                    fallback_usage += 1
+                else:
+                    skipped += 1
+                continue
+
+            distilled = await self._distill_term(tn, sources, ctx_msgs)
+            if distilled is None:
+                failed += 1
+                continue
+
+            cname = str(distilled.get("canonical_name") or tn).strip()
+            card = str(distilled.get("card") or "").strip()
+            sr = _normalize_same_referent(distilled.get("same_referent"))
+            raw_aliases = distilled.get("aliases")
+            cand_aliases = (
+                [
+                    str(a).strip()
+                    for a in raw_aliases
+                    if isinstance(a, str) and a.strip()
+                ]
+                if isinstance(raw_aliases, list)
+                else []
+            )
+
+            if sr != "yes":
+                if sr == "no" and await self._maybe_shadow_global(gid, tn, now=ts):
+                    shadowed += 1
+                if has_public_ref and await self._try_fallback_public_ref(
+                    gid, tn, ctx_msgs, now=ts
+                ):
+                    fallback_usage += 1
+                else:
+                    skipped += 1
+                continue
+
+            res = await self._kb.ingest_web_entity(
+                trigger_group_id=gid,
+                query=tn,
+                canonical_name=cname,
+                card=card,
+                sources=sources,
+                same_referent=sr,
+                candidate_aliases=cand_aliases,
+                check_eligibility=True,
+                now=ts,
+            )
+            if res.status == "verified":
+                created += 1
+            elif res.status == "merged":
+                merged += 1
+            else:
+                skipped += 1
+
+        # 2. Refresh stale active web entities (keeps old card on gate failure).
+        refresh_cands = await self._kb.list_web_refresh_candidates(now=ts)
+        for ent in refresh_cands:
+            sources = await self._fetch_sources(
+                ent.name, searches_used=searches_used, force_refresh=True
+            )
+            if not sources:
+                skipped += 1
+                continue
+            ctx_msgs = await self._fetch_context_messages(ent.scope, norm(ent.name))
+            distilled = await self._distill_term(ent.name, sources, ctx_msgs)
+            if distilled is None:
+                failed += 1
+                continue
+            new_card = str(distilled.get("card") or "").strip()
+            sr = _normalize_same_referent(distilled.get("same_referent"))
+            if not new_card:
+                skipped += 1
+                continue
+            ok, _reason = await self._kb.refresh_web_entity(
+                ent.id,
+                new_card=new_card,
+                sources=sources,
+                same_referent=sr,
+                now=ts,
+            )
+            if ok:
+                refreshed += 1
+            else:
+                skipped += 1
+
+        # 3. Homonym shadowing scan for usage entities colliding with global cards.
+        shadowed += await self._scan_usage_homonym_shadows(now=ts)
+
+        report = KBWebDistillReport(
+            attempted=attempted,
+            created=created,
+            merged=merged,
+            refreshed=refreshed,
+            fallback_usage=fallback_usage,
+            shadowed=shadowed,
+            skipped=skipped,
+            failed=failed,
+            searches_used=searches_used[0],
+        )
+        logger.info(
+            "KB web distillation completed "
+            "(attempted=%d, created=%d, merged=%d, refreshed=%d, "
+            "fallback_usage=%d, shadowed=%d, skipped=%d, failed=%d, searches=%d)",
+            report.attempted,
+            report.created,
+            report.merged,
+            report.refreshed,
+            report.fallback_usage,
+            report.shadowed,
+            report.skipped,
+            report.failed,
+            report.searches_used,
+        )
+        return report
