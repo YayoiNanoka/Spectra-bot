@@ -7,6 +7,7 @@ import inspect
 import json
 import logging
 import random
+import re
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
@@ -41,7 +42,7 @@ from spectra.diary import (
 )
 from spectra.director import DirectorClient, DirectorResult
 from spectra.embedding import EmbeddingClient
-from spectra.gate import EntryGate, GateDecision
+from spectra.gate import EntryGate, GateDecision, ReplyKind
 from spectra.jev import JevClient
 from spectra.llm import LLMClient, ToolSpec
 from spectra.memory import (
@@ -70,6 +71,7 @@ from spectra.napcat import (
     OutboundSticker,
     UnmuteAnchor,
     sanitize_outbound_reply_text,
+    split_reply_text,
 )
 from spectra.napcat_webui import NapCatWebUIClient
 from spectra.owner_channel import (
@@ -236,6 +238,46 @@ def _is_speaker_no_reply(text: str) -> bool:
         return False
     upper = cleaned.upper()
     return upper in {"[NO_REPLY]", "NO_REPLY"}
+
+
+_SERVICE_TAIL_RE = re.compile(
+    r"要不要|要不(?!然)|不如|想.{0,6}的话|愿意.{0,6}吗|需要我|要我.{0,6}吗|"
+    r"我再.{0,4}[说讲]|卡在哪|是哪[种个一]|想停在哪|你那边.{0,8}[什哪]"
+)
+_EITHER_OR_TAIL_RE = re.compile(r"是[^，。！？?\n]{1,12}还是[^，。！？?\n]{1,12}")
+_SHADOW_TAIL_QUESTION_RE = re.compile(r"[？?][~～!！…\s]*$")
+
+
+def trim_initiation_tail_bubbles(
+    text: str,
+    *,
+    intent: str | None,
+    seg_cfg: Any,
+) -> tuple[str, list[str], bool]:
+    """Strip trailing customer-service solicitation bubbles for ``initiation`` turns.
+
+    Returns ``(trimmed_text, trimmed_bubbles, shadow_tail_question)``.
+    Never deletes the first bubble and stops at the first non-matching tail bubble.
+    """
+    if not text or "```" in text:
+        return text, [], bool(text and _SHADOW_TAIL_QUESTION_RE.search(text.strip()))
+    bubbles = split_reply_text(text, seg_cfg)
+    if not bubbles:
+        return text, [], False
+    is_humor = (intent or "").strip().lower() == "humor"
+    trimmed_rev: list[str] = []
+    while len(bubbles) > 1:
+        tail = bubbles[-1]
+        matched = bool(_SERVICE_TAIL_RE.search(tail))
+        if not matched and not is_humor:
+            matched = bool(_EITHER_OR_TAIL_RE.search(tail))
+        if not matched:
+            break
+        trimmed_rev.append(bubbles.pop())
+    trimmed = list(reversed(trimmed_rev))
+    final_text = "\n".join(bubbles) if trimmed else text
+    shadow_q = bool(_SHADOW_TAIL_QUESTION_RE.search(bubbles[-1].strip()))
+    return final_text, trimmed, shadow_q
 
 
 def _format_unmute_reminder(anchor: UnmuteAnchor, *, wrap_tag: bool = True) -> str:
@@ -1911,9 +1953,14 @@ class SpectraBot:
         return False
 
     @staticmethod
-    def _build_gate_payload(decision: GateDecision) -> dict[str, Any]:
+    def _build_gate_payload(
+        decision: GateDecision,
+        *,
+        reply_kind: ReplyKind | None = None,
+        would_backoff: bool | None = None,
+    ) -> dict[str, Any]:
         jev = decision.jev
-        return {
+        payload: dict[str, Any] = {
             "batch_db_ids": [m.db_id for m in decision.messages],
             "reason": decision.reason,
             "effort": decision.effort,
@@ -1926,6 +1973,11 @@ class SpectraBot:
             ),
             "decision_latency_ms": round(decision.decision_latency_ms, 3),
         }
+        if reply_kind is not None:
+            payload["reply_kind"] = reply_kind
+        if would_backoff is not None:
+            payload["would_backoff"] = bool(would_backoff)
+        return payload
 
     def _attach_batch_vision_calls(
         self,
@@ -2019,6 +2071,19 @@ class SpectraBot:
             if is_director and director_ctx is not None
             else True
         )
+        reply_kind: ReplyKind | None = (
+            director_ctx.get("reply_kind")
+            if is_director and director_ctx is not None
+            else None
+        )
+        would_backoff: bool | None = (
+            bool(director_ctx.get("would_backoff", False))
+            if is_director and director_ctx is not None
+            else None
+        )
+        trimmed_tail: list[str] = []
+        shadow_tail_question = False
+        target_platform_msg_id = str(decision.reply_to_msg_id or "").strip()
         persona: EffectivePersona | None = None
         llm_model: str | None = None
         steps: int | None = None
@@ -2106,6 +2171,8 @@ class SpectraBot:
                     else decision.messages[-1]
                 )
                 trec = await self._message_store.get_message(t_msg.db_id)
+                if not target_platform_msg_id and trec is not None:
+                    target_platform_msg_id = str(trec.platform_message_id or "").strip()
                 if trec is not None and trec.topic_id is not None:
                     dir_target_topic_id = trec.topic_id
                 else:
@@ -2140,6 +2207,8 @@ class SpectraBot:
                     self._director_window_start_id[decision.group_id] = (
                         active_session.window_start_id
                     )
+                    if self._gate is not None:
+                        self._gate.clear_group_continuation(decision.group_id)
                 episode_id = active_session.episode_id
                 continuity_reason = dir_reset_reason
             else:
@@ -2413,6 +2482,7 @@ class SpectraBot:
                         if director_ctx is not None
                         else ()
                     ),
+                    reply_kind=reply_kind,
                 )
                 context_messages = (
                     await self._session_store.build_director_group_messages(
@@ -2508,9 +2578,100 @@ class SpectraBot:
                 return False
             final_reply_text = reply_text
 
+            if is_director and reply_kind == "initiation" and reply_text:
+                brief_intent: str | None = None
+                if director_ctx is not None:
+                    d_res_for_trim = director_ctx.get("dir_res")
+                    if (
+                        d_res_for_trim is not None
+                        and d_res_for_trim.decision.reply_brief is not None
+                    ):
+                        brief_intent = d_res_for_trim.decision.reply_brief.intent
+                reply_text, trimmed_tail, shadow_tail_question = (
+                    trim_initiation_tail_bubbles(
+                        reply_text,
+                        intent=brief_intent,
+                        seg_cfg=self._config.napcat.segmented_reply,
+                    )
+                )
+                final_reply_text = reply_text
+
             draft_for_check = reply_text or " ".join(
                 f"[表情意图:{q}]" for q in sticker_queries
             )
+            if (
+                is_director
+                and reply_kind == "initiation"
+                and draft_for_check
+                and decision.group_id is not None
+                and self._message_store is not None
+            ):
+                det_later_rows = await self._message_store.get_group_messages(
+                    decision.group_id,
+                    limit=50,
+                    after_id=up_to_id,
+                )
+                det_self_id = str(decision.self_id).strip()
+                det_target_uid = str(decision.user_id).strip()
+                det_new_assistant = [m for m in det_later_rows if m.role == "assistant"]
+                det_other_users = [
+                    m
+                    for m in det_later_rows
+                    if m.role == "user"
+                    and str(m.user_id).strip() not in {det_target_uid, det_self_id}
+                ]
+                det_replied_to_target = (
+                    [
+                        m
+                        for m in det_other_users
+                        if str(m.reply_to_message_id or "").strip()
+                        == target_platform_msg_id
+                    ]
+                    if target_platform_msg_id
+                    else []
+                )
+                det_reason: str | None = None
+                if det_new_assistant:
+                    det_reason = "new_assistant_reply"
+                elif len(det_other_users) >= 3:
+                    det_reason = "other_users_moved_on"
+                elif det_replied_to_target:
+                    det_reason = "other_user_replied_to_target"
+                if det_reason is not None:
+                    skip_reason = "cancelled_stale_deterministic"
+                    reply_chars = len(reply_text)
+                    stale_check_payload = {
+                        "triggered": True,
+                        "deterministic": True,
+                        "deterministic_reason": det_reason,
+                        "new_assistant_ids": [m.id for m in det_new_assistant],
+                        "other_user_message_count": len(det_other_users),
+                        "other_user_message_ids": [m.id for m in det_other_users],
+                        "replied_to_target_ids": [m.id for m in det_replied_to_target],
+                        "cancelled": True,
+                        "cancel_reason": "cancelled_stale_deterministic",
+                        "draft_preview": draft_for_check[:200],
+                    }
+                    if poke_sent_targets:
+                        stale_check_payload["poke_already_sent"] = True
+                        logger.warning(
+                            "Pre-send deterministic stale gate cancelled reply "
+                            "(%s) after send_poke (session=%s, group=%s, "
+                            "poke_sent_targets=%s).",
+                            det_reason,
+                            decision.session_key,
+                            decision.group_id,
+                            poke_sent_targets,
+                        )
+                    else:
+                        logger.info(
+                            "Pre-send deterministic stale gate cancelled reply "
+                            "(%s, session=%s, group=%s).",
+                            det_reason,
+                            decision.session_key,
+                            decision.group_id,
+                        )
+                    return False
             check_stale_candidate = self._config.jev.still_fits_enabled and not (
                 decision.batch_mentioned and self._config.jev.still_fits_skip_direct
             )
@@ -2713,6 +2874,25 @@ class SpectraBot:
 
             outbound_stickers: list[OutboundSticker] = []
             if (
+                is_director
+                and reply_kind == "initiation"
+                and reply_text
+                and sticker_queries
+                and len(
+                    split_reply_text(reply_text, self._config.napcat.segmented_reply)
+                )
+                >= 2
+            ):
+                if self._config.trace.capture_payloads:
+                    sticker_debug.append(
+                        {
+                            "suppressed": True,
+                            "reason": "initiation_bubble_budget",
+                            "queries": list(sticker_queries),
+                        }
+                    )
+                sticker_queries = []
+            if (
                 sticker_queries
                 and self._config.stickers.enabled
                 and self._sticker_store is not None
@@ -2844,7 +3024,10 @@ class SpectraBot:
             if is_director and decision.group_id is not None and self._gate is not None:
                 self._gate.record_group_reply(
                     decision.group_id,
+                    reply_kind=reply_kind,
                     proactive=not decision.batch_mentioned,
+                    target_user_id=decision.user_id,
+                    reply_db_id=reply_db_id,
                     dry_run=self._is_dry_run(decision.group_id),
                 )
             if pending_injected_ids:
@@ -2941,7 +3124,11 @@ class SpectraBot:
                 await self._trace_logger.write(entry)
                 if capture and self._trace_payload_store is not None:
                     payload = {
-                        "gate": self._build_gate_payload(decision),
+                        "gate": self._build_gate_payload(
+                            decision,
+                            reply_kind=reply_kind,
+                            would_backoff=would_backoff,
+                        ),
                         **(
                             {"director": director_ctx["director_payload"]}
                             if is_director and director_ctx is not None
@@ -3009,6 +3196,8 @@ class SpectraBot:
                                 for r in resolved_stickers
                             ],
                             "poke_sent_targets": poke_sent_targets,
+                            "trimmed_tail": trimmed_tail,
+                            "shadow_tail_question": shadow_tail_question,
                             "error": error,
                         },
                     }
@@ -3113,6 +3302,8 @@ class SpectraBot:
         director_payload: dict[str, Any] | None,
         skip_reason: str | None = None,
         persona_id: str | None = None,
+        reply_kind: ReplyKind | None = None,
+        would_backoff: bool | None = None,
     ) -> None:
         if self._trace_logger is None and self._trace_payload_store is None:
             return
@@ -3135,7 +3326,11 @@ class SpectraBot:
                 await self._trace_payload_store.save_payload(
                     entry,
                     {
-                        "gate": self._build_gate_payload(decision),
+                        "gate": self._build_gate_payload(
+                            decision,
+                            reply_kind=reply_kind,
+                            would_backoff=would_backoff,
+                        ),
                         "director": director_payload,
                     },
                     max_entries=self._config.trace.payload_max_entries,
@@ -3508,6 +3703,36 @@ class SpectraBot:
             self._director_window_start_id[group_id] = rows[0].id
         return rows
 
+    async def _count_intervening_other_messages(
+        self,
+        group_id: str,
+        *,
+        last_bot_db_id: int | None,
+        target_db_id: int,
+        target_user_id: str,
+        self_id: str,
+    ) -> int | None:
+        """Count other-sender user messages strictly between bot reply and target."""
+        if (
+            self._message_store is None
+            or last_bot_db_id is None
+            or target_db_id <= last_bot_db_id
+        ):
+            return None
+        between = await self._message_store.get_group_messages(
+            group_id,
+            limit=50,
+            after_id=last_bot_db_id,
+            before_id=target_db_id,
+        )
+        target_uid = str(target_user_id).strip()
+        bot_uid = str(self_id).strip()
+        return sum(
+            1
+            for r in between
+            if r.role == "user" and str(r.user_id).strip() not in {target_uid, bot_uid}
+        )
+
     async def _process_director_batch_body(
         self,
         group_id: str,
@@ -3618,6 +3843,7 @@ class SpectraBot:
                 idle_reason = "idle_no_active"
             if idle_reason is not None:
                 self._director_window_start_id[group_id] = batch_min_id
+                self._gate.clear_group_continuation(group_id)
                 await self._session_store.apply_group_idle_reset(
                     session_key=session_key,
                     window_start_id=batch_min_id,
@@ -3883,26 +4109,64 @@ class SpectraBot:
                     elif _is_msg_at_other_only(target_msg):
                         post_director_block = "filtered_at_other"
 
+        is_dry_run = self._is_dry_run(group_id)
+        reply_kind: ReplyKind | None = None
+        would_backoff = False
         guardrail_block: str | None = None
-        if post_director_block is None:
-            if not dir_res.degraded and dir_res.decision.addressee == "to_self":
-                self._gate.record_group_engagement(group_id)
+
+        will_hold_wait = (
+            not batch_mentioned
+            and post_director_block is None
+            and not dir_res.degraded
+            and dir_res.decision.action == "wait"
+            and wait_context is None
+        )
+        should_check_guardrail = post_director_block is None and (
+            batch_mentioned
+            or (not dir_res.degraded and dir_res.decision.action == "reply")
+        )
+        if should_check_guardrail:
+            is_to_self = (
+                not dir_res.degraded and dir_res.decision.addressee == "to_self"
+            )
+            intervening_count: int | None = None
+            if not batch_mentioned and is_to_self:
+                last_bot_db_id = self._gate.get_last_bot_reply_db_id(group_id)
+                intervening_count = await self._count_intervening_other_messages(
+                    group_id,
+                    last_bot_db_id=last_bot_db_id,
+                    target_db_id=target_msg.db_id,
+                    target_user_id=target_msg.user_id,
+                    self_id=target_msg.self_id,
+                )
+            reply_kind = self._gate.classify_group_reply_kind(
+                group_id,
+                batch_mentioned=batch_mentioned,
+                is_to_self=is_to_self,
+                target_user_id=target_msg.user_id,
+                intervening_other_messages=intervening_count,
+            )
+            recent_share_hit = False
+            if reply_kind == "initiation":
+                recent_share_hit = await self._gate.has_recent_bot_share(
+                    group_id,
+                    now_ts=float(self._wall_clock_fn()),
+                )
+                if is_dry_run:
+                    would_backoff = self._gate.would_unanswered_backoff(group_id)
             guardrail_block = self._gate.check_director_guardrails(
                 group_id,
                 batch,
                 batch_mentioned=batch_mentioned,
                 target_user_id=target_msg.user_id,
                 affinity=target_aff,
+                reply_kind=reply_kind,
+                recent_share_hit=recent_share_hit,
             )
-
-        will_hold_wait = (
-            not batch_mentioned
-            and post_director_block is None
-            and guardrail_block is None
-            and not dir_res.degraded
-            and dir_res.decision.action == "wait"
-            and wait_context is None
-        )
+            if guardrail_block is None and reply_kind == "continuation":
+                self._gate.record_group_engagement(group_id)
+            if guardrail_block == "filtered_unanswered_backoff":
+                would_backoff = True
         crud_res: Any = None
         if not will_hold_wait:
             allowed_assign_ids = batch_id_set | {r.id for r in unassigned_prior}
@@ -3937,6 +4201,8 @@ class SpectraBot:
         director_payload = self._serialize_director_payload(
             dir_res, crud_res=crud_res, recalled_memories=recalled_memories
         )
+        director_payload["reply_kind"] = reply_kind
+        director_payload["would_backoff"] = would_backoff
         dec_latency_ms = max(0.0, (self._clock_fn() - started) * 1000.0)
 
         if post_director_block is not None:
@@ -3951,6 +4217,8 @@ class SpectraBot:
                 director_payload=director_payload,
                 skip_reason=post_director_block,
                 persona_id=persona.persona_id,
+                reply_kind=reply_kind,
+                would_backoff=would_backoff,
             )
             return False
 
@@ -3966,6 +4234,8 @@ class SpectraBot:
                 director_payload=director_payload,
                 skip_reason=guardrail_block,
                 persona_id=persona.persona_id,
+                reply_kind=reply_kind,
+                would_backoff=would_backoff,
             )
             return False
 
@@ -3989,6 +4259,8 @@ class SpectraBot:
                 director_payload=director_payload,
                 skip_reason=skip,
                 persona_id=persona.persona_id,
+                reply_kind=reply_kind,
+                would_backoff=would_backoff,
             )
             return will_hold_wait
 
@@ -4012,6 +4284,8 @@ class SpectraBot:
                 "director_payload": director_payload,
                 "recalled_memories": recalled_memories,
                 "should_quote": should_quote,
+                "reply_kind": reply_kind,
+                "would_backoff": would_backoff,
             },
         )
         return False

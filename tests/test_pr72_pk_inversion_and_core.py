@@ -155,7 +155,7 @@ def _make_config(
             api_key="jev-test",
             model="typesafe/jev-1.14",
             still_fits_enabled=still_fits_enabled,
-            still_fits_skip_direct=True,
+            still_fits_skip_direct=False,
             still_fits_min_new_messages=1,
             still_fits_threshold=0.5,
             low_value_check_enabled=low_value_check_enabled,
@@ -331,7 +331,7 @@ async def test_pk_inversion_director_speaker_and_jev_post_draft(
                 content=content,
                 timestamp=created_at,
                 message_id=str(mid),
-                is_mentioned_bot=False,
+                is_mentioned_bot=(mid == 104),
                 starts_with_at_other=False,
             )
             for mid, _g, uid, name, _role, content, created_at, _gseq in rows_to_insert[
@@ -935,7 +935,7 @@ def test_prompts_cover_honesty_fact_check_soft_style_and_stickers() -> None:
     # Item 6: Soft prompt for screenshot reading & customer-service interrogation
     assert "just_sent_self_replies" in DEFAULT_DIRECTOR_SYSTEM_PROMPT
     assert "非必要不要罗列一堆数字" in DEFAULT_DIRECTOR_SYSTEM_PROMPT
-    assert "非必要不要刻意安排多连追问" in DEFAULT_DIRECTOR_SYSTEM_PROMPT
+    assert "禁止安排提问" in DEFAULT_DIRECTOR_SYSTEM_PROMPT
     assert "不必全面复述截图" in _GROUP_SPEAKER_NO_EMPTY_TALK_PROMPT
     assert "客服式反问" in _GROUP_SPEAKER_NO_EMPTY_TALK_PROMPT
 

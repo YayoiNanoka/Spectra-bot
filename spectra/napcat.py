@@ -459,6 +459,51 @@ def _split_text_by_words(text: str, split_words: list[str]) -> list[str]:
     return result or [text]
 
 
+def split_reply_text(text: str, seg_cfg: SegmentedReplyConfig) -> list[str]:
+    """Split outbound reply text into logical bubbles using ``seg_cfg``."""
+    if seg_cfg.split_mode == "words":
+        raw_pieces = _split_text_by_words(text, seg_cfg.split_words)
+    else:
+        pattern = seg_cfg.regex
+        try:
+            matches = list(re.finditer(pattern, text, re.DOTALL | re.MULTILINE))
+        except re.error as exc:
+            logger.warning(
+                "Invalid segmented_regex %r (%s); falling back to default.",
+                pattern,
+                exc,
+            )
+            matches = list(
+                re.finditer(
+                    _DEFAULT_SEGMENTED_REGEX,
+                    text,
+                    re.DOTALL | re.MULTILINE,
+                )
+            )
+        raw_pieces = [m.group(0) for m in matches if m.group(0)]
+
+    cleanup_rule = seg_cfg.content_cleanup_rule
+    cleanup_pattern: re.Pattern[str] | None = None
+    if cleanup_rule:
+        try:
+            cleanup_pattern = re.compile(cleanup_rule)
+        except re.error as exc:
+            logger.warning(
+                "Invalid content_cleanup_rule %r (%s); skipping cleanup.",
+                cleanup_rule,
+                exc,
+            )
+
+    pieces: list[str] = []
+    for piece in raw_pieces:
+        if cleanup_pattern is not None:
+            piece = cleanup_pattern.sub("", piece)
+        stripped = piece.strip()
+        if stripped:
+            pieces.append(stripped)
+    return pieces or [text]
+
+
 class NapCatAdapter:
     """OneBot v11 reverse WebSocket adapter backed by :class:`aiocqhttp.CQHttp`.
 
@@ -2043,48 +2088,7 @@ class NapCatAdapter:
         return segments
 
     def _split_reply_text(self, text: str) -> list[str]:
-        seg_cfg = self._config.napcat.segmented_reply
-        if seg_cfg.split_mode == "words":
-            raw_pieces = _split_text_by_words(text, seg_cfg.split_words)
-        else:
-            pattern = seg_cfg.regex
-            try:
-                matches = list(re.finditer(pattern, text, re.DOTALL | re.MULTILINE))
-            except re.error as exc:
-                logger.warning(
-                    "Invalid segmented_regex %r (%s); falling back to default.",
-                    pattern,
-                    exc,
-                )
-                matches = list(
-                    re.finditer(
-                        _DEFAULT_SEGMENTED_REGEX,
-                        text,
-                        re.DOTALL | re.MULTILINE,
-                    )
-                )
-            raw_pieces = [m.group(0) for m in matches if m.group(0)]
-
-        cleanup_rule = seg_cfg.content_cleanup_rule
-        cleanup_pattern: re.Pattern[str] | None = None
-        if cleanup_rule:
-            try:
-                cleanup_pattern = re.compile(cleanup_rule)
-            except re.error as exc:
-                logger.warning(
-                    "Invalid content_cleanup_rule %r (%s); skipping cleanup.",
-                    cleanup_rule,
-                    exc,
-                )
-
-        pieces: list[str] = []
-        for piece in raw_pieces:
-            if cleanup_pattern is not None:
-                piece = cleanup_pattern.sub("", piece)
-            stripped = piece.strip()
-            if stripped:
-                pieces.append(stripped)
-        return pieces or [text]
+        return split_reply_text(text, self._config.napcat.segmented_reply)
 
     async def send_reply(
         self,

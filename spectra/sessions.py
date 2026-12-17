@@ -255,7 +255,7 @@ _REPLY_INTENT_LABELS: dict[str, str] = {
     "help": "帮忙解答",
     "humor": "玩梗吐槽",
     "care": "温柔接住",
-    "engage": "推进互动",
+    "react": "随口接一句",
 }
 
 
@@ -284,6 +284,7 @@ def format_director_dynamic_reminder(
     reply_brief: Any = None,
     reply_aspects: Sequence[str] = (),
     recalled_memories: Sequence[str] = (),
+    reply_kind: str | None = None,
 ) -> str:
     """Assemble the Stage D dynamic ``<system-reminder>`` block for the last turn."""
 
@@ -314,6 +315,7 @@ def format_director_dynamic_reminder(
             )
         sections.append("【当前活跃话题看板】\n" + "\n".join(board))
     brief_lines: list[str] = []
+    b_intent = ""
     if reply_brief is not None:
         if isinstance(reply_brief, Mapping):
             b_intent = str(reply_brief.get("intent") or "").strip().lower()
@@ -323,6 +325,8 @@ def format_director_dynamic_reminder(
             b_intent = str(getattr(reply_brief, "intent", "") or "").strip().lower()
             b_dir = str(getattr(reply_brief, "direction", "") or "").strip()
             b_avoid = str(getattr(reply_brief, "avoid", "") or "").strip()
+        if b_intent == "engage":
+            b_intent = "react"
         if b_dir or b_avoid:
             if b_intent:
                 zh = _REPLY_INTENT_LABELS.get(b_intent, b_intent)
@@ -337,6 +341,20 @@ def format_director_dynamic_reminder(
         sections.append("【场控回复方向指导】\n" + "\n".join(f"- {a}" for a in aspects))
     if mems := [str(m).strip() for m in recalled_memories if str(m).strip()]:
         sections.append("【本轮召回记忆片段】\n" + "\n".join(f"- {m}" for m in mems))
+    if reply_kind is not None:
+        solicited = reply_kind in {"mentioned", "continuation"}
+        question_allowed = solicited and b_intent == "help"
+        budget_lines = [
+            (
+                "篇幅与收尾：对方在直接向你求助，可按需展开说明，"
+                "保持口语自然、不列清单；最多允许 1 个必要澄清问句。"
+                if question_allowed
+                else "篇幅：1 条气泡为主，最多 2 条；说完就停，不提问、不以问句收尾。"
+            )
+        ]
+        if reply_kind == "initiation":
+            budget_lines.append("如果觉得没什么特别想说的，直接只输出 `[NO_REPLY]`。")
+        sections.append("\n".join(budget_lines))
     return (
         "<system-reminder>\n" + "\n\n".join(sections) + "\n</system-reminder>"
         if sections

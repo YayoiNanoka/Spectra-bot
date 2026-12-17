@@ -869,6 +869,18 @@ async def test_e2e_poke_closed_loop_and_group_read_the_air(tmp_path: Path) -> No
                     "reply",
                     target_msg_id=int(last["id"]),
                     should_quote=False,
+                    addressee="to_self",
+                    reason="director_proactive",
+                ),
+            )
+        if any(kw in str(last["content"]) for kw in ("闭嘴", "还在聊吗", "吃什么")):
+            return DirectorResult(
+                [],
+                DirectorDecision(
+                    "reply",
+                    target_msg_id=int(last["id"]),
+                    should_quote=False,
+                    addressee="open_to_group",
                     reason="director_proactive",
                 ),
             )

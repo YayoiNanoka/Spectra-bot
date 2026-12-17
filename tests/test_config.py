@@ -140,8 +140,9 @@ def test_default_config_values() -> None:
     assert cfg.gate.private_debounce_sec == 1.5
     assert cfg.gate.group_debounce_sec == 2.5
     assert cfg.gate.max_batch_wait_sec == 6.0
-    assert cfg.gate.proactive_cooldown_sec == 60.0
-    assert cfg.gate.proactive_max_per_hour == 15
+    assert cfg.gate.proactive_cooldown_sec == 90.0
+    assert cfg.gate.proactive_max_per_hour == 5
+    assert cfg.gate.density_max_replies == 4
     assert cfg.gate.hot_window_sec == 30.0
     assert cfg.gate.state_message_limit == 10
     assert cfg.gate.active_reply.method == "possibility_reply"

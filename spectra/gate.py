@@ -17,7 +17,7 @@ import uuid
 from collections import defaultdict, deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Self
+from typing import Any, Literal, Self
 
 from spectra.affinity import AffinitySnapshot
 from spectra.config import AppConfig
@@ -28,7 +28,14 @@ from spectra.napcat import InboundMessage
 
 logger = logging.getLogger(__name__)
 
+ReplyKind = Literal["mentioned", "continuation", "initiation"]
+
 _HOUR_SECONDS = 3600.0
+_CONTINUATION_REGULAR_WINDOW_SEC = 120.0
+_CONTINUATION_BYSTANDER_WINDOW_SEC = 60.0
+_CONTINUATION_MAX_USERS = 2
+_RECENT_SHARE_WINDOW_MESSAGES = 10
+_RECENT_SHARE_WINDOW_SEC = 900.0
 _REFUSAL_NEGATIONS: tuple[str, ...] = ("不要", "不用", "别")
 
 
@@ -163,6 +170,11 @@ class EntryGate:
         self._refusal_until: dict[str, float] = {}
         self._unanswered_streak: dict[str, int] = {}
         self._backoff_until: dict[str, float] = {}
+        self._dry_run_unanswered_streak: dict[str, int] = {}
+        self._dry_run_backoff_until: dict[str, float] = {}
+        self._last_replied_users: dict[str, list[str]] = {}
+        self._continuation_anchor_at: dict[str, float] = {}
+        self._last_bot_reply_db_id: dict[str, int] = {}
         self._closed = False
 
     async def __aenter__(self) -> Self:
@@ -575,6 +587,120 @@ class EntryGate:
         """Clear unanswered proactive streak and backoff cooldown for ``group_id``."""
         self._unanswered_streak.pop(group_id, None)
         self._backoff_until.pop(group_id, None)
+        self._dry_run_unanswered_streak.pop(group_id, None)
+        self._dry_run_backoff_until.pop(group_id, None)
+
+    def clear_group_continuation(self, group_id: str) -> None:
+        """Clear in-memory continuation anchor and recent interlocutors."""
+        self._last_replied_users.pop(group_id, None)
+        self._continuation_anchor_at.pop(group_id, None)
+        self._last_bot_reply_db_id.pop(group_id, None)
+
+    def get_last_replied_users(
+        self,
+        group_id: str,
+        *,
+        now: float | None = None,
+    ) -> tuple[str, ...]:
+        """Return up to 2 recent replied user IDs if within the 120s window."""
+        cur = self._clock() if now is None else now
+        anchor_at = self._continuation_anchor_at.get(group_id)
+        if anchor_at is None or (cur - anchor_at) > _CONTINUATION_REGULAR_WINDOW_SEC:
+            if group_id in self._last_replied_users:
+                self._last_replied_users.pop(group_id, None)
+            return ()
+        return tuple(self._last_replied_users.get(group_id, ()))
+
+    def get_last_bot_reply_db_id(self, group_id: str) -> int | None:
+        """Return the DB row ID of the last persisted bot reply in ``group_id``."""
+        return self._last_bot_reply_db_id.get(group_id)
+
+    def classify_group_reply_kind(
+        self,
+        group_id: str,
+        *,
+        batch_mentioned: bool,
+        is_to_self: bool,
+        target_user_id: str,
+        intervening_other_messages: int | None = None,
+        now: float | None = None,
+    ) -> ReplyKind:
+        """Classify a group reply as mentioned, continuation, or initiation.
+
+        Restart is strictly fail-closed: without an in-memory anchor from a
+        recent persisted bot reply, unmentioned messages default to ``initiation``.
+        """
+        if batch_mentioned:
+            return "mentioned"
+        if not is_to_self:
+            return "initiation"
+        cur = self._clock() if now is None else now
+        anchor_at = self._continuation_anchor_at.get(group_id)
+        if anchor_at is None:
+            return "initiation"
+        elapsed = cur - anchor_at
+        if elapsed < 0.0:
+            return "initiation"
+        if elapsed > _CONTINUATION_REGULAR_WINDOW_SEC:
+            self._last_replied_users.pop(group_id, None)
+            return "initiation"
+        if intervening_other_messages is None:
+            return "initiation"
+        uid = str(target_user_id).strip()
+        recent_users = self._last_replied_users.get(group_id, ())
+        if uid and uid in recent_users and intervening_other_messages < 2:
+            return "continuation"
+        if (
+            elapsed <= _CONTINUATION_BYSTANDER_WINDOW_SEC
+            and intervening_other_messages == 0
+        ):
+            return "continuation"
+        return "initiation"
+
+    async def has_recent_bot_share(
+        self,
+        group_id: str,
+        *,
+        now_ts: float | None = None,
+        window_messages: int = _RECENT_SHARE_WINDOW_MESSAGES,
+        window_sec: float = _RECENT_SHARE_WINDOW_SEC,
+    ) -> bool:
+        """Return True if bot spoke within ``window_messages`` AND ``window_sec``."""
+        if window_messages <= 0 or window_sec <= 0.0:
+            return False
+        rows = await self._message_store.get_group_messages(
+            group_id,
+            limit=window_messages,
+        )
+        assistant_rows = [r for r in rows if r.role == "assistant"]
+        if not assistant_rows:
+            return False
+        latest_ts = max(int(r.created_at) for r in assistant_rows)
+        ref_ts = time.time() if now_ts is None else float(now_ts)
+        return max(0.0, ref_ts - latest_ts) <= window_sec
+
+    def would_unanswered_backoff(
+        self,
+        group_id: str,
+        *,
+        now: float | None = None,
+    ) -> bool:
+        """Return ``True`` if ``group_id`` is in active or dry-run shadow backoff."""
+        gate_cfg = self._config.gate
+        if gate_cfg.unanswered_backoff_threshold <= 0:
+            return False
+        cur = self._clock() if now is None else now
+        real_until = self._backoff_until.get(group_id, 0.0)
+        if cur < real_until:
+            return True
+        if group_id in self._backoff_until and cur >= real_until:
+            self._backoff_until.pop(group_id, None)
+        dry_until = self._dry_run_backoff_until.get(group_id, 0.0)
+        if cur < dry_until:
+            return True
+        if group_id in self._dry_run_backoff_until and cur >= dry_until:
+            self._dry_run_backoff_until.pop(group_id, None)
+        return False
 
     def hydrate_hourly_reply_timestamps(
         self,
@@ -611,35 +737,79 @@ class EntryGate:
         self,
         group_id: str,
         *,
+        reply_kind: ReplyKind | None = None,
         proactive: bool = True,
         is_proactive: bool | None = None,
+        target_user_id: str | None = None,
+        reply_db_id: int | None = None,
         dry_run: bool = False,
         now: float | None = None,
     ) -> None:
         """Record a sent group reply in shared density/hourly/backoff trackers."""
         done_now = self._clock() if now is None else now
-        effective_proactive = proactive if is_proactive is None else is_proactive
+        if reply_kind is not None:
+            effective_kind: ReplyKind = reply_kind
+        else:
+            effective_proactive = proactive if is_proactive is None else is_proactive
+            effective_kind = "initiation" if effective_proactive else "mentioned"
+
+        prev_anchor = self._continuation_anchor_at.get(group_id)
         self._last_bot_reply_at[group_id] = done_now
+        self._continuation_anchor_at[group_id] = done_now
+        if reply_db_id is not None:
+            self._last_bot_reply_db_id[group_id] = int(reply_db_id)
+        else:
+            self._last_bot_reply_db_id.pop(group_id, None)
+
+        uid = str(target_user_id).strip() if target_user_id is not None else ""
+        if effective_kind == "initiation":
+            self._last_replied_users[group_id] = [uid] if uid else []
+        else:
+            if (
+                prev_anchor is None
+                or (done_now - prev_anchor) > _CONTINUATION_REGULAR_WINDOW_SEC
+            ):
+                users: list[str] = []
+            else:
+                users = list(self._last_replied_users.get(group_id, ()))
+            if uid:
+                if uid in users:
+                    users.remove(uid)
+                users.append(uid)
+                if len(users) > _CONTINUATION_MAX_USERS:
+                    users = users[-_CONTINUATION_MAX_USERS:]
+            self._last_replied_users[group_id] = users
+
         dq = self._bot_reply_timestamps[group_id]
         dq.append(done_now)
         window = self._config.gate.density_window_sec
         while dq and (done_now - dq[0]) >= window:
             dq.popleft()
-        if effective_proactive:
+        if effective_kind == "initiation":
             self._last_proactive_at[group_id] = done_now
             pro_dq = self._proactive_timestamps[group_id]
             pro_dq.append(done_now)
             while pro_dq and (done_now - pro_dq[0]) >= _HOUR_SECONDS:
                 pro_dq.popleft()
+            gate_cfg = self._config.gate
             if not dry_run:
                 streak = self._unanswered_streak.get(group_id, 0) + 1
                 self._unanswered_streak[group_id] = streak
-                gate_cfg = self._config.gate
                 if (
                     gate_cfg.unanswered_backoff_threshold > 0
                     and streak >= gate_cfg.unanswered_backoff_threshold
                 ):
                     self._backoff_until[group_id] = (
+                        done_now + gate_cfg.unanswered_backoff_minutes * 60.0
+                    )
+            else:
+                dry_streak = self._dry_run_unanswered_streak.get(group_id, 0) + 1
+                self._dry_run_unanswered_streak[group_id] = dry_streak
+                if (
+                    gate_cfg.unanswered_backoff_threshold > 0
+                    and dry_streak >= gate_cfg.unanswered_backoff_threshold
+                ):
+                    self._dry_run_backoff_until[group_id] = (
                         done_now + gate_cfg.unanswered_backoff_minutes * 60.0
                     )
         else:
@@ -705,13 +875,20 @@ class EntryGate:
         batch_mentioned: bool,
         target_user_id: str,
         affinity: AffinitySnapshot | None,
+        reply_kind: ReplyKind | None = None,
+        recent_share_hit: bool = False,
     ) -> str | None:
         """Enforce physical hard guardrails for a group Director batch."""
         gate_cfg = self._config.gate
         now = self._clock()
+        effective_kind: ReplyKind = (
+            reply_kind
+            if reply_kind is not None
+            else ("mentioned" if batch_mentioned else "initiation")
+        )
         if self._group_is_muted(group_id):
             return "filtered_group_muted"
-        if batch_mentioned:
+        if effective_kind == "mentioned":
             has_refusal = _contains_refusal_keyword(batch, gate_cfg.refusal_keywords)
             if has_refusal and gate_cfg.refusal_cooldown_sec > 0.0:
                 self._refusal_until[group_id] = now + gate_cfg.refusal_cooldown_sec
@@ -747,6 +924,8 @@ class EntryGate:
             return "filtered_refusal_cooldown"
         if self._is_estranged(target_user_id, affinity):
             return "filtered_affinity_avoid"
+        if effective_kind != "initiation":
+            return None
         if (
             gate_cfg.density_limit_enabled
             and self.density_factor(group_id, now)[0] <= 0.0
@@ -760,7 +939,18 @@ class EntryGate:
         ts_dq = self._proactive_timestamps[group_id]
         while ts_dq and (now - ts_dq[0]) >= _HOUR_SECONDS:
             ts_dq.popleft()
-        return "filtered_hourly_cap" if len(ts_dq) >= effective_hourly_cap else None
+        if len(ts_dq) >= effective_hourly_cap:
+            return "filtered_hourly_cap"
+        if gate_cfg.proactive_cooldown_sec > 0.0:
+            last_pro = self._last_proactive_at.get(group_id)
+            if (
+                last_pro is not None
+                and (now - last_pro) < gate_cfg.proactive_cooldown_sec
+            ):
+                return "filtered_proactive_cooldown"
+        if recent_share_hit:
+            return "filtered_recent_share"
+        return None
 
     async def _run_trigger_locked(
         self,

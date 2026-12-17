@@ -40,7 +40,7 @@ TopicOp = Literal["assign", "promote_new", "none"]
 Addressee = Literal["to_self", "open_to_group", "pair_private"]
 DirectorAction = Literal["reply", "wait", "ignore"]
 EffortLevel = Literal["default", "high"]
-ReplyIntent = Literal["help", "humor", "care", "engage"]
+ReplyIntent = Literal["help", "humor", "care", "react"]
 
 _COMP_SET = frozenset({"complete", "incomplete"})
 _OP_SET = frozenset({"assign", "promote_new", "none"})
@@ -53,7 +53,8 @@ _ADDR_MAP: dict[str, Addressee] = {
     "to_other": "pair_private",
 }
 _ACT_SET = frozenset({"reply", "wait", "ignore"})
-_INTENT_SET = frozenset({"help", "humor", "care", "engage"})
+_INTENT_SET = frozenset({"help", "humor", "care", "react"})
+_INTENT_ALIASES: dict[str, ReplyIntent] = {"engage": "react"}
 _CODE_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
 
 
@@ -136,7 +137,7 @@ _SCHEMA_BLOCK = (
     '- 仅当 `action == "reply"` 时 `decision` 填完整交接单：'
     '{"addressee":"to_self|open_to_group|pair_private","action":"reply",'
     '"target_msg_id":101,"should_quote":false,"effort":"low|high",'
-    '"reply_brief":{"intent":"help|humor|care|engage","direction":"","avoid":""},'
+    '"reply_brief":{"intent":"help|humor|care|react","direction":"","avoid":""},'
     '"reason":""}'
 )
 
@@ -145,7 +146,7 @@ _SCHEMA_BLOCK = (
 class ReplyBrief:
     """Structured Director -> Speaker handoff brief."""
 
-    intent: ReplyIntent = "engage"
+    intent: ReplyIntent = "react"
     direction: str = ""
     avoid: str = ""
 
@@ -247,15 +248,17 @@ def _parse_reply_brief(
 ) -> ReplyBrief | None:
     if isinstance(raw_brief, Mapping):
         raw_intent = str(raw_brief.get("intent") or "").strip().lower()
+        mapped_intent = _INTENT_ALIASES.get(raw_intent, raw_intent)
+        known_intent = mapped_intent in _INTENT_SET
         intent: ReplyIntent = (
-            raw_intent if raw_intent in _INTENT_SET else "engage"  # type: ignore[assignment]
+            mapped_intent if known_intent else "react"  # type: ignore[assignment]
         )
         direction = str(raw_brief.get("direction") or "").strip()
         avoid = str(raw_brief.get("avoid") or "").strip()
-        if direction or avoid or raw_intent in _INTENT_SET:
+        if direction or avoid or known_intent:
             return ReplyBrief(intent=intent, direction=direction, avoid=avoid)
     if aspects:
-        return ReplyBrief(intent="engage", direction="；".join(aspects), avoid="")
+        return ReplyBrief(intent="react", direction="；".join(aspects), avoid="")
     return None
 
 

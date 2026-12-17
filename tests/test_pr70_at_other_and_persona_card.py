@@ -491,8 +491,9 @@ async def test_mixed_batch_post_director_fallbacks_and_passthrough(
         assert len(adapter.sent) == 0
 
         # Case 4: Reverse mixed batch (m_norm, m_at) where m_norm is genuinely to_self
-        # with action="wait", target_msg_id=None -> MUST pass as director_wait and
-        # reset unanswered backoff (not falsely killed by trailing m_at).
+        # with action="wait", target_msg_id=None -> MUST pass as director_wait (not
+        # falsely killed by trailing m_at), and under PR #75 `wait` does NOT run
+        # guardrails or reset unanswered backoff from bare `to_self`.
         next_decision.append(
             _dir_decision(
                 action="wait",
@@ -504,13 +505,16 @@ async def test_mixed_batch_post_director_fallbacks_and_passthrough(
                 ],
             )
         )
-        await bot._process_director_batch_body(
+        held = await bot._process_director_batch_body(
             "g70", (m_norm, m_at), trace_id="tr-reverse-wait-to-self"
         )
+        assert held is True
         assert len(llm.calls) == 0
-        assert (
-            bot._gate.get_group_rate_snapshot("g70")["in_unanswered_backoff"] is False
-        )
+        assert bot._gate.get_group_rate_snapshot("g70")["in_unanswered_backoff"] is True
+
+        # Clear backoff and advance past proactive cooldown before Case 5.
+        bot._gate.record_group_engagement("g70")
+        clock.now += 100.0
 
         # Case 5: Reverse mixed batch (m_norm, m_at) with action="reply" and omitted
         # target_msg_id=None -> falls back to m_norm and replies normally.
