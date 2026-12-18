@@ -414,9 +414,9 @@ def test_single_layer_system_reminder_and_reply_brief_formatting() -> None:
     assert reminder.count("</system-reminder>") == 1
     assert "<system_reminder>" not in reminder
     assert "</system_reminder>" not in reminder
-    assert "【本轮回复交接单】" in reminder
+    assert "【本轮回复交接单】" not in reminder
     assert "温柔接住 (care)" in reminder
-    assert "温柔接住，问问他现在吃药没有" in reminder
+    assert "温柔接住，问问他现在吃药没有" not in reminder
     assert "不要调侃也别说教" in reminder
 
 
@@ -545,8 +545,9 @@ async def test_bot_director_v2_60_to_20_anchor_stage3_and_noreply_e2e(
         assert "[NO_REPLY]" in spk_msgs[0]["content"]
         assert spk_msgs[-1]["content"].count("<system-reminder>") == 1
         assert "<system_reminder>" not in spk_msgs[-1]["content"]
-        assert "【本轮回复交接单】" in spk_msgs[-1]["content"]
-        assert "顺着细节聊一句" in spk_msgs[-1]["content"]
+        assert "【本轮回复交接单】" not in spk_msgs[-1]["content"]
+        assert "顺着细节聊一句" not in spk_msgs[-1]["content"]
+        assert "【回复对象】小明" in spk_msgs[-1]["content"]
 
         # Verify trace recorded speaker_no_reply and DB has no assistant reply for m1.
         traces = [

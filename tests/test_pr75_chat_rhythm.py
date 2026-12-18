@@ -893,9 +893,8 @@ def test_director_react_rename_prompts_and_speaker_budget() -> None:
     assert "最低优先级" in DEFAULT_DIRECTOR_PERSONA_CARD
     assert "尚未有他人回应" in DEFAULT_DIRECTOR_PERSONA_CARD
     assert "help|humor|care|react" in DEFAULT_DIRECTOR_SYSTEM_PROMPT
-    assert "≤40 字" in DEFAULT_DIRECTOR_SYSTEM_PROMPT
-    assert "禁止安排提问" in DEFAULT_DIRECTOR_SYSTEM_PROMPT
-    assert "只写否定句" in DEFAULT_DIRECTOR_SYSTEM_PROMPT
+    assert "严禁代写回复内容" in DEFAULT_DIRECTOR_SYSTEM_PROMPT
+    assert "默认留空字符串" in DEFAULT_DIRECTOR_SYSTEM_PROMPT
     assert "随口接一句（react）" in DEFAULT_DIRECTOR_REPLY_CRITERIA_PROMPT
     assert "严重熬夜" not in DEFAULT_DIRECTOR_REPLY_CRITERIA_PROMPT
     assert "不请自来时只给 1–2 句" in DEFAULT_DIRECTOR_REPLY_CRITERIA_PROMPT
@@ -984,14 +983,25 @@ def test_narrow_tail_bubble_trimmer_and_shadow_question() -> None:
     assert trim_r == ["你是用Linux还是macOS？"]
     assert out_r == "报错看着像环境问题。"
 
+    # PR #80: Disallowed trailing question (contains 你 / >8 chars) trimmed for humor,
+    # while brief formal rhetorical question (<=8 chars, no 你/吗/...) is preserved!
     out_h, trim_h, shadow_h = trim_initiation_tail_bubbles(
         "笑死我了。你是认真的还是在演我？",
         intent="humor",
         seg_cfg=seg,
     )
-    assert trim_h == []
-    assert out_h == "笑死我了。你是认真的还是在演我？"
-    assert shadow_h is True
+    assert trim_h == ["你是认真的还是在演我？"]
+    assert out_h == "笑死我了。"
+    assert shadow_h is False
+
+    out_ok, trim_ok, shadow_ok = trim_initiation_tail_bubbles(
+        "笑死我了。这也能赢？",
+        intent="humor",
+        seg_cfg=seg,
+    )
+    assert trim_ok == []
+    assert out_ok == "笑死我了。这也能赢？"
+    assert shadow_ok is True
 
 
 @pytest.mark.asyncio

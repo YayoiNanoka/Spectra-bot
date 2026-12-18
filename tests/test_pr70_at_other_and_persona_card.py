@@ -265,7 +265,7 @@ def test_persona_card_and_director_prompts_pr70() -> None:
 
     # Group speaker prompt contains environment boundary notice.
     assert "多人 QQ 群聊环境" in _GROUP_SPEAKER_NO_EMPTY_TALK_PROMPT
-    assert "reply_brief" in _GROUP_SPEAKER_NO_EMPTY_TALK_PROMPT
+    assert "本轮提示" in _GROUP_SPEAKER_NO_EMPTY_TALK_PROMPT
     assert "@他人" in _GROUP_SPEAKER_NO_EMPTY_TALK_PROMPT
 
     # WebUI trace labels include the new filter reasons.
@@ -615,7 +615,7 @@ async def test_group_speaker_has_env_boundary_private_chat_untouched(
         assert len(llm.calls) == 1
         group_sys = llm.calls[0][0]["content"]
         assert "多人 QQ 群聊环境" in group_sys
-        assert "reply_brief" in group_sys
+        assert "本轮提示" in group_sys
 
         # 2) Private chat turn
         p_msg = await _persist_msg(

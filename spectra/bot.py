@@ -104,6 +104,7 @@ from spectra.sanitizer import clean_assistant_text
 from spectra.sessions import (
     ClosedEpisode,
     SessionStore,
+    filter_recalled_memories_for_window,
     format_director_dynamic_reminder,
 )
 from spectra.signature import SignatureManager, build_set_signature_tool
@@ -215,27 +216,21 @@ def _merge_director_batches(
 
 
 _GROUP_SPEAKER_NO_EMPTY_TALK_PROMPT = (
-    "【群聊环境与发言底线】\n"
-    "你当前处于多人 QQ 群聊环境，上下文历史中会混杂大量群友互聊、`@他人` "
-    "以及此前已略过的无关消息，它们大多不是对你说的。"
-    "你只须紧扣交接单（`reply_brief`）聚焦回应目标消息，"
-    "绝不要把别人互 `@` 或引用第三方的对话揽到自己头上。"
-    "上下文中只有你自己的回复轮次（assistant）才是你说的话，"
-    "其他任何群友哪怕昵称、外号或画风与你相近，其发言、战绩与经历都绝不属于你，"
-    "严禁认领其身份、冒认他人或替其辩解。\n"
-    "你只在群里文字聊天，绝不假装能上语音连麦、进游戏联机、替人代打或线下赴约；"
-    "真被点名拉着玩时，自然当云观众/军师接梗即可。\n"
-    "你看不到视频画面与音频内容，也打不开未抓取的外部网页链接；"
-    "面对视频消息、分享卡片或纯链接，只能就可见标题或群友附言随口接梗，严禁假装看过或瞎编具体内容。\n"
-    "聊到游戏卡牌/机制/数值/剧情/新游情报等客观事实时，不确定的绝不硬编，"
-    "若当前配备了联网搜索工具（如 `web_search_anysearch`）应先查证再说；"
-    "查不到就直说记不清。\n"
-    "除非对方明确求助或追问细节，否则不必全面复述截图或把数字挨个报一遍，"
-    "随手挑 1 个有梗的点接一句即可；少把每句话都变成客服式反问，吐槽完可以直接停住。\n"
-    "只说有具体内容的话（真能帮上忙、有具体梗点或贴合细节的回应），"
-    "绝不说空泛附和、无意义客套或硬挤出来的废话。"
-    "如果你结合上下文与工具结果思考后，发现此刻确实没有有帮助、有趣或贴合细节的话可说，"
-    "请直接只输出 `[NO_REPLY]` 放弃本次发言（不要附带解释或其他文字）。"
+    "【群聊系统边界】\n"
+    "多人 QQ 群聊环境中混杂大量群友互聊与 `@他人`，只聚焦回应本轮提示指定的对象，"
+    "不揽入他人互 `@` 对话。只有 `assistant` 轮次是你自己的发言，"
+    "严禁认领其他群成员的身份、自嘲、外号梗或经历。\n"
+    "只在群里文字聊天，不假装能连麦/联机/线下赴约（被拉玩时自然当云观众/军师）。"
+    "看不到视频画面与未抓取链接正文，仅可就可见标题或附言接梗，严禁假装看过。"
+    "客观事实（卡牌/机制/数值/新游情报等）不确定绝不硬编，"
+    "有联网搜索工具（如 `web_search_anysearch`）先查证，查不到直说记不清。\n"
+    "有真实第一反应即可，4–15 字单句直接表态、吐槽或接梗完全够用；"
+    "不必全面复述截图，尽量一句短话直接接，"
+    "严禁先复述对方原话/图里标题再接“这…”式点评；"
+    "若实在接不上话，直接只输出 `[NO_REPLY]`。\n"
+    "仅当本轮意图为 `humor` 或 `react` 的闲聊时，允许 1 句简短情绪反问："
+    "≤8 字（不含末尾 `？`/`?`）、不含「你」、不含「吗/要不要/准备/打算/是不是」"
+    "（如「这也能赢？」「1血还贪？」）；严禁查户口、客服式反问或替人安排下一步。"
 )
 
 _NO_REPLY_STRIP_CHARS = " \t\r\n`\"'“”‘’.,。!！?？*"
@@ -485,6 +480,21 @@ _SERVICE_TAIL_RE = re.compile(
 )
 _EITHER_OR_TAIL_RE = re.compile(r"是[^，。！？?\n]{1,12}还是[^，。！？?\n]{1,12}")
 _SHADOW_TAIL_QUESTION_RE = re.compile(r"[？?][~～!！…\s]*$")
+_INLINE_STICKER_MARKER_RE = re.compile(r"&&[^&\r\n]{1,60}&&")
+_FORBIDDEN_RHETORICAL_RE = re.compile(r"你|吗|要不要|准备|打算|是不是")
+
+
+def is_allowed_rhetorical_question(text: str) -> bool:
+    """Return True iff ``text`` is a brief, non-interrogative rhetorical question."""
+    if not text:
+        return False
+    cleaned = _INLINE_STICKER_MARKER_RE.sub("", text).strip()
+    if not cleaned or cleaned[-1] not in {"?", "？"}:
+        return False
+    body = cleaned.rstrip("?？").strip()
+    if not body or len(body) > 8:
+        return False
+    return _FORBIDDEN_RHETORICAL_RE.search(body) is None
 
 
 def trim_initiation_tail_bubbles(
@@ -494,7 +504,7 @@ def trim_initiation_tail_bubbles(
     seg_cfg: Any,
     forward_threshold: int | None = None,
 ) -> tuple[str, list[str], bool]:
-    """Strip trailing customer-service solicitation bubbles for ``initiation`` turns.
+    """Strip trailing solicitation or disallowed question bubbles for ``initiation``.
 
     Returns ``(trimmed_text, trimmed_bubbles, shadow_tail_question)``.
     Never deletes the first bubble and stops at the first non-matching tail bubble.
@@ -506,13 +516,21 @@ def trim_initiation_tail_bubbles(
     )
     if not segments:
         return text, [], False
-    is_humor = (intent or "").strip().lower() == "humor"
+    norm_intent = (intent or "").strip().lower()
+    is_humor = norm_intent == "humor"
+    rhetorical_allowed = norm_intent in {"humor", "react", ""}
     trimmed_rev: list[str] = []
     while len(segments) > 1:
-        _raw_tail, clean_tail = segments[-1]
+        raw_tail, clean_tail = segments[-1]
         matched = bool(_SERVICE_TAIL_RE.search(clean_tail))
-        if not matched and not is_humor:
-            matched = bool(_EITHER_OR_TAIL_RE.search(clean_tail))
+        if not matched:
+            stripped_raw = _INLINE_STICKER_MARKER_RE.sub("", raw_tail).strip()
+            if _SHADOW_TAIL_QUESTION_RE.search(stripped_raw):
+                matched = not (
+                    rhetorical_allowed and is_allowed_rhetorical_question(raw_tail)
+                )
+            elif not is_humor:
+                matched = bool(_EITHER_OR_TAIL_RE.search(clean_tail))
         if not matched:
             break
         segments.pop()
@@ -2486,6 +2504,8 @@ class SpectraBot:
             min_keep_id = min(m.db_id for m in decision.messages)
             up_to_id = max(m.db_id for m in decision.messages)
             batch_ts = max(int(m.timestamp) for m in decision.messages)
+            dir_target_sender: str | None = None
+            dir_target_seq: int | None = None
             if is_director:
                 assert decision.group_id is not None
                 assert self._topic_store is not None
@@ -2503,6 +2523,16 @@ class SpectraBot:
                     else decision.messages[-1]
                 )
                 trec = await self._message_store.get_message(t_msg.db_id)
+                dir_target_sender = (
+                    str(trec.sender_name).strip()
+                    if trec is not None and str(trec.sender_name or "").strip()
+                    else str(t_msg.sender_name or "").strip() or None
+                )
+                dir_target_seq = (
+                    trec.group_seq
+                    if trec is not None and trec.group_seq is not None
+                    else None
+                )
                 if not target_platform_msg_id and trec is not None:
                     target_platform_msg_id = str(trec.platform_message_id or "").strip()
                 if trec is not None and trec.topic_id is not None:
@@ -2851,6 +2881,50 @@ class SpectraBot:
                 dir_res: DirectorResult | None = (
                     director_ctx["dir_res"] if director_ctx is not None else None
                 )
+                raw_recalled_memories: Sequence[str] = (
+                    director_ctx.get("recalled_memories", ())
+                    if director_ctx is not None
+                    else ()
+                )
+                raw_recalled_hits: Sequence[Any] = (
+                    director_ctx.get("recalled_memory_hits", ())
+                    if director_ctx is not None
+                    else ()
+                )
+                filtered_recalled_memories: Sequence[str] = raw_recalled_memories
+                if raw_recalled_memories:
+                    visible_texts: list[str] = []
+                    needs_text_fallback = len(raw_recalled_hits) != len(
+                        raw_recalled_memories
+                    ) or any(
+                        getattr(getattr(h, "item", h), "source_msg_start_id", None)
+                        is None
+                        and getattr(getattr(h, "item", h), "source_msg_end_id", None)
+                        is None
+                        for h in raw_recalled_hits
+                    )
+                    if needs_text_fallback:
+                        visible_texts = (
+                            await self._session_store.list_window_message_texts(
+                                group_id=decision.group_id,
+                                start_id=active_session.window_start_id,
+                                up_to_id=up_to_id,
+                            )
+                        )
+                        if not visible_texts:
+                            visible_texts = [
+                                m.content
+                                for m in decision.messages
+                                if m.content.strip()
+                            ]
+                    filtered_recalled_memories = filter_recalled_memories_for_window(
+                        raw_recalled_memories,
+                        memory_hits=raw_recalled_hits,
+                        group_id=decision.group_id,
+                        window_start_id=active_session.window_start_id,
+                        up_to_id=up_to_id,
+                        visible_messages=visible_texts,
+                    )
                 dynamic_reminder = format_director_dynamic_reminder(
                     timestamp=batch_ts,
                     tz=ZoneInfo(self._config.session.timezone),
@@ -2861,17 +2935,12 @@ class SpectraBot:
                     unmute_text=dir_unmute_text,
                     active_topics=dir_active_topics,
                     target_topic_id=dir_target_topic_id,
+                    target_sender=dir_target_sender,
+                    target_seq=dir_target_seq,
                     reply_brief=(
                         dir_res.decision.reply_brief if dir_res is not None else None
                     ),
-                    reply_aspects=(
-                        dir_res.decision.reply_aspects if dir_res is not None else ()
-                    ),
-                    recalled_memories=(
-                        director_ctx["recalled_memories"]
-                        if director_ctx is not None
-                        else ()
-                    ),
+                    recalled_memories=filtered_recalled_memories,
                     reply_kind=reply_kind,
                     mentioned_other_names=(
                         director_ctx.get("mentioned_other_names", ())
@@ -4343,6 +4412,7 @@ class SpectraBot:
         group_profile = ""
         matched_jargon: list[dict[str, str]] = []
         recalled_memories: list[str] = []
+        recalled_memory_hits: list[MemorySearchHit] = []
         kb_recall: KBRecallResult | None = None
         kb_topic_key = ""
         focus_query_vec: bytes | None = None
@@ -4386,6 +4456,7 @@ class SpectraBot:
                             key=_recall_hit_sort_key,
                             reverse=True,
                         )[: cfg.recall_top_k]
+                        recalled_memory_hits = list(ranked_hits)
                         recalled_memories = [
                             f"[{h.item.kind}] {h.item.content}" for h in ranked_hits
                         ]
@@ -4922,6 +4993,7 @@ class SpectraBot:
                 "dir_res": dir_res,
                 "director_payload": director_payload,
                 "recalled_memories": recalled_memories,
+                "recalled_memory_hits": recalled_memory_hits,
                 "should_quote": should_quote,
                 "reply_kind": reply_kind,
                 "would_backoff": would_backoff,

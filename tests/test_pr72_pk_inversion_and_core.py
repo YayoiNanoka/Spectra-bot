@@ -61,6 +61,7 @@ from spectra.config import (
     MemoryConfig,
     NapCatConfig,
     SessionConfig,
+    SleepConfig,
     StickerConfig,
     TraceConfig,
     WebSearchConfig,
@@ -169,6 +170,7 @@ def _make_config(
         ),
         gate=GateConfig(proactive_mode="on"),
         session=SessionConfig(prompts_dir=prompts_dir, timezone="Asia/Shanghai"),
+        sleep=SleepConfig(enabled=False),
         memory=MemoryConfig(enabled=False),
         stickers=StickerConfig(enabled=False),
         logging=LoggingConfig(file_path=tmp_path / "spectra.log"),
@@ -932,10 +934,10 @@ def test_prompts_cover_honesty_fact_check_soft_style_and_stickers() -> None:
     assert "绝不硬编" in _GROUP_SPEAKER_NO_EMPTY_TALK_PROMPT
     assert "[NO_REPLY]" in _GROUP_SPEAKER_NO_EMPTY_TALK_PROMPT
 
-    # Item 6: Soft prompt for screenshot reading & customer-service interrogation
+    # Item 6: PR #80 decoupling & soft prompt for screenshot reading / interrogation
     assert "just_sent_self_replies" in DEFAULT_DIRECTOR_SYSTEM_PROMPT
-    assert "非必要不要罗列一堆数字" in DEFAULT_DIRECTOR_SYSTEM_PROMPT
-    assert "禁止安排提问" in DEFAULT_DIRECTOR_SYSTEM_PROMPT
+    assert "严禁代写回复内容" in DEFAULT_DIRECTOR_SYSTEM_PROMPT
+    assert "默认留空字符串" in DEFAULT_DIRECTOR_SYSTEM_PROMPT
     assert "不必全面复述截图" in _GROUP_SPEAKER_NO_EMPTY_TALK_PROMPT
     assert "客服式反问" in _GROUP_SPEAKER_NO_EMPTY_TALK_PROMPT
 
