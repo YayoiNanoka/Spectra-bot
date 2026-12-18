@@ -138,7 +138,7 @@ _SCHEMA_BLOCK = (
     '- 仅当 `action == "reply"` 时 `decision` 填完整交接单：'
     '{"addressee":"to_self|open_to_group|pair_private","action":"reply",'
     '"target_msg_id":101,"should_quote":false,"effort":"low|high",'
-    '"reply_brief":{"intent":"help|humor|care|react","direction":"","avoid":""},'
+    '"reply_brief":{"intent":"help|humor|care|react","avoid":""},'
     '"reason":""}'
 )
 

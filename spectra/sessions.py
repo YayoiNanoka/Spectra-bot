@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import re
 import sqlite3
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -270,6 +271,95 @@ def _strip_outer_reminder_tag(text: str) -> str:
     return s
 
 
+_MEM_KIND_PREFIX_RE = re.compile(r"^\s*\[[^\]\n]{1,24}\]\s*")
+_MEM_NORM_STRIP_RE = re.compile(r"[\s\W_]+")
+_MEM_MIN_OVERLAP_LEN = 8
+_MEM_TRIGRAM_CONTAINMENT_THRESHOLD = 0.75
+
+
+def _char_trigrams(text: str) -> set[str]:
+    return {text[i : i + 3] for i in range(len(text) - 2)}
+
+
+def _is_memory_text_in_visible_messages(
+    mem_text: str,
+    norm_visible: Sequence[str],
+    visible_trigrams: Sequence[set[str]],
+) -> bool:
+    body = _MEM_KIND_PREFIX_RE.sub("", mem_text)
+    norm_mem = _MEM_NORM_STRIP_RE.sub("", body).casefold()
+    if len(norm_mem) < _MEM_MIN_OVERLAP_LEN:
+        return False
+    mtri = _char_trigrams(norm_mem)
+    for nv, vtri in zip(norm_visible, visible_trigrams, strict=True):
+        if norm_mem in nv:
+            return True
+        if (
+            mtri
+            and vtri
+            and len(mtri & vtri) / len(mtri) >= _MEM_TRIGRAM_CONTAINMENT_THRESHOLD
+        ):
+            return True
+    return False
+
+
+def filter_recalled_memories_for_window(
+    recalled_memories: Sequence[str],
+    *,
+    memory_hits: Sequence[Any] = (),
+    group_id: str | None = None,
+    window_start_id: int | None = None,
+    up_to_id: int | None = None,
+    visible_messages: Sequence[str] = (),
+) -> list[str]:
+    """Drop recalled memories whose source message is still in the visible window."""
+    cleaned = [str(m).strip() for m in recalled_memories]
+    if not cleaned:
+        return []
+    has_aligned_hits = len(memory_hits) == len(cleaned)
+    target_gid = str(group_id or "").strip()
+    norm_visible: list[str] | None = None
+    visible_trigrams: list[set[str]] | None = None
+
+    def _ensure_visible_index() -> tuple[list[str], list[set[str]]]:
+        nonlocal norm_visible, visible_trigrams
+        if norm_visible is None or visible_trigrams is None:
+            norm_visible = []
+            visible_trigrams = []
+            for raw in visible_messages:
+                nv = _MEM_NORM_STRIP_RE.sub("", str(raw or "")).casefold()
+                if len(nv) >= _MEM_MIN_OVERLAP_LEN:
+                    norm_visible.append(nv)
+                    visible_trigrams.append(_char_trigrams(nv))
+        return norm_visible, visible_trigrams
+
+    kept: list[str] = []
+    for idx, text in enumerate(cleaned):
+        if not text:
+            continue
+        if has_aligned_hits:
+            raw_hit = memory_hits[idx]
+            item = getattr(raw_hit, "item", raw_hit)
+            src_start = getattr(item, "source_msg_start_id", None)
+            src_end = getattr(item, "source_msg_end_id", None)
+            src_gid = str(getattr(item, "source_group_id", "") or "").strip()
+            if src_start is not None or src_end is not None:
+                same_group = not target_gid or not src_gid or src_gid == target_gid
+                if same_group and window_start_id is not None:
+                    lo = int(src_start if src_start is not None else src_end)
+                    hi = int(src_end if src_end is not None else src_start)
+                    if hi >= window_start_id and (up_to_id is None or lo <= up_to_id):
+                        continue
+                kept.append(text)
+                continue
+        if visible_messages:
+            nv_list, vt_list = _ensure_visible_index()
+            if _is_memory_text_in_visible_messages(text, nv_list, vt_list):
+                continue
+        kept.append(text)
+    return kept
+
+
 def format_director_dynamic_reminder(
     *,
     timestamp: int | None = None,
@@ -281,14 +371,18 @@ def format_director_dynamic_reminder(
     unmute_text: str = "",
     active_topics: Sequence[Any] = (),
     target_topic_id: int | None = None,
+    target_sender: str | None = None,
+    target_seq: int | None = None,
     reply_brief: Any = None,
     reply_aspects: Sequence[str] = (),
     recalled_memories: Sequence[str] = (),
+    visible_messages: Sequence[str] = (),
     reply_kind: str | None = None,
     mentioned_other_names: Sequence[str] = (),
     director_degraded: bool = False,
 ) -> str:
     """Assemble the Stage D dynamic ``<system-reminder>`` block for the last turn."""
+    del reply_aspects  # Legacy parameter kept for call-site compatibility; never fed.
 
     sections: list[str] = []
     if include_datetime and timestamp is not None and tz is not None:
@@ -308,35 +402,32 @@ def format_director_dynamic_reminder(
         for t in active_topics:
             tid = int(getattr(t, "id", 0))
             title = str(getattr(t, "title", "") or "").strip() or f"话题#{tid}"
-            summary = str(getattr(t, "summary", "") or "").strip()
             mark = " ★本次聚焦话题" if target_topic_id == tid else ""
-            board.append(
-                f"- #{tid} {title}{mark}：{summary}"
-                if summary
-                else f"- #{tid} {title}{mark}"
-            )
-        sections.append("【当前活跃话题看板】\n" + "\n".join(board))
+            board.append(f"- #{tid} {title}{mark}")
+        sections.append("当前活跃话题：\n" + "\n".join(board))
     brief_lines: list[str] = []
+    t_sender = str(target_sender or "").strip()
+    if t_sender and target_seq is not None:
+        brief_lines.append(f"【回复对象】{t_sender} #{int(target_seq)}")
+    elif t_sender:
+        brief_lines.append(f"【回复对象】{t_sender}")
+    elif target_seq is not None:
+        brief_lines.append(f"【回复对象】#{int(target_seq)}")
     b_intent = ""
     if reply_brief is not None:
         if isinstance(reply_brief, Mapping):
             b_intent = str(reply_brief.get("intent") or "").strip().lower()
-            b_dir = str(reply_brief.get("direction") or "").strip()
             b_avoid = str(reply_brief.get("avoid") or "").strip()
         else:
             b_intent = str(getattr(reply_brief, "intent", "") or "").strip().lower()
-            b_dir = str(getattr(reply_brief, "direction", "") or "").strip()
             b_avoid = str(getattr(reply_brief, "avoid", "") or "").strip()
         if b_intent == "engage":
             b_intent = "react"
-        if b_dir or b_avoid:
-            if b_intent:
-                zh = _REPLY_INTENT_LABELS.get(b_intent, b_intent)
-                brief_lines.append(f"- 意图：{zh} ({b_intent})")
-            if b_dir:
-                brief_lines.append(f"- 切入方向：{b_dir}")
-            if b_avoid:
-                brief_lines.append(f"- 避雷提示：{b_avoid}")
+        if b_intent:
+            zh = _REPLY_INTENT_LABELS.get(b_intent, b_intent)
+            brief_lines.append(f"- 意图：{zh} ({b_intent})")
+        if b_avoid:
+            brief_lines.append(f"- 注意避开：{b_avoid}")
     other_names = [s for raw in mentioned_other_names if (s := str(raw or "").strip())]
     if other_names:
         names_label = ", ".join(other_names)
@@ -345,22 +436,37 @@ def format_director_dynamic_reminder(
             "绝不是在说你，严禁认领其身份或替其辩解。"
         )
     if brief_lines:
-        sections.append("【本轮回复交接单】\n" + "\n".join(brief_lines))
-    elif aspects := [str(a).strip() for a in reply_aspects if str(a).strip()]:
-        sections.append("【场控回复方向指导】\n" + "\n".join(f"- {a}" for a in aspects))
-    if mems := [str(m).strip() for m in recalled_memories if str(m).strip()]:
-        sections.append("【本轮召回记忆片段】\n" + "\n".join(f"- {m}" for m in mems))
+        sections.append("\n".join(brief_lines))
+    mems = (
+        filter_recalled_memories_for_window(
+            recalled_memories, visible_messages=visible_messages
+        )
+        if visible_messages
+        else [str(m).strip() for m in recalled_memories if str(m).strip()]
+    )
+    if mems:
+        sections.append("相关记忆：\n" + "\n".join(f"- {m}" for m in mems))
     if reply_kind is not None:
         solicited = reply_kind in {"mentioned", "continuation"}
         question_allowed = solicited and b_intent == "help"
+        rhetorical_allowed = b_intent in {"humor", "react"}
         budget_lines: list[str] = []
         if not (director_degraded and reply_kind == "mentioned"):
-            budget_lines.append(
-                "篇幅与收尾：对方在直接向你求助，可按需展开说明，"
-                "保持口语自然、不列清单；最多允许 1 个必要澄清问句。"
-                if question_allowed
-                else "篇幅：1 条气泡为主，最多 2 条；说完就停，不提问、不以问句收尾。"
-            )
+            if question_allowed:
+                budget_lines.append(
+                    "篇幅与收尾：对方在直接向你求助，可按需展开说明，"
+                    "保持口语自然、不列清单；最多允许 1 个必要澄清问句。"
+                )
+            elif rhetorical_allowed:
+                budget_lines.append(
+                    "篇幅：1 条气泡为主，最多 2 条；说完就停，不主动追问。"
+                    "仅允许 1 句简短情绪反问（≤8 字、不含「你」及"
+                    "「吗/要不要/准备/打算/是不是」）。"
+                )
+            else:
+                budget_lines.append(
+                    "篇幅：1 条气泡为主，最多 2 条；说完就停，不提问、不以问句收尾。"
+                )
         if reply_kind == "initiation":
             budget_lines.append("如果觉得没什么特别想说的，直接只输出 `[NO_REPLY]`。")
         if budget_lines:
@@ -2279,6 +2385,23 @@ class SessionStore:
             ),
             "continue",
         )
+
+    async def list_window_message_texts(
+        self,
+        *,
+        group_id: str,
+        start_id: int,
+        up_to_id: int | None = None,
+    ) -> list[str]:
+        """Return non-empty message texts currently visible in a group window."""
+        rows = await self._fetch_range_messages(
+            group_id=str(group_id).strip(),
+            user_id="",
+            start_id=start_id,
+            up_to_id=up_to_id,
+            include_later_assistant=True,
+        )
+        return [r.content for r in rows if r.content.strip()]
 
     async def build_director_group_messages(
         self,
