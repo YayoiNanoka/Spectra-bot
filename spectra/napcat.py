@@ -2237,6 +2237,7 @@ class NapCatAdapter:
                 platform_message_id=collected_ids[0] if collected_ids else None,
                 extra_platform_ids=collected_ids,
                 media=outbound_media or None,
+                is_dry_run=self.is_dry_run(group_id),
             )
 
         if self.is_dry_run(group_id):

@@ -48,7 +48,8 @@ _TCOLS = (
 )
 _MCOLS = (
     "id, group_id, user_id, sender_name, role, content, created_at, "
-    "platform_message_id, reply_to_message_id, media_json, group_seq, topic_id"
+    "platform_message_id, reply_to_message_id, media_json, group_seq, topic_id, "
+    "is_dry_run"
 )
 
 
@@ -239,13 +240,19 @@ class TopicStore:
         return [_row_to_record(r) for r in rows]
 
     async def get_topic_messages(
-        self, group_id: str, topic_id: int, *, limit: int = 200
+        self,
+        group_id: str,
+        topic_id: int,
+        *,
+        limit: int = 200,
+        include_dry_run: bool = False,
     ) -> list[MessageRecord]:
         if (cap := max(0, int(limit))) == 0:
             return []
+        dry_clause = "" if include_dry_run else " AND is_dry_run = 0"
         rows = await self._db.fetchall(
-            f"SELECT {_MCOLS} FROM messages WHERE group_id = ? AND topic_id = ? "
-            "ORDER BY id ASC LIMIT ?",
+            f"SELECT {_MCOLS} FROM messages WHERE group_id = ? AND topic_id = ?"
+            f"{dry_clause} ORDER BY id ASC LIMIT ?",
             (str(group_id).strip(), int(topic_id), cap),
         )
         return [_row_to_record(r) for r in rows]

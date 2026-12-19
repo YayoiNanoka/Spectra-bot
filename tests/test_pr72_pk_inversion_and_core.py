@@ -939,7 +939,7 @@ def test_prompts_cover_honesty_fact_check_soft_style_and_stickers() -> None:
     assert "严禁代写回复内容" in DEFAULT_DIRECTOR_SYSTEM_PROMPT
     assert "默认留空字符串" in DEFAULT_DIRECTOR_SYSTEM_PROMPT
     assert "不必全面复述截图" in _GROUP_SPEAKER_NO_EMPTY_TALK_PROMPT
-    assert "客服式反问" in _GROUP_SPEAKER_NO_EMPTY_TALK_PROMPT
+    assert "严禁先复述对方原话" in _GROUP_SPEAKER_NO_EMPTY_TALK_PROMPT
 
     # Item 7: Sticker usage rules
     assert "每轮最多带 1 个" in DEFAULT_STICKER_USAGE_PROMPT

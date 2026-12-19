@@ -72,11 +72,15 @@ _MIGRATIONS: tuple[str, ...] = (
         last_seq INTEGER NOT NULL DEFAULT 0
     );
     """,
+    """
+    ALTER TABLE messages ADD COLUMN is_dry_run INTEGER NOT NULL DEFAULT 0;
+    """,
 )
 
 _SELECT_COLUMNS = (
     "id, group_id, user_id, sender_name, role, content, created_at, "
-    "platform_message_id, reply_to_message_id, media_json, group_seq, topic_id"
+    "platform_message_id, reply_to_message_id, media_json, group_seq, topic_id, "
+    "is_dry_run"
 )
 _MEDIA_TAG_RE = re.compile(
     r"\[(?:表情包|图片|梗图|擦边/色图|表情)(?:\s*[:：][^\]]*)?\]"
@@ -125,6 +129,7 @@ class MessageRecord:
     media: list[dict[str, Any]] = field(default_factory=list)
     group_seq: int | None = None
     topic_id: int | None = None
+    is_dry_run: bool = False
 
 
 def _normalize_optional_id(value: str | None) -> str | None:
@@ -160,6 +165,7 @@ def _row_to_record(row: aiosqlite.Row) -> MessageRecord:
     raw_media = row["media_json"] if "media_json" in keys else "[]"
     raw_group_seq = row["group_seq"] if "group_seq" in keys else None
     raw_topic_id = row["topic_id"] if "topic_id" in keys else None
+    raw_is_dry_run = row["is_dry_run"] if "is_dry_run" in keys else 0
     return MessageRecord(
         id=int(row["id"]),
         group_id=row["group_id"],
@@ -173,6 +179,7 @@ def _row_to_record(row: aiosqlite.Row) -> MessageRecord:
         media=_parse_media_json(raw_media),
         group_seq=int(raw_group_seq) if raw_group_seq is not None else None,
         topic_id=int(raw_topic_id) if raw_topic_id is not None else None,
+        is_dry_run=bool(raw_is_dry_run),
     )
 
 
@@ -203,6 +210,7 @@ class MessageStore:
         reply_to_message_id: str | None = None,
         extra_platform_ids: Sequence[str] = (),
         media: Sequence[Mapping[str, Any]] | None = None,
+        is_dry_run: bool = False,
     ) -> tuple[int, int | None]:
         """Insert a chat message row and return ``(id, group_seq)``.
 
@@ -237,6 +245,7 @@ class MessageStore:
 
         primary_platform_id = platform_ids[0] if platform_ids else None
         media_json = _serialize_media_json(media)
+        dry_run_flag = 1 if is_dry_run else 0
 
         if group_id is not None or platform_ids:
             async with self._db.transaction() as tx:
@@ -270,7 +279,8 @@ class MessageStore:
                 result = await tx.execute(
                     "INSERT INTO messages (group_id, user_id, sender_name, role, "
                     "content, created_at, platform_message_id, reply_to_message_id, "
-                    "media_json, group_seq) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "media_json, group_seq, is_dry_run) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         gid,
                         str(user_id),
@@ -282,6 +292,7 @@ class MessageStore:
                         norm_reply_to,
                         media_json,
                         group_seq,
+                        dry_run_flag,
                     ),
                 )
                 msg_id = result.lastrowid
@@ -295,8 +306,8 @@ class MessageStore:
 
         result = await self._db.execute(
             "INSERT INTO messages (group_id, user_id, sender_name, role, content, "
-            "created_at, platform_message_id, reply_to_message_id, media_json) "
-            "VALUES (NULL, ?, ?, ?, ?, ?, NULL, ?, ?)",
+            "created_at, platform_message_id, reply_to_message_id, media_json, "
+            "is_dry_run) VALUES (NULL, ?, ?, ?, ?, ?, NULL, ?, ?, ?)",
             (
                 str(user_id),
                 sender_name,
@@ -305,6 +316,7 @@ class MessageStore:
                 ts,
                 norm_reply_to,
                 media_json,
+                dry_run_flag,
             ),
         )
         return result.lastrowid, None
@@ -432,6 +444,7 @@ class MessageStore:
         user_id: str,
         start_id: int,
         end_id: int,
+        include_dry_run: bool = False,
     ) -> list[MessageRecord]:
         """Fetch messages within inclusive ``[start_id, end_id]`` ordered by ``id ASC``.
 
@@ -440,6 +453,7 @@ class MessageStore:
             user_id: Peer user QQ ID (used when ``group_id is None``).
             start_id: Inclusive lower bound on ``messages.id``.
             end_id: Inclusive upper bound on ``messages.id``.
+            include_dry_run: Whether to include ``is_dry_run = 1`` rows.
 
         Returns:
             List of :class:`MessageRecord` objects ordered by ``id ASC``
@@ -450,12 +464,13 @@ class MessageStore:
         if end < start:
             return []
 
+        dry_clause = "" if include_dry_run else " AND is_dry_run = 0"
         if group_id is not None:
             rows = await self._db.fetchall(
                 f"""
                 SELECT {_SELECT_COLUMNS}
                 FROM messages
-                WHERE group_id = ? AND id >= ? AND id <= ?
+                WHERE group_id = ? AND id >= ? AND id <= ?{dry_clause}
                 ORDER BY id ASC
                 """,
                 (str(group_id), start, end),
@@ -465,7 +480,10 @@ class MessageStore:
                 f"""
                 SELECT {_SELECT_COLUMNS}
                 FROM messages
-                WHERE group_id IS NULL AND user_id = ? AND id >= ? AND id <= ?
+                WHERE group_id IS NULL
+                  AND user_id = ?
+                  AND id >= ?
+                  AND id <= ?{dry_clause}
                 ORDER BY id ASC
                 """,
                 (str(user_id), start, end),
@@ -479,6 +497,7 @@ class MessageStore:
         limit: int = 50,
         after_id: int | None = None,
         before_id: int | None = None,
+        include_dry_run: bool = False,
     ) -> list[MessageRecord]:
         """Fetch messages for a group in ascending ``id`` order.
 
@@ -489,6 +508,7 @@ class MessageStore:
                 ``id > after_id`` (and ``id < before_id`` if set) chronologically.
             before_id: When ``after_id`` is ``None``, returns the latest ``limit``
                 rows with ``id < before_id`` in chronological order.
+            include_dry_run: Whether to include ``is_dry_run = 1`` rows.
 
         Returns:
             List of :class:`MessageRecord` objects ordered by ``id ASC``.
@@ -501,12 +521,13 @@ class MessageStore:
         if limit == 0:
             return []
 
+        dry_clause = "" if include_dry_run else " AND is_dry_run = 0"
         if after_id is None and before_id is None:
             rows = await self._db.fetchall(
                 f"""
                 SELECT {_SELECT_COLUMNS}
                 FROM messages
-                WHERE group_id = ?
+                WHERE group_id = ?{dry_clause}
                 ORDER BY id DESC
                 LIMIT ?
                 """,
@@ -518,7 +539,7 @@ class MessageStore:
                 f"""
                 SELECT {_SELECT_COLUMNS}
                 FROM messages
-                WHERE group_id = ? AND id < ?
+                WHERE group_id = ? AND id < ?{dry_clause}
                 ORDER BY id DESC
                 LIMIT ?
                 """,
@@ -530,7 +551,7 @@ class MessageStore:
                 f"""
                 SELECT {_SELECT_COLUMNS}
                 FROM messages
-                WHERE group_id = ? AND id > ?
+                WHERE group_id = ? AND id > ?{dry_clause}
                 ORDER BY id ASC
                 LIMIT ?
                 """,
@@ -541,7 +562,7 @@ class MessageStore:
                 f"""
                 SELECT {_SELECT_COLUMNS}
                 FROM messages
-                WHERE group_id = ? AND id > ? AND id < ?
+                WHERE group_id = ? AND id > ? AND id < ?{dry_clause}
                 ORDER BY id ASC
                 LIMIT ?
                 """,
@@ -555,6 +576,7 @@ class MessageStore:
         *,
         after_id: int,
         limit: int = 10,
+        include_dry_run: bool = False,
     ) -> list[MessageRecord]:
         """Fetch persisted group ``assistant`` replies with ``id > after_id``.
 
@@ -565,11 +587,12 @@ class MessageStore:
             raise ValueError("limit must be non-negative.")
         if limit == 0:
             return []
+        dry_clause = "" if include_dry_run else " AND is_dry_run = 0"
         rows = await self._db.fetchall(
             f"""
             SELECT {_SELECT_COLUMNS}
             FROM messages
-            WHERE group_id = ? AND id > ? AND role = 'assistant'
+            WHERE group_id = ? AND id > ? AND role = 'assistant'{dry_clause}
             ORDER BY id DESC
             LIMIT ?
             """,
@@ -584,6 +607,7 @@ class MessageStore:
         *,
         limit: int = 50,
         after_id: int | None = None,
+        include_dry_run: bool = False,
     ) -> list[MessageRecord]:
         """Fetch private chat messages for a peer user in ascending ``id`` order.
 
@@ -593,6 +617,7 @@ class MessageStore:
             after_id: When ``None``, returns the latest ``limit`` rows in
                 chronological order. When provided, returns the first ``limit``
                 rows with ``id > after_id`` in chronological order.
+            include_dry_run: Whether to include ``is_dry_run = 1`` rows.
 
         Returns:
             List of :class:`MessageRecord` objects ordered by ``id ASC``.
@@ -605,12 +630,13 @@ class MessageStore:
         if limit == 0:
             return []
 
+        dry_clause = "" if include_dry_run else " AND is_dry_run = 0"
         if after_id is None:
             rows = await self._db.fetchall(
                 f"""
                 SELECT {_SELECT_COLUMNS}
                 FROM messages
-                WHERE group_id IS NULL AND user_id = ?
+                WHERE group_id IS NULL AND user_id = ?{dry_clause}
                 ORDER BY id DESC
                 LIMIT ?
                 """,
@@ -622,7 +648,7 @@ class MessageStore:
                 f"""
                 SELECT {_SELECT_COLUMNS}
                 FROM messages
-                WHERE group_id IS NULL AND user_id = ? AND id > ?
+                WHERE group_id IS NULL AND user_id = ? AND id > ?{dry_clause}
                 ORDER BY id ASC
                 LIMIT ?
                 """,
@@ -686,13 +712,16 @@ class MessageStore:
             : int(limit)
         ]
 
-    async def list_recently_active_groups(self, *, since_ts: int) -> list[str]:
+    async def list_recently_active_groups(
+        self, *, since_ts: int, include_dry_run: bool = False
+    ) -> list[str]:
         """Return group IDs with both user and assistant messages since ``since_ts``."""
+        dry_clause = "" if include_dry_run else " AND is_dry_run = 0"
         rows = await self._db.fetchall(
-            """
+            f"""
             SELECT group_id
             FROM messages
-            WHERE group_id IS NOT NULL AND created_at >= ?
+            WHERE group_id IS NOT NULL AND created_at >= ?{dry_clause}
             GROUP BY group_id
             HAVING
                 SUM(CASE WHEN role = 'user' THEN 1 ELSE 0 END) > 0
@@ -704,16 +733,17 @@ class MessageStore:
         return [str(row["group_id"]) for row in rows if row["group_id"] is not None]
 
     async def has_dual_recent_group_activity(
-        self, group_id: str, *, since_ts: int
+        self, group_id: str, *, since_ts: int, include_dry_run: bool = False
     ) -> bool:
         """Return whether ``group_id`` has user & assistant rows since ``since_ts``."""
+        dry_clause = "" if include_dry_run else " AND is_dry_run = 0"
         row = await self._db.fetchone(
-            """
+            f"""
             SELECT
                 MAX(CASE WHEN role = 'user' THEN created_at END) AS last_user_at,
                 MAX(CASE WHEN role = 'assistant' THEN created_at END) AS last_bot_at
             FROM messages
-            WHERE group_id = ? AND created_at >= ?
+            WHERE group_id = ? AND created_at >= ?{dry_clause}
             """,
             (str(group_id), int(since_ts)),
         )
@@ -864,6 +894,7 @@ class MessageStore:
                     int(r["group_seq"]) if r["group_seq"] is not None else None
                 ),
                 "topic_id": (int(r["topic_id"]) if r["topic_id"] is not None else None),
+                "is_dry_run": bool(r["is_dry_run"]),
             }
             for r in page_rows
         ]
@@ -927,15 +958,18 @@ class MessageStore:
     async def get_recent_assistant_timestamps_by_group(
         self,
         since_ts: int,
+        *,
+        include_dry_run: bool = False,
     ) -> dict[str, list[float]]:
         """Return recent group assistant reply timestamps grouped by ``group_id``."""
+        dry_clause = "" if include_dry_run else " AND is_dry_run = 0"
         rows = await self._db.fetchall(
-            """
+            f"""
             SELECT group_id, created_at
             FROM messages
             WHERE group_id IS NOT NULL
               AND role = 'assistant'
-              AND created_at >= ?
+              AND created_at >= ?{dry_clause}
             ORDER BY created_at ASC
             """,
             (int(since_ts),),

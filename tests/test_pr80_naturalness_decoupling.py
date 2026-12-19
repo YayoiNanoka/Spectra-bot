@@ -98,17 +98,18 @@ def test_dynamic_reminder_decoupling_and_no_ghostwriting() -> None:
     )
     assert "【本轮回复交接单】" not in rem
     assert "切入方向" not in rem
-    assert "【回复对象】Alice #17" in rem
+    assert "【回复对象】Alice" in rem
+    assert "#17" not in rem
     assert "玩梗吐槽 (humor)" in rem
     assert "注意避开" not in rem
-    # Topics board shows titles only, never summary.
-    assert "#1 新版本讨论 ★本次聚焦话题" in rem
-    assert "#2 午饭吃啥" in rem
+    # PR #81: only the matched target topic title is shown, never unrelated topics.
+    assert "当前活跃话题：新版本讨论" in rem
+    assert "午饭吃啥" not in rem
     assert "绝对不能泄漏的摘要" not in rem
     assert "另一个摘要" not in rem
-    # Rhetorical question allowed for humor.
+    # Rhetorical question allowed for humor (PR #81: ≤14 chars, 是不是 allowed).
     assert "简短情绪反问" in rem
-    assert "≤8 字" in rem
+    assert "≤14 字" in rem
     assert "[NO_REPLY]" in rem
 
     # 2. Legacy direction & reply_aspects are NEVER injected into Speaker reminder.
@@ -123,13 +124,14 @@ def test_dynamic_reminder_decoupling_and_no_ghostwriting() -> None:
     assert "不要输出的方面A" not in rem_legacy
     assert "场控回复方向指导" not in rem_legacy
 
-    # 3. reply_brief=None with reply_aspects still does NOT fall back.
+    # 3. reply_brief=None with reply_aspects does NOT fall back; #seq omitted.
     rem_none = format_director_dynamic_reminder(
         reply_brief=None,
         reply_aspects=("旧回退",),
         target_seq=9,
     )
-    assert "【回复对象】#9" in rem_none
+    assert "【回复对象】" not in rem_none
+    assert "#9" not in rem_none
     assert "旧回退" not in rem_none
 
     # 4. care / unsolicited help forbid trailing questions; solicited help allows 1.
@@ -223,20 +225,25 @@ def test_speaker_prompt_and_rhetorical_question_boundaries() -> None:
     assert "严禁先复述对方原话" in _GROUP_SPEAKER_NO_EMPTY_TALK_PROMPT
     assert "[NO_REPLY]" in _GROUP_SPEAKER_NO_EMPTY_TALK_PROMPT
 
-    for ok in ("这也能赢？", "1血还贪？ &&震惊&&", "一二三四五六七八？", "Really?"):
+    for ok in (
+        "这也能赢？",
+        "1血还贪？ &&震惊&&",
+        "一二三四五六七八九十十一十二？",
+        "是不是 bug？！",
+        "Really?~",
+    ):
         assert is_allowed_rhetorical_question(ok), f"Expected allowed: {ok}"
 
     for bad in (
         "",
         "这也能赢",
         "？？？",
-        "一二三四五六七八九？",
+        "一二三四五六七八九十一二三四五？",
         "你是认真的？",
         "真的吗？",
         "要不要去？",
         "准备跑路？",
         "打算怎么打？",
-        "是不是 bug？",
     ):
         assert not is_allowed_rhetorical_question(bad), f"Expected rejected: {bad}"
 

@@ -580,6 +580,7 @@ class OwnerChannel:
                     platform_message_id=collected_ids[0] if collected_ids else None,
                     extra_platform_ids=collected_ids,
                     media=outbound_media or None,
+                    is_dry_run=delivery.dry_run,
                 )
                 delivery = replace(delivery, message_db_id=db_id)
 

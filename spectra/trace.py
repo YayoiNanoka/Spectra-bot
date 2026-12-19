@@ -189,6 +189,11 @@ class TraceEntry:
             if reply_to_msg_id is None
             else reply_to_msg_id
         )
+        resolved_reason = (
+            skip_reason
+            if (decision.should_reply and not reply_sent and skip_reason)
+            else decision.reason
+        )
         return cls(
             timestamp=timestamp or _utc_now_iso(),
             session_key=decision.session_key,
@@ -199,7 +204,7 @@ class TraceEntry:
             batch_mentioned=decision.batch_mentioned,
             should_reply=decision.should_reply,
             shadow=decision.shadow,
-            reason=decision.reason,
+            reason=resolved_reason,
             effort=decision.effort,
             decision_latency_ms=round(decision.decision_latency_ms, 3),
             jev_model=jev.model if jev is not None else None,

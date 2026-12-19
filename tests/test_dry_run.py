@@ -176,15 +176,20 @@ async def test_send_reply_global_dry_run_suppresses_ws_and_persists(
     assert recorder.calls == []
     assert sleeps == []
 
-    group_rows = await store.get_group_messages("10001", limit=10)
+    assert await store.get_group_messages("10001", limit=10) == []
+    group_rows = await store.get_group_messages("10001", limit=10, include_dry_run=True)
     assert len(group_rows) == 2
     assert group_rows[0].role == "assistant"
+    assert group_rows[0].is_dry_run is True
     assert group_rows[0].content == "第一句。第二句！"
     assert group_rows[0].platform_message_id is None
     assert group_rows[1].content == "[动画表情: 摸头抱抱]"
+    assert group_rows[1].is_dry_run is True
 
-    dm_rows = await store.get_private_messages("20002", limit=10)
+    assert await store.get_private_messages("20002", limit=10) == []
+    dm_rows = await store.get_private_messages("20002", limit=10, include_dry_run=True)
     assert len(dm_rows) == 1
+    assert dm_rows[0].is_dry_run is True
     assert dm_rows[0].content == long_text
 
     dry_logs = [rec.message for rec in caplog.records if "[DRY-RUN]" in rec.message]
@@ -247,8 +252,10 @@ async def test_per_group_dry_run_only_suppresses_target_group(
         "send_group_msg",
         "send_private_msg",
     ]
-    dry_rows = await store.get_group_messages("10001", limit=5)
+    assert await store.get_group_messages("10001", limit=5) == []
+    dry_rows = await store.get_group_messages("10001", limit=5, include_dry_run=True)
     assert [r.content for r in dry_rows] == ["静默群回复"]
+    assert dry_rows[0].is_dry_run is True
 
 
 async def test_send_sticker_poke_longnick_dry_run(
@@ -459,9 +466,14 @@ async def test_spectra_bot_end_to_end_dry_run_flow(tmp_path: Path) -> None:
         # Zero outbound OneBot WS calls were made
         assert recorder.calls == []
 
-        # Assistant reply was persisted in MessageStore
-        rows = await bot.message_store.get_group_messages("10001", limit=10)
+        # Assistant reply was persisted in MessageStore with is_dry_run=True
+        live_rows = await bot.message_store.get_group_messages("10001", limit=10)
+        assert [r.role for r in live_rows] == ["user"]
+        rows = await bot.message_store.get_group_messages(
+            "10001", limit=10, include_dry_run=True
+        )
         assert [r.role for r in rows] == ["user", "assistant"]
+        assert rows[1].is_dry_run is True
         assert rows[1].content == "这是静默测试模式下的正常回复！"
 
         # Session turn was advanced normally
