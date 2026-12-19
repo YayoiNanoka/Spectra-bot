@@ -306,7 +306,10 @@ async def test_director_full_pipeline_batch_quote_trace_archive(tmp_path: Path) 
         tids = {r.id for r in await bot.topic_store.get_topic_messages("g1", topic.id)}
         assert {m1.db_id, m2.db_id, m3.db_id} <= tids
         t1 = llm.calls[0]
-        assert t1[0]["role"] == "system" and "★本次聚焦话题" in t1[-1]["content"]
+        assert (
+            t1[0]["role"] == "system"
+            and "当前活跃话题：丝之歌讨论" in t1[-1]["content"]
+        )
         assert "空洞骑士好玩" in t1[1]["content"] and "也在等续作" in t1[1]["content"]
         # PR #80: legacy reply_aspects fallback is removed; target & topic title remain.
         assert "顺着聊丝之歌" not in t1[-1]["content"]

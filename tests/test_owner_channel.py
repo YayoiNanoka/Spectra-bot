@@ -533,8 +533,12 @@ async def test_spectra_bot_owner_reply_and_notify_turn(tmp_path: Path) -> None:
         assert res.message_db_id is not None
 
         assert bot.message_store is not None
-        rows = await bot.message_store.get_private_messages("10001", limit=10)
+        assert await bot.message_store.get_private_messages("10001", limit=10) == []
+        rows = await bot.message_store.get_private_messages(
+            "10001", limit=10, include_dry_run=True
+        )
         assert len(rows) == 1
+        assert rows[0].is_dry_run is True
         assert rows[0].content == "好的主人，我收到啦！"
 
         # Inbound owner dispatch routes cleanly into message_store

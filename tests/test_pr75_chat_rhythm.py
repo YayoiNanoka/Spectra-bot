@@ -555,8 +555,18 @@ async def test_guardrail_order_wait_ignore_and_dry_run_would_backoff(
         # Trigger dry-run shadow backoff (2 unanswered initiations).
         bot.gate.record_group_reply("g_dry", reply_kind="initiation", dry_run=True)
         bot.gate.record_group_reply("g_dry", reply_kind="initiation", dry_run=True)
+        # PR #81: dry-run snapshot reads _dry_run_backoff_until; live stays False.
         assert (
-            bot.gate.get_group_rate_snapshot("g_dry")["in_unanswered_backoff"] is False
+            bot.gate.get_group_rate_snapshot("g_dry", dry_run=True)[
+                "in_unanswered_backoff"
+            ]
+            is True
+        )
+        assert (
+            bot.gate.get_group_rate_snapshot("g_dry", dry_run=False)[
+                "in_unanswered_backoff"
+            ]
+            is False
         )
 
         # wait does NOT run guardrails even when backoff/cooldown would apply.

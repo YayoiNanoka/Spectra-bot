@@ -798,6 +798,11 @@ class ProactiveChatScheduler:
             )
             return False
 
+        dry_run = bool(
+            getattr(self._adapter, "is_dry_run", lambda _g=None: False)(None)
+            if self._adapter is not None
+            else self._config.napcat.dry_run
+        )
         reply_db_id: int | None = None
         reply_sent = False
         if not reply_text and not outbound_stickers:
@@ -809,6 +814,7 @@ class ProactiveChatScheduler:
                     role="assistant",
                     content=POKE_OUTBOUND_ACTION_TEXT,
                     created_at=now_ts,
+                    is_dry_run=dry_run,
                 )
                 await self._session_store.record_proactive_turn(
                     session_key,
@@ -847,7 +853,7 @@ class ProactiveChatScheduler:
                 sent_res = await self._adapter.send_reply(reply_text, **send_kwargs)
                 if isinstance(sent_res, int) and not isinstance(sent_res, bool):
                     reply_db_id = sent_res
-            if resolved_stickers and self._sticker_store is not None:
+            if not dry_run and resolved_stickers and self._sticker_store is not None:
                 await self._sticker_store.record_used([r.id for r in resolved_stickers])
             await self._session_store.record_proactive_turn(
                 session_key,
@@ -861,11 +867,6 @@ class ProactiveChatScheduler:
             capture = bool(
                 self._config.trace.capture_payloads
                 and self._trace_payload_store is not None
-            )
-            dry_run = bool(
-                getattr(self._adapter, "is_dry_run", lambda _g=None: False)(None)
-                if self._adapter is not None
-                else self._config.napcat.dry_run
             )
             entry = TraceEntry(
                 timestamp=datetime.fromtimestamp(now_ts, tz=ZoneInfo("UTC")).isoformat(

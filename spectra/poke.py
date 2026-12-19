@@ -187,6 +187,12 @@ class PokeManager:
             assistant_uid = (
                 event.self_id if event.group_id is not None else event.user_id
             )
+            adapter_dry_run_fn = getattr(adapter, "is_dry_run", None)
+            is_dry_run = (
+                bool(adapter_dry_run_fn(event.group_id))
+                if callable(adapter_dry_run_fn)
+                else False
+            )
             reply_db_id = await message_store.append_message(
                 group_id=event.group_id,
                 user_id=assistant_uid,
@@ -194,6 +200,7 @@ class PokeManager:
                 role="assistant",
                 content=POKE_REVERSE_ACTION_TEXT,
                 created_at=event.timestamp,
+                is_dry_run=is_dry_run,
             )
             if details_out is not None:
                 details_out.update(

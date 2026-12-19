@@ -227,10 +227,7 @@ _GROUP_SPEAKER_NO_EMPTY_TALK_PROMPT = (
     "有真实第一反应即可，4–15 字单句直接表态、吐槽或接梗完全够用；"
     "不必全面复述截图，尽量一句短话直接接，"
     "严禁先复述对方原话/图里标题再接“这…”式点评；"
-    "若实在接不上话，直接只输出 `[NO_REPLY]`。\n"
-    "仅当本轮意图为 `humor` 或 `react` 的闲聊时，允许 1 句简短情绪反问："
-    "≤8 字（不含末尾 `？`/`?`）、不含「你」、不含「吗/要不要/准备/打算/是不是」"
-    "（如「这也能赢？」「1血还贪？」）；严禁查户口、客服式反问或替人安排下一步。"
+    "若实在接不上话，直接只输出 `[NO_REPLY]`。"
 )
 
 _NO_REPLY_STRIP_CHARS = " \t\r\n`\"'“”‘’.,。!！?？*"
@@ -481,7 +478,8 @@ _SERVICE_TAIL_RE = re.compile(
 _EITHER_OR_TAIL_RE = re.compile(r"是[^，。！？?\n]{1,12}还是[^，。！？?\n]{1,12}")
 _SHADOW_TAIL_QUESTION_RE = re.compile(r"[？?][~～!！…\s]*$")
 _INLINE_STICKER_MARKER_RE = re.compile(r"&&[^&\r\n]{1,60}&&")
-_FORBIDDEN_RHETORICAL_RE = re.compile(r"你|吗|要不要|准备|打算|是不是")
+_RHETORICAL_TRAIL_RE = re.compile(r"[~～!！…\s]+$")
+_FORBIDDEN_RHETORICAL_RE = re.compile(r"你|吗|要不要|准备|打算")
 
 
 def is_allowed_rhetorical_question(text: str) -> bool:
@@ -489,10 +487,11 @@ def is_allowed_rhetorical_question(text: str) -> bool:
     if not text:
         return False
     cleaned = _INLINE_STICKER_MARKER_RE.sub("", text).strip()
+    cleaned = _RHETORICAL_TRAIL_RE.sub("", cleaned).strip()
     if not cleaned or cleaned[-1] not in {"?", "？"}:
         return False
     body = cleaned.rstrip("?？").strip()
-    if not body or len(body) > 8:
+    if not body or len(body) > 14:
         return False
     return _FORBIDDEN_RHETORICAL_RE.search(body) is None
 
@@ -510,7 +509,8 @@ def trim_initiation_tail_bubbles(
     Never deletes the first bubble and stops at the first non-matching tail bubble.
     """
     if not text or "```" in text:
-        return text, [], bool(text and _SHADOW_TAIL_QUESTION_RE.search(text.strip()))
+        stripped = _INLINE_STICKER_MARKER_RE.sub("", text).strip() if text else ""
+        return text, [], bool(stripped and _SHADOW_TAIL_QUESTION_RE.search(stripped))
     segments = resolve_outbound_reply_segments(
         text, seg_cfg, forward_threshold=forward_threshold
     )
@@ -537,7 +537,8 @@ def trim_initiation_tail_bubbles(
         trimmed_rev.append(clean_tail)
     trimmed = list(reversed(trimmed_rev))
     final_text = "".join(raw for raw, _ in segments).strip() if trimmed else text
-    shadow_q = bool(_SHADOW_TAIL_QUESTION_RE.search(segments[-1][0].strip()))
+    tail_stripped = _INLINE_STICKER_MARKER_RE.sub("", final_text).strip()
+    shadow_q = bool(_SHADOW_TAIL_QUESTION_RE.search(tail_stripped))
     return final_text, trimmed, shadow_q
 
 
@@ -1007,6 +1008,10 @@ class SpectraBot:
         old_webui_url = self._config.napcat.webui_url.strip().rstrip("/")
         old_webui_token = self._config.napcat.webui_token
         old_webui_timeout = float(self._config.napcat.webui_timeout_sec)
+        old_dry_run = bool(self._config.napcat.dry_run)
+        old_dry_run_groups = {
+            str(g).strip() for g in self._config.napcat.dry_run_groups if str(g).strip()
+        }
         old_nightly_enabled = self._config.sleep.nightly_context_reset_enabled
         old_nightly_time = self._config.sleep.nightly_context_reset_time
         old_sleep_enabled = self._config.sleep.enabled
@@ -1020,6 +1025,20 @@ class SpectraBot:
             if isinstance(val, list):
                 val = list(val)
             setattr(self._config.napcat, field_name, val)
+        if self._gate is not None:
+            new_dry_run = bool(self._config.napcat.dry_run)
+            new_dry_run_groups = {
+                str(g).strip()
+                for g in self._config.napcat.dry_run_groups
+                if str(g).strip()
+            }
+            if old_dry_run and not new_dry_run:
+                self._gate.clear_group_runtime_state(
+                    None, exclude_groups=new_dry_run_groups
+                )
+            elif not old_dry_run and not new_dry_run:
+                for exited_gid in old_dry_run_groups - new_dry_run_groups:
+                    self._gate.clear_group_runtime_state(exited_gid)
         if self._poke_manager is not None:
             self._poke_manager._bot_name = self._config.napcat.bot_name
         self._config.access.owner_qq = new_config.access.owner_qq
@@ -1995,7 +2014,12 @@ class SpectraBot:
                     metadata=metadata,
                 )
             )
-            if delivery.ok and resolved_stickers and self._sticker_store is not None:
+            if (
+                delivery.ok
+                and not delivery.dry_run
+                and resolved_stickers
+                and self._sticker_store is not None
+            ):
                 try:
                     await self._sticker_store.record_used(
                         [r.id for r in resolved_stickers]
@@ -2504,8 +2528,11 @@ class SpectraBot:
             min_keep_id = min(m.db_id for m in decision.messages)
             up_to_id = max(m.db_id for m in decision.messages)
             batch_ts = max(int(m.timestamp) for m in decision.messages)
+            session_dry_run = self._is_dry_run(decision.group_id)
             dir_target_sender: str | None = None
             dir_target_seq: int | None = None
+            dir_target_db_id: int | None = None
+            dir_target_timestamp: int | None = None
             if is_director:
                 assert decision.group_id is not None
                 assert self._topic_store is not None
@@ -2522,6 +2549,7 @@ class SpectraBot:
                     if director_ctx is not None
                     else decision.messages[-1]
                 )
+                dir_target_db_id = t_msg.db_id
                 trec = await self._message_store.get_message(t_msg.db_id)
                 dir_target_sender = (
                     str(trec.sender_name).strip()
@@ -2532,6 +2560,9 @@ class SpectraBot:
                     trec.group_seq
                     if trec is not None and trec.group_seq is not None
                     else None
+                )
+                dir_target_timestamp = (
+                    int(trec.created_at) if trec is not None else int(t_msg.timestamp)
                 )
                 if not target_platform_msg_id and trec is not None:
                     target_platform_msg_id = str(trec.platform_message_id or "").strip()
@@ -2557,6 +2588,7 @@ class SpectraBot:
                     profile_loader=_load_profile,
                     pending_idle_reset_reason=pending_idle_reason,
                     now=batch_ts,
+                    include_dry_run=session_dry_run,
                 )
                 active_session = ctx_state.session
                 dir_reset_reason = ctx_state.reset_reason
@@ -2584,6 +2616,7 @@ class SpectraBot:
                     advance_extracted_on_close=(
                         self._on_episode_closed is None and self._consolidator is None
                     ),
+                    include_dry_run=session_dry_run,
                 )
                 active_session = resolution.session
                 episode_id = active_session.episode_id
@@ -2678,6 +2711,7 @@ class SpectraBot:
                     up_to_id=up_to_id,
                     min_keep_id=min_keep_id,
                     now=batch_ts,
+                    include_dry_run=session_dry_run,
                 )
                 if len(context_messages) == prefix_len:
                     fallback_content = self._session_store.format_inbound_batch(
@@ -2909,6 +2943,7 @@ class SpectraBot:
                                 group_id=decision.group_id,
                                 start_id=active_session.window_start_id,
                                 up_to_id=up_to_id,
+                                include_dry_run=session_dry_run,
                             )
                         )
                         if not visible_texts:
@@ -2937,6 +2972,7 @@ class SpectraBot:
                     target_topic_id=dir_target_topic_id,
                     target_sender=dir_target_sender,
                     target_seq=dir_target_seq,
+                    target_timestamp=dir_target_timestamp,
                     reply_brief=(
                         dir_res.decision.reply_brief if dir_res is not None else None
                     ),
@@ -2960,6 +2996,7 @@ class SpectraBot:
                         up_to_id=up_to_id,
                         dynamic_reminder=dynamic_reminder,
                         fallback_batch=decision.messages,
+                        include_dry_run=session_dry_run,
                     )
                 )
                 if active_session.compacted_prefix_summary.strip():
@@ -3031,6 +3068,7 @@ class SpectraBot:
                         role="assistant",
                         content=POKE_OUTBOUND_ACTION_TEXT,
                         created_at=batch_ts,
+                        is_dry_run=session_dry_run,
                     )
                     await self._session_store.record_turn(
                         decision.session_key,
@@ -3086,6 +3124,7 @@ class SpectraBot:
                     decision.group_id,
                     limit=50,
                     after_id=up_to_id,
+                    include_dry_run=session_dry_run,
                 )
                 det_self_id = str(decision.self_id).strip()
                 det_target_uid = str(decision.user_id).strip()
@@ -3096,10 +3135,30 @@ class SpectraBot:
                     if m.role == "user"
                     and str(m.user_id).strip() not in {det_target_uid, det_self_id}
                 ]
+                det_reply_candidates = det_other_users
+                if (
+                    target_platform_msg_id
+                    and dir_target_db_id is not None
+                    and dir_target_db_id < up_to_id
+                ):
+                    det_since_target_rows = (
+                        await self._message_store.get_group_messages(
+                            decision.group_id,
+                            limit=50,
+                            after_id=dir_target_db_id,
+                            include_dry_run=session_dry_run,
+                        )
+                    )
+                    det_reply_candidates = [
+                        m
+                        for m in det_since_target_rows
+                        if m.role == "user"
+                        and str(m.user_id).strip() not in {det_target_uid, det_self_id}
+                    ]
                 det_replied_to_target = (
                     [
                         m
-                        for m in det_other_users
+                        for m in det_reply_candidates
                         if str(m.reply_to_message_id or "").strip()
                         == target_platform_msg_id
                     ]
@@ -3142,6 +3201,7 @@ class SpectraBot:
                             role="assistant",
                             content=POKE_OUTBOUND_ACTION_TEXT,
                             created_at=batch_ts,
+                            is_dry_run=session_dry_run,
                         )
                         await self._session_store.record_turn(
                             decision.session_key,
@@ -3200,6 +3260,7 @@ class SpectraBot:
                     decision.group_id,
                     limit=20,
                     after_id=up_to_id,
+                    include_dry_run=session_dry_run,
                 )
                 self_id_norm = str(decision.self_id).strip()
                 if check_stale_candidate:
@@ -3256,6 +3317,7 @@ class SpectraBot:
                             decision.group_id,
                             limit=max(8, 6 + len(batch_db_ids)),
                             before_id=up_to_id + 1,
+                            include_dry_run=session_dry_run,
                         )
                         for r in fallback_rows:
                             if r.id in batch_db_ids:
@@ -3454,6 +3516,7 @@ class SpectraBot:
                         role="assistant",
                         content=POKE_OUTBOUND_ACTION_TEXT,
                         created_at=batch_ts,
+                        is_dry_run=session_dry_run,
                     )
                     await self._session_store.record_turn(
                         decision.session_key,
@@ -3471,7 +3534,7 @@ class SpectraBot:
                             proactive=not decision.batch_mentioned,
                             target_user_id=decision.user_id,
                             reply_db_id=reply_db_id,
-                            dry_run=self._is_dry_run(decision.group_id),
+                            dry_run=session_dry_run,
                         )
                     if pending_injected_ids:
                         await self._session_store.record_injected_speakers(
@@ -3522,7 +3585,11 @@ class SpectraBot:
                 if isinstance(sent_res, int) and not isinstance(sent_res, bool):
                     reply_db_id = sent_res
             reply_sent = True
-            if resolved_stickers and self._sticker_store is not None:
+            if (
+                resolved_stickers
+                and self._sticker_store is not None
+                and not session_dry_run
+            ):
                 await self._sticker_store.record_used([r.id for r in resolved_stickers])
 
             await self._session_store.record_turn(
@@ -4205,6 +4272,7 @@ class SpectraBot:
                 group_id,
                 limit=_DIRECTOR_HISTORY_KEEP_MESSAGES,
                 before_id=batch_min_id,
+                include_dry_run=self._is_dry_run(group_id),
             )
             prior = [
                 r
@@ -4229,6 +4297,7 @@ class SpectraBot:
             user_id="",
             start_id=anchor,
             end_id=batch_min_id - 1,
+            include_dry_run=self._is_dry_run(group_id),
         )
         if not rows:
             return []
@@ -4262,6 +4331,7 @@ class SpectraBot:
             limit=50,
             after_id=last_bot_db_id,
             before_id=target_db_id,
+            include_dry_run=self._is_dry_run(group_id),
         )
         target_uid = str(target_user_id).strip()
         bot_uid = str(self_id).strip()
@@ -4368,6 +4438,7 @@ class SpectraBot:
             group_id,
             limit=1,
             before_id=batch_min_id,
+            include_dry_run=self._is_dry_run(group_id),
         )
         prev_ts = prev_rows[-1].created_at if prev_rows else session_rec.last_message_at
         if prev_ts > 0 and session_rec.window_start_id < batch_min_id:
@@ -4547,6 +4618,7 @@ class SpectraBot:
                 group_id,
                 after_id=batch_min_id,
                 limit=10,
+                include_dry_run=self._is_dry_run(group_id),
             )
             if r.id not in batch_id_set and clean_assistant_text(r.content)
         ]
@@ -4684,7 +4756,9 @@ class SpectraBot:
             ],
             matched_jargon=matched_jargon,
             recalled_memories=recalled_memories,
-            group_rhythm=self._gate.get_group_rhythm(group_id),
+            group_rhythm=self._gate.get_group_rhythm(
+                group_id, dry_run=self._is_dry_run(group_id)
+            ),
             pending_messages=pending_payload,
             just_sent_self_replies=just_sent_self_replies,
             active_other_members=active_other_members,
@@ -5079,8 +5153,12 @@ class SpectraBot:
                 or self._is_group_muted(gid)
             ):
                 return False
-            if await self._session_store.has_goodnight_sent(sleep_date, gid):
-                self._mark_goodnight_sent_in_memory(sleep_date, gid)
+            dry_run = self._is_dry_run(gid)
+            if await self._session_store.has_goodnight_sent(
+                sleep_date, gid, include_dry_run=dry_run
+            ):
+                if not dry_run:
+                    self._mark_goodnight_sent_in_memory(sleep_date, gid)
                 return False
             if not await self._message_store.has_dual_recent_group_activity(
                 gid, since_ts=since_ts
@@ -5091,7 +5169,7 @@ class SpectraBot:
             trace_id = new_trace_id()
             tz = ZoneInfo(self._config.session.timezone)
             recent_msgs = await self._message_store.get_group_messages(
-                gid, limit=_BEDTIME_GOODNIGHT_CONTEXT_LIMIT
+                gid, limit=_BEDTIME_GOODNIGHT_CONTEXT_LIMIT, include_dry_run=dry_run
             )
             bot_name = self._config.napcat.bot_name or "我"
             lines = [
@@ -5219,7 +5297,6 @@ class SpectraBot:
                 )
                 return False
 
-            dry_run = self._is_dry_run(gid)
             try:
                 sent_res = await self._adapter.send_reply(
                     reply_text,
@@ -5241,7 +5318,7 @@ class SpectraBot:
                 if isinstance(sent_res, int) and not isinstance(sent_res, bool)
                 else None
             )
-            if resolved_stickers and self._sticker_store is not None:
+            if not dry_run and resolved_stickers and self._sticker_store is not None:
                 try:
                     await self._sticker_store.record_used(
                         [r.id for r in resolved_stickers]
@@ -5257,7 +5334,8 @@ class SpectraBot:
             await self._session_store.record_goodnight_sent(
                 sleep_date, gid, sent_at=sent_ts, dry_run=dry_run
             )
-            self._mark_goodnight_sent_in_memory(sleep_date, gid)
+            if not dry_run:
+                self._mark_goodnight_sent_in_memory(sleep_date, gid)
 
             if self._trace_logger is not None or self._trace_payload_store is not None:
                 capture = bool(
