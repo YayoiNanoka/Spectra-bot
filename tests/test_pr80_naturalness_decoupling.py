@@ -221,7 +221,10 @@ def test_filter_recalled_memories_for_window() -> None:
 
 def test_speaker_prompt_and_rhetorical_question_boundaries() -> None:
     assert "只说有具体内容的话" not in _GROUP_SPEAKER_NO_EMPTY_TALK_PROMPT
-    assert "4–15 字单句" in _GROUP_SPEAKER_NO_EMPTY_TALK_PROMPT
+    assert "2–12 字" in _GROUP_SPEAKER_NO_EMPTY_TALK_PROMPT
+    assert "无复杂修辞" in _GROUP_SPEAKER_NO_EMPTY_TALK_PROMPT
+    assert "头皮发麻" not in _GROUP_SPEAKER_NO_EMPTY_TALK_PROMPT
+    assert "噎得我先喝口水" not in _GROUP_SPEAKER_NO_EMPTY_TALK_PROMPT
     assert "严禁先复述对方原话" in _GROUP_SPEAKER_NO_EMPTY_TALK_PROMPT
     assert "[NO_REPLY]" in _GROUP_SPEAKER_NO_EMPTY_TALK_PROMPT
 
