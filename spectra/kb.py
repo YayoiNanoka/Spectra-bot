@@ -1778,6 +1778,7 @@ class KnowledgeBase:
                 """
                 SELECT user_id, content FROM messages
                 WHERE group_id = ? AND role != 'assistant' AND user_id != ''
+                  AND recalled = 0
                   AND created_at >= ? AND created_at <= ?
                 ORDER BY id DESC
                 LIMIT 5000
@@ -3252,7 +3253,7 @@ class KBWebDistiller:
                     f"""
                     SELECT id, user_id, role, content, created_at
                     FROM messages
-                    WHERE id IN ({ph}) AND role != 'assistant'
+                    WHERE id IN ({ph}) AND role != 'assistant' AND recalled = 0
                     ORDER BY created_at ASC, id ASC
                     """,
                     tuple(msg_ids),
@@ -3274,7 +3275,7 @@ class KBWebDistiller:
                     """
                     SELECT id, user_id, role, content, created_at
                     FROM messages
-                    WHERE group_id = ? AND role != 'assistant'
+                    WHERE group_id = ? AND role != 'assistant' AND recalled = 0
                     ORDER BY id DESC
                     LIMIT 200
                     """,

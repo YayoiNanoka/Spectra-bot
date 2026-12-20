@@ -73,6 +73,7 @@ from spectra.napcat import (
     VISION_PENDING_IMAGE_TAG,
     VISION_PENDING_STICKER_TAG,
     GroupMutedError,
+    GroupRecallEvent,
     InboundMessage,
     InboundPokeEvent,
     NapCatAdapter,
@@ -105,6 +106,7 @@ from spectra.sessions import (
     ClosedEpisode,
     SessionStore,
     filter_recalled_memories_for_window,
+    format_content_with_duplicate_image_tags,
     format_director_dynamic_reminder,
 )
 from spectra.signature import SignatureManager, build_set_signature_tool
@@ -1079,6 +1081,9 @@ class SpectraBot:
         self._vision_wait_timeout_sec: float = max(0.0, float(vision_wait_timeout_sec))
         self._director_window_start_id: dict[str, int] = {}
         self._pending_group_idle_reset: dict[str, str] = {}
+        self._recalled_platform_ids: dict[tuple[str, str], float] = {}
+        self._recalled_db_ids: dict[int, float] = {}
+        self._recall_guard_ttl_sec: float = 180.0
         self._nightly_reset_lock = asyncio.Lock()
         self._nightly_kb_lock = asyncio.Lock()
         self._nightly_reset_task: asyncio.Task[None] | None = None
@@ -1752,6 +1757,7 @@ class SpectraBot:
                     captioner=self._captioner,
                     on_message=self._handle_inbound_message,
                     on_poke=self._handle_poke,
+                    on_group_recall=self._handle_group_recall,
                     on_self_connected=self._handle_self_connected,
                     recent_works_provider=self._get_recent_works_for_group,
                     sleep_fn=self._sleep_fn,
@@ -1763,6 +1769,8 @@ class SpectraBot:
                     self._adapter._on_message = self._handle_inbound_message
                 if self._adapter._on_poke is None:
                     self._adapter._on_poke = self._handle_poke
+                if self._adapter._on_group_recall is None:
+                    self._adapter._on_group_recall = self._handle_group_recall
                 if self._adapter._on_self_connected is None:
                     self._adapter._on_self_connected = self._handle_self_connected
             if isinstance(self._adapter, NapCatAdapter):
@@ -2491,6 +2499,126 @@ class SpectraBot:
             affinity_config=self._config.affinity,
         )
 
+    def _prune_recalled_guards(self, now: float) -> None:
+        """Lazily evict expired entries from in-memory recall guard sets."""
+        expired_pids = [
+            key
+            for key, expires_at in self._recalled_platform_ids.items()
+            if expires_at <= now
+        ]
+        for key in expired_pids:
+            self._recalled_platform_ids.pop(key, None)
+        expired_db_ids = [
+            mid
+            for mid, expires_at in self._recalled_db_ids.items()
+            if expires_at <= now
+        ]
+        for mid in expired_db_ids:
+            self._recalled_db_ids.pop(mid, None)
+
+    def _record_recalled_guard(
+        self,
+        group_id: str,
+        platform_message_id: str,
+        db_id: int | None,
+    ) -> None:
+        """Record a recalled message in the 180s in-memory pre-send guard."""
+        now = self._clock_fn()
+        self._prune_recalled_guards(now)
+        expires_at = now + self._recall_guard_ttl_sec
+        gid = str(group_id).strip()
+        pid = str(platform_message_id).strip()
+        if gid and pid:
+            self._recalled_platform_ids[(gid, pid)] = expires_at
+        if db_id is not None and int(db_id) > 0:
+            self._recalled_db_ids[int(db_id)] = expires_at
+
+    async def _is_message_recalled(
+        self,
+        *,
+        group_id: str | None,
+        db_id: int | None,
+        platform_message_id: str | None,
+    ) -> bool:
+        """Return whether a target message was recalled (TTL guard + DB fallback)."""
+        now = self._clock_fn()
+        self._prune_recalled_guards(now)
+        if db_id is not None and int(db_id) in self._recalled_db_ids:
+            return True
+        gid = str(group_id or "").strip()
+        pid = str(platform_message_id or "").strip()
+        if gid and pid and (gid, pid) in self._recalled_platform_ids:
+            return True
+        if db_id is not None and self._message_store is not None:
+            try:
+                rec = await self._message_store.get_message(int(db_id))
+            except Exception:
+                rec = None
+            if rec is not None and rec.recalled:
+                return True
+        return False
+
+    async def _handle_group_recall(self, event: GroupRecallEvent) -> None:
+        """Silently scrub recalled group messages, purge queues, and arm guards."""
+        gid = str(event.group_id or "").strip()
+        pid = str(event.message_id or "").strip()
+        if not gid or not pid:
+            return
+
+        recalled_rec: MessageRecord | None = None
+        if self._message_store is not None:
+            try:
+                recalled_rec = await self._message_store.mark_message_recalled(
+                    pid,
+                    group_id=gid,
+                )
+            except Exception:
+                logger.exception(
+                    "Failed to mark recalled message in DB (group=%s, message_id=%s).",
+                    gid,
+                    pid,
+                )
+
+        # Bot recalling its own message: DB is already marked recalled; skip
+        # inbound queue purge and user-recall guard tracking.
+        if (
+            event.self_id
+            and event.operator_id == event.self_id
+            and event.user_id == event.self_id
+        ):
+            return
+
+        recalled_db_id = recalled_rec.id if recalled_rec is not None else None
+        self._record_recalled_guard(gid, pid, recalled_db_id)
+
+        def _matches_recalled(msg: InboundMessage) -> bool:
+            if str(msg.message_id or "").strip() == pid:
+                return True
+            return recalled_db_id is not None and msg.db_id == recalled_db_id
+
+        q = self._director_queues.get(gid)
+        if q:
+            q[:] = [m for m in q if not _matches_recalled(m)]
+
+        state = self._director_states.get(gid)
+        if state is not None and state.held_batch:
+            remaining_held = tuple(
+                m for m in state.held_batch if not _matches_recalled(m)
+            )
+            state.held_batch = remaining_held
+            if not remaining_held:
+                self._cancel_director_wait_timer(gid, clear_held=True)
+
+        logger.info(
+            "Silently processed group_recall (group=%s, user=%s, operator=%s, "
+            "message_id=%s, db_id=%s).",
+            gid,
+            event.user_id or "unknown",
+            event.operator_id or "unknown",
+            pid,
+            recalled_db_id,
+        )
+
     async def _handle_poke(self, event: InboundPokeEvent) -> None:
         """Route inbound poke events through :class:`PokeManager`."""
         if (
@@ -2912,6 +3040,44 @@ class SpectraBot:
                 )
                 if not target_platform_msg_id and trec is not None:
                     target_platform_msg_id = str(trec.platform_message_id or "").strip()
+                if await self._is_message_recalled(
+                    group_id=decision.group_id,
+                    db_id=dir_target_db_id,
+                    platform_message_id=(
+                        target_platform_msg_id or str(t_msg.message_id or "").strip()
+                    ),
+                ):
+                    skip_reason = "cancelled_recalled"
+                    logger.info(
+                        "Pre-speaker recall guard cancelled reply "
+                        "(session=%s, group=%s, db_id=%s, platform_id=%s).",
+                        decision.session_key,
+                        decision.group_id,
+                        dir_target_db_id,
+                        target_platform_msg_id or t_msg.message_id,
+                    )
+                    return False
+            elif decision.group_id is not None:
+                fallback_target = decision.messages[-1]
+                if await self._is_message_recalled(
+                    group_id=decision.group_id,
+                    db_id=fallback_target.db_id,
+                    platform_message_id=(
+                        target_platform_msg_id
+                        or str(fallback_target.message_id or "").strip()
+                    ),
+                ):
+                    skip_reason = "cancelled_recalled"
+                    logger.info(
+                        "Pre-speaker recall guard cancelled reply "
+                        "(session=%s, group=%s, db_id=%s, platform_id=%s).",
+                        decision.session_key,
+                        decision.group_id,
+                        fallback_target.db_id,
+                        target_platform_msg_id or fallback_target.message_id,
+                    )
+                    return False
+            if is_director:
                 if trec is not None and trec.topic_id is not None:
                     dir_target_topic_id = trec.topic_id
                 else:
@@ -3459,6 +3625,39 @@ class SpectraBot:
             draft_for_check = reply_text or " ".join(
                 f"[表情意图:{q}]" for q in sticker_queries
             )
+            if decision.group_id is not None:
+                guard_db_id = (
+                    dir_target_db_id
+                    if dir_target_db_id is not None
+                    else decision.messages[-1].db_id
+                )
+                guard_pid = (
+                    target_platform_msg_id
+                    or str(
+                        (
+                            director_ctx["target_msg"].message_id
+                            if is_director and director_ctx is not None
+                            else decision.messages[-1].message_id
+                        )
+                        or ""
+                    ).strip()
+                )
+                if await self._is_message_recalled(
+                    group_id=decision.group_id,
+                    db_id=guard_db_id,
+                    platform_message_id=guard_pid,
+                ):
+                    skip_reason = "cancelled_recalled"
+                    reply_chars = len(reply_text)
+                    logger.info(
+                        "Pre-send recall guard cancelled reply "
+                        "(session=%s, group=%s, db_id=%s, platform_id=%s).",
+                        decision.session_key,
+                        decision.group_id,
+                        guard_db_id,
+                        guard_pid,
+                    )
+                    return False
             if (
                 is_director
                 and reply_kind == "initiation"
@@ -3891,6 +4090,39 @@ class SpectraBot:
                     reply_sent = True
                     return True
                 return False
+
+            if decision.group_id is not None:
+                guard_db_id = (
+                    dir_target_db_id
+                    if dir_target_db_id is not None
+                    else decision.messages[-1].db_id
+                )
+                guard_pid = (
+                    target_platform_msg_id
+                    or str(
+                        (
+                            director_ctx["target_msg"].message_id
+                            if is_director and director_ctx is not None
+                            else decision.messages[-1].message_id
+                        )
+                        or ""
+                    ).strip()
+                )
+                if await self._is_message_recalled(
+                    group_id=decision.group_id,
+                    db_id=guard_db_id,
+                    platform_message_id=guard_pid,
+                ):
+                    skip_reason = "cancelled_recalled"
+                    logger.info(
+                        "Final pre-send recall guard cancelled reply "
+                        "(session=%s, group=%s, db_id=%s, platform_id=%s).",
+                        decision.session_key,
+                        decision.group_id,
+                        guard_db_id,
+                        guard_pid,
+                    )
+                    return False
 
             reply_to = (
                 decision.reply_to_msg_id
@@ -4488,6 +4720,17 @@ class SpectraBot:
 
                 try:
                     batch = await self._wait_and_refresh_batch_vision(group_id, batch)
+                    kept_batch: list[InboundMessage] = []
+                    for msg_item in batch:
+                        if not await self._is_message_recalled(
+                            group_id=group_id,
+                            db_id=msg_item.db_id,
+                            platform_message_id=msg_item.message_id,
+                        ):
+                            kept_batch.append(msg_item)
+                    if not kept_batch:
+                        continue
+                    batch = tuple(kept_batch)
                     async with self.get_session_lock(f"group:{group_id}"):
                         should_hold = await self._process_director_batch(
                             group_id,
@@ -5044,6 +5287,28 @@ class SpectraBot:
         )
         msg_identity_flags: dict[int, tuple[bool, list[str]]] = {}
         msg_meta: dict[int, dict[str, Any]] = {}
+        director_seen_image_hashes: dict[str, str] = {}
+        director_history_payload: list[dict[str, Any]] = []
+        for r in history_rows:
+            h_content = (
+                format_content_with_duplicate_image_tags(
+                    r.content,
+                    r.media,
+                    sender_name=r.sender_name,
+                    seen_image_hashes=director_seen_image_hashes,
+                )
+                if r.role == "user" or r.media
+                else r.content
+            )
+            director_history_payload.append(
+                {
+                    "id": r.id,
+                    "role": r.role,
+                    "sender_name": r.sender_name,
+                    "content": h_content,
+                    "created_at": r.created_at,
+                }
+            )
         pending_payload: list[dict[str, Any]] = []
         for m in batch:
             rec = await self._message_store.get_message(m.db_id)
@@ -5062,12 +5327,18 @@ class SpectraBot:
                 active_other_members=active_other_members,
             )
             msg_identity_flags[m.db_id] = (m_mentions_bot, m_mentioned_others)
+            pending_content = format_content_with_duplicate_image_tags(
+                m.content,
+                rec.media if rec is not None else (),
+                sender_name=m.sender_name,
+                seen_image_hashes=director_seen_image_hashes,
+            )
             pending_item: dict[str, Any] = {
                 "id": m.db_id,
                 "group_seq": gseq,
                 "user_id": m.user_id,
                 "sender_name": m.sender_name,
-                "content": m.content,
+                "content": pending_content,
                 "is_mentioned_bot": m.is_mentioned_bot,
                 "starts_with_at_other": bool(m.starts_with_at_other),
                 "mentions_bot_name": m_mentions_bot,
@@ -5102,16 +5373,7 @@ class SpectraBot:
         dir_res = await self._director_client.evaluate(
             persona_card=persona_card,
             group_profile=group_profile,
-            history_messages=[
-                {
-                    "id": r.id,
-                    "role": r.role,
-                    "sender_name": r.sender_name,
-                    "content": r.content,
-                    "created_at": r.created_at,
-                }
-                for r in history_rows
-            ],
+            history_messages=director_history_payload,
             active_topics=[
                 {
                     "id": t.id,
@@ -6298,6 +6560,8 @@ class SpectraBot:
             self._director_workers.clear()
         self._director_queues.clear()
         self._pending_group_idle_reset.clear()
+        self._recalled_platform_ids.clear()
+        self._recalled_db_ids.clear()
 
         if self._bg_tasks:
             for task in list(self._bg_tasks):

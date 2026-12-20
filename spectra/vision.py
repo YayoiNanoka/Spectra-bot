@@ -2002,6 +2002,79 @@ class ImageCaptioner:
         media_sha, media_mime = await self._resolve_cached_media_meta(digest, raw_bytes)
         return True, res, media_sha, media_mime
 
+    async def lookup_cached_tag(
+        self,
+        source: str,
+        *,
+        is_sticker: bool = False,
+        nsfw_mode: str = "sanitized",
+        download_timeout_sec: float = 2.0,
+    ) -> str | None:
+        """Look up a previously cached vision tag for ``source`` without calling VLM.
+
+        Resolves ``sha256`` locally first (URL cache / local file / data URI),
+        and if needed downloads raw bytes with a short timeout to compute
+        SHA-256 against ``image_cache``. Never triggers a remote VLM request.
+        """
+        src = str(source or "").strip()
+        if not src:
+            return None
+        digest, _ = await self._try_resolve_local_digest(src)
+        if not digest:
+            try:
+                raw_bytes = await asyncio.wait_for(
+                    self._load_source_bytes(src),
+                    timeout=max(0.1, float(download_timeout_sec)),
+                )
+            except Exception:
+                return None
+            if not raw_bytes:
+                return None
+            digest = hashlib.sha256(raw_bytes).hexdigest()
+            self._remember_url_digest(src, digest)
+
+        typed = await self._get_cached_typed_result(digest, self._typed_prompt_hash())
+        if typed is not None:
+            if is_sticker:
+                label = self._format_typed_sticker_label(typed)
+                return f"[表情包: {label}]" if label else None
+            return typed.format_tag(nsfw_mode=nsfw_mode)
+
+        legacy = await self._get_cached_caption(digest, self._legacy_prompt_hash())
+        if legacy:
+            return f"[表情包: {legacy}]" if is_sticker else f"[图片: {legacy}]"
+
+        # Fallback: accept any historical image_cache row for this exact SHA-256
+        # even if prompt_hash drifted across upgrades (still zero VLM cost).
+        try:
+            row = await self._db.fetchone(
+                "SELECT caption, category, ocr_text FROM image_cache WHERE sha256 = ?",
+                (digest,),
+            )
+        except Exception:
+            return None
+        if row is None:
+            return None
+        summary = _normalize_caption(str(row["caption"] or ""))
+        ocr = _normalize_caption(str(row["ocr_text"] or ""))
+        category = str(row["category"] or "").strip()
+        if category == "nsfw" and nsfw_mode == "placeholder":
+            return "[擦边/色图]"
+        text = (
+            f"{summary}（配字：{ocr}）"
+            if (summary and ocr and ocr not in summary)
+            else (summary or ocr)
+        )
+        if not text:
+            return None
+        if is_sticker or category == "sticker":
+            return f"[表情包: {text}]"
+        if category == "meme":
+            return f"[梗图: {text}]"
+        if category == "nsfw":
+            return f"[擦边/色图: {text}]"
+        return f"[图片: {text}]"
+
     async def caption_with_media(
         self,
         source: str,
