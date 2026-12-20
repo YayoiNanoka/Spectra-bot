@@ -3564,6 +3564,7 @@ def create_webui_app(
                     "group_seq": rec.group_seq,
                     "topic_id": rec.topic_id,
                     "is_dry_run": rec.is_dry_run,
+                    "recalled": rec.recalled,
                 }
                 for rec in records
             ]

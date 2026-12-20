@@ -680,7 +680,9 @@ class MemoryConsolidator:
         is_group = episode.group_id is not None
 
         # 1. Identify human speakers in the provided records.
-        non_empty_records = [rec for rec in records if rec.content.strip()]
+        non_empty_records = [
+            rec for rec in records if rec.content.strip() and not rec.recalled
+        ]
         human_records = [rec for rec in non_empty_records if rec.role == "user"]
 
         if not human_records:

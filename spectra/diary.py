@@ -705,8 +705,10 @@ class DiaryManager:
     ) -> list[MessageRecord]:
         rows = await self._db.fetchall(
             "SELECT id, group_id, user_id, sender_name, role, content, created_at, "
-            "platform_message_id, reply_to_message_id, is_dry_run FROM messages "
-            "WHERE created_at >= ? AND created_at < ? AND is_dry_run = 0 "
+            "platform_message_id, reply_to_message_id, is_dry_run, recalled "
+            "FROM messages "
+            "WHERE created_at >= ? AND created_at < ? "
+            "AND is_dry_run = 0 AND recalled = 0 "
             "ORDER BY created_at ASC, id ASC",
             (int(start_ts), int(end_ts)),
         )

@@ -363,7 +363,7 @@ async def test_e2e_group_rich_message_gif_vision_cache_llm_tool_loop_segmented_r
         )
         assert [(str(r["module"]), int(r["version"])) for r in migration_rows] == [
             ("image_cache", 3),
-            ("messages", 4),
+            ("messages", 5),
         ]
 
         llm_client = LLMClient(
@@ -568,7 +568,8 @@ async def test_e2e_group_rich_message_gif_vision_cache_llm_tool_loop_segmented_r
             assert cell5[0] < 80 and cell5[1] > 160 and cell5[2] > 180
             assert all(ch > 240 for ch in cell15_unused)
 
-        # Verify OneBot RPC resolved both quoted message and @UserA group card.
+        # Verify quoted message 7001 resolved from local DB (L1, zero get_msg RPC)
+        # while @UserA group card resolved via OneBot RPC.
         get_msg_calls = [
             params for action, params in rpc_stub.calls if action == "get_msg"
         ]
@@ -577,8 +578,7 @@ async def test_e2e_group_rich_message_gif_vision_cache_llm_tool_loop_segmented_r
             for action, params in rpc_stub.calls
             if action == "get_group_member_info"
         ]
-        assert len(get_msg_calls) == 1
-        assert get_msg_calls[0]["message_id"] == 7001
+        assert len(get_msg_calls) == 0
         assert len(member_calls) == 1
         assert member_calls[0]["group_id"] == 500001
         assert member_calls[0]["user_id"] == 20001

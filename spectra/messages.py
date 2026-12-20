@@ -75,12 +75,15 @@ _MIGRATIONS: tuple[str, ...] = (
     """
     ALTER TABLE messages ADD COLUMN is_dry_run INTEGER NOT NULL DEFAULT 0;
     """,
+    """
+    ALTER TABLE messages ADD COLUMN recalled INTEGER NOT NULL DEFAULT 0;
+    """,
 )
 
 _SELECT_COLUMNS = (
     "id, group_id, user_id, sender_name, role, content, created_at, "
     "platform_message_id, reply_to_message_id, media_json, group_seq, topic_id, "
-    "is_dry_run"
+    "is_dry_run, recalled"
 )
 _MEDIA_TAG_RE = re.compile(
     r"\[(?:表情包|图片|梗图|擦边/色图|表情)(?:\s*[:：][^\]]*)?\]"
@@ -130,6 +133,7 @@ class MessageRecord:
     group_seq: int | None = None
     topic_id: int | None = None
     is_dry_run: bool = False
+    recalled: bool = False
 
 
 def _normalize_optional_id(value: str | None) -> str | None:
@@ -166,6 +170,7 @@ def _row_to_record(row: aiosqlite.Row) -> MessageRecord:
     raw_group_seq = row["group_seq"] if "group_seq" in keys else None
     raw_topic_id = row["topic_id"] if "topic_id" in keys else None
     raw_is_dry_run = row["is_dry_run"] if "is_dry_run" in keys else 0
+    raw_recalled = row["recalled"] if "recalled" in keys else 0
     return MessageRecord(
         id=int(row["id"]),
         group_id=row["group_id"],
@@ -180,6 +185,7 @@ def _row_to_record(row: aiosqlite.Row) -> MessageRecord:
         group_seq=int(raw_group_seq) if raw_group_seq is not None else None,
         topic_id=int(raw_topic_id) if raw_topic_id is not None else None,
         is_dry_run=bool(raw_is_dry_run),
+        recalled=bool(raw_recalled),
     )
 
 
@@ -355,19 +361,93 @@ class MessageStore:
         content: str,
         media: Sequence[Mapping[str, Any]] | None = None,
     ) -> bool:
-        """Atomically backfill ``content`` (and optional ``media_json``) for a row."""
+        """Atomically backfill ``content`` (and optional ``media_json``) for a row.
+
+        Refuses to overwrite rows already marked ``recalled = 1`` so deferred
+        vision completion can never resurrect recalled content.
+        """
         if media is None:
             result = await self._db.execute(
-                "UPDATE messages SET content = ? WHERE id = ?",
+                "UPDATE messages SET content = ? WHERE id = ? AND recalled = 0",
                 (str(content), int(msg_id)),
             )
         else:
             media_json = _serialize_media_json(media)
             result = await self._db.execute(
-                "UPDATE messages SET content = ?, media_json = ? WHERE id = ?",
+                "UPDATE messages SET content = ?, media_json = ? "
+                "WHERE id = ? AND recalled = 0",
                 (str(content), media_json, int(msg_id)),
             )
         return result.rowcount > 0
+
+    async def mark_message_recalled(
+        self,
+        platform_message_id: str,
+        *,
+        group_id: str | None = None,
+    ) -> MessageRecord | None:
+        """Soft-delete a recalled message by platform ID, scrubbing content & media.
+
+        Resolves via ``message_platform_ids`` and ``messages.platform_message_id``
+        (scoped to ``group_id`` when provided to prevent cross-group collisions),
+        atomically sets ``recalled = 1, content = '[已撤回]', media_json = '[]'``,
+        and returns the updated :class:`MessageRecord`, or ``None`` if not found.
+        """
+        norm_pid = _normalize_optional_id(platform_message_id)
+        if norm_pid is None:
+            return None
+
+        async with self._db.transaction() as tx:
+            if group_id is not None:
+                gid = str(group_id).strip()
+                if not gid:
+                    return None
+                hit = await tx.fetchone(
+                    """
+                    SELECT MAX(id) AS msg_id
+                    FROM (
+                        SELECT id
+                        FROM messages
+                        WHERE group_id = ? AND platform_message_id = ?
+                        UNION ALL
+                        SELECT m.id
+                        FROM message_platform_ids mpi
+                        JOIN messages m ON m.id = mpi.message_id
+                        WHERE m.group_id = ? AND mpi.platform_message_id = ?
+                    )
+                    """,
+                    (gid, norm_pid, gid, norm_pid),
+                )
+            else:
+                hit = await tx.fetchone(
+                    """
+                    SELECT MAX(id) AS msg_id
+                    FROM (
+                        SELECT id
+                        FROM messages
+                        WHERE platform_message_id = ?
+                        UNION ALL
+                        SELECT m.id
+                        FROM message_platform_ids mpi
+                        JOIN messages m ON m.id = mpi.message_id
+                        WHERE mpi.platform_message_id = ?
+                    )
+                    """,
+                    (norm_pid, norm_pid),
+                )
+            if hit is None or hit["msg_id"] is None:
+                return None
+            msg_id = int(hit["msg_id"])
+            await tx.execute(
+                "UPDATE messages SET recalled = 1, content = '[已撤回]', "
+                "media_json = '[]' WHERE id = ?",
+                (msg_id,),
+            )
+            updated = await tx.fetchone(
+                f"SELECT {_SELECT_COLUMNS} FROM messages WHERE id = ?",
+                (msg_id,),
+            )
+        return _row_to_record(updated) if updated is not None else None
 
     async def resolve_platform_message_id(
         self,
@@ -445,6 +525,7 @@ class MessageStore:
         start_id: int,
         end_id: int,
         include_dry_run: bool = False,
+        include_recalled: bool = False,
     ) -> list[MessageRecord]:
         """Fetch messages within inclusive ``[start_id, end_id]`` ordered by ``id ASC``.
 
@@ -454,6 +535,7 @@ class MessageStore:
             start_id: Inclusive lower bound on ``messages.id``.
             end_id: Inclusive upper bound on ``messages.id``.
             include_dry_run: Whether to include ``is_dry_run = 1`` rows.
+            include_recalled: Whether to include ``recalled = 1`` rows.
 
         Returns:
             List of :class:`MessageRecord` objects ordered by ``id ASC``
@@ -465,12 +547,13 @@ class MessageStore:
             return []
 
         dry_clause = "" if include_dry_run else " AND is_dry_run = 0"
+        recalled_clause = "" if include_recalled else " AND recalled = 0"
         if group_id is not None:
             rows = await self._db.fetchall(
                 f"""
                 SELECT {_SELECT_COLUMNS}
                 FROM messages
-                WHERE group_id = ? AND id >= ? AND id <= ?{dry_clause}
+                WHERE group_id = ? AND id >= ? AND id <= ?{dry_clause}{recalled_clause}
                 ORDER BY id ASC
                 """,
                 (str(group_id), start, end),
@@ -483,7 +566,7 @@ class MessageStore:
                 WHERE group_id IS NULL
                   AND user_id = ?
                   AND id >= ?
-                  AND id <= ?{dry_clause}
+                  AND id <= ?{dry_clause}{recalled_clause}
                 ORDER BY id ASC
                 """,
                 (str(user_id), start, end),
@@ -498,6 +581,7 @@ class MessageStore:
         after_id: int | None = None,
         before_id: int | None = None,
         include_dry_run: bool = False,
+        include_recalled: bool = False,
     ) -> list[MessageRecord]:
         """Fetch messages for a group in ascending ``id`` order.
 
@@ -509,6 +593,7 @@ class MessageStore:
             before_id: When ``after_id`` is ``None``, returns the latest ``limit``
                 rows with ``id < before_id`` in chronological order.
             include_dry_run: Whether to include ``is_dry_run = 1`` rows.
+            include_recalled: Whether to include ``recalled = 1`` rows.
 
         Returns:
             List of :class:`MessageRecord` objects ordered by ``id ASC``.
@@ -522,12 +607,14 @@ class MessageStore:
             return []
 
         dry_clause = "" if include_dry_run else " AND is_dry_run = 0"
+        recalled_clause = "" if include_recalled else " AND recalled = 0"
+        filter_clause = f"{dry_clause}{recalled_clause}"
         if after_id is None and before_id is None:
             rows = await self._db.fetchall(
                 f"""
                 SELECT {_SELECT_COLUMNS}
                 FROM messages
-                WHERE group_id = ?{dry_clause}
+                WHERE group_id = ?{filter_clause}
                 ORDER BY id DESC
                 LIMIT ?
                 """,
@@ -539,7 +626,7 @@ class MessageStore:
                 f"""
                 SELECT {_SELECT_COLUMNS}
                 FROM messages
-                WHERE group_id = ? AND id < ?{dry_clause}
+                WHERE group_id = ? AND id < ?{filter_clause}
                 ORDER BY id DESC
                 LIMIT ?
                 """,
@@ -551,7 +638,7 @@ class MessageStore:
                 f"""
                 SELECT {_SELECT_COLUMNS}
                 FROM messages
-                WHERE group_id = ? AND id > ?{dry_clause}
+                WHERE group_id = ? AND id > ?{filter_clause}
                 ORDER BY id ASC
                 LIMIT ?
                 """,
@@ -562,7 +649,7 @@ class MessageStore:
                 f"""
                 SELECT {_SELECT_COLUMNS}
                 FROM messages
-                WHERE group_id = ? AND id > ? AND id < ?{dry_clause}
+                WHERE group_id = ? AND id > ? AND id < ?{filter_clause}
                 ORDER BY id ASC
                 LIMIT ?
                 """,
@@ -577,6 +664,7 @@ class MessageStore:
         after_id: int,
         limit: int = 10,
         include_dry_run: bool = False,
+        include_recalled: bool = False,
     ) -> list[MessageRecord]:
         """Fetch persisted group ``assistant`` replies with ``id > after_id``.
 
@@ -588,11 +676,13 @@ class MessageStore:
         if limit == 0:
             return []
         dry_clause = "" if include_dry_run else " AND is_dry_run = 0"
+        recalled_clause = "" if include_recalled else " AND recalled = 0"
+        filter_clause = f"{dry_clause}{recalled_clause}"
         rows = await self._db.fetchall(
             f"""
             SELECT {_SELECT_COLUMNS}
             FROM messages
-            WHERE group_id = ? AND id > ? AND role = 'assistant'{dry_clause}
+            WHERE group_id = ? AND id > ? AND role = 'assistant'{filter_clause}
             ORDER BY id DESC
             LIMIT ?
             """,
@@ -608,6 +698,7 @@ class MessageStore:
         limit: int = 50,
         after_id: int | None = None,
         include_dry_run: bool = False,
+        include_recalled: bool = False,
     ) -> list[MessageRecord]:
         """Fetch private chat messages for a peer user in ascending ``id`` order.
 
@@ -618,6 +709,7 @@ class MessageStore:
                 chronological order. When provided, returns the first ``limit``
                 rows with ``id > after_id`` in chronological order.
             include_dry_run: Whether to include ``is_dry_run = 1`` rows.
+            include_recalled: Whether to include ``recalled = 1`` rows.
 
         Returns:
             List of :class:`MessageRecord` objects ordered by ``id ASC``.
@@ -631,12 +723,14 @@ class MessageStore:
             return []
 
         dry_clause = "" if include_dry_run else " AND is_dry_run = 0"
+        recalled_clause = "" if include_recalled else " AND recalled = 0"
+        filter_clause = f"{dry_clause}{recalled_clause}"
         if after_id is None:
             rows = await self._db.fetchall(
                 f"""
                 SELECT {_SELECT_COLUMNS}
                 FROM messages
-                WHERE group_id IS NULL AND user_id = ?{dry_clause}
+                WHERE group_id IS NULL AND user_id = ?{filter_clause}
                 ORDER BY id DESC
                 LIMIT ?
                 """,
@@ -648,7 +742,7 @@ class MessageStore:
                 f"""
                 SELECT {_SELECT_COLUMNS}
                 FROM messages
-                WHERE group_id IS NULL AND user_id = ? AND id > ?{dry_clause}
+                WHERE group_id IS NULL AND user_id = ? AND id > ?{filter_clause}
                 ORDER BY id ASC
                 LIMIT ?
                 """,
@@ -671,7 +765,8 @@ class MessageStore:
     ) -> tuple[int, int]:
         after = max(0, int(after_msg_id))
         sql = (
-            "SELECT id,content FROM messages WHERE group_id=? AND id>? AND role='user'"
+            "SELECT id,content FROM messages "
+            "WHERE group_id=? AND id>? AND role='user' AND recalled=0"
         )
         return await self._count_effective_after(
             sql, (str(group_id), after), after, min_chars
@@ -683,7 +778,8 @@ class MessageStore:
         after = max(0, int(after_msg_id))
         sql = (
             "SELECT id,content FROM messages "
-            "WHERE group_id IS NULL AND user_id=? AND id>? AND role='user'"
+            "WHERE group_id IS NULL AND user_id=? AND id>? "
+            "AND role='user' AND recalled=0"
         )
         return await self._count_effective_after(
             sql, (str(user_id), after), after, min_chars
@@ -696,7 +792,8 @@ class MessageStore:
             return []
         rows = await self._db.fetchall(
             "SELECT user_id, content, created_at FROM messages "
-            "WHERE group_id = ? AND role = 'user' AND created_at >= ? ORDER BY id ASC",
+            "WHERE group_id = ? AND role = 'user' AND created_at >= ? "
+            "AND recalled = 0 ORDER BY id ASC",
             (str(group_id), int(since_ts)),
         )
         counts: dict[str, int] = {}
@@ -721,7 +818,8 @@ class MessageStore:
             f"""
             SELECT group_id
             FROM messages
-            WHERE group_id IS NOT NULL AND created_at >= ?{dry_clause}
+            WHERE group_id IS NOT NULL AND created_at >= ?
+              AND recalled = 0{dry_clause}
             GROUP BY group_id
             HAVING
                 SUM(CASE WHEN role = 'user' THEN 1 ELSE 0 END) > 0
@@ -743,7 +841,7 @@ class MessageStore:
                 MAX(CASE WHEN role = 'user' THEN created_at END) AS last_user_at,
                 MAX(CASE WHEN role = 'assistant' THEN created_at END) AS last_bot_at
             FROM messages
-            WHERE group_id = ? AND created_at >= ?{dry_clause}
+            WHERE group_id = ? AND created_at >= ? AND recalled = 0{dry_clause}
             """,
             (str(group_id), int(since_ts)),
         )
@@ -895,6 +993,7 @@ class MessageStore:
                 ),
                 "topic_id": (int(r["topic_id"]) if r["topic_id"] is not None else None),
                 "is_dry_run": bool(r["is_dry_run"]),
+                "recalled": bool(r["recalled"]),
             }
             for r in page_rows
         ]
@@ -969,7 +1068,8 @@ class MessageStore:
             FROM messages
             WHERE group_id IS NOT NULL
               AND role = 'assistant'
-              AND created_at >= ?{dry_clause}
+              AND created_at >= ?
+              AND recalled = 0{dry_clause}
             ORDER BY created_at ASC
             """,
             (int(since_ts),),

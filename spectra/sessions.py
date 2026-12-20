@@ -26,7 +26,7 @@ import aiosqlite
 from spectra.config import SessionConfig
 from spectra.db import Database
 from spectra.jev import JevClient
-from spectra.messages import MessageRecord, MessageStore
+from spectra.messages import MessageRecord, MessageStore, _parse_media_json
 from spectra.personas import validate_begin_dialogs
 from spectra.sanitizer import clean_assistant_text
 
@@ -94,8 +94,116 @@ _SESSION_COLUMNS = (
 )
 _MESSAGE_COLUMNS = (
     "id, group_id, user_id, sender_name, role, content, created_at, "
-    "platform_message_id, reply_to_message_id"
+    "platform_message_id, reply_to_message_id, media_json, recalled"
 )
+
+_DUPLICATE_MEDIA_TAG_INNER_RE = re.compile(
+    r"^(图片|梗图|表情包|擦边/色图)(?:\([^)\]]*\))?(?:\s*[:：]\s*(.*))?$",
+    re.DOTALL,
+)
+_DUPLICATE_IMAGE_SHORT_DESC_MAX_LEN = 24
+
+
+def _find_top_level_media_tag_spans(content: str) -> list[tuple[int, int, str, str]]:
+    """Return ``(start, end, kind, desc)`` for top-level media tags outside quotes."""
+    spans: list[tuple[int, int, str, str]] = []
+    i = 0
+    n = len(content)
+    while i < n:
+        if content[i] != "[":
+            i += 1
+            continue
+        depth = 0
+        end = -1
+        for j in range(i, n):
+            ch = content[j]
+            if ch == "[":
+                depth += 1
+            elif ch == "]":
+                depth -= 1
+                if depth == 0:
+                    end = j
+                    break
+        if end < 0:
+            break
+        inner = content[i + 1 : end]
+        if inner == "回复" or inner.startswith(("回复 ", "回复:", "回复：")):
+            i = end + 1
+            continue
+        match = _DUPLICATE_MEDIA_TAG_INNER_RE.match(inner)
+        if match is not None:
+            spans.append((i, end + 1, match.group(1), (match.group(2) or "").strip()))
+        i = end + 1
+    return spans
+
+
+def format_content_with_duplicate_image_tags(
+    content: str,
+    media: Sequence[Mapping[str, Any]] | None,
+    *,
+    sender_name: str,
+    seen_image_hashes: dict[str, str] | None,
+) -> str:
+    """Deterministically annotate repeat images within a visible context window.
+
+    Pure display-layer formatter: never mutates stored DB content. When a
+    ``sha256`` in ``media`` has already appeared earlier in the same window,
+    the corresponding top-level ``[图片/梗图/表情包: ...]`` tag is condensed into
+    a concise duplicate marker referencing the first sender. If ``media`` lacks
+    hashes or cannot be aligned 1-to-1 with top-level media tags, ``content``
+    is returned untouched.
+    """
+    if seen_image_hashes is None or not content or not media:
+        return content
+    media_items = [m for m in media if isinstance(m, Mapping)]
+    if not media_items:
+        return content
+
+    cur_sender = str(sender_name or "").strip()
+    spans = _find_top_level_media_tag_spans(content)
+    if len(spans) != len(media_items):
+        for item in media_items:
+            sha = str(item.get("sha256") or "").strip().lower()
+            if sha and sha not in seen_image_hashes:
+                seen_image_hashes[sha] = cur_sender
+        return content
+
+    parts: list[str] = []
+    cursor = 0
+    changed = False
+    for (start, end, kind, desc), item in zip(spans, media_items, strict=True):
+        sha = str(item.get("sha256") or "").strip().lower()
+        if not sha:
+            continue
+        if sha not in seen_image_hashes:
+            seen_image_hashes[sha] = cur_sender
+            continue
+        first_sender = seen_image_hashes[sha]
+        if first_sender and cur_sender and first_sender == cur_sender:
+            rel = "与前面同一张"
+        elif first_sender:
+            rel = f"与前面{first_sender}发的是同一张"
+        else:
+            rel = "与前面同一张"
+        if desc:
+            short_desc = (
+                desc
+                if len(desc) <= _DUPLICATE_IMAGE_SHORT_DESC_MAX_LEN
+                else desc[: _DUPLICATE_IMAGE_SHORT_DESC_MAX_LEN - 1] + "…"
+            )
+            replacement = f"[{kind}({rel}): {short_desc}]"
+        else:
+            replacement = f"[{kind}({rel})]"
+        parts.append(content[cursor:start])
+        parts.append(replacement)
+        cursor = end
+        changed = True
+
+    if not changed:
+        return content
+    parts.append(content[cursor:])
+    return "".join(parts)
+
 
 WEEKDAY_NAMES: tuple[str, ...] = (
     "Monday",
@@ -490,6 +598,9 @@ def format_director_dynamic_reminder(
 
 
 def _row_to_message(row: aiosqlite.Row) -> MessageRecord:
+    keys = row.keys()
+    raw_media = row["media_json"] if "media_json" in keys else "[]"
+    raw_recalled = row["recalled"] if "recalled" in keys else 0
     return MessageRecord(
         id=int(row["id"]),
         group_id=row["group_id"],
@@ -500,6 +611,8 @@ def _row_to_message(row: aiosqlite.Row) -> MessageRecord:
         created_at=int(row["created_at"]),
         platform_message_id=row["platform_message_id"],
         reply_to_message_id=row["reply_to_message_id"],
+        media=_parse_media_json(raw_media),
+        recalled=bool(raw_recalled),
     )
 
 
@@ -1212,7 +1325,11 @@ class SessionStore:
             return batch_min_id
 
         query_limit = self._config.lead_in_max_messages + 1
-        dry_clause = "" if include_dry_run else " AND is_dry_run = 0"
+        dry_clause = (
+            " AND recalled = 0"
+            if include_dry_run
+            else " AND is_dry_run = 0 AND recalled = 0"
+        )
         if group_id is not None:
             rows = await self._db.fetchall(
                 f"""
@@ -1268,7 +1385,14 @@ class SessionStore:
         """Fetch up to ``limit`` non-empty tail rows in ``[start_id, end_id]``."""
         if end_id < start_id or limit <= 0:
             return []
-        dry_clause = "" if include_dry_run else "\n                  AND is_dry_run = 0"
+        dry_clause = (
+            "\n                  AND recalled = 0"
+            if include_dry_run
+            else (
+                "\n                  AND is_dry_run = 0"
+                "\n                  AND recalled = 0"
+            )
+        )
         if group_id is not None:
             rows = await self._db.fetchall(
                 f"""
@@ -1779,7 +1903,11 @@ class SessionStore:
         include_dry_run: bool = False,
     ) -> list[MessageRecord]:
         """Fetch bounded active window messages in ascending ``id`` order."""
-        dry_clause = "" if include_dry_run else "AND is_dry_run = 0 "
+        dry_clause = (
+            "AND recalled = 0 "
+            if include_dry_run
+            else "AND is_dry_run = 0 AND recalled = 0 "
+        )
         if group_id is not None:
             if up_to_id is None:
                 sql = (
@@ -1831,7 +1959,11 @@ class SessionStore:
         explicit ``up_to_id``, also includes persisted ``role='assistant'``
         rows with ``id > up_to_id`` so PK-inverted replies remain visible.
         """
-        dry_clause = "" if include_dry_run else "AND is_dry_run = 0 "
+        dry_clause = (
+            "AND recalled = 0 "
+            if include_dry_run
+            else "AND is_dry_run = 0 AND recalled = 0 "
+        )
         if group_id is not None:
             if up_to_id is None:
                 sql = (
@@ -1874,12 +2006,24 @@ class SessionStore:
         rows = await self._db.fetchall(sql, params)
         return [_row_to_message(row) for row in rows]
 
-    def _format_message(self, rec: MessageRecord, *, is_group: bool) -> str:
+    def _format_message(
+        self,
+        rec: MessageRecord,
+        *,
+        is_group: bool,
+        seen_image_hashes: dict[str, str] | None = None,
+    ) -> str:
         content = rec.content
         if "[图片识别中]" in content:
             content = content.replace("[图片识别中]", "[图片]")
         if "[表情包识别中]" in content:
             content = content.replace("[表情包识别中]", "[表情包]")
+        content = format_content_with_duplicate_image_tags(
+            content,
+            rec.media,
+            sender_name=rec.sender_name,
+            seen_image_hashes=seen_image_hashes,
+        )
         if is_group and rec.role == "user":
             hh_mm = datetime.fromtimestamp(rec.created_at, tz=self._tz).strftime(
                 "%H:%M"
@@ -2072,6 +2216,7 @@ class SessionStore:
         user_block_timestamps: dict[int, int] = {}
 
         is_group = group_id is not None
+        seen_image_hashes: dict[str, str] = {}
         for rec in active:
             if rec.role == "assistant":
                 cleaned_content = clean_assistant_text(rec.content)
@@ -2083,7 +2228,11 @@ class SessionStore:
             else:
                 if not rec.content.strip():
                     continue
-                formatted = self._format_message(rec, is_group=is_group)
+                formatted = self._format_message(
+                    rec,
+                    is_group=is_group,
+                    seen_image_hashes=seen_image_hashes,
+                )
             if messages[-1]["role"] == rec.role:
                 messages[-1]["content"] = f"{messages[-1]['content']}\n{formatted}"
             else:
@@ -2251,7 +2400,11 @@ class SessionStore:
             )
 
         hard_sec = self._config.group_idle_reset_hard_hours * 3600.0
-        dry_clause = "" if include_dry_run else " AND is_dry_run = 0"
+        dry_clause = (
+            " AND recalled = 0"
+            if include_dry_run
+            else " AND is_dry_run = 0 AND recalled = 0"
+        )
         if pending_idle_reset_reason in ("idle_hard", "idle_no_active"):
             win_id = (
                 session.window_start_id
@@ -2474,6 +2627,7 @@ class SessionStore:
                 ]
             )
         prefix_len = len(messages)
+        seen_image_hashes: dict[str, str] = {}
         for rec in await self._fetch_range_messages(
             group_id=str(group_id).strip(),
             user_id="",
@@ -2489,7 +2643,11 @@ class SessionStore:
             else:
                 if not rec.content.strip():
                     continue
-                formatted = self._format_message(rec, is_group=True)
+                formatted = self._format_message(
+                    rec,
+                    is_group=True,
+                    seen_image_hashes=seen_image_hashes,
+                )
             if len(messages) > prefix_len and messages[-1]["role"] == rec.role:
                 messages[-1]["content"] = f"{messages[-1]['content']}\n{formatted}"
             else:

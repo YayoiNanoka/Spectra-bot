@@ -37,6 +37,8 @@ _DEFAULT_INTERVAL = (1.5, 3.5)
 _DEFAULT_LOG_BASE = 2.6
 _MEMBER_CACHE_MAX_SIZE = 4096
 _REPLY_SUMMARY_MAX_LEN = 200
+_REPLY_LOCAL_SUMMARY_MAX_LEN = 180
+_REPLY_CACHE_DOWNLOAD_TIMEOUT_SEC = 2.0
 _FORWARD_SUMMARY_MAX_LEN = 300
 _CARD_FIELD_MAX_LEN = 200
 _STICKER_SUB_TYPES = frozenset({1, 2, 3, 4, 7})
@@ -175,6 +177,18 @@ class InboundPokeEvent:
 
 
 @dataclass(slots=True, frozen=True)
+class GroupRecallEvent:
+    """Normalized inbound OneBot v11 ``group_recall`` notice event."""
+
+    self_id: str
+    group_id: str
+    user_id: str
+    operator_id: str
+    message_id: str
+    timestamp: int
+
+
+@dataclass(slots=True, frozen=True)
 class InboundMessage:
     """Normalized inbound OneBot v11 message persisted in :class:`MessageStore`.
 
@@ -267,6 +281,28 @@ def _truncate(text: str, max_len: int) -> str:
     if len(text) <= max_len:
         return text
     return text[:max_len] + "..."
+
+
+def _strip_leading_reply_prefix(text: str) -> str:
+    """Strip leading nested ``[回复 ...]`` blocks (supporting nested brackets)."""
+    s = text.lstrip()
+    while s.startswith("[回复"):
+        if len(s) > 3 and s[3] not in (" ", "]", ":", "："):
+            break
+        depth = 0
+        end_idx = -1
+        for idx, ch in enumerate(s):
+            if ch == "[":
+                depth += 1
+            elif ch == "]":
+                depth -= 1
+                if depth == 0:
+                    end_idx = idx
+                    break
+        if end_idx < 0:
+            break
+        s = s[end_idx + 1 :].lstrip()
+    return s
 
 
 def _join_tokens(tokens: list[tuple[bool, str]]) -> str:
@@ -586,6 +622,7 @@ class NapCatAdapter:
         on_message: Callable[[InboundMessage], Awaitable[None]] | None = None,
         *,
         on_poke: Callable[[InboundPokeEvent], Awaitable[None]] | None = None,
+        on_group_recall: Callable[[GroupRecallEvent], Awaitable[None]] | None = None,
         on_self_connected: Callable[[str], None] | None = None,
         recent_works_provider: (
             Callable[[str | None], Awaitable[Sequence[str]]] | None
@@ -600,6 +637,7 @@ class NapCatAdapter:
         self._captioner = captioner
         self._on_message = on_message
         self._on_poke = on_poke
+        self._on_group_recall = on_group_recall
         self._on_self_connected = on_self_connected
         self._recent_works_provider = recent_works_provider
         self._sleep = sleep_fn or asyncio.sleep
@@ -653,6 +691,10 @@ class NapCatAdapter:
         @self._bot.on_notice("group_ban")
         async def _on_group_ban(event: Mapping[str, Any]) -> None:
             await self.handle_group_ban_event(event)
+
+        @self._bot.on_notice("group_recall")
+        async def _on_group_recall(event: Mapping[str, Any]) -> None:
+            await self.handle_group_recall_event(event)
 
         @self._bot.on_meta_event("heartbeat")
         async def _on_heartbeat(event: Mapping[str, Any]) -> None:
@@ -806,24 +848,202 @@ class NapCatAdapter:
         self._cache_member_name(group_id, qq, name)
         return name
 
+    async def _lookup_cached_media_tag_for_quote(
+        self,
+        source: str,
+        *,
+        is_sticker: bool,
+    ) -> str | None:
+        """Resolve an image/sticker tag from local ``image_cache`` (zero VLM)."""
+        if not source or self._captioner is None:
+            return None
+        lookup_fn = getattr(self._captioner, "lookup_cached_tag", None)
+        if callable(lookup_fn):
+            try:
+                return await lookup_fn(
+                    source,
+                    is_sticker=is_sticker,
+                    nsfw_mode=self._config.vision.nsfw_mode,
+                    download_timeout_sec=_REPLY_CACHE_DOWNLOAD_TIMEOUT_SEC,
+                )
+            except Exception:
+                return None
+
+        # Compatibility fallback for minimal test doubles with try_cached_*.
+        if is_sticker:
+            probe = getattr(self._captioner, "try_cached_caption_with_media", None)
+            if callable(probe):
+                try:
+                    hit, caption, _, _ = await probe(source)
+                    if hit and caption:
+                        return f"[表情包: {caption}]"
+                except Exception:
+                    return None
+            return None
+
+        probe = getattr(self._captioner, "try_cached_analyze_with_media", None)
+        if callable(probe):
+            try:
+                hit, typed_res, _, _ = await probe(source)
+                if hit and typed_res is not None:
+                    return typed_res.format_tag(nsfw_mode=self._config.vision.nsfw_mode)
+            except Exception:
+                return None
+        return None
+
+    async def _summarize_segments_with_cache(
+        self,
+        segments: Any,
+        *,
+        max_len: int,
+    ) -> str:
+        """Summarize segments, restoring cached vision tags without calling VLM."""
+        if not isinstance(segments, list) or self._captioner is None:
+            return _summarize_segments(segments, max_len=max_len)
+
+        tokens: list[tuple[bool, str]] = []
+        for seg in segments:
+            if not isinstance(seg, Mapping):
+                continue
+            seg_type = str(seg.get("type") or "")
+            data = seg.get("data")
+            if not isinstance(data, Mapping):
+                data = {}
+
+            if seg_type == "text":
+                tokens.append((True, str(data.get("text") or "")))
+            elif seg_type == "markdown":
+                tokens.append(
+                    (True, str(data.get("content") or data.get("markdown") or ""))
+                )
+            elif seg_type == "image":
+                raw_sub_type = data.get("sub_type", 0)
+                try:
+                    sub_type = (
+                        int(raw_sub_type) if not isinstance(raw_sub_type, bool) else 0
+                    )
+                except (TypeError, ValueError):
+                    sub_type = 0
+                summary = str(data.get("summary") or "").strip()
+                emoji_id = str(data.get("emoji_id") or "").strip()
+                is_sticker = (
+                    (sub_type in _STICKER_SUB_TYPES)
+                    or bool(emoji_id)
+                    or (summary == "[动画表情]")
+                )
+                source = str(data.get("url") or data.get("file") or "").strip()
+                cached_tag = await self._lookup_cached_media_tag_for_quote(
+                    source,
+                    is_sticker=is_sticker,
+                )
+                if cached_tag:
+                    tokens.append((False, cached_tag))
+                else:
+                    tokens.append((False, "[图片]"))
+            elif seg_type == "mface":
+                source = str(data.get("url") or "").strip()
+                cached_tag = await self._lookup_cached_media_tag_for_quote(
+                    source,
+                    is_sticker=True,
+                )
+                if cached_tag:
+                    tokens.append((False, cached_tag))
+                else:
+                    tokens.append((False, "[表情]"))
+            elif seg_type == "at":
+                qq = str(data.get("qq") or "").strip()
+                if qq.lower() == "all":
+                    tokens.append((False, "@全体成员"))
+                elif qq:
+                    tokens.append((False, f"@{qq}"))
+            elif seg_type == "reply":
+                tokens.append((False, "[回复]"))
+            elif seg_type == "face":
+                tokens.append((False, "[表情]"))
+            elif seg_type == "record":
+                tokens.append((False, "[语音]"))
+            elif seg_type == "video":
+                tokens.append((False, "[视频]"))
+            elif seg_type == "file":
+                name = str(
+                    data.get("name") or data.get("file_name") or data.get("file") or ""
+                ).strip()
+                tokens.append((False, f"[文件: {name}]" if name else "[文件]"))
+            elif seg_type == "json":
+                tokens.append((False, _format_json_card(data)))
+            elif seg_type == "forward":
+                tokens.append((False, "[合并转发]"))
+
+        joined = " ".join(_join_tokens(tokens).split())
+        return _truncate(joined, max_len)
+
     async def _resolve_reply_segment(
         self,
         data: Mapping[str, Any],
         self_id: str,
         routing: dict[str, Any],
+        *,
+        group_id: str | None = None,
+        user_id: str = "",
     ) -> tuple[str, bool]:
         reply_id = data.get("id")
-        if reply_id is None or str(reply_id).strip() == "":
+        if reply_id is None or isinstance(reply_id, bool):
+            return "[回复]", False
+        reply_id_str = str(reply_id).strip()
+        if not reply_id_str:
             return "[回复]", False
 
+        # L1: Zero-latency local MessageStore lookup (restores already-captioned
+        # image/sticker tags and enforces recalled-message privacy).
+        if self._message_store is not None and (group_id is not None or user_id):
+            try:
+                db_id = await self._message_store.resolve_platform_message_id(
+                    platform_message_id=reply_id_str,
+                    group_id=group_id,
+                    user_id=user_id,
+                )
+                local_rec = (
+                    await self._message_store.get_message(db_id)
+                    if db_id is not None
+                    else None
+                )
+            except Exception:
+                local_rec = None
+
+            if local_rec is not None:
+                is_reply_to_bot = (local_rec.role == "assistant") or bool(
+                    self_id and str(local_rec.user_id) == self_id
+                )
+                reply_name = (
+                    str(
+                        local_rec.sender_name or local_rec.user_id or "未知用户"
+                    ).strip()
+                    or "未知用户"
+                )
+                if getattr(local_rec, "recalled", False):
+                    return f"[回复 {reply_name}: [已撤回]]", is_reply_to_bot
+                raw_local = str(local_rec.content or "")
+                has_pending_vision = (
+                    VISION_PENDING_IMAGE_TAG in raw_local
+                    or VISION_PENDING_STICKER_TAG in raw_local
+                )
+                if not has_pending_vision:
+                    stripped = _strip_leading_reply_prefix(raw_local)
+                    normalized = " ".join(stripped.split())
+                    summary = _truncate(normalized, _REPLY_LOCAL_SUMMARY_MAX_LEN)
+                    if summary:
+                        return f"[回复 {reply_name}: {summary}]", is_reply_to_bot
+                    return f"[回复 {reply_name}]", is_reply_to_bot
+
+        # L2: Fallback to OneBot get_msg + local image_cache SHA-256 lookup (no VLM).
         try:
             resp = await self._call_action(
                 "get_msg",
-                message_id=_maybe_int(str(reply_id)),
+                message_id=_maybe_int(reply_id_str),
                 **routing,
             )
         except Exception as exc:
-            logger.warning("Failed to fetch quoted message %s: %s", reply_id, exc)
+            logger.warning("Failed to fetch quoted message %s: %s", reply_id_str, exc)
             return "[回复]", False
 
         if not isinstance(resp, Mapping):
@@ -841,7 +1061,7 @@ class NapCatAdapter:
             or reply_sender_id
             or "未知用户"
         ).strip()
-        summary = _summarize_segments(
+        summary = await self._summarize_segments_with_cache(
             resp.get("message"),
             max_len=_REPLY_SUMMARY_MAX_LEN,
         )
@@ -1086,6 +1306,8 @@ class NapCatAdapter:
                         data,
                         self_id,
                         routing,
+                        group_id=group_id,
+                        user_id=user_id,
                     )
                     if replied_to_bot:
                         is_mentioned_bot = True
@@ -1749,6 +1971,85 @@ class NapCatAdapter:
             return None
 
         return None
+
+    async def handle_group_recall_event(
+        self,
+        event: Mapping[str, Any],
+    ) -> GroupRecallEvent | None:
+        """Process OneBot v11 ``group_recall`` notice events (supports negative IDs)."""
+        post_type = str(event.get("post_type") or "").strip().lower()
+        if post_type and post_type != "notice":
+            return None
+        notice_type = str(event.get("notice_type") or "").strip().lower()
+        if notice_type and notice_type != "group_recall":
+            return None
+
+        raw_group_id = event.get("group_id")
+        if raw_group_id is None or isinstance(raw_group_id, bool):
+            return None
+        group_id = str(raw_group_id).strip()
+        if not group_id or group_id == "0":
+            return None
+        if not self._config.access.is_group_allowed(group_id):
+            return None
+
+        raw_msg_id = event.get("message_id")
+        if raw_msg_id is None or isinstance(raw_msg_id, bool):
+            return None
+        message_id = str(raw_msg_id).strip()
+        if not message_id:
+            return None
+
+        raw_self_id = event.get("self_id")
+        self_id = (
+            str(raw_self_id).strip()
+            if raw_self_id is not None and not isinstance(raw_self_id, bool)
+            else (self._last_self_id or "")
+        )
+        if self_id:
+            self._notify_self_connected(self_id)
+
+        raw_user_id = event.get("user_id")
+        user_id = (
+            str(raw_user_id).strip()
+            if raw_user_id is not None and not isinstance(raw_user_id, bool)
+            else ""
+        )
+        raw_operator_id = event.get("operator_id")
+        operator_id = (
+            str(raw_operator_id).strip()
+            if raw_operator_id is not None and not isinstance(raw_operator_id, bool)
+            else ""
+        )
+        raw_time = event.get("time")
+        try:
+            timestamp = (
+                int(raw_time)
+                if raw_time is not None and not isinstance(raw_time, bool)
+                else int(self._wall_clock())
+            )
+        except (TypeError, ValueError):
+            timestamp = int(self._wall_clock())
+
+        recall_event = GroupRecallEvent(
+            self_id=self_id,
+            group_id=group_id,
+            user_id=user_id,
+            operator_id=operator_id,
+            message_id=message_id,
+            timestamp=timestamp,
+        )
+        if self._on_group_recall is not None:
+            try:
+                await self._on_group_recall(recall_event)
+            except Exception:
+                logger.exception(
+                    "Unhandled exception in on_group_recall callback "
+                    "(group=%s, message_id=%s)",
+                    group_id,
+                    message_id,
+                )
+        return recall_event
 
     def _expire_self_mute(self, gid: str) -> GroupMuteState | None:
         state = self._self_muted_groups.get(gid)
