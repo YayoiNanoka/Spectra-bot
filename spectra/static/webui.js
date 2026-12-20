@@ -7434,8 +7434,7 @@ function renderMemories() {
       const hasLegacyPublic = Boolean(
         (u.interaction_style && String(u.interaction_style).trim()) ||
           (u.topic_preferences && String(u.topic_preferences).trim()) ||
-          (u.relationship && String(u.relationship).trim()) ||
-          (u.recent_focus && String(u.recent_focus).trim())
+          (u.relationship && String(u.relationship).trim())
       );
       const legacyPrivate =
         u.private_notes && String(u.private_notes).trim()
@@ -7585,8 +7584,7 @@ function renderMemories() {
           grid.append(
             makeProfileField("互动风格", u.interaction_style),
             makeProfileField("话题偏好", u.topic_preferences),
-            makeProfileField("关系定位", u.relationship),
-            makeProfileField("近期关注", u.recent_focus)
+            makeProfileField("关系定位", u.relationship)
           );
           card.appendChild(grid);
         }

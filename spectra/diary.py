@@ -595,9 +595,9 @@ class DiaryStore:
         if not lines:
             return ""
         return (
-            "[近期日记印象]\n"
+            "【我这几天的日记印象】\n"
             + "\n".join(lines)
-            + "\n（以上仅为近几天的模糊印象；如需细节可调用 read_diary 工具。）"
+            + "\n（以上是我近几天的大致印象，想细看某天调用 read_diary。）"
         )
 
 
