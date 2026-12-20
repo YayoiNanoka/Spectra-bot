@@ -230,6 +230,12 @@
                   <span class="dry-run-label">全局 Dry-Run：关</span>
                 </button>
                 <button
+                  id="btn-chat-profile"
+                  type="button"
+                  class="btn btn-secondary btn-sm hidden"
+                  title="查看当前会话画像"
+                >群画像</button>
+                <button
                   id="chat-auto-refresh-toggle"
                   type="button"
                   class="btn btn-sm chat-auto-refresh-toggle is-active"
@@ -308,7 +314,7 @@
             <div class="chat-drawer-header">
               <div class="chat-drawer-title-group">
                 <div class="chat-drawer-title-row">
-                  <h3 class="chat-drawer-title">全链路 Trace 透视</h3>
+                  <h3 id="chat-drawer-title" class="chat-drawer-title">全链路 Trace 透视</h3>
                   <button id="btn-chat-trace-expand" class="btn btn-secondary btn-sm hidden" type="button" title="宽屏透视模型输入输出">&#10530; 放大查看</button>
                   <button id="btn-chat-copy-llm-msgs" class="btn btn-secondary btn-sm hidden" type="button">复制 LLM Messages</button>
                   <button id="btn-chat-drawer-close" class="icon-btn chat-drawer-close-btn" type="button" title="收起 Trace 面板" aria-label="收起 Trace 面板">&times;</button>
@@ -489,6 +495,13 @@
               <button id="memories-tab-users" class="toggle-btn" type="button" role="tab" aria-selected="false" data-mem-tab="users">用户画像</button>
             </div>
           </div>
+
+          <div
+            id="memory-group-pills"
+            class="memory-group-pills"
+            role="group"
+            aria-label="按群快捷切换"
+          ></div>
 
           <div class="logs-toolbar memory-toolbar">
             <select id="memory-group-filter" class="select-input memory-select" aria-label="按群号筛选">
@@ -1281,6 +1294,13 @@
       </div>
     </div>
   </div>
+
+  <div
+    id="chat-member-popover"
+    class="chat-member-popover hidden"
+    role="dialog"
+    aria-label="群友画像资料卡"
+  ></div>
 
   <div id="toast-container" class="toast-container" aria-live="polite"></div>
 

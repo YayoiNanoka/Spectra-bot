@@ -2710,6 +2710,9 @@ class MemoryStore:
         counts = await self.get_summary_counts()
         has_jargon = await self._table_exists("group_jargon")
         has_kb = (not has_jargon) and await self._table_exists("kb_entity")
+        has_messages = await self._table_exists("messages")
+
+        available_groups = await self._query_available_groups(has_messages=has_messages)
 
         jargon_gid_union = (
             "UNION SELECT group_id AS gid FROM group_jargon"
@@ -2720,11 +2723,24 @@ class MemoryStore:
                 else ""
             )
         )
+        msg_gid_union = (
+            """
+                UNION
+                SELECT group_id AS gid FROM messages
+                WHERE group_id IS NOT NULL
+                  AND length(trim(group_id)) > 0
+                  AND is_dry_run = 0
+                  AND recalled = 0
+            """
+            if has_messages
+            else ""
+        )
         gid_rows = await self._db.fetchall(
             f"""
             SELECT DISTINCT gid FROM (
                 SELECT group_id AS gid FROM group_profiles
                 {jargon_gid_union}
+                {msg_gid_union}
                 UNION
                 SELECT source_group_id AS gid FROM memory_items
                 WHERE source_group_id IS NOT NULL AND length(trim(source_group_id)) > 0
@@ -2917,54 +2933,170 @@ class MemoryStore:
                 for r in jrg_rows
             ]
 
-        # 4. user_profiles
-        usr_where: list[str] = []
-        usr_params: list[Any] = []
-        if norm_uid:
-            usr_where.append("user_id = ?")
-            usr_params.append(norm_uid)
-        if like_pat:
-            usr_where.append(
-                "(LOWER(user_id) LIKE ? ESCAPE '\\' "
-                "OR LOWER(aliases) LIKE ? ESCAPE '\\' "
-                "OR LOWER(brief_profile) LIKE ? ESCAPE '\\' "
-                "OR LOWER(detailed_profile) LIKE ? ESCAPE '\\' "
-                "OR LOWER(interaction_style) LIKE ? ESCAPE '\\' "
-                "OR LOWER(topic_preferences) LIKE ? ESCAPE '\\' "
-                "OR LOWER(relationship) LIKE ? ESCAPE '\\' "
-                "OR LOWER(private_notes) LIKE ? ESCAPE '\\')"
-            )
-            usr_params.extend([like_pat] * 8)
-        usr_sql = f"SELECT {_USER_PROFILE_COLUMNS} FROM user_profiles"
-        if usr_where:
-            usr_sql += " WHERE " + " AND ".join(usr_where)
-        usr_sql += " ORDER BY updated_at DESC LIMIT ?"
-        usr_params.append(norm_limit)
-        usr_rows = await self._db.fetchall(usr_sql, tuple(usr_params))
-        users = [
-            {
-                "user_id": str(r["user_id"]),
-                "aliases": list(_parse_aliases_json(r["aliases"])),
-                "brief_profile": str(r["brief_profile"]),
-                "detailed_profile": str(r["detailed_profile"]),
-                "interaction_style": str(r["interaction_style"]),
-                "topic_preferences": str(r["topic_preferences"]),
-                "relationship": str(r["relationship"]),
-                "private_notes": str(r["private_notes"]),
-                "updated_at": int(r["updated_at"]),
-                "affinity_score": int(r["affinity_score"]),
-                "affinity_locked": bool(r["affinity_locked"]),
-                "affinity_updated_at": (
-                    float(r["affinity_updated_at"])
-                    if r["affinity_updated_at"] is not None
-                    else None
-                ),
-            }
-            for r in usr_rows
-        ]
+        # 4. user_profiles (or group-scoped human speakers when group_id is provided)
+        users: list[dict[str, Any]] = []
+        if norm_gid:
+            if has_messages:
+                gm_where: list[str] = []
+                gm_params: list[Any] = [norm_gid]
+                if norm_uid:
+                    gm_where.append("gm.user_id = ?")
+                    gm_params.append(norm_uid)
+                if like_pat:
+                    gm_where.append(
+                        "(LOWER(gm.user_id) LIKE ? ESCAPE '\\' "
+                        "OR LOWER(COALESCE(gm.group_latest_name, '')) "
+                        "LIKE ? ESCAPE '\\' "
+                        "OR LOWER(COALESCE(up.aliases, '')) LIKE ? ESCAPE '\\' "
+                        "OR LOWER(COALESCE(up.brief_profile, '')) LIKE ? ESCAPE '\\' "
+                        "OR LOWER(COALESCE(up.interaction_style, '')) "
+                        "LIKE ? ESCAPE '\\' "
+                        "OR LOWER(COALESCE(up.topic_preferences, '')) "
+                        "LIKE ? ESCAPE '\\' "
+                        "OR LOWER(COALESCE(up.relationship, '')) LIKE ? ESCAPE '\\')"
+                    )
+                    gm_params.extend([like_pat] * 7)
+                gm_sql = """
+                    WITH ranked_msgs AS (
+                        SELECT
+                            user_id,
+                            sender_name,
+                            created_at,
+                            id,
+                            ROW_NUMBER() OVER (
+                                PARTITION BY user_id
+                                ORDER BY
+                                    CASE
+                                        WHEN length(trim(sender_name)) > 0 THEN 0
+                                        ELSE 1
+                                    END,
+                                    id DESC
+                            ) AS rn
+                        FROM messages
+                        WHERE group_id = ?
+                          AND role = 'user'
+                          AND is_dry_run = 0
+                          AND recalled = 0
+                          AND length(trim(user_id)) > 0
+                    ),
+                    group_members AS (
+                        SELECT
+                            user_id,
+                            COUNT(*) AS group_msg_count,
+                            MAX(created_at) AS group_last_active_at,
+                            MAX(
+                                CASE WHEN rn = 1 THEN sender_name ELSE '' END
+                            ) AS group_latest_name
+                        FROM ranked_msgs
+                        GROUP BY user_id
+                    )
+                    SELECT
+                        gm.user_id,
+                        gm.group_msg_count,
+                        gm.group_last_active_at,
+                        gm.group_latest_name,
+                        up.aliases,
+                        up.brief_profile,
+                        up.interaction_style,
+                        up.topic_preferences,
+                        up.relationship,
+                        up.updated_at,
+                        up.affinity_score,
+                        up.affinity_locked,
+                        up.affinity_updated_at
+                    FROM group_members gm
+                    LEFT JOIN user_profiles up ON up.user_id = gm.user_id
+                """
+                if gm_where:
+                    gm_sql += " WHERE " + " AND ".join(gm_where)
+                gm_sql += (
+                    " ORDER BY gm.group_last_active_at DESC, "
+                    "gm.group_msg_count DESC, gm.user_id ASC LIMIT ?"
+                )
+                gm_params.append(norm_limit)
+                gm_rows = await self._db.fetchall(gm_sql, tuple(gm_params))
+                for r in gm_rows:
+                    brief = str(r["brief_profile"] or "")
+                    users.append(
+                        {
+                            "user_id": str(r["user_id"]),
+                            "aliases": list(_parse_aliases_json(r["aliases"]))
+                            if r["aliases"]
+                            else [],
+                            "brief_profile": brief,
+                            "interaction_style": str(r["interaction_style"] or ""),
+                            "topic_preferences": str(r["topic_preferences"] or ""),
+                            "relationship": str(r["relationship"] or ""),
+                            "updated_at": int(r["updated_at"])
+                            if r["updated_at"] is not None
+                            else 0,
+                            "affinity_score": int(r["affinity_score"])
+                            if r["affinity_score"] is not None
+                            else 20,
+                            "affinity_locked": bool(r["affinity_locked"])
+                            if r["affinity_locked"] is not None
+                            else False,
+                            "affinity_updated_at": (
+                                float(r["affinity_updated_at"])
+                                if r["affinity_updated_at"] is not None
+                                else None
+                            ),
+                            "group_msg_count": int(r["group_msg_count"]),
+                            "group_last_active_at": int(r["group_last_active_at"]),
+                            "group_latest_name": str(r["group_latest_name"] or ""),
+                            "has_profile": bool(brief.strip()),
+                        }
+                    )
+        else:
+            usr_where: list[str] = []
+            usr_params: list[Any] = []
+            if norm_uid:
+                usr_where.append("user_id = ?")
+                usr_params.append(norm_uid)
+            if like_pat:
+                usr_where.append(
+                    "(LOWER(user_id) LIKE ? ESCAPE '\\' "
+                    "OR LOWER(aliases) LIKE ? ESCAPE '\\' "
+                    "OR LOWER(brief_profile) LIKE ? ESCAPE '\\' "
+                    "OR LOWER(detailed_profile) LIKE ? ESCAPE '\\' "
+                    "OR LOWER(interaction_style) LIKE ? ESCAPE '\\' "
+                    "OR LOWER(topic_preferences) LIKE ? ESCAPE '\\' "
+                    "OR LOWER(relationship) LIKE ? ESCAPE '\\' "
+                    "OR LOWER(private_notes) LIKE ? ESCAPE '\\')"
+                )
+                usr_params.extend([like_pat] * 8)
+            usr_sql = f"SELECT {_USER_PROFILE_COLUMNS} FROM user_profiles"
+            if usr_where:
+                usr_sql += " WHERE " + " AND ".join(usr_where)
+            usr_sql += " ORDER BY updated_at DESC LIMIT ?"
+            usr_params.append(norm_limit)
+            usr_rows = await self._db.fetchall(usr_sql, tuple(usr_params))
+            users = [
+                {
+                    "user_id": str(r["user_id"]),
+                    "aliases": list(_parse_aliases_json(r["aliases"])),
+                    "brief_profile": str(r["brief_profile"]),
+                    "detailed_profile": str(r["detailed_profile"]),
+                    "interaction_style": str(r["interaction_style"]),
+                    "topic_preferences": str(r["topic_preferences"]),
+                    "relationship": str(r["relationship"]),
+                    "private_notes": str(r["private_notes"]),
+                    "updated_at": int(r["updated_at"]),
+                    "has_profile": bool(str(r["brief_profile"]).strip()),
+                    "affinity_score": int(r["affinity_score"]),
+                    "affinity_locked": bool(r["affinity_locked"]),
+                    "affinity_updated_at": (
+                        float(r["affinity_updated_at"])
+                        if r["affinity_updated_at"] is not None
+                        else None
+                    ),
+                }
+                for r in usr_rows
+            ]
 
         return {
             "counts": counts,
+            "available_groups": available_groups,
             "filter_options": {
                 "group_ids": group_ids,
                 "user_ids": user_ids,
@@ -2974,6 +3106,241 @@ class MemoryStore:
             "jargon": jargon,
             "users": users,
         }
+
+    async def _query_available_groups(
+        self,
+        *,
+        has_messages: bool,
+    ) -> list[dict[str, Any]]:
+        """Merge ``group_profiles`` and active ``messages`` groups by recency."""
+        merged: dict[str, dict[str, Any]] = {}
+
+        gp_rows = await self._db.fetchall(
+            f"SELECT {_GROUP_PROFILE_COLUMNS} FROM group_profiles"
+        )
+        for r in gp_rows:
+            gid = str(r["group_id"] or "").strip()
+            if not gid:
+                continue
+            has_profile = any(
+                str(r[col] or "").strip()
+                for col in (
+                    "summary",
+                    "interaction_style",
+                    "frequent_topics",
+                    "taboos_and_boundaries",
+                    "member_notes",
+                )
+            )
+            merged[gid] = {
+                "group_id": gid,
+                "msg_count": 0,
+                "last_active_at": int(r["updated_at"] or 0),
+                "has_profile": has_profile,
+            }
+
+        if has_messages:
+            msg_rows = await self._db.fetchall(
+                """
+                SELECT
+                    group_id,
+                    COUNT(*) AS msg_count,
+                    MAX(created_at) AS last_active_at
+                FROM messages
+                WHERE group_id IS NOT NULL
+                  AND length(trim(group_id)) > 0
+                  AND is_dry_run = 0
+                  AND recalled = 0
+                GROUP BY group_id
+                """
+            )
+            for r in msg_rows:
+                gid = str(r["group_id"] or "").strip()
+                if not gid:
+                    continue
+                msg_count = int(r["msg_count"] or 0)
+                msg_last = int(r["last_active_at"] or 0)
+                existing = merged.get(gid)
+                if existing is None:
+                    merged[gid] = {
+                        "group_id": gid,
+                        "msg_count": msg_count,
+                        "last_active_at": msg_last,
+                        "has_profile": False,
+                    }
+                else:
+                    existing["msg_count"] = msg_count
+                    existing["last_active_at"] = max(
+                        int(existing["last_active_at"]),
+                        msg_last,
+                    )
+
+        result = list(merged.values())
+        result.sort(
+            key=lambda item: (
+                -int(item["last_active_at"]),
+                -int(item["msg_count"]),
+                str(item["group_id"]),
+            )
+        )
+        return result
+
+    async def get_webui_group_profile_detail(
+        self,
+        group_id: str,
+    ) -> dict[str, Any]:
+        """Return group profile plus group human speaker profile stats for WebUI."""
+        norm_gid = str(group_id or "").strip()
+        row = await self._db.fetchone(
+            f"SELECT {_GROUP_PROFILE_COLUMNS} FROM group_profiles WHERE group_id = ?",
+            (norm_gid,),
+        )
+        profile: dict[str, Any] | None = None
+        if row is not None:
+            profile = {
+                "group_id": str(row["group_id"]),
+                "summary": str(row["summary"]),
+                "interaction_style": str(row["interaction_style"]),
+                "frequent_topics": str(row["frequent_topics"]),
+                "taboos_and_boundaries": str(row["taboos_and_boundaries"]),
+                "member_notes": str(row["member_notes"]),
+                "updated_at": int(row["updated_at"]),
+            }
+
+        member_total = 0
+        profiled_member_count = 0
+        if await self._table_exists("messages"):
+            stat_row = await self._db.fetchone(
+                """
+                WITH speakers AS (
+                    SELECT DISTINCT user_id
+                    FROM messages
+                    WHERE group_id = ?
+                      AND role = 'user'
+                      AND is_dry_run = 0
+                      AND recalled = 0
+                      AND length(trim(user_id)) > 0
+                )
+                SELECT
+                    COUNT(*) AS member_total,
+                    SUM(
+                        CASE
+                            WHEN up.brief_profile IS NOT NULL
+                             AND length(trim(up.brief_profile)) > 0
+                            THEN 1
+                            ELSE 0
+                        END
+                    ) AS profiled_member_count
+                FROM speakers s
+                LEFT JOIN user_profiles up ON up.user_id = s.user_id
+                """,
+                (norm_gid,),
+            )
+            if stat_row is not None:
+                member_total = int(stat_row["member_total"] or 0)
+                profiled_member_count = int(stat_row["profiled_member_count"] or 0)
+
+        return {
+            "group_id": norm_gid,
+            "profile": profile,
+            "member_total": member_total,
+            "profiled_member_count": profiled_member_count,
+        }
+
+    async def get_webui_user_profile_detail(
+        self,
+        user_id: str,
+        *,
+        scope: str = "group",
+        group_id: str = "",
+    ) -> dict[str, Any]:
+        """Return user profile payload for WebUI with strict group/private scoping."""
+        norm_uid = str(user_id or "").strip()
+        norm_scope = (
+            "private" if str(scope or "").strip().lower() == "private" else "group"
+        )
+        norm_gid = str(group_id or "").strip()
+
+        row = await self._db.fetchone(
+            f"SELECT {_USER_PROFILE_COLUMNS} FROM user_profiles WHERE user_id = ?",
+            (norm_uid,),
+        )
+        brief_profile = str(row["brief_profile"]) if row is not None else ""
+        payload: dict[str, Any] = {
+            "user_id": norm_uid,
+            "aliases": list(_parse_aliases_json(row["aliases"]))
+            if row is not None
+            else [],
+            "brief_profile": brief_profile,
+            "interaction_style": str(row["interaction_style"])
+            if row is not None
+            else "",
+            "topic_preferences": str(row["topic_preferences"])
+            if row is not None
+            else "",
+            "relationship": str(row["relationship"]) if row is not None else "",
+            "updated_at": int(row["updated_at"]) if row is not None else 0,
+            "has_profile": bool(brief_profile.strip()),
+            "affinity_score": int(row["affinity_score"]) if row is not None else 20,
+            "affinity_locked": bool(row["affinity_locked"])
+            if row is not None
+            else False,
+            "affinity_updated_at": (
+                float(row["affinity_updated_at"])
+                if row is not None and row["affinity_updated_at"] is not None
+                else None
+            ),
+        }
+        if norm_scope == "private":
+            payload["detailed_profile"] = (
+                str(row["detailed_profile"]) if row is not None else ""
+            )
+
+        if norm_gid:
+            group_msg_count = 0
+            group_last_active_at = 0
+            group_latest_name = ""
+            if await self._table_exists("messages"):
+                stat_row = await self._db.fetchone(
+                    """
+                    SELECT
+                        COUNT(*) AS group_msg_count,
+                        MAX(created_at) AS group_last_active_at
+                    FROM messages
+                    WHERE group_id = ?
+                      AND user_id = ?
+                      AND role = 'user'
+                      AND is_dry_run = 0
+                      AND recalled = 0
+                    """,
+                    (norm_gid, norm_uid),
+                )
+                if stat_row is not None:
+                    group_msg_count = int(stat_row["group_msg_count"] or 0)
+                    group_last_active_at = int(stat_row["group_last_active_at"] or 0)
+                name_row = await self._db.fetchone(
+                    """
+                    SELECT sender_name
+                    FROM messages
+                    WHERE group_id = ?
+                      AND user_id = ?
+                      AND role = 'user'
+                      AND is_dry_run = 0
+                      AND recalled = 0
+                      AND length(trim(sender_name)) > 0
+                    ORDER BY id DESC
+                    LIMIT 1
+                    """,
+                    (norm_gid, norm_uid),
+                )
+                if name_row is not None:
+                    group_latest_name = str(name_row["sender_name"] or "")
+            payload["group_id"] = norm_gid
+            payload["group_msg_count"] = group_msg_count
+            payload["group_last_active_at"] = group_last_active_at
+            payload["group_latest_name"] = group_latest_name
+
+        return payload
 
 
 def format_jargon_reminder(
