@@ -257,10 +257,28 @@ class TopicStore:
         recalled_clause = "" if include_recalled else " AND recalled = 0"
         rows = await self._db.fetchall(
             f"SELECT {_MCOLS} FROM messages WHERE group_id = ? AND topic_id = ?"
-            f"{dry_clause}{recalled_clause} ORDER BY id ASC LIMIT ?",
+            f"{dry_clause}{recalled_clause} ORDER BY id DESC LIMIT ?",
             (str(group_id).strip(), int(topic_id), cap),
         )
+        rows.reverse()
         return [_row_to_record(r) for r in rows]
+
+    async def list_archived_unconsolidated_topics(
+        self,
+        *,
+        min_ended_at: int,
+        limit: int = 20,
+    ) -> list[TopicRecord]:
+        """List recent archived topics that have not been consolidated yet."""
+        if (cap := max(0, int(limit))) == 0:
+            return []
+        rows = await self._db.fetchall(
+            f"SELECT {_TCOLS} FROM topics "
+            "WHERE status = 'archived' AND consolidated = 0 AND ended_at >= ? "
+            "ORDER BY ended_at DESC, id DESC LIMIT ?",
+            (int(min_ended_at), cap),
+        )
+        return [_to_topic(r) for r in rows]
 
     async def mark_consolidated(self, topic_id: int) -> bool:
         res = await self._db.execute(

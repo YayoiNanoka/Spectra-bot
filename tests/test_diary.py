@@ -310,7 +310,9 @@ async def test_fuzzy_impression_forgetting_curve_and_privacy(tmp_path: Path) -> 
             group_id="100", is_owner=False, today_date="2026-05-20"
         )
         assert (
-            "[近期日记印象]" in gb and "昨天阳光很好" in gb and "秘密心事XYZ" not in gb
+            "【我这几天的日记印象】" in gb
+            and "昨天阳光很好" in gb
+            and "秘密心事XYZ" not in gb
         )
         assert "五天普通" in gb and "普通五天正文不展开" not in gb
         assert "五天重要片段保留正文" in gb and "十天普通" not in gb

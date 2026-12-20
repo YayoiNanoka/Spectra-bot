@@ -1892,11 +1892,42 @@ class SpectraBot:
                 name="spectra-nightly-group-reset",
             )
 
+            if (
+                self._consolidator is not None
+                and self._topic_store is not None
+                and self._config.memory.enabled
+                and self._config.memory.consolidation_enabled
+            ):
+                backfill_task = asyncio.create_task(
+                    self._run_startup_topic_backfill(),
+                    name="spectra-startup-topic-backfill",
+                )
+                self._bg_tasks.add(backfill_task)
+                backfill_task.add_done_callback(self._bg_tasks.discard)
+
             self._started = True
             self._started_at = float(self._wall_clock_fn())
         except BaseException:
             await self.close()
             raise
+
+    async def _run_startup_topic_backfill(self) -> None:
+        """Backfill recent archived unconsolidated topics without blocking start()."""
+        if self._consolidator is None or self._topic_store is None:
+            return
+        try:
+            await self._consolidator.backfill_unconsolidated_topics(
+                self._topic_store,
+                max_age_days=7,
+                limit=20,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning(
+                "Failed to backfill unconsolidated archived topics on startup.",
+                exc_info=True,
+            )
 
     async def _handle_daily_diary_created(self, daily: DailyDiaryRecord) -> None:
         """Sync QQ signature from a new daily diary then notify any external hook."""

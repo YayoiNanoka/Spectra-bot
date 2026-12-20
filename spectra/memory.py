@@ -536,8 +536,6 @@ def _extract_public_brief_text(profile: PublicUserProfile) -> str:
         parts.append(f"话题偏好：{profile.topic_preferences.strip()}")
     if profile.relationship.strip():
         parts.append(f"关系：{profile.relationship.strip()}")
-    if profile.recent_focus.strip():
-        parts.append(f"近期关注：{profile.recent_focus.strip()}")
     return "；".join(parts)
 
 
@@ -1613,8 +1611,6 @@ class MemoryStore:
             lines.append(f"- 话题偏好：{profile.topic_preferences}")
         if profile.relationship:
             lines.append(f"- 关系定位：{profile.relationship}")
-        if profile.recent_focus:
-            lines.append(f"- 近期关注：{profile.recent_focus}")
         if profile.private_notes:
             lines.append(f"- 私聊备注：{profile.private_notes}")
         return "## 当前私聊对象画像\n" + "\n".join(lines) if lines else ""
@@ -1703,8 +1699,6 @@ class MemoryStore:
             parts.append(f"话题偏好：{profile.topic_preferences}")
         if profile.relationship:
             parts.append(f"关系：{profile.relationship}")
-        if profile.recent_focus:
-            parts.append(f"近期关注：{profile.recent_focus}")
         return f"- 用户 {profile.user_id}：{'；'.join(parts)}" if parts else ""
 
     async def add_profile_observation(
@@ -2938,10 +2932,9 @@ class MemoryStore:
                 "OR LOWER(interaction_style) LIKE ? ESCAPE '\\' "
                 "OR LOWER(topic_preferences) LIKE ? ESCAPE '\\' "
                 "OR LOWER(relationship) LIKE ? ESCAPE '\\' "
-                "OR LOWER(recent_focus) LIKE ? ESCAPE '\\' "
                 "OR LOWER(private_notes) LIKE ? ESCAPE '\\')"
             )
-            usr_params.extend([like_pat] * 9)
+            usr_params.extend([like_pat] * 8)
         usr_sql = f"SELECT {_USER_PROFILE_COLUMNS} FROM user_profiles"
         if usr_where:
             usr_sql += " WHERE " + " AND ".join(usr_where)
@@ -2957,7 +2950,6 @@ class MemoryStore:
                 "interaction_style": str(r["interaction_style"]),
                 "topic_preferences": str(r["topic_preferences"]),
                 "relationship": str(r["relationship"]),
-                "recent_focus": str(r["recent_focus"]),
                 "private_notes": str(r["private_notes"]),
                 "updated_at": int(r["updated_at"]),
                 "affinity_score": int(r["affinity_score"]),

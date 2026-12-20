@@ -271,6 +271,8 @@ class MemoryConsolidator:
         self._session_lock_refs: dict[str, int] = {}
         self._session_tails: dict[str, asyncio.Task[ConsolidationResult | None]] = {}
         self._tasks: set[asyncio.Task[ConsolidationResult | None]] = set()
+        self._global_sem = asyncio.Semaphore(2)
+        self._enqueued_topic_ids: set[int] = set()
         self._cleanup_lock = asyncio.Lock()
         self._last_cleanup_monotonic: float | None = None
         self._closed = False
@@ -343,8 +345,9 @@ class MemoryConsolidator:
             return
         sk = str(getattr(topic, "session_key", "") or "").strip()
         tid = int(getattr(topic, "id", 0))
-        if not sk or tid <= 0:
+        if not sk or tid <= 0 or tid in self._enqueued_topic_ids:
             return
+        self._enqueued_topic_ids.add(tid)
         prev = self._session_tails.get(sk)
         task: asyncio.Task[ConsolidationResult | None] = asyncio.create_task(
             self._run_enqueued_topic(topic, topic_store, prev),
@@ -355,10 +358,55 @@ class MemoryConsolidator:
 
         def _cleanup(done: asyncio.Task[ConsolidationResult | None]) -> None:
             self._tasks.discard(done)
+            self._enqueued_topic_ids.discard(tid)
             if self._session_tails.get(sk) is done:
                 self._session_tails.pop(sk, None)
 
         task.add_done_callback(_cleanup)
+
+    async def backfill_unconsolidated_topics(
+        self,
+        topic_store: Any,
+        *,
+        max_age_days: int = 7,
+        limit: int = 20,
+    ) -> int:
+        """Enqueue recent archived unconsolidated topics for consolidation."""
+        if (
+            self._closed
+            or not self._config.memory.enabled
+            or not self._config.memory.consolidation_enabled
+        ):
+            return 0
+        days = max(0, int(max_age_days))
+        cap = max(0, int(limit))
+        if cap == 0:
+            return 0
+        min_ended_at = int(self._time_fn()) - days * 86400
+        topics = await topic_store.list_archived_unconsolidated_topics(
+            min_ended_at=min_ended_at,
+            limit=cap,
+        )
+        enqueued = 0
+        for topic in topics:
+            if self._closed:
+                break
+            tid = int(getattr(topic, "id", 0))
+            sk = str(getattr(topic, "session_key", "") or "").strip()
+            if not sk or tid <= 0 or tid in self._enqueued_topic_ids:
+                continue
+            self.enqueue_topic(topic, topic_store=topic_store)
+            if tid in self._enqueued_topic_ids:
+                enqueued += 1
+        if enqueued > 0:
+            logger.info(
+                "Backfilled %d unconsolidated archived topic(s) "
+                "(max_age_days=%d, limit=%d).",
+                enqueued,
+                days,
+                cap,
+            )
+        return enqueued
 
     async def _run_enqueued_topic(
         self,
@@ -366,30 +414,34 @@ class MemoryConsolidator:
         topic_store: Any,
         prev_task: asyncio.Task[ConsolidationResult | None] | None,
     ) -> ConsolidationResult | None:
-        if prev_task is not None and not prev_task.done():
-            ev = asyncio.Event()
-            prev_task.add_done_callback(lambda _: ev.set())
-            await ev.wait()
+        tid = int(getattr(topic, "id", 0))
         try:
-            sk = str(topic.session_key).strip()
-            gid = sk[6:] if sk.startswith("group:") else sk
-            recs = await topic_store.get_topic_messages(
-                gid,
-                int(topic.id),
-                limit=max(200, self._config.memory.consolidation_max_messages),
-            )
-            return await self.consolidate_topic(
-                topic, recs, on_done=topic_store.mark_consolidated
-            )
+            if prev_task is not None and not prev_task.done():
+                ev = asyncio.Event()
+                prev_task.add_done_callback(lambda _: ev.set())
+                await ev.wait()
+            async with self._global_sem:
+                sk = str(topic.session_key).strip()
+                gid = sk[6:] if sk.startswith("group:") else sk
+                recs = await topic_store.get_topic_messages(
+                    gid,
+                    tid,
+                    limit=max(200, self._config.memory.consolidation_max_messages),
+                )
+                return await self.consolidate_topic(
+                    topic, recs, on_done=topic_store.mark_consolidated
+                )
         except asyncio.CancelledError:
             raise
         except Exception:
             logger.exception(
                 "Background topic consolidation failed (session=%s, topic_id=%s).",
                 getattr(topic, "session_key", ""),
-                getattr(topic, "id", 0),
+                tid,
             )
             return None
+        finally:
+            self._enqueued_topic_ids.discard(tid)
 
     async def handle_episode_closed(self, episode: ClosedEpisode) -> None:
         """Async callback adapter forwarding ``episode`` to :meth:`enqueue`."""
@@ -405,7 +457,8 @@ class MemoryConsolidator:
             prev_task.add_done_callback(lambda _: prev_done.set())
             await prev_done.wait()
         try:
-            return await self.consolidate_episode(episode)
+            async with self._global_sem:
+                return await self.consolidate_episode(episode)
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -444,6 +497,7 @@ class MemoryConsolidator:
                 await asyncio.gather(*pending, return_exceptions=True)
         self._tasks.clear()
         self._session_tails.clear()
+        self._enqueued_topic_ids.clear()
 
     def _format_transcript(
         self,

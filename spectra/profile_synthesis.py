@@ -12,7 +12,7 @@ from datetime import date, datetime, timedelta
 from typing import Any, Self
 from zoneinfo import ZoneInfo
 
-from spectra.affinity import parse_affinity_delta
+from spectra.affinity import parse_affinity_delta, resolve_user_affinity
 from spectra.config import DEFAULT_GROUP_PROFILE_SYNTHESIS_PROMPT as _DEF_GRP
 from spectra.config import DEFAULT_PRIVATE_PROFILE_SYNTHESIS_PROMPT as _DEF_PRIV
 from spectra.config import AppConfig
@@ -45,9 +45,26 @@ class ProfileSynthesisReport:
     observations_consumed: int = 0
 
 
+_SENTENCE_END_PUNCT = frozenset("。！？；!?;")
+_CLAUSE_PUNCT = frozenset("，、,：:")
+
+
 def _trunc(text: str, limit: int) -> str:
     s = text.strip()
-    return s if len(s) <= limit else s[:limit].rstrip()
+    if limit <= 0:
+        return ""
+    if len(s) <= limit:
+        return s
+    floor = int(limit * 0.7)
+    for end in range(limit, max(0, floor - 1), -1):
+        if end > 0 and s[end - 1] in _SENTENCE_END_PUNCT:
+            return s[:end].rstrip()
+    for idx in range(limit - 1, max(0, floor - 1) - 1, -1):
+        if idx >= 0 and s[idx] in _CLAUSE_PUNCT:
+            head = s[:idx].rstrip()
+            if head and len(head) + 1 <= limit:
+                return f"{head}。"
+    return s[:limit].rstrip()
 
 
 class ProfileSynthesisManager:
@@ -142,6 +159,60 @@ class ProfileSynthesisManager:
             logger.warning("Profile synthesis LLM failed (%s): %s", skey, exc)
             return None
         return _parse_json_object(resp.content)
+
+    async def _resolve_affinity_tier_label(self, uid: str) -> str:
+        snap = await resolve_user_affinity(
+            uid,
+            memory_store=self._mem,
+            access_config=self._cfg.access,
+            affinity_config=self._cfg.affinity,
+        )
+        return snap.tier_label
+
+    async def _fit_profile_text(
+        self,
+        text: str,
+        limit: int,
+        *,
+        kind: str,
+        session_key: str,
+    ) -> str:
+        """Fit profile text into ``limit`` via 1-shot compress + sentence trunc."""
+        s = text.strip()
+        if limit <= 0:
+            return ""
+        if len(s) <= limit:
+            return s
+        sys_p = (
+            f"请将下方 {kind} 画像文本精简压缩至不超过 {limit} 字。"
+            "要求：保留全部核心槽位（包括【跟我相处】如有）与关键事实，语句完整自然不留半句，"
+            "只输出压缩后的纯文本，不要包含 Markdown 代码块、引号或任何额外说明。"
+        )
+        msgs = [{"role": "system", "content": sys_p}, {"role": "user", "content": s}]
+        candidate = s
+        try:
+            resp = await complete_with_overrides(
+                self._llm,
+                msgs,
+                effort="default",
+                session_key=session_key,
+                scene="profile_compress",
+                reasoning_effort_override="none",
+                timeout_sec=self._cfg.memory.consolidation_timeout_sec,
+            )
+            compressed = (resp.content or "").strip()
+            if compressed:
+                candidate = compressed
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning(
+                "Profile compress LLM failed (%s, kind=%s): %s",
+                session_key,
+                kind,
+                exc,
+            )
+        return _trunc(candidate, limit)
 
     async def _apply_affinity_delta(
         self,
@@ -264,6 +335,9 @@ class ProfileSynthesisManager:
                     "aliases": list(pub.aliases) if pub else [],
                     "observed_aliases": obs_als[uid],
                     "existing_brief_profile": existing_brief,
+                    "current_affinity_tier": await self._resolve_affinity_tier_label(
+                        uid
+                    ),
                     "observations": [o.note for o in uo],
                 }
             )
@@ -308,9 +382,16 @@ class ProfileSynthesisManager:
         raw_gp = parsed.get("group_profile")
         has_gp = isinstance(raw_gp, str) and bool(raw_gp.strip())
         if has_gp:
+            with model_call_scope(trace_id=None, session_key=f"group:{gid}"):
+                fitted_gp = await self._fit_profile_text(
+                    raw_gp,
+                    gl,
+                    kind="group_profile",
+                    session_key=f"spectra:profile_compress:g:{gid}",
+                )
             await self._mem.upsert_group_profile_summary(
                 gid,
-                _trunc(raw_gp, gl),
+                fitted_gp,
                 last_source_msg_id=max(last_id, max_id),
                 now=now_ts,
             )
@@ -324,7 +405,14 @@ class ProfileSynthesisManager:
             if isinstance(uid, str) and isinstance(brief, str) and brief.strip():
                 nuid = uid.strip()
                 if nuid in sel_uids:
-                    als, bt = obs_als.get(nuid, ()), _trunc(brief, bl)
+                    with model_call_scope(trace_id=None, session_key=f"group:{gid}"):
+                        bt = await self._fit_profile_text(
+                            brief,
+                            bl,
+                            kind="brief_profile",
+                            session_key=f"spectra:profile_compress:g:{gid}:u:{nuid}",
+                        )
+                    als = obs_als.get(nuid, ())
                     await self._mem.upsert_user_brief_profile(
                         nuid, bt, add_aliases=als, last_msg_id=max_id, now=now_ts
                     )
@@ -370,6 +458,7 @@ class ProfileSynthesisManager:
                 cur.detailed_profile or cur.private_notes if cur else ""
             ),
             "public_brief_profile_readonly": cur.brief_profile if cur else "",
+            "current_affinity_tier": await self._resolve_affinity_tier_label(uid),
             "private_observations": [o.note for o in p_obs],
             "user_memories": [
                 {"kind": x.kind, "content": x.content, "visibility": x.visibility}
@@ -392,8 +481,15 @@ class ProfileSynthesisManager:
         raw_det = parsed.get("detailed_profile") if parsed else None
         if not isinstance(raw_det, str) or not raw_det.strip():
             return False, 0
+        with model_call_scope(trace_id=None, session_key=f"private:{uid}"):
+            fitted_det = await self._fit_profile_text(
+                raw_det,
+                dl,
+                kind="detailed_profile",
+                session_key=f"spectra:profile_compress:p:{uid}",
+            )
         await self._mem.upsert_user_detailed_profile(
-            uid, _trunc(raw_det, dl), last_msg_id=max(last_id, max_id), now=now_ts
+            uid, fitted_det, last_msg_id=max(last_id, max_id), now=now_ts
         )
         if parsed is not None:
             await self._apply_affinity_delta(

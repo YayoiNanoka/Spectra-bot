@@ -164,7 +164,8 @@ async def test_user_profile_aliases_and_physical_private_notes_isolation() -> No
         assert "直爽" in hint
         assert "Rust、摄影" in hint
         assert "老朋友" in hint
-        assert "准备面试" in hint
+        assert "准备面试" not in hint
+        assert "近期关注" not in hint
         assert "绝密私聊心事_SECRET_XYZ" not in hint
         assert "300" not in hint
 

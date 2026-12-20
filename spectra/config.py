@@ -301,7 +301,7 @@ DEFAULT_GROUP_MEMORY_EXTRACT_PROMPT = (
     '{"memory_ops":[{"action":"add","kind":"fact|preference|event|promise","content":"原子化陈述","owner_user_id":"QQ或null","visibility":"public|group_only","confidence":0.75,"event_time":"YYYY-MM-DD或null"},{"action":"reinforce","target_id":123},{"action":"supersede","target_id":123,"kind":"...","content":"...","owner_user_id":"...","visibility":"public|group_only","confidence":0.85,"event_time":"YYYY-MM-DD或null"}],"jargon_ops":[{"term":"黑话或外部词","meaning":"释义（public_ref可为空）","kind":"group_term|public_ref","track":"anchor|usage","anchor_msg_id":123,"quotes":[{"quote":"逐字原文片段(2-30字)","user_id":"QQ","msg_id":123}],"aliases":["别名"]}]}\n'  # noqa: E501
     "四类 kind：fact（稳定事实）、preference（稳定喜好/忌口）、event（重要经历/动态）、promise（明确约定）。\n"  # noqa: E501
     "原子化 content：严禁含日期前缀（2026-04-20）、场景前缀（在群里/在本群）或类型方括号（[偏好]）。错误：`2026-04-20 在群里表示 [偏好] 小明喜欢喝拿铁`；正确：`小明喜欢喝冰美式和拿铁`。\n"  # noqa: E501
-    "称谓规范：提取出的长期记忆若涉及角色本人，统一使用「{persona_name}」或自然人称，严禁往记忆库中写入 AI/Bot 等机械称谓。\n"  # noqa: E501
+    "称谓规范：仅涉及群友与你本人直接互动的事件或约定，使用第一人称「我」（如「小明跟我约好周末一起看比赛」）；涉及其他群友自己的事严格保留对方名字防串号；严禁往记忆库中写入 AI/Bot 等机械称谓。\n"  # noqa: E501
     "身份边界：对话中仅标注「{persona_name}(你)」的是你自己的发言，其他任何群友哪怕昵称/外号/画风与你相近，其发言、战绩与经历都绝不属于你，严禁认领或混淆。\n"  # noqa: E501
     "严格拒绝写入：寒暄与短应答（早安/嗯/好/666/哈哈/草）、纯表情包、玩笑/反讽/玩梗/RP、未证实传闻、一时念头（好困/想吃煎蛋）、纯转发新闻卡片、一次性灌水刷屏、临时状态泛化为永久性格、以及角色「{persona_name}」自己的发言或承诺。\n"  # noqa: E501
     '约束：owner_user_id 仅限本片段人类发言人；visibility 仅 "public"（跨群且有 owner）或 "group_only"；target_id 来自已有活跃记忆；相对时间换算为 YYYY-MM-DD 写入 event_time。\n'  # noqa: E501
@@ -316,7 +316,7 @@ DEFAULT_PRIVATE_MEMORY_EXTRACT_PROMPT = (
     "必须**只输出一个合法 JSON 对象**（无 Markdown 代码块）：\n"
     '{"memory_ops":[{"action":"add","kind":"fact|preference|event|promise","content":"原子化陈述","owner_user_id":"私聊对象QQ","visibility":"private","confidence":0.75,"event_time":"YYYY-MM-DD或null"},{"action":"reinforce","target_id":123},{"action":"supersede","target_id":123,"kind":"...","content":"...","owner_user_id":"私聊对象QQ","visibility":"private","confidence":0.85,"event_time":"YYYY-MM-DD或null"}]}\n'  # noqa: E501
     "四类 kind：fact、preference、event、promise。原子化 content 严禁含日期、场景前缀（在私聊中）或类型方括号（[偏好]）。错误：`2026-04-20 在私聊中提到 [事件] 下周去面试`；正确：`下周三要去参加后端开发面试`。\n"  # noqa: E501
-    "称谓规范：提取出的长期记忆若涉及角色本人，统一使用「{persona_name}」或自然人称，严禁往记忆库中写入 AI/Bot 等机械称谓。\n"  # noqa: E501
+    "称谓规范：仅涉及私聊对象与你本人直接互动的事件或约定，使用第一人称「我」（如「他跟我约好周末一起看比赛」）；涉及对方自己或他人的事保持对应称呼防串号；严禁往记忆库中写入 AI/Bot 等机械称谓。\n"  # noqa: E501
     "身份边界：对话中仅标注「{persona_name}(你)」的是你自己的发言，切勿与私聊对象的发言、经历混淆或认领。\n"  # noqa: E501
     "严格拒绝写入：寒暄与短应答（嗯/好/哈哈）、纯表情包、玩笑/反讽/RP、未证实传闻、一时念头（好困/想吃煎蛋）、纯转发卡片、临时状态泛化为永久习惯、以及角色「{persona_name}」自己的发言或承诺。\n"  # noqa: E501
     '约束：所有新增/替换记忆均为 visibility="private"；target_id 来自已有活跃记忆；相对时间换算为 YYYY-MM-DD 写入 event_time。'  # noqa: E501
@@ -327,7 +327,9 @@ DEFAULT_PRIVATE_CONSOLIDATION_PROMPT = DEFAULT_PRIVATE_MEMORY_EXTRACT_PROMPT
 DEFAULT_GROUP_OBSERVATION_PROMPT = (
     "你是角色「{persona_name}」的后台画像观察记录员（群聊模式）。\n"
     "基于上下文 A 的群聊片段，记录群整体观察与有信号的发言人公开观察（路人省略），只输出合法 JSON：\n"  # noqa: E501
-    '{"group_note":"≤60字群氛围/风格/话题风向/边界观察或null","user_notes":[{"user_id":"人类发言人QQ","aliases":["昵称/外号"],"note":"≤40字性格语气/兴趣倾向/互动方式观察"}]}\n'  # noqa: E501
+    '{"group_note":"≤60字群氛围/风格/话题风向/边界观察或null","user_notes":[{"user_id":"人类发言人QQ","aliases":["昵称/外号"],"note":"≤40字性格语气/兴趣倾向/与你互动态度观察"}]}\n'  # noqa: E501
+    "优先捕捉互动态度：若该用户在片段中与「{persona_name}(你)」有直接互动，优先记录其对你的态度与反应（如主动找你聊/频繁提问/顺着接梗夸奖，或嫌烦/让你闭嘴/明显排斥你插话）。\n"  # noqa: E501
+    "防脑补红线：若本片段里对方未与「{persona_name}」直接交互，仅记录客观性格与兴趣，严禁把“没找你说话”脑补成“冷淡或讨厌你”。\n"  # noqa: E501
     "身份边界：对话中仅标注「{persona_name}(你)」的是角色本人发言，其他任何群友哪怕昵称/外号/画风与角色相近，其发言、战绩与经历都绝不属于角色本人，严禁认领或混淆。\n"  # noqa: E501
     "约束：仅记录客观可复用的公开观察，不写临时碎事或私聊推测；user_id 须来自本片段实际发言的人类用户。"  # noqa: E501
 )
@@ -342,21 +344,23 @@ DEFAULT_PRIVATE_OBSERVATION_PROMPT = (
 
 DEFAULT_GROUP_PROFILE_SYNTHESIS_PROMPT = (
     "你是角色「{persona_name}」的每日画像综合整理器（群聊模式）。\n"
-    "结合已有群画像、本群新增观察、近期群记忆与黑话，以及待更新成员的公开观察与最新简版画像，单次调用同时产出纯群聊画像与成员跨群公开简版画像，只输出合法 JSON：\n"  # noqa: E501
-    '{"group_profile":"纯群聊画像（≤ {group_max_chars} 字）","user_brief_updates":[{"user_id":"成员QQ","brief_profile":"跨群公开简版画像（≤ {brief_max_chars} 字）","affinity_delta":0}]}\n'  # noqa: E501
+    "结合已有群画像、本群新增观察、近期群记忆与黑话，以及待更新成员的公开观察、只读关系档位（current_affinity_tier）与最新简版画像，单次调用同时产出纯群聊画像与成员跨群公开简版画像，只输出合法 JSON：\n"  # noqa: E501
+    '{"group_profile":"纯群聊画像（建议控制在约 700 字以内，硬上限 ≤ {group_max_chars} 字）","user_brief_updates":[{"user_id":"成员QQ","brief_profile":"跨群公开简版画像（建议控制在约 120 字以内，硬上限 ≤ {brief_max_chars} 字）","affinity_delta":0}]}\n'  # noqa: E501
     "格式：1. group_profile 严格用 4 节且严禁塞入单个成员画像：【群定位与氛围】...【常聊话题圈层】...【群体互动习惯】...【边界与禁忌】...\n"  # noqa: E501
-    "2. brief_profile 为跨群公开中性描述，严格用 3 槽位：【称呼与性格】...【稳定兴趣】...【互动方式】...\n"  # noqa: E501
-    "3. affinity_delta 为可选整数（-3 到 3，默认 0）：仅在当日互动中出现明显友善/默契（+1~+3）或明显冒犯/冷漠/恶意（-1~-3）时给分，无明显好恶变化填 0。\n"  # noqa: E501
-    "4. 仅更新输入中列出的成员，保持精炼去重。\n"
-    "5. 群画像只总结本群高频主题、共同梗与整体氛围，严禁把单个成员的个人口癖或句尾语气词泛化写成全群语言习惯；若旧版群画像（existing_group_profile）中已存在把单个成员的个人口癖或句尾语气词泛化写成全群习惯的内容，本次合成必须主动删除，严禁沿袭。"  # noqa: E501
+    "2. brief_profile 前两槽保持客观简明：【称呼与性格】...【稳定兴趣】...；第 3 槽为可选第一人称【跟我相处】：仅当存在明显相处偏好、态度或边界（如嫌话多让闭嘴、爱问技术爱打趣等）时以「{persona_name}」第一人称书写（例：【跟我相处】之前他嫌我话多让我闭嘴，我尽量少主动招惹他。）；关系普通或无明显互动时直接省略不写第 3 槽。\n"  # noqa: E501
+    "3. 关系档位护栏：输入中的 current_affinity_tier 仅作关系背景与撰写【跟我相处】语气的只读参考；严禁在画像正文中写入“好感度/档位/多少分”等系统词，current_affinity_tier 为“路人”且无特殊互动时照样省略第 3 槽。\n"  # noqa: E501
+    "4. affinity_delta 为可选整数（-3 到 3，默认 0）：必须严格只看“当日新增观察”里是否出现真实友善/默契（+1~+3）或真实冒犯/排斥/恶意（-1~-3）事件，当日无明显互动一律填 0，严禁受现有 current_affinity_tier 档位惯性加减分。\n"  # noqa: E501
+    "5. 仅更新输入中列出的成员，保持精炼去重。\n"
+    "6. 群画像只总结本群高频主题、共同梗与整体氛围，严禁把单个成员的个人口癖或句尾语气词泛化写成全群语言习惯；若旧版群画像（existing_group_profile）中已存在把单个成员的个人口癖或句尾语气词泛化写成全群习惯的内容，本次合成必须主动删除，严禁沿袭。"  # noqa: E501
 )
 
 DEFAULT_PRIVATE_PROFILE_SYNTHESIS_PROMPT = (
     "你是角色「{persona_name}」的每日画像综合整理器（私聊深度画像模式）。\n"
-    "结合已有私聊深度画像、只读参考的公开简版画像、新增私聊观察与用户记忆，输出整合去重后的私聊深度画像，只输出合法 JSON：\n"  # noqa: E501
-    '{"detailed_profile":"私聊深度画像（≤ {detailed_max_chars} 字）","affinity_delta":0}\n'  # noqa: E501
-    "格式：严格用 4 节：【称呼与基本底色】...【稳定兴趣与生活重心】...【沟通偏好与雷区】...【关系定位与专属默契】...\n"  # noqa: E501
-    "affinity_delta 为可选整数（-3 到 3，默认 0）：仅在当日私聊出现明显升温/默契（+1~+3）或明显冒犯/疏远（-1~-3）时给分，无明显好恶变化填 0。"  # noqa: E501
+    "结合已有私聊深度画像、只读参考的公开简版画像与只读关系档位（current_affinity_tier）、新增私聊观察与用户记忆，输出整合去重后的私聊深度画像，只输出合法 JSON：\n"  # noqa: E501
+    '{"detailed_profile":"私聊深度画像（建议留有余量，硬上限 ≤ {detailed_max_chars} 字）","affinity_delta":0}\n'  # noqa: E501
+    "格式：严格用 4 节：【称呼与基本底色】...【稳定兴趣与生活重心】...【跟他聊天要注意的】...【我跟他的相处默契】...（后两槽以「{persona_name}」第一人称自然口吻书写）。\n"  # noqa: E501
+    "关系档位护栏：输入中的 current_affinity_tier 仅作关系背景与语气的只读参考，严禁在画像正文中写入“好感度/档位/多少分”等系统词。\n"  # noqa: E501
+    "affinity_delta 为可选整数（-3 到 3，默认 0）：必须严格只看“当日新增私聊观察”里是否出现真实升温/默契（+1~+3）或真实冒犯/疏远（-1~-3）事件，当日无明显互动一律填 0，严禁受现有 current_affinity_tier 档位惯性加减分。"  # noqa: E501
 )
 
 DEFAULT_STICKER_USAGE_PROMPT = (
@@ -370,8 +374,11 @@ DEFAULT_STICKER_USAGE_PROMPT = (
     "2. 对象关系：描述必须表达“你自己此刻想做出的表情或动作”"
     "（如 `&&摸头安慰抱抱&&`、`&&害羞脸红捂脸&&`、`&&小丑自嘲&&`），"
     "切勿机械照抄对方刚才的情绪词。\n"
-    "3. 严禁手打 `[动画表情]` 或 `[表情包: ...]` 假装发图。\n"
-    "4. 严禁在正常回复正文中提及 `&&` 标记、表情包检索或内部配图规则。"
+    "3. 通用画面词：标签必须写通用可见的表情或动作画面词"
+    "（如 `&&笑喷&&`、`&&无语盯&&`、`&&委屈鼓腮&&`、`&&摸摸安慰&&`、`&&流口水&&`），"
+    "严禁写“尾巴打卷”等表情库难以匹配的人设专属肢体词。\n"
+    "4. 严禁手打 `[动画表情]` 或 `[表情包: ...]` 假装发图。\n"
+    "5. 严禁在正常回复正文中提及 `&&` 标记、表情包检索或内部配图规则。"
 )
 
 DEFAULT_STICKER_TAGGING_PROMPT = (
@@ -390,8 +397,8 @@ DEFAULT_STICKER_JEV_SELECT_INSTRUCTIONS = (
     "从候选表情 candidates 中选出最贴切的一张；若均不贴切或配图多余则选择 none。"
 )
 DEFAULT_STICKER_JEV_NONE_CRITERIA = (
-    "所有候选表情的画面、配字或对象关系均与当前回复不贴切，"
-    "或者本轮纯文字回复已经足够自然、无需配图。"
+    "仅当所有候选表情的画面、配字或情绪均与当前回复明显不贴切或完全跑偏时选 none；"
+    "只要候选中有情绪贴合的表情就选出最合适的一张，切勿以“纯文字已足够自然”为由轻易否决。"
 )
 
 DEFAULT_PROACTIVE_TURN_PROMPT = (
@@ -2229,7 +2236,7 @@ class MemoryConfig(BaseModel):
         default=800, ge=100, title="群画像字数上限", description="群画像最大字符数。"
     )
     user_brief_profile_max_chars: int = Field(
-        default=100, ge=30, title="简版画像字数上限", description="公开简版画像上限。"
+        default=160, ge=30, title="简版画像字数上限", description="公开简版画像上限。"
     )
     user_detailed_profile_max_chars: int = Field(
         default=800, ge=100, title="深度画像字数上限", description="私聊深度画像上限。"

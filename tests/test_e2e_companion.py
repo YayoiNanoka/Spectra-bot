@@ -1582,7 +1582,7 @@ async def test_e2e_diary_signature_owner_brief_privacy_firewall_and_webui(
         group_reqs = chat_requests[chat_before_group:]
         assert len(group_reqs) == 2
         group_sys = str(group_reqs[0]["messages"][0]["content"])
-        assert "[近期日记印象]" in group_sys
+        assert "【我这几天的日记印象】" in group_sys
         assert public_diary_text in group_sys
         assert private_diary_text not in group_sys
         assert secret_text not in group_sys
@@ -1611,7 +1611,7 @@ async def test_e2e_diary_signature_owner_brief_privacy_firewall_and_webui(
         owner_reqs = chat_requests[chat_before_owner:]
         assert len(owner_reqs) == 2
         owner_sys = str(owner_reqs[0]["messages"][0]["content"])
-        assert "[近期日记印象]" in owner_sys
+        assert "【我这几天的日记印象】" in owner_sys
         assert public_diary_text in owner_sys
         assert secret_text in owner_sys
 
