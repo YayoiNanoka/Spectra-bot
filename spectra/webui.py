@@ -3286,6 +3286,39 @@ def create_webui_app(
             200,
         )
 
+    def _enrich_user_affinity(
+        raw_u: dict[str, Any],
+        cfg: AppConfig,
+    ) -> dict[str, Any]:
+        aff_cfg = cfg.affinity
+        uid = str(raw_u.get("user_id") or "").strip()
+        updated_at = raw_u.get("affinity_updated_at")
+        if cfg.access.is_owner(uid) and updated_at is None:
+            eff_score = aff_cfg.owner_default_score
+            eff_locked = aff_cfg.owner_auto_lock
+        elif updated_at is None:
+            eff_score = aff_cfg.default_score
+            eff_locked = bool(raw_u.get("affinity_locked", False))
+        else:
+            eff_score = int(raw_u.get("affinity_score", aff_cfg.default_score))
+            eff_locked = bool(raw_u.get("affinity_locked", False))
+        snap = make_affinity_snapshot(
+            uid,
+            eff_score,
+            locked=eff_locked,
+            updated_at=updated_at,
+            min_score=aff_cfg.min_score,
+            max_score=aff_cfg.max_score,
+        )
+        return {
+            **raw_u,
+            "affinity_score": snap.score,
+            "affinity_tier": snap.tier,
+            "affinity_tier_label": snap.tier_label,
+            "affinity_locked": snap.locked,
+            "affinity_updated_at": snap.updated_at,
+        }
+
     @app.get("/api/memories")
     async def _get_memories() -> Response | tuple[Response, int]:
         denied = _check_auth()
@@ -3317,38 +3350,9 @@ def create_webui_app(
             limit=limit,
         )
         aff_cfg = cfg.affinity
-        enriched_users: list[dict[str, Any]] = []
-        for raw_u in result.get("users") or ():
-            uid = str(raw_u.get("user_id") or "").strip()
-            updated_at = raw_u.get("affinity_updated_at")
-            if cfg.access.is_owner(uid) and updated_at is None:
-                eff_score = aff_cfg.owner_default_score
-                eff_locked = aff_cfg.owner_auto_lock
-            elif updated_at is None:
-                eff_score = aff_cfg.default_score
-                eff_locked = bool(raw_u.get("affinity_locked", False))
-            else:
-                eff_score = int(raw_u.get("affinity_score", aff_cfg.default_score))
-                eff_locked = bool(raw_u.get("affinity_locked", False))
-            snap = make_affinity_snapshot(
-                uid,
-                eff_score,
-                locked=eff_locked,
-                updated_at=updated_at,
-                min_score=aff_cfg.min_score,
-                max_score=aff_cfg.max_score,
-            )
-            enriched_users.append(
-                {
-                    **raw_u,
-                    "affinity_score": snap.score,
-                    "affinity_tier": snap.tier,
-                    "affinity_tier_label": snap.tier_label,
-                    "affinity_locked": snap.locked,
-                    "affinity_updated_at": snap.updated_at,
-                }
-            )
-        result["users"] = enriched_users
+        result["users"] = [
+            _enrich_user_affinity(raw_u, cfg) for raw_u in (result.get("users") or ())
+        ]
         return (
             jsonify(
                 {
@@ -3364,6 +3368,55 @@ def create_webui_app(
             ),
             200,
         )
+
+    @app.get("/api/profiles/group/<group_id>")
+    async def _get_group_profile_detail(
+        group_id: str,
+    ) -> Response | tuple[Response, int]:
+        denied = _check_auth()
+        if denied is not None:
+            return denied
+        gid = str(group_id or "").strip()
+        if not gid:
+            return _json_err(400, "Bad Request", "group_id 不能为空。")
+        store = await _get_memory_store()
+        detail = await store.get_webui_group_profile_detail(gid)
+        return jsonify(detail), 200
+
+    @app.get("/api/profiles/user/<user_id>")
+    async def _get_user_profile_detail(user_id: str) -> Response | tuple[Response, int]:
+        denied = _check_auth()
+        if denied is not None:
+            return denied
+        uid = str(user_id or "").strip()
+        if not uid:
+            return _json_err(400, "Bad Request", "user_id 不能为空。")
+        raw_scope = (request.args.get("scope", "group") or "group").strip().lower()
+        if raw_scope not in {"group", "private"}:
+            return _json_err(400, "Bad Request", "scope 仅支持 group 或 private。")
+        group_id = request.args.get("group_id", "").strip()
+        cfg = await asyncio.to_thread(
+            _load_standalone_app_config,
+            resolved_config_path,
+        )
+        store = await _get_memory_store()
+        detail = await store.get_webui_user_profile_detail(
+            uid,
+            scope=raw_scope,
+            group_id=group_id,
+        )
+        enriched = _enrich_user_affinity(detail, cfg)
+        if raw_scope != "private":
+            enriched.pop("detailed_profile", None)
+            enriched.pop("private_notes", None)
+        aff_cfg = cfg.affinity
+        enriched["affinity_config"] = {
+            "enabled": aff_cfg.enabled,
+            "min_score": aff_cfg.min_score,
+            "max_score": aff_cfg.max_score,
+            "default_score": aff_cfg.default_score,
+        }
+        return jsonify(enriched), 200
 
     @app.put("/api/memories/users/<user_id>/affinity")
     async def _put_user_affinity(user_id: str) -> Response | tuple[Response, int]:

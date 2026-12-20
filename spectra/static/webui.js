@@ -873,6 +873,8 @@ const state = {
   memoriesSubTab: "items", // "items" | "groups" | "jargon" | "users"
   memoriesData: null,
   memoriesFilterTimer: null,
+  memoriesGroupOnlyProfiled: true,
+  memoriesGroupOnlyRel: false,
   logsSubTab: "runtime", // "runtime" | "traces"
   logsAutoRefresh: false,
   logsPollTimer: null,
@@ -914,10 +916,14 @@ const state = {
   chatBgLoading: false,
   chatBgReqSeq: 0,
   chatSelectedTraceId: "",
+  chatDrawerMode: "trace", // "trace" | "profile"
   chatDrawerTab: "calls", // "calls" | "pipeline"
   chatSelectedCallId: null,
   chatTracePayloadCache: new Map(),
   chatDrawerLoading: false,
+  chatProfileReqSeq: 0,
+  profilePopoverReqSeq: 0,
+  profilePopoverOpen: false,
   chatLoadingMore: false,
   chatMsgsLoading: false,
   chatSessionsReqSeq: 0,
@@ -1053,6 +1059,7 @@ function initElements() {
     chatActiveTitle: document.getElementById("chat-active-title"),
     chatActiveBadges: document.getElementById("chat-active-badges"),
     chatActiveKey: document.getElementById("chat-active-key"),
+    btnChatProfile: document.getElementById("btn-chat-profile"),
     chatAutoRefreshToggle: document.getElementById("chat-auto-refresh-toggle"),
     btnChatMsgsRefresh: document.getElementById("btn-chat-msgs-refresh"),
     chatSubviewTabs: document.getElementById("chat-subview-tabs"),
@@ -1074,6 +1081,7 @@ function initElements() {
     chatResizerLeft: document.getElementById("chat-resizer-left"),
     chatResizerRight: document.getElementById("chat-resizer-right"),
     chatTraceDrawer: document.getElementById("chat-trace-drawer"),
+    chatDrawerTitle: document.getElementById("chat-drawer-title"),
     btnChatTraceExpand: document.getElementById("btn-chat-trace-expand"),
     btnChatCopyLlmMsgs: document.getElementById("btn-chat-copy-llm-msgs"),
     btnChatDrawerClose: document.getElementById("btn-chat-drawer-close"),
@@ -1106,6 +1114,7 @@ function initElements() {
     memoriesTabGroups: document.getElementById("memories-tab-groups"),
     memoriesTabJargon: document.getElementById("memories-tab-jargon"),
     memoriesTabUsers: document.getElementById("memories-tab-users"),
+    memoryGroupPills: document.getElementById("memory-group-pills"),
     memoryGroupFilter: document.getElementById("memory-group-filter"),
     memoryUserFilter: document.getElementById("memory-user-filter"),
     memoryStatusFilter: document.getElementById("memory-status-filter"),
@@ -1249,6 +1258,7 @@ function initElements() {
     charKbInvBtnDetective: document.getElementById("charkb-inv-btn-detective"),
     charKbInvResult: document.getElementById("charkb-inv-result"),
     charKbInvClose: document.getElementById("charkb-inv-close"),
+    chatMemberPopover: document.getElementById("chat-member-popover"),
     toastContainer: document.getElementById("toast-container"),
   };
 }
@@ -3207,6 +3217,7 @@ function switchPage(targetPage) {
   }
   if (prevPage === "chats" && targetPage !== "chats") {
     stopChatPolling();
+    closeChatMemberPopover();
   }
   if (prevPage === "stickers" && targetPage !== "stickers") {
     stopStickerPolling();
@@ -7125,13 +7136,21 @@ function syncSelectOptions(selectEl, values, defaultLabel, prefix) {
   allOpt.value = "";
   allOpt.textContent = defaultLabel;
   selectEl.appendChild(allOpt);
+  const seen = new Set();
   for (const val of values) {
+    seen.add(val);
     const opt = document.createElement("option");
     opt.value = val;
     opt.textContent = prefix ? `${prefix} ${val}` : val;
     selectEl.appendChild(opt);
   }
-  if (current && values.includes(current)) {
+  if (current) {
+    if (!seen.has(current)) {
+      const extraOpt = document.createElement("option");
+      extraOpt.value = current;
+      extraOpt.textContent = prefix ? `${prefix} ${current}` : current;
+      selectEl.appendChild(extraOpt);
+    }
     selectEl.value = current;
   }
 }
@@ -7152,7 +7171,7 @@ function applyMemoriesSubTabDom() {
     }
   }
   if (els.memoryGroupFilter) {
-    els.memoryGroupFilter.classList.toggle("hidden", tab === "users");
+    els.memoryGroupFilter.classList.remove("hidden");
   }
   if (els.memoryUserFilter) {
     els.memoryUserFilter.classList.toggle(
@@ -7185,7 +7204,82 @@ function scheduleMemoriesFilterRefresh() {
   }, 250);
 }
 
-function makeProfileField(label, value, extraCls = "") {
+const RELATIONSHIP_SLOT_TITLES = new Set(["跟我相处", "我跟他的相处默契"]);
+
+function hasRelationshipSlot(text) {
+  const raw = String(text || "");
+  return raw.includes("【跟我相处】") || raw.includes("【我跟他的相处默契】");
+}
+
+function renderStructuredProfile(container, text) {
+  if (!container) return;
+  container.textContent = "";
+  const raw = String(text || "").trim();
+  if (!raw) return;
+
+  const slotRe = /【([^【】]{1,24})】/g;
+  const matches = [];
+  let m;
+  while ((m = slotRe.exec(raw)) !== null) {
+    matches.push({
+      title: String(m[1] || "").trim(),
+      start: m.index,
+      end: slotRe.lastIndex,
+    });
+  }
+
+  if (matches.length === 0) {
+    const plain = document.createElement("div");
+    plain.className = "profile-plain-text";
+    plain.textContent = raw;
+    container.appendChild(plain);
+    return;
+  }
+
+  const list = document.createElement("div");
+  list.className = "profile-slots-list";
+
+  const leading = raw.slice(0, matches[0].start).trim();
+  if (leading) {
+    const leadEl = document.createElement("div");
+    leadEl.className = "profile-plain-text";
+    leadEl.textContent = leading;
+    list.appendChild(leadEl);
+  }
+
+  for (let i = 0; i < matches.length; i += 1) {
+    const cur = matches[i];
+    const nextStart = i + 1 < matches.length ? matches[i + 1].start : raw.length;
+    const bodyText = raw
+      .slice(cur.end, nextStart)
+      .replace(/^[\s:：\-—]+/, "")
+      .trim();
+
+    const slotCard = document.createElement("div");
+    slotCard.className = "profile-slot-card";
+    if (RELATIONSHIP_SLOT_TITLES.has(cur.title)) {
+      slotCard.classList.add("is-relationship");
+    }
+
+    const badge = document.createElement("span");
+    badge.className = "profile-slot-badge";
+    badge.textContent = `【${cur.title}】`;
+    slotCard.appendChild(badge);
+
+    if (bodyText) {
+      const bodyEl = document.createElement("div");
+      bodyEl.className = "profile-slot-body";
+      bodyEl.textContent = bodyText;
+      slotCard.appendChild(bodyEl);
+    }
+
+    list.appendChild(slotCard);
+  }
+
+  container.appendChild(list);
+}
+
+function makeProfileField(label, value, extraCls = "", { structured = false } = {}) {
   const box = document.createElement("div");
   box.className = extraCls
     ? `memory-profile-field ${extraCls}`
@@ -7195,15 +7289,386 @@ function makeProfileField(label, value, extraCls = "") {
   lbl.textContent = label;
   const val = document.createElement("div");
   val.className = "memory-profile-val";
-  val.textContent = value && String(value).trim() ? String(value) : "（暂无）";
+  const text = value && String(value).trim() ? String(value).trim() : "";
+  if (text && structured) {
+    renderStructuredProfile(val, text);
+  } else {
+    val.textContent = text || "（暂无）";
+  }
   box.append(lbl, val);
   return box;
+}
+
+function buildAffinityEditorBar(u, affCfg = {}, { compact = false, onUpdated = null } = {}) {
+  const affMin = Number.isFinite(Number(affCfg.min_score))
+    ? Number(affCfg.min_score)
+    : 0;
+  const affMax = Number.isFinite(Number(affCfg.max_score))
+    ? Number(affCfg.max_score)
+    : 120;
+  const affScore = Number.isFinite(Number(u.affinity_score))
+    ? Number(u.affinity_score)
+    : 20;
+  const affTier = String(u.affinity_tier || "stranger");
+  const affLabel = String(u.affinity_tier_label || "路人");
+  const affLocked = Boolean(u.affinity_locked);
+
+  const affBar = document.createElement("div");
+  affBar.className = compact ? "affinity-bar is-compact" : "affinity-bar";
+
+  const affLeft = document.createElement("div");
+  affLeft.className = "affinity-info";
+  const tierBadge = document.createElement("span");
+  tierBadge.className = `pill affinity-badge affinity-tier-${affTier}`;
+  tierBadge.textContent = `${affLabel} · ${affScore}/${affMax}`;
+  affLeft.appendChild(tierBadge);
+  const lockBadge = document.createElement("span");
+  lockBadge.className = "pill mono affinity-lock-badge";
+  lockBadge.textContent = "已锁定";
+  if (!affLocked) {
+    lockBadge.classList.add("hidden");
+  }
+  affLeft.appendChild(lockBadge);
+
+  const affControls = document.createElement("div");
+  affControls.className = "affinity-controls";
+  const scoreInput = document.createElement("input");
+  scoreInput.type = "number";
+  scoreInput.className = "affinity-score-input mono";
+  scoreInput.min = String(affMin);
+  scoreInput.max = String(affMax);
+  scoreInput.step = "1";
+  scoreInput.value = String(affScore);
+  scoreInput.setAttribute("aria-label", `用户 ${u.user_id} 好感度分数`);
+
+  const lockLabel = document.createElement("label");
+  lockLabel.className = "affinity-lock-label";
+  const lockInput = document.createElement("input");
+  lockInput.type = "checkbox";
+  lockInput.checked = affLocked;
+  const lockText = document.createElement("span");
+  lockText.textContent = "锁定";
+  lockLabel.append(lockInput, lockText);
+
+  const saveBtn = document.createElement("button");
+  saveBtn.type = "button";
+  saveBtn.className = "btn btn-sm btn-secondary";
+  saveBtn.textContent = "保存";
+  saveBtn.addEventListener("click", async () => {
+    const rawScore = String(scoreInput.value || "").trim();
+    const parsedScore = /^-?\d+$/.test(rawScore)
+      ? Number.parseInt(rawScore, 10)
+      : Number.NaN;
+    if (
+      !Number.isInteger(parsedScore) ||
+      parsedScore < affMin ||
+      parsedScore > affMax
+    ) {
+      showToast(`好感度分值须为 ${affMin}~${affMax} 的整数。`, "danger");
+      return;
+    }
+    saveBtn.disabled = true;
+    try {
+      const resp = await apiFetch(
+        `/api/memories/users/${encodeURIComponent(u.user_id)}/affinity`,
+        {
+          method: "PUT",
+          body: JSON.stringify({
+            affinity_score: parsedScore,
+            affinity_locked: Boolean(lockInput.checked),
+          }),
+        }
+      );
+      const payload = resp.data || {};
+      if (resp.status === 401) {
+        openAuthModal("请输入访问令牌以修改用户好感度。");
+        return;
+      }
+      if (!resp.ok) {
+        showToast(payload.detail || "保存好感度失败。", "danger");
+        return;
+      }
+      u.affinity_score = payload.affinity_score;
+      u.affinity_tier = payload.affinity_tier;
+      u.affinity_tier_label = payload.affinity_tier_label;
+      u.affinity_locked = Boolean(payload.affinity_locked);
+      u.affinity_updated_at = payload.affinity_updated_at ?? null;
+      tierBadge.className = `pill affinity-badge affinity-tier-${u.affinity_tier}`;
+      tierBadge.textContent = `${u.affinity_tier_label} · ${u.affinity_score}/${affMax}`;
+      lockBadge.classList.toggle("hidden", !u.affinity_locked);
+      scoreInput.value = String(u.affinity_score);
+      lockInput.checked = u.affinity_locked;
+      if (typeof onUpdated === "function") {
+        onUpdated(payload);
+      }
+      showToast(
+        `已更新用户 ${u.user_id} 好感度：${u.affinity_tier_label} (${u.affinity_score})`,
+        "success"
+      );
+    } catch (err) {
+      showToast(
+        `保存好感度失败：${err instanceof Error ? err.message : String(err)}`,
+        "danger"
+      );
+    } finally {
+      saveBtn.disabled = false;
+    }
+  });
+
+  affControls.append(scoreInput, lockLabel, saveBtn);
+  affBar.append(affLeft, affControls);
+  return affBar;
+}
+
+function getKnownGroupDisplayName(groupId) {
+  const gid = String(groupId || "").trim();
+  if (!gid) return "";
+  const sess = (state.chatSessions || []).find(
+    (s) => s.chat_type === "group" && String(s.group_id || "") === gid
+  );
+  if (sess && sess.display_name && sess.display_name !== gid) {
+    return String(sess.display_name);
+  }
+  return "";
+}
+
+function renderMemoryGroupPills(data) {
+  const host = els.memoryGroupPills;
+  if (!host) return;
+  host.textContent = "";
+  const avail = Array.isArray(data?.available_groups) ? data.available_groups : [];
+  if (avail.length === 0) {
+    host.classList.add("hidden");
+    return;
+  }
+  host.classList.remove("hidden");
+  const currentGid = els.memoryGroupFilter?.value || "";
+
+  const makePill = (gid, labelText, countText, hasProfile) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "memory-group-pill";
+    btn.dataset.groupId = gid;
+    const isActive = currentGid === gid;
+    btn.classList.toggle("active", isActive);
+    btn.setAttribute("aria-pressed", String(isActive));
+    if (hasProfile) {
+      const dot = document.createElement("span");
+      dot.className = "memory-group-pill-dot";
+      dot.title = "已生成群画像";
+      btn.appendChild(dot);
+    }
+    const lbl = document.createElement("span");
+    lbl.textContent = labelText;
+    btn.appendChild(lbl);
+    if (countText) {
+      const cnt = document.createElement("span");
+      cnt.className = "memory-group-pill-count mono";
+      cnt.textContent = countText;
+      btn.appendChild(cnt);
+    }
+    btn.addEventListener("click", () => {
+      if (!els.memoryGroupFilter) return;
+      if (gid && !Array.from(els.memoryGroupFilter.options).some((o) => o.value === gid)) {
+        const opt = document.createElement("option");
+        opt.value = gid;
+        opt.textContent = `群 ${gid}`;
+        els.memoryGroupFilter.appendChild(opt);
+      }
+      if (els.memoryGroupFilter.value === gid) return;
+      els.memoryGroupFilter.value = gid;
+      void loadMemories();
+    });
+    return btn;
+  };
+
+  host.appendChild(makePill("", "全部", `${avail.length}群`, false));
+  for (const g of avail) {
+    const gid = String(g.group_id || "").trim();
+    if (!gid) continue;
+    const knownName = getKnownGroupDisplayName(gid);
+    const label = knownName ? `${knownName} (${gid})` : `群 ${gid}`;
+    const countText = Number(g.msg_count || 0) > 0 ? `${g.msg_count}条` : "";
+    host.appendChild(makePill(gid, label, countText, Boolean(g.has_profile)));
+  }
+}
+
+function buildMemoryUserCard(u, affCfg, { groupScoped = false } = {}) {
+  const card = document.createElement("article");
+  card.className = "memory-card memory-member-card";
+  const briefText =
+    u.brief_profile && String(u.brief_profile).trim()
+      ? String(u.brief_profile).trim()
+      : "";
+  const detailedText =
+    !groupScoped && u.detailed_profile && String(u.detailed_profile).trim()
+      ? String(u.detailed_profile).trim()
+      : "";
+  const hasRel = hasRelationshipSlot(briefText);
+  if (hasRel) {
+    card.classList.add("has-relationship-slot");
+  }
+
+  const head = document.createElement("div");
+  head.className = "memory-member-head";
+
+  const identity = document.createElement("div");
+  identity.className = "memory-member-identity";
+
+  const avatar = document.createElement("img");
+  avatar.className = "memory-member-avatar";
+  avatar.alt = u.group_latest_name || u.user_id || "";
+  bindAvatarImgSrc(avatar, "user", u.user_id);
+  identity.appendChild(avatar);
+
+  const displayName =
+    (u.group_latest_name && String(u.group_latest_name).trim()) || "";
+  const title = document.createElement("strong");
+  title.className = displayName ? "" : "mono";
+  title.textContent = displayName || `用户 ${u.user_id}`;
+  identity.appendChild(title);
+  if (displayName) {
+    identity.appendChild(makeDiaryBadge(u.user_id, "pill mono"));
+  }
+
+  const aliases = Array.isArray(u.aliases) ? u.aliases : [];
+  for (const alias of aliases) {
+    if (alias && alias !== displayName) {
+      identity.appendChild(makeDiaryBadge(alias, "sticker-chip"));
+    }
+  }
+  if (Number.isFinite(Number(u.group_msg_count))) {
+    identity.appendChild(
+      makeDiaryBadge(`本群 ${u.group_msg_count} 条`, "pill mono")
+    );
+  }
+
+  const rightMeta = document.createElement("div");
+  rightMeta.className = "diary-meta-row";
+  if (hasRel) {
+    rightMeta.appendChild(
+      makeDiaryBadge("含【跟我相处】", "pill memory-member-rel-badge")
+    );
+  }
+  const tsVal = u.updated_at || u.group_last_active_at || 0;
+  if (tsVal > 0) {
+    const ts = document.createElement("span");
+    ts.className = "diary-item-meta mono";
+    ts.textContent = u.updated_at
+      ? `画像更新 ${formatBindingTimestamp(u.updated_at)}`
+      : `最近活跃 ${formatBindingTimestamp(u.group_last_active_at)}`;
+    rightMeta.appendChild(ts);
+  }
+  head.append(identity, rightMeta);
+  card.appendChild(head);
+
+  card.appendChild(buildAffinityEditorBar(u, affCfg));
+
+  const hasLegacyPublic = Boolean(
+    (u.interaction_style && String(u.interaction_style).trim()) ||
+      (u.topic_preferences && String(u.topic_preferences).trim()) ||
+      (u.relationship && String(u.relationship).trim())
+  );
+  const legacyPrivate =
+    !groupScoped && u.private_notes && String(u.private_notes).trim()
+      ? String(u.private_notes).trim()
+      : "";
+
+  if (briefText || detailedText) {
+    if (briefText) {
+      card.appendChild(
+        makeProfileField("群聊精简版（公开 ≤100字）", briefText, "", {
+          structured: true,
+        })
+      );
+    } else {
+      const hint = document.createElement("div");
+      hint.className = "profile-empty-hint";
+      hint.textContent = "暂未沉淀群聊公开画像（发言较少或尚未到 04:00 合成）。";
+      card.appendChild(hint);
+    }
+    if (detailedText) {
+      card.appendChild(
+        makeProfileField(
+          "私聊详细版（私密 ≤800字）",
+          detailedText,
+          "memory-private-box",
+          { structured: true }
+        )
+      );
+    } else if (legacyPrivate) {
+      card.appendChild(
+        makeProfileField("私聊专属备注", legacyPrivate, "memory-private-box")
+      );
+    }
+  } else if (hasLegacyPublic || legacyPrivate) {
+    if (hasLegacyPublic) {
+      const grid = document.createElement("div");
+      grid.className = "memory-profile-grid";
+      grid.append(
+        makeProfileField("互动风格", u.interaction_style),
+        makeProfileField("话题偏好", u.topic_preferences),
+        makeProfileField("关系定位", u.relationship)
+      );
+      card.appendChild(grid);
+    }
+    if (legacyPrivate) {
+      card.appendChild(
+        makeProfileField("私聊专属备注", legacyPrivate, "memory-private-box")
+      );
+    }
+  } else {
+    const hint = document.createElement("div");
+    hint.className = "profile-empty-hint";
+    hint.textContent = "暂未沉淀画像（发言较少或尚未到 04:00 合成）。";
+    card.appendChild(hint);
+  }
+
+  return card;
+}
+
+function jumpToMemories({ tab = "groups", groupId = "", userId = "" } = {}) {
+  closeChatMemberPopover();
+  state.memoriesSubTab = tab;
+  if (els.memoryQueryFilter) {
+    els.memoryQueryFilter.value = "";
+  }
+  if (els.memoryGroupFilter) {
+    const gid = String(groupId || "").trim();
+    if (gid && !Array.from(els.memoryGroupFilter.options).some((o) => o.value === gid)) {
+      const opt = document.createElement("option");
+      opt.value = gid;
+      opt.textContent = `群 ${gid}`;
+      els.memoryGroupFilter.appendChild(opt);
+    }
+    els.memoryGroupFilter.value = gid;
+  }
+  if (els.memoryUserFilter) {
+    const uid = String(userId || "").trim();
+    if (uid && !Array.from(els.memoryUserFilter.options).some((o) => o.value === uid)) {
+      const opt = document.createElement("option");
+      opt.value = uid;
+      opt.textContent = `用户 ${uid}`;
+      els.memoryUserFilter.appendChild(opt);
+    }
+    els.memoryUserFilter.value = uid;
+  }
+  applyMemoriesSubTabDom();
+  if (state.activePage === "memories") {
+    void loadMemories();
+  } else {
+    switchPage("memories");
+  }
 }
 
 function renderMemories() {
   applyMemoriesSubTabDom();
   const data = state.memoriesData;
   if (!data) return;
+
+  renderMemoryGroupPills(data);
+  const selectedGid = els.memoryGroupFilter?.value || "";
+  const affCfg = data.affinity_config || {};
 
   const counts = data.counts || {};
   if (els.memoryCountBadge) {
@@ -7317,32 +7782,29 @@ function renderMemories() {
     }
   } else if (tab === "groups") {
     const groups = Array.isArray(data.groups) ? data.groups : [];
-    if (groups.length === 0) {
-      const empty = document.createElement("div");
-      empty.className = "loading-state";
-      empty.textContent = "暂无匹配的群聊画像。";
-      els.memoriesList.appendChild(empty);
-      return;
-    }
-    for (const g of groups) {
+    const buildGroupProfileCard = (g) => {
       const card = document.createElement("article");
       card.className = "memory-card";
       const head = document.createElement("div");
       head.className = "diary-meta-row";
+      const left = document.createElement("div");
+      left.className = "diary-meta-row";
+      const knownName = getKnownGroupDisplayName(g.group_id);
       const title = document.createElement("strong");
-      title.className = "mono";
-      title.textContent = `群聊 ${g.group_id}`;
+      title.className = knownName ? "" : "mono";
+      title.textContent = knownName ? `${knownName} (${g.group_id})` : `群聊 ${g.group_id}`;
+      left.appendChild(title);
       const ts = document.createElement("span");
       ts.className = "diary-item-meta mono";
       ts.textContent = `更新于 ${formatBindingTimestamp(g.updated_at)}`;
-      head.append(title, ts);
+      head.append(left, ts);
 
       const summaryText =
         g.summary && String(g.summary).trim() ? String(g.summary).trim() : "";
       if (summaryText) {
         const summaryBox = document.createElement("div");
         summaryBox.className = "memory-summary-block";
-        summaryBox.textContent = summaryText;
+        renderStructuredProfile(summaryBox, summaryText);
         card.append(head, summaryBox);
       } else {
         const grid = document.createElement("div");
@@ -7355,7 +7817,120 @@ function renderMemories() {
         );
         card.append(head, grid);
       }
-      frag.appendChild(card);
+      return card;
+    };
+
+    if (selectedGid) {
+      if (groups.length > 0) {
+        for (const g of groups) {
+          frag.appendChild(buildGroupProfileCard(g));
+        }
+      } else {
+        const placeholder = document.createElement("article");
+        placeholder.className = "memory-card";
+        const head = document.createElement("div");
+        head.className = "diary-meta-row";
+        const title = document.createElement("strong");
+        title.className = "mono";
+        const knownName = getKnownGroupDisplayName(selectedGid);
+        title.textContent = knownName
+          ? `${knownName} (${selectedGid})`
+          : `群聊 ${selectedGid}`;
+        head.appendChild(title);
+        const hint = document.createElement("div");
+        hint.className = "profile-empty-hint";
+        hint.textContent = "该群暂未沉淀群聊画像（消息较少或尚未到 04:00 合成）。";
+        placeholder.append(head, hint);
+        frag.appendChild(placeholder);
+      }
+
+      const allMembers = Array.isArray(data.users) ? data.users : [];
+      const profiledCount = allMembers.filter((u) => Boolean(u.has_profile)).length;
+      const filteredMembers = allMembers.filter((u) => {
+        if (state.memoriesGroupOnlyProfiled && !u.has_profile) return false;
+        if (state.memoriesGroupOnlyRel && !hasRelationshipSlot(u.brief_profile)) {
+          return false;
+        }
+        return true;
+      });
+
+      const membersSection = document.createElement("div");
+      membersSection.className = "memory-group-members-section";
+
+      const membersHead = document.createElement("div");
+      membersHead.className = "memory-group-members-head";
+      const titleBox = document.createElement("div");
+      titleBox.className = "memory-group-members-title";
+      const titleSpan = document.createElement("span");
+      titleSpan.textContent = "本群成员画像";
+      const statBadge = makeDiaryBadge(
+        `已沉淀 ${profiledCount} / 共 ${allMembers.length} 人`,
+        "pill mono"
+      );
+      titleBox.append(titleSpan, statBadge);
+
+      const toggles = document.createElement("div");
+      toggles.className = "memory-group-members-toggles";
+
+      const onlyProfiledLabel = document.createElement("label");
+      onlyProfiledLabel.className = "sticker-toggle-label";
+      const onlyProfiledInput = document.createElement("input");
+      onlyProfiledInput.type = "checkbox";
+      onlyProfiledInput.id = "memory-group-only-profiled";
+      onlyProfiledInput.checked = Boolean(state.memoriesGroupOnlyProfiled);
+      onlyProfiledInput.addEventListener("change", () => {
+        state.memoriesGroupOnlyProfiled = onlyProfiledInput.checked;
+        renderMemories();
+      });
+      const onlyProfiledText = document.createElement("span");
+      onlyProfiledText.textContent = "仅看有画像";
+      onlyProfiledLabel.append(onlyProfiledInput, onlyProfiledText);
+
+      const onlyRelLabel = document.createElement("label");
+      onlyRelLabel.className = "sticker-toggle-label";
+      const onlyRelInput = document.createElement("input");
+      onlyRelInput.type = "checkbox";
+      onlyRelInput.id = "memory-group-only-rel";
+      onlyRelInput.checked = Boolean(state.memoriesGroupOnlyRel);
+      onlyRelInput.addEventListener("change", () => {
+        state.memoriesGroupOnlyRel = onlyRelInput.checked;
+        renderMemories();
+      });
+      const onlyRelText = document.createElement("span");
+      onlyRelText.textContent = "仅看含【跟我相处】";
+      onlyRelLabel.append(onlyRelInput, onlyRelText);
+
+      toggles.append(onlyProfiledLabel, onlyRelLabel);
+      membersHead.append(titleBox, toggles);
+      membersSection.appendChild(membersHead);
+
+      if (filteredMembers.length === 0) {
+        const empty = document.createElement("div");
+        empty.className = "loading-state";
+        empty.textContent =
+          allMembers.length === 0
+            ? "该群暂无真实群友发言记录。"
+            : "当前过滤条件下暂无匹配成员（可取消勾选“仅看有画像”查看全部发言成员）。";
+        membersSection.appendChild(empty);
+      } else {
+        for (const u of filteredMembers) {
+          membersSection.appendChild(
+            buildMemoryUserCard(u, affCfg, { groupScoped: true })
+          );
+        }
+      }
+      frag.appendChild(membersSection);
+    } else {
+      if (groups.length === 0) {
+        const empty = document.createElement("div");
+        empty.className = "loading-state";
+        empty.textContent = "暂无匹配的群聊画像。";
+        els.memoriesList.appendChild(empty);
+        return;
+      }
+      for (const g of groups) {
+        frag.appendChild(buildGroupProfileCard(g));
+      }
     }
   } else if (tab === "jargon") {
     const jargon = Array.isArray(data.jargon) ? data.jargon : [];
@@ -7399,206 +7974,16 @@ function renderMemories() {
     if (users.length === 0) {
       const empty = document.createElement("div");
       empty.className = "loading-state";
-      empty.textContent = "暂无匹配的用户画像。";
+      empty.textContent = selectedGid
+        ? "该群暂无匹配的发言成员画像。"
+        : "暂无匹配的用户画像。";
       els.memoriesList.appendChild(empty);
       return;
     }
     for (const u of users) {
-      const card = document.createElement("article");
-      card.className = "memory-card";
-      const head = document.createElement("div");
-      head.className = "diary-meta-row";
-      const left = document.createElement("div");
-      left.className = "diary-meta-row";
-      const title = document.createElement("strong");
-      title.className = "mono";
-      title.textContent = `用户 ${u.user_id}`;
-      left.appendChild(title);
-      const aliases = Array.isArray(u.aliases) ? u.aliases : [];
-      for (const alias of aliases) {
-        left.appendChild(makeDiaryBadge(alias, "sticker-chip"));
-      }
-      const ts = document.createElement("span");
-      ts.className = "diary-item-meta mono";
-      ts.textContent = `更新于 ${formatBindingTimestamp(u.updated_at)}`;
-      head.append(left, ts);
-
-      const briefText =
-        u.brief_profile && String(u.brief_profile).trim()
-          ? String(u.brief_profile).trim()
-          : "";
-      const detailedText =
-        u.detailed_profile && String(u.detailed_profile).trim()
-          ? String(u.detailed_profile).trim()
-          : "";
-      const hasLegacyPublic = Boolean(
-        (u.interaction_style && String(u.interaction_style).trim()) ||
-          (u.topic_preferences && String(u.topic_preferences).trim()) ||
-          (u.relationship && String(u.relationship).trim())
+      frag.appendChild(
+        buildMemoryUserCard(u, affCfg, { groupScoped: Boolean(selectedGid) })
       );
-      const legacyPrivate =
-        u.private_notes && String(u.private_notes).trim()
-          ? String(u.private_notes).trim()
-          : "";
-
-      card.appendChild(head);
-
-      const affCfg = data.affinity_config || {};
-      const affMin = Number.isFinite(Number(affCfg.min_score))
-        ? Number(affCfg.min_score)
-        : 0;
-      const affMax = Number.isFinite(Number(affCfg.max_score))
-        ? Number(affCfg.max_score)
-        : 120;
-      const affScore = Number.isFinite(Number(u.affinity_score))
-        ? Number(u.affinity_score)
-        : 20;
-      const affTier = String(u.affinity_tier || "stranger");
-      const affLabel = String(u.affinity_tier_label || "路人");
-      const affLocked = Boolean(u.affinity_locked);
-
-      const affBar = document.createElement("div");
-      affBar.className = "affinity-bar";
-
-      const affLeft = document.createElement("div");
-      affLeft.className = "affinity-info";
-      const tierBadge = document.createElement("span");
-      tierBadge.className = `pill affinity-badge affinity-tier-${affTier}`;
-      tierBadge.textContent = `${affLabel} · ${affScore}/${affMax}`;
-      affLeft.appendChild(tierBadge);
-      const lockBadge = document.createElement("span");
-      lockBadge.className = "pill mono affinity-lock-badge";
-      lockBadge.textContent = "已锁定";
-      if (!affLocked) {
-        lockBadge.classList.add("hidden");
-      }
-      affLeft.appendChild(lockBadge);
-
-      const affControls = document.createElement("div");
-      affControls.className = "affinity-controls";
-      const scoreInput = document.createElement("input");
-      scoreInput.type = "number";
-      scoreInput.className = "affinity-score-input mono";
-      scoreInput.min = String(affMin);
-      scoreInput.max = String(affMax);
-      scoreInput.step = "1";
-      scoreInput.value = String(affScore);
-      scoreInput.setAttribute("aria-label", `用户 ${u.user_id} 好感度分数`);
-
-      const lockLabel = document.createElement("label");
-      lockLabel.className = "affinity-lock-label";
-      const lockInput = document.createElement("input");
-      lockInput.type = "checkbox";
-      lockInput.checked = affLocked;
-      const lockText = document.createElement("span");
-      lockText.textContent = "锁定";
-      lockLabel.append(lockInput, lockText);
-
-      const saveBtn = document.createElement("button");
-      saveBtn.type = "button";
-      saveBtn.className = "btn btn-sm btn-secondary";
-      saveBtn.textContent = "保存";
-      saveBtn.addEventListener("click", async () => {
-        const rawScore = String(scoreInput.value || "").trim();
-        const parsedScore = /^-?\d+$/.test(rawScore)
-          ? Number.parseInt(rawScore, 10)
-          : Number.NaN;
-        if (
-          !Number.isInteger(parsedScore) ||
-          parsedScore < affMin ||
-          parsedScore > affMax
-        ) {
-          showToast(`好感度分值须为 ${affMin}~${affMax} 的整数。`, "danger");
-          return;
-        }
-        saveBtn.disabled = true;
-        try {
-          const resp = await apiFetch(
-            `/api/memories/users/${encodeURIComponent(u.user_id)}/affinity`,
-            {
-              method: "PUT",
-              body: JSON.stringify({
-                affinity_score: parsedScore,
-                affinity_locked: Boolean(lockInput.checked),
-              }),
-            }
-          );
-          const payload = resp.data || {};
-          if (resp.status === 401) {
-            openAuthModal("请输入访问令牌以修改用户好感度。");
-            return;
-          }
-          if (!resp.ok) {
-            showToast(payload.detail || "保存好感度失败。", "danger");
-            return;
-          }
-          u.affinity_score = payload.affinity_score;
-          u.affinity_tier = payload.affinity_tier;
-          u.affinity_tier_label = payload.affinity_tier_label;
-          u.affinity_locked = Boolean(payload.affinity_locked);
-          u.affinity_updated_at = payload.affinity_updated_at ?? null;
-          tierBadge.className = `pill affinity-badge affinity-tier-${u.affinity_tier}`;
-          tierBadge.textContent = `${u.affinity_tier_label} · ${u.affinity_score}/${affMax}`;
-          lockBadge.classList.toggle("hidden", !u.affinity_locked);
-          scoreInput.value = String(u.affinity_score);
-          lockInput.checked = u.affinity_locked;
-          showToast(
-            `已更新用户 ${u.user_id} 好感度：${u.affinity_tier_label} (${u.affinity_score})`,
-            "success"
-          );
-        } catch (err) {
-          showToast(
-            `保存好感度失败：${err instanceof Error ? err.message : String(err)}`,
-            "danger"
-          );
-        } finally {
-          saveBtn.disabled = false;
-        }
-      });
-
-      affControls.append(scoreInput, lockLabel, saveBtn);
-      affBar.append(affLeft, affControls);
-      card.appendChild(affBar);
-
-      if (briefText || detailedText) {
-        card.appendChild(
-          makeProfileField("群聊精简版（公开 ≤100字）", briefText)
-        );
-        if (detailedText) {
-          card.appendChild(
-            makeProfileField(
-              "私聊详细版（私密 ≤800字）",
-              detailedText,
-              "memory-private-box"
-            )
-          );
-        } else if (legacyPrivate) {
-          card.appendChild(
-            makeProfileField("私聊专属备注", legacyPrivate, "memory-private-box")
-          );
-        }
-      } else if (hasLegacyPublic || legacyPrivate) {
-        if (hasLegacyPublic) {
-          const grid = document.createElement("div");
-          grid.className = "memory-profile-grid";
-          grid.append(
-            makeProfileField("互动风格", u.interaction_style),
-            makeProfileField("话题偏好", u.topic_preferences),
-            makeProfileField("关系定位", u.relationship)
-          );
-          card.appendChild(grid);
-        }
-        if (legacyPrivate) {
-          card.appendChild(
-            makeProfileField("私聊专属备注", legacyPrivate, "memory-private-box")
-          );
-        }
-      } else {
-        card.appendChild(
-          makeProfileField("群聊精简版（公开 ≤100字）", "")
-        );
-      }
-      frag.appendChild(card);
     }
   }
 
@@ -8638,7 +9023,14 @@ function renderActiveChatHeader() {
   const sess = state.chatActiveSession;
   if (!els.chatActiveTitle) return;
   if (!sess) {
-    if (els.chatActiveAvatar) els.chatActiveAvatar.classList.add("hidden");
+    if (els.chatActiveAvatar) {
+      els.chatActiveAvatar.classList.add("hidden");
+      els.chatActiveAvatar.classList.remove("is-profile-clickable");
+      els.chatActiveAvatar.removeAttribute("title");
+    }
+    if (els.btnChatProfile) {
+      els.btnChatProfile.classList.add("hidden");
+    }
     els.chatActiveTitle.textContent = "请选择左侧会话";
     if (els.chatActiveKey) els.chatActiveKey.textContent = "";
     if (els.chatActiveBadges) els.chatActiveBadges.textContent = "";
@@ -8648,12 +9040,21 @@ function renderActiveChatHeader() {
   const isGrp = sess.chat_type === "group";
   if (els.chatActiveAvatar) {
     els.chatActiveAvatar.classList.remove("hidden");
+    els.chatActiveAvatar.classList.add("is-profile-clickable");
     els.chatActiveAvatar.alt = sess.display_name || sess.session_key;
+    els.chatActiveAvatar.title = isGrp ? "点击查看本群画像" : "点击查看私聊深度画像";
     bindAvatarImgSrc(
       els.chatActiveAvatar,
       isGrp ? "group" : "user",
       isGrp ? sess.group_id : sess.user_id
     );
+  }
+  if (els.btnChatProfile) {
+    els.btnChatProfile.classList.remove("hidden");
+    els.btnChatProfile.textContent = isGrp ? "群画像" : "私聊画像";
+    els.btnChatProfile.title = isGrp
+      ? "在右侧抽屉查看本群画像与成员统计"
+      : "在右侧抽屉查看私聊深度画像与好感度";
   }
   els.chatActiveTitle.textContent = sess.display_name || sess.session_key;
   if (els.chatActiveKey) els.chatActiveKey.textContent = sess.session_key;
@@ -9230,6 +9631,8 @@ function selectChatSession(sessionKey) {
   state.chatBgReqSeq += 1;
   state.chatBgLoading = false;
   state.chatBgCalls = [];
+  state.chatProfileReqSeq += 1;
+  closeChatMemberPopover();
   clearChatUnreadNewPill();
   closeChatTraceDrawer();
   renderChatTopicBar();
@@ -9591,7 +9994,27 @@ function renderChatStream() {
     sender.textContent = isBot
       ? state.chatBotName || msg.sender_name || "Spectra"
       : msg.sender_name || msg.user_id || "未知用户";
-    if (!isBot && msg.user_id) sender.title = `QQ: ${msg.user_id}`;
+    if (!isBot && msg.user_id) {
+      sender.title = `QQ: ${msg.user_id}（点击查看画像资料卡）`;
+      avatar.title = `点击查看 ${msg.sender_name || msg.user_id} 的画像资料卡`;
+      avatar.classList.add("is-profile-clickable");
+      sender.classList.add("is-profile-clickable");
+      const openMemberCard = (ev) => {
+        ev.stopPropagation();
+        const activeGid =
+          isGroupChat && state.chatActiveSession?.group_id
+            ? String(state.chatActiveSession.group_id)
+            : "";
+        void openChatMemberPopover(
+          ev.currentTarget,
+          String(msg.user_id),
+          activeGid,
+          String(msg.sender_name || "")
+        );
+      };
+      avatar.addEventListener("click", openMemberCard);
+      sender.addEventListener("click", openMemberCard);
+    }
     const time = document.createElement("span");
     time.textContent = formatChatTime(msg.created_at, false);
     meta.append(sender, time);
@@ -9799,11 +10222,485 @@ function renderChatStream() {
 function closeChatTraceDrawer() {
   state.chatSelectedTraceId = "";
   state.chatSelectedCallId = null;
+  state.chatDrawerMode = "trace";
+  state.chatProfileReqSeq += 1;
   if (els.chatTraceDrawer) els.chatTraceDrawer.classList.add("collapsed");
   if (els.chatResizerRight) els.chatResizerRight.classList.add("hidden");
   if (els.btnChatCopyLlmMsgs) els.btnChatCopyLlmMsgs.classList.add("hidden");
   if (els.btnChatTraceExpand) els.btnChatTraceExpand.classList.add("hidden");
+  if (els.chatDrawerTabs) els.chatDrawerTabs.classList.remove("hidden");
+  if (els.chatDrawerTitle) els.chatDrawerTitle.textContent = "全链路 Trace 透视";
   renderChatStream();
+}
+
+function setChatDrawerHeaderMode(mode, titleText) {
+  state.chatDrawerMode = mode;
+  if (els.chatDrawerTitle) {
+    els.chatDrawerTitle.textContent = titleText || "全链路 Trace 透视";
+  }
+  const isProfile = mode === "profile";
+  if (els.chatDrawerTabs) {
+    els.chatDrawerTabs.classList.toggle("hidden", isProfile);
+  }
+  if (isProfile) {
+    if (els.btnChatCopyLlmMsgs) els.btnChatCopyLlmMsgs.classList.add("hidden");
+    if (els.btnChatTraceExpand) els.btnChatTraceExpand.classList.add("hidden");
+  }
+}
+
+async function openChatProfileDrawer() {
+  const sess = state.chatActiveSession;
+  if (!sess) return;
+  const isGrp = sess.chat_type === "group";
+  const isAlreadyOpen =
+    state.chatDrawerMode === "profile" &&
+    els.chatTraceDrawer &&
+    !els.chatTraceDrawer.classList.contains("collapsed");
+  if (isAlreadyOpen) {
+    closeChatTraceDrawer();
+    return;
+  }
+
+  state.chatSelectedTraceId = "";
+  state.chatSelectedCallId = null;
+  const reqSeq = ++state.chatProfileReqSeq;
+  const expectedKey = sess.session_key;
+
+  setChatDrawerHeaderMode("profile", isGrp ? "群聊画像" : "私聊深度画像");
+  if (els.chatTraceDrawer) els.chatTraceDrawer.classList.remove("collapsed");
+  if (els.chatResizerRight) els.chatResizerRight.classList.remove("hidden");
+  reclampChatColumns();
+  renderChatStream();
+
+  if (els.chatDrawerMeta) {
+    els.chatDrawerMeta.textContent = "";
+    els.chatDrawerMeta.appendChild(
+      makeChatBadge(isGrp ? `群 ${sess.group_id}` : `QQ ${sess.user_id}`, isGrp ? "is-group" : "is-private")
+    );
+  }
+  if (els.chatDrawerBody) {
+    els.chatDrawerBody.textContent = "";
+    const ld = document.createElement("div");
+    ld.className = "loading-state";
+    ld.textContent = isGrp ? "正在加载群聊画像与成员统计..." : "正在加载私聊深度画像...";
+    els.chatDrawerBody.appendChild(ld);
+  }
+
+  try {
+    const url = isGrp
+      ? `/api/profiles/group/${encodeURIComponent(String(sess.group_id || ""))}`
+      : `/api/profiles/user/${encodeURIComponent(String(sess.user_id || ""))}?scope=private`;
+    const res = await apiFetch(url);
+    if (
+      reqSeq !== state.chatProfileReqSeq ||
+      state.chatDrawerMode !== "profile" ||
+      state.chatActiveSessionKey !== expectedKey
+    ) {
+      return;
+    }
+    if (res.status === 401) {
+      openAuthModal("访问令牌无效或已过期，请重新验证。");
+      return;
+    }
+    if (!res.ok) {
+      if (els.chatDrawerBody) {
+        els.chatDrawerBody.textContent = "";
+        const err = document.createElement("div");
+        err.className = "profile-empty-hint";
+        err.textContent = res.data?.detail || "加载画像失败。";
+        els.chatDrawerBody.appendChild(err);
+      }
+      return;
+    }
+    if (isGrp) {
+      renderChatGroupProfileDrawer(res.data || {}, sess);
+    } else {
+      renderChatPrivateProfileDrawer(res.data || {}, sess);
+    }
+  } catch (err) {
+    if (reqSeq !== state.chatProfileReqSeq || state.chatDrawerMode !== "profile") {
+      return;
+    }
+    if (els.chatDrawerBody) {
+      els.chatDrawerBody.textContent = "";
+      const box = document.createElement("div");
+      box.className = "profile-empty-hint";
+      box.textContent = `加载画像失败：${err instanceof Error ? err.message : String(err)}`;
+      els.chatDrawerBody.appendChild(box);
+    }
+  }
+}
+
+function renderChatGroupProfileDrawer(data, sess) {
+  if (!els.chatDrawerBody || !els.chatDrawerMeta) return;
+  const gid = String(data.group_id || sess.group_id || "");
+  const profile = data.profile || null;
+  const memberTotal = Number(data.member_total || 0);
+  const profiledCount = Number(data.profiled_member_count || 0);
+
+  els.chatDrawerMeta.textContent = "";
+  els.chatDrawerMeta.appendChild(makeChatBadge(`群 ${gid}`, "is-group"));
+  els.chatDrawerMeta.appendChild(
+    makeChatBadge(`已沉淀 ${profiledCount} / 共 ${memberTotal} 人`)
+  );
+  if (profile?.updated_at) {
+    els.chatDrawerMeta.appendChild(
+      makeChatBadge(`更新于 ${formatBindingTimestamp(profile.updated_at)}`)
+    );
+  }
+
+  els.chatDrawerBody.textContent = "";
+  const wrap = document.createElement("div");
+  wrap.className = "chat-profile-drawer-wrap";
+
+  const head = document.createElement("div");
+  head.className = "chat-profile-drawer-head";
+  const avatar = document.createElement("img");
+  avatar.className = "chat-profile-drawer-avatar";
+  avatar.alt = sess.display_name || gid;
+  bindAvatarImgSrc(avatar, "group", gid);
+  const titleCol = document.createElement("div");
+  titleCol.className = "chat-profile-drawer-title-col";
+  const nameEl = document.createElement("div");
+  nameEl.className = "chat-profile-drawer-name";
+  nameEl.textContent = sess.display_name || `群聊 ${gid}`;
+  const subEl = document.createElement("div");
+  subEl.className = "chat-profile-drawer-sub mono";
+  subEl.textContent = `群号 ${gid} · 成员画像 ${profiledCount}/${memberTotal}`;
+  titleCol.append(nameEl, subEl);
+  head.append(avatar, titleCol);
+  wrap.appendChild(head);
+
+  const bodySection = document.createElement("div");
+  bodySection.className = "chat-profile-drawer-section";
+  if (profile) {
+    const summaryText = String(profile.summary || "").trim();
+    if (summaryText) {
+      const slotsHost = document.createElement("div");
+      renderStructuredProfile(slotsHost, summaryText);
+      bodySection.appendChild(slotsHost);
+    } else {
+      const hasLegacy = Boolean(
+        String(profile.interaction_style || "").trim() ||
+          String(profile.frequent_topics || "").trim() ||
+          String(profile.taboos_and_boundaries || "").trim() ||
+          String(profile.member_notes || "").trim()
+      );
+      if (hasLegacy) {
+        bodySection.append(
+          makeProfileField("互动风格", profile.interaction_style),
+          makeProfileField("高频话题", profile.frequent_topics),
+          makeProfileField("雷区与边界", profile.taboos_and_boundaries),
+          makeProfileField("成员印象备注", profile.member_notes)
+        );
+      } else {
+        const hint = document.createElement("div");
+        hint.className = "profile-empty-hint";
+        hint.textContent = "该群暂未沉淀群聊画像（消息较少或尚未到 04:00 合成）。";
+        bodySection.appendChild(hint);
+      }
+    }
+  } else {
+    const hint = document.createElement("div");
+    hint.className = "profile-empty-hint";
+    hint.textContent = "该群暂未沉淀群聊画像（消息较少或尚未到 04:00 合成）。";
+    bodySection.appendChild(hint);
+  }
+  wrap.appendChild(bodySection);
+
+  const actions = document.createElement("div");
+  actions.className = "chat-profile-drawer-actions";
+  const jumpBtn = document.createElement("button");
+  jumpBtn.type = "button";
+  jumpBtn.className = "btn btn-primary btn-sm";
+  jumpBtn.textContent = "在记忆库查看本群全员画像";
+  jumpBtn.addEventListener("click", () => {
+    jumpToMemories({ tab: "groups", groupId: gid });
+  });
+  actions.appendChild(jumpBtn);
+  wrap.appendChild(actions);
+
+  els.chatDrawerBody.appendChild(wrap);
+}
+
+function renderChatPrivateProfileDrawer(data, sess) {
+  if (!els.chatDrawerBody || !els.chatDrawerMeta) return;
+  const uid = String(data.user_id || sess.user_id || "");
+  const affCfg = data.affinity_config || {};
+
+  els.chatDrawerMeta.textContent = "";
+  els.chatDrawerMeta.appendChild(makeChatBadge(`QQ ${uid}`, "is-private"));
+  if (data.updated_at) {
+    els.chatDrawerMeta.appendChild(
+      makeChatBadge(`更新于 ${formatBindingTimestamp(data.updated_at)}`)
+    );
+  }
+
+  els.chatDrawerBody.textContent = "";
+  const wrap = document.createElement("div");
+  wrap.className = "chat-profile-drawer-wrap";
+
+  const head = document.createElement("div");
+  head.className = "chat-profile-drawer-head";
+  const avatar = document.createElement("img");
+  avatar.className = "chat-profile-drawer-avatar";
+  avatar.alt = sess.display_name || uid;
+  bindAvatarImgSrc(avatar, "user", uid);
+  const titleCol = document.createElement("div");
+  titleCol.className = "chat-profile-drawer-title-col";
+  const nameEl = document.createElement("div");
+  nameEl.className = "chat-profile-drawer-name";
+  nameEl.textContent = sess.display_name || `用户 ${uid}`;
+  const subEl = document.createElement("div");
+  subEl.className = "chat-profile-drawer-sub";
+  const uidSpan = document.createElement("span");
+  uidSpan.className = "mono";
+  uidSpan.textContent = `QQ ${uid}`;
+  subEl.appendChild(uidSpan);
+  const aliases = Array.isArray(data.aliases) ? data.aliases : [];
+  for (const alias of aliases) {
+    subEl.appendChild(makeDiaryBadge(alias, "sticker-chip"));
+  }
+  titleCol.append(nameEl, subEl);
+  head.append(avatar, titleCol);
+  wrap.appendChild(head);
+
+  wrap.appendChild(buildAffinityEditorBar(data, affCfg, { compact: true }));
+
+  const detailedSection = document.createElement("div");
+  detailedSection.className = "chat-profile-drawer-section";
+  const detailedTitle = document.createElement("div");
+  detailedTitle.className = "chat-profile-drawer-section-title";
+  detailedTitle.textContent = "私聊深度画像（私密）";
+  detailedSection.appendChild(detailedTitle);
+  const detailedText = String(data.detailed_profile || "").trim();
+  if (detailedText) {
+    const detailedHost = document.createElement("div");
+    renderStructuredProfile(detailedHost, detailedText);
+    detailedSection.appendChild(detailedHost);
+  } else {
+    const hint = document.createElement("div");
+    hint.className = "profile-empty-hint";
+    hint.textContent = "暂未沉淀私聊深度画像（私聊消息较少或尚未到 04:00 合成）。";
+    detailedSection.appendChild(hint);
+  }
+  wrap.appendChild(detailedSection);
+
+  const briefSection = document.createElement("div");
+  briefSection.className = "chat-profile-drawer-section";
+  const briefTitle = document.createElement("div");
+  briefTitle.className = "chat-profile-drawer-section-title";
+  briefTitle.textContent = "公开简版画像";
+  briefSection.appendChild(briefTitle);
+  const briefText = String(data.brief_profile || "").trim();
+  if (briefText) {
+    const briefHost = document.createElement("div");
+    renderStructuredProfile(briefHost, briefText);
+    briefSection.appendChild(briefHost);
+  } else {
+    const hint = document.createElement("div");
+    hint.className = "profile-empty-hint";
+    hint.textContent = "暂未沉淀公开简版画像。";
+    briefSection.appendChild(hint);
+  }
+  wrap.appendChild(briefSection);
+
+  const actions = document.createElement("div");
+  actions.className = "chat-profile-drawer-actions";
+  const jumpBtn = document.createElement("button");
+  jumpBtn.type = "button";
+  jumpBtn.className = "btn btn-primary btn-sm";
+  jumpBtn.textContent = "在记忆库查看此人";
+  jumpBtn.addEventListener("click", () => {
+    jumpToMemories({ tab: "users", groupId: "", userId: uid });
+  });
+  actions.appendChild(jumpBtn);
+  wrap.appendChild(actions);
+
+  els.chatDrawerBody.appendChild(wrap);
+}
+
+function closeChatMemberPopover() {
+  state.profilePopoverReqSeq += 1;
+  state.profilePopoverOpen = false;
+  if (els.chatMemberPopover) {
+    els.chatMemberPopover.classList.add("hidden");
+    els.chatMemberPopover.textContent = "";
+  }
+}
+
+function positionPopoverNearAnchor(popoverEl, anchorEl) {
+  if (!popoverEl || !anchorEl) return;
+  const margin = 12;
+  const rect = anchorEl.getBoundingClientRect();
+  const popWidth = Math.min(360, window.innerWidth - margin * 2);
+  popoverEl.style.width = `${popWidth}px`;
+  popoverEl.style.left = `${margin}px`;
+  popoverEl.style.top = `${margin}px`;
+  const popRect = popoverEl.getBoundingClientRect();
+
+  let left = rect.right + 10;
+  if (left + popRect.width > window.innerWidth - margin) {
+    left = rect.left - popRect.width - 10;
+  }
+  if (left < margin) {
+    left = Math.max(margin, window.innerWidth - popRect.width - margin);
+  }
+
+  let top = rect.top - 8;
+  if (top + popRect.height > window.innerHeight - margin) {
+    top = window.innerHeight - popRect.height - margin;
+  }
+  if (top < margin) {
+    top = margin;
+  }
+
+  popoverEl.style.left = `${Math.round(left)}px`;
+  popoverEl.style.top = `${Math.round(top)}px`;
+}
+
+async function openChatMemberPopover(anchorEl, userId, groupId, fallbackName = "") {
+  const pop = els.chatMemberPopover;
+  if (!pop || !userId) return;
+  const reqSeq = ++state.profilePopoverReqSeq;
+  state.profilePopoverOpen = true;
+
+  pop.textContent = "";
+  pop.classList.remove("hidden");
+  const loading = document.createElement("div");
+  loading.className = "loading-state";
+  loading.textContent = `正在加载 ${fallbackName || userId} 的资料卡...`;
+  pop.appendChild(loading);
+  positionPopoverNearAnchor(pop, anchorEl);
+
+  try {
+    const params = new URLSearchParams({ scope: "group" });
+    if (groupId) params.set("group_id", groupId);
+    const res = await apiFetch(
+      `/api/profiles/user/${encodeURIComponent(userId)}?${params.toString()}`
+    );
+    if (reqSeq !== state.profilePopoverReqSeq || !state.profilePopoverOpen) {
+      return;
+    }
+    if (res.status === 401) {
+      closeChatMemberPopover();
+      openAuthModal("访问令牌无效或已过期，请重新验证。");
+      return;
+    }
+    if (!res.ok) {
+      pop.textContent = "";
+      const err = document.createElement("div");
+      err.className = "profile-empty-hint";
+      err.textContent = res.data?.detail || "加载用户资料卡失败。";
+      pop.appendChild(err);
+      positionPopoverNearAnchor(pop, anchorEl);
+      return;
+    }
+
+    const u = res.data || {};
+    const affCfg = u.affinity_config || {};
+    pop.textContent = "";
+
+    const head = document.createElement("div");
+    head.className = "chat-member-popover-head";
+
+    const avatar = document.createElement("img");
+    avatar.className = "chat-member-popover-avatar";
+    avatar.alt = u.group_latest_name || fallbackName || userId;
+    bindAvatarImgSrc(avatar, "user", userId);
+
+    const info = document.createElement("div");
+    info.className = "chat-member-popover-info";
+
+    const nameRow = document.createElement("div");
+    nameRow.className = "chat-member-popover-name-row";
+    const displayName =
+      String(u.group_latest_name || "").trim() ||
+      String(fallbackName || "").trim() ||
+      `用户 ${userId}`;
+    const nameEl = document.createElement("span");
+    nameEl.className = "chat-member-popover-name";
+    nameEl.textContent = displayName;
+    nameRow.appendChild(nameEl);
+    const aliases = Array.isArray(u.aliases) ? u.aliases : [];
+    for (const alias of aliases.slice(0, 3)) {
+      if (alias && alias !== displayName) {
+        nameRow.appendChild(makeDiaryBadge(alias, "sticker-chip"));
+      }
+    }
+
+    const uidEl = document.createElement("div");
+    uidEl.className = "chat-member-popover-uid mono";
+    uidEl.textContent = `QQ ${userId}`;
+
+    const stats = document.createElement("div");
+    stats.className = "chat-member-popover-stats mono";
+    if (groupId && Number.isFinite(Number(u.group_msg_count))) {
+      stats.appendChild(makeDiaryBadge(`本群发言 ${u.group_msg_count} 条`, "pill mono"));
+    }
+    if (u.group_last_active_at) {
+      stats.appendChild(
+        makeDiaryBadge(
+          `最近活跃 ${formatBindingTimestamp(u.group_last_active_at)}`,
+          "pill mono"
+        )
+      );
+    }
+
+    info.append(nameRow, uidEl);
+    if (stats.childNodes.length > 0) {
+      info.appendChild(stats);
+    }
+
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = "icon-btn";
+    closeBtn.title = "关闭资料卡";
+    closeBtn.setAttribute("aria-label", "关闭资料卡");
+    closeBtn.textContent = "×";
+    closeBtn.addEventListener("click", closeChatMemberPopover);
+
+    head.append(avatar, info, closeBtn);
+    pop.appendChild(head);
+
+    pop.appendChild(buildAffinityEditorBar(u, affCfg, { compact: true }));
+
+    const briefText = String(u.brief_profile || "").trim();
+    if (u.has_profile && briefText) {
+      const slotsHost = document.createElement("div");
+      renderStructuredProfile(slotsHost, briefText);
+      pop.appendChild(slotsHost);
+    } else {
+      const hint = document.createElement("div");
+      hint.className = "profile-empty-hint";
+      hint.textContent = "暂未沉淀画像（发言较少或尚未到 04:00 合成）";
+      pop.appendChild(hint);
+    }
+
+    const footer = document.createElement("div");
+    footer.className = "chat-member-popover-footer";
+    const jumpBtn = document.createElement("button");
+    jumpBtn.type = "button";
+    jumpBtn.className = "btn btn-secondary btn-sm";
+    jumpBtn.textContent = "在记忆库查看此人";
+    jumpBtn.addEventListener("click", () => {
+      jumpToMemories({ tab: "users", groupId: "", userId: String(userId) });
+    });
+    footer.appendChild(jumpBtn);
+    pop.appendChild(footer);
+
+    positionPopoverNearAnchor(pop, anchorEl);
+  } catch (err) {
+    if (reqSeq !== state.profilePopoverReqSeq || !state.profilePopoverOpen) {
+      return;
+    }
+    pop.textContent = "";
+    const box = document.createElement("div");
+    box.className = "profile-empty-hint";
+    box.textContent = `加载资料卡失败：${err instanceof Error ? err.message : String(err)}`;
+    pop.appendChild(box);
+    positionPopoverNearAnchor(pop, anchorEl);
+  }
 }
 
 function syncChatDrawerTabsDom(callsCount = 0) {
@@ -9842,6 +10739,8 @@ async function selectChatTrace(
   { tab = null, callId = null, keepTab = false } = {}
 ) {
   if (!traceId) return;
+  state.chatProfileReqSeq += 1;
+  setChatDrawerHeaderMode("trace", "全链路 Trace 透视");
   state.chatSelectedTraceId = traceId;
   if (tab) {
     state.chatDrawerTab = tab;
@@ -12735,6 +13634,31 @@ function bindEvents() {
   if (els.btnChatDrawerClose) {
     els.btnChatDrawerClose.addEventListener("click", closeChatTraceDrawer);
   }
+  if (els.btnChatProfile) {
+    els.btnChatProfile.addEventListener("click", () => {
+      void openChatProfileDrawer();
+    });
+  }
+  if (els.chatActiveAvatar) {
+    els.chatActiveAvatar.addEventListener("click", () => {
+      if (state.chatActiveSession) {
+        void openChatProfileDrawer();
+      }
+    });
+  }
+  document.addEventListener("click", (ev) => {
+    if (!state.profilePopoverOpen || !els.chatMemberPopover) return;
+    const target = ev.target;
+    if (target instanceof Node && els.chatMemberPopover.contains(target)) {
+      return;
+    }
+    closeChatMemberPopover();
+  });
+  document.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape" && state.profilePopoverOpen) {
+      closeChatMemberPopover();
+    }
+  });
   if (els.btnChatCopyLlmMsgs) {
     els.btnChatCopyLlmMsgs.addEventListener("click", () => {
       const cached = state.chatTracePayloadCache.get(state.chatSelectedTraceId);
