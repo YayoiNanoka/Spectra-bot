@@ -859,9 +859,12 @@ async def test_dry_run_bypasses_group_mute_short_circuit(tmp_path: Path) -> None
         assert len(llm_payloads) == 1
         # Still zero real QQ sends because of dry-run
         assert recorder.calls == []
-        rows = await bot.message_store.get_group_messages("10001", limit=10)
+        rows = await bot.message_store.get_group_messages(
+            "10001", limit=10, include_dry_run=True
+        )
         assert any(
-            r.role == "assistant" and r.content == "Dry-Run 正常生成" for r in rows
+            r.role == "assistant" and r.is_dry_run and r.content == "Dry-Run 正常生成"
+            for r in rows
         )
 
     await llm_client.close()

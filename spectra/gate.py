@@ -388,6 +388,7 @@ class EntryGate:
             rows = await self._message_store.get_private_messages(
                 user_id,
                 limit=fetch_limit,
+                include_dry_run=self._config.napcat.is_dry_run(None),
             )
 
             prior_rows = [rec for rec in rows if rec.id < min_batch_db_id]
@@ -677,6 +678,7 @@ class EntryGate:
         now_ts: float | None = None,
         window_messages: int = _RECENT_SHARE_WINDOW_MESSAGES,
         window_sec: float = _RECENT_SHARE_WINDOW_SEC,
+        include_dry_run: bool = False,
     ) -> bool:
         """Return True if bot spoke within ``window_messages`` AND ``window_sec``."""
         if window_messages <= 0 or window_sec <= 0.0:
@@ -684,6 +686,7 @@ class EntryGate:
         rows = await self._message_store.get_group_messages(
             group_id,
             limit=window_messages,
+            include_dry_run=include_dry_run,
         )
         assistant_rows = [r for r in rows if r.role == "assistant"]
         if not assistant_rows:
@@ -829,11 +832,51 @@ class EntryGate:
         else:
             self.record_group_engagement(group_id)
 
+    def clear_group_runtime_state(
+        self,
+        group_id: str | None = None,
+        *,
+        exclude_groups: set[str] | frozenset[str] = frozenset(),
+    ) -> None:
+        """Clear transient per-group cooldown/rate/backoff runtime state.
+
+        When ``group_id`` is provided, clears only that group. Otherwise clears
+        every tracked group except those in ``exclude_groups``.
+        """
+        state_maps: tuple[dict[str, Any], ...] = (
+            self._last_bot_reply_at,
+            self._last_proactive_at,
+            self._proactive_timestamps,
+            self._bot_reply_timestamps,
+            self._refusal_until,
+            self._unanswered_streak,
+            self._backoff_until,
+            self._dry_run_unanswered_streak,
+            self._dry_run_backoff_until,
+            self._last_replied_users,
+            self._continuation_anchor_at,
+            self._last_bot_reply_db_id,
+        )
+        if group_id is not None:
+            gid = str(group_id).strip()
+            for mapping in state_maps:
+                mapping.pop(gid, None)
+            return
+        if not exclude_groups:
+            for mapping in state_maps:
+                mapping.clear()
+            return
+        excluded = {str(g).strip() for g in exclude_groups if str(g).strip()}
+        for mapping in state_maps:
+            for key in [k for k in list(mapping.keys()) if k not in excluded]:
+                mapping.pop(key, None)
+
     def get_group_rate_snapshot(
         self,
         group_id: str,
         *,
         now: float | None = None,
+        dry_run: bool | None = None,
     ) -> dict[str, Any]:
         """Return per-group hourly quota and unanswered-backoff status snapshot."""
         cur = self._clock() if now is None else now
@@ -844,10 +887,16 @@ class EntryGate:
         hourly_used = len(pro_dq)
         hourly_limit = self._effective_hourly_cap(group_id)
         hourly_remaining = max(0, hourly_limit - hourly_used)
-        backoff_until = self._backoff_until.get(group_id, 0.0)
+        is_dry = (
+            self._config.napcat.is_dry_run(group_id)
+            if dry_run is None
+            else bool(dry_run)
+        )
+        backoff_map = self._dry_run_backoff_until if is_dry else self._backoff_until
+        backoff_until = backoff_map.get(group_id, 0.0)
         in_backoff = gate_cfg.unanswered_backoff_threshold > 0 and cur < backoff_until
-        if not in_backoff and group_id in self._backoff_until and cur >= backoff_until:
-            self._backoff_until.pop(group_id, None)
+        if not in_backoff and group_id in backoff_map and cur >= backoff_until:
+            backoff_map.pop(group_id, None)
         snapshot: dict[str, Any] = {
             "hourly_used": hourly_used,
             "hourly_limit": hourly_limit,
@@ -859,7 +908,11 @@ class EntryGate:
         return snapshot
 
     def get_group_rhythm(
-        self, group_id: str, *, now: float | None = None
+        self,
+        group_id: str,
+        *,
+        now: float | None = None,
+        dry_run: bool | None = None,
     ) -> dict[str, Any]:
         """Return lightweight group reply rhythm stats for Director Stage 3."""
         cur = self._clock() if now is None else now
@@ -868,7 +921,7 @@ class EntryGate:
         window = gate_cfg.density_window_sec
         while dq and (cur - dq[0]) >= window:
             dq.popleft()
-        rate_snapshot = self.get_group_rate_snapshot(group_id, now=cur)
+        rate_snapshot = self.get_group_rate_snapshot(group_id, now=cur, dry_run=dry_run)
         last_bot = self._last_bot_reply_at.get(group_id)
         return {
             "recent_replies_in_window": len(dq),

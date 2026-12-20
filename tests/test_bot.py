@@ -392,7 +392,7 @@ async def test_bot_fullstack_e2e_group_mention_tool_loop_and_trace(
                     "[图片: 晴朗蓝天白云]\n\n"
                     "<system-reminder>\n"
                     "Current datetime: 2026-01-01 10:30 (CST), Weekday: Thursday\n\n"
-                    "【回复对象】小明 #1\n\n"
+                    "【回复对象】小明 (10:30)\n\n"
                     "篇幅：1 条气泡为主，最多 2 条；说完就停，不提问、不以问句收尾。\n"
                     "</system-reminder>"
                 ),
@@ -984,7 +984,7 @@ async def test_bot_fallback_user_turn_when_db_rows_missing(tmp_path: Path) -> No
                 "[小明(10001) 10:30]: @Bot 测试兜底\n\n"
                 "<system-reminder>\n"
                 "Current datetime: 2026-01-01 10:30 (CST), Weekday: Thursday\n\n"
-                "【回复对象】小明 #1\n\n"
+                "【回复对象】小明 (10:30)\n\n"
                 "篇幅：1 条气泡为主，最多 2 条；说完就停，不提问、不以问句收尾。\n"
                 "</system-reminder>"
             )

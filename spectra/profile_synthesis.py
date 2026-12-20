@@ -17,7 +17,7 @@ from spectra.config import DEFAULT_GROUP_PROFILE_SYNTHESIS_PROMPT as _DEF_GRP
 from spectra.config import DEFAULT_PRIVATE_PROFILE_SYNTHESIS_PROMPT as _DEF_PRIV
 from spectra.config import AppConfig
 from spectra.consolidation import _parse_json_object
-from spectra.llm import LLMClient
+from spectra.llm import LLMClient, complete_with_overrides
 from spectra.memory import (
     MemoryStore,
     ProfileObservation,
@@ -125,11 +125,16 @@ class ProfileSynthesisManager:
         body = json.dumps(payload, ensure_ascii=False)
         msgs = [{"role": "system", "content": sys_p}, {"role": "user", "content": body}]
         try:
-            resp = await self._llm.complete(
+            resp = await complete_with_overrides(
+                self._llm,
                 msgs,
                 effort="default",
                 session_key=skey,
                 scene="profile_synthesis",
+                reasoning_effort_override=(
+                    self._cfg.memory.profile_reasoning_effort.strip() or None
+                ),
+                timeout_sec=self._cfg.memory.consolidation_timeout_sec,
             )
         except asyncio.CancelledError:
             raise

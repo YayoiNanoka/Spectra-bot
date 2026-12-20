@@ -30,7 +30,7 @@ from spectra.config import (
     DEFAULT_PRIVATE_OBSERVATION_PROMPT,
     AppConfig,
 )
-from spectra.llm import LLMClient
+from spectra.llm import LLMClient, complete_with_overrides
 from spectra.memory import (
     JargonEntry,
     MemoryItem,
@@ -759,11 +759,16 @@ class MemoryConsolidator:
             existing_jargon=existing_jargon,
         )
         try:
-            response1 = await self._llm_client.complete(
+            response1 = await complete_with_overrides(
+                self._llm_client,
                 call1_messages,
                 effort="default",
                 session_key=f"spectra:consolidate:{episode.session_key}",
                 scene="memory_extract",
+                reasoning_effort_override=(
+                    self._config.memory.memory_extract_reasoning_effort.strip() or None
+                ),
+                timeout_sec=self._config.memory.consolidation_timeout_sec,
             )
         except asyncio.CancelledError:
             raise
@@ -1079,11 +1084,16 @@ class MemoryConsolidator:
             shared_prefix_msg=shared_prefix_msg, is_group=is_group
         )
         try:
-            resp = await self._llm_client.complete(
+            resp = await complete_with_overrides(
+                self._llm_client,
                 msgs,
                 effort="default",
                 session_key=f"spectra:consolidate:{episode.session_key}",
                 scene="profile_observe",
+                reasoning_effort_override=(
+                    self._config.memory.profile_reasoning_effort.strip() or None
+                ),
+                timeout_sec=self._config.memory.consolidation_timeout_sec,
             )
         except asyncio.CancelledError:
             raise

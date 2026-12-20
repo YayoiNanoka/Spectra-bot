@@ -2179,6 +2179,30 @@ class MemoryConfig(BaseModel):
             "后台整理单个已结束片段时送入大语言模型的最大最近消息条数（至少 10 条）。"
         ),
     )
+    profile_reasoning_effort: str = Field(
+        default="none",
+        title="画像任务思考强度",
+        description=(
+            "后台画像观察（profile_observe）与每日画像综合（profile_synthesis）"
+            "的 reasoning_effort 覆盖值（默认 none 以降低耗时与 token 消耗；"
+            "留空回退 llm.default_effort）。"
+        ),
+    )
+    memory_extract_reasoning_effort: str = Field(
+        default="low",
+        title="记忆提取思考强度",
+        description=(
+            "后台长期记忆与群黑话提取（memory_extract）的 reasoning_effort 覆盖值"
+            "（默认 low 保持提取精度；留空回退 llm.default_effort）。"
+        ),
+    )
+    consolidation_timeout_sec: float = Field(
+        default=120.0,
+        gt=0.0,
+        allow_inf_nan=False,
+        title="后台整理超时时间（秒）",
+        description="后台记忆提取、画像观察与画像综合单次 LLM 请求的超时上限（秒）。",
+    )
     cleanup_interval_sec: float = Field(
         default=3600.0,
         gt=0.0,

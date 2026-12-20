@@ -373,6 +373,7 @@ def format_director_dynamic_reminder(
     target_topic_id: int | None = None,
     target_sender: str | None = None,
     target_seq: int | None = None,
+    target_timestamp: int | None = None,
     reply_brief: Any = None,
     reply_aspects: Sequence[str] = (),
     recalled_memories: Sequence[str] = (),
@@ -383,6 +384,7 @@ def format_director_dynamic_reminder(
 ) -> str:
     """Assemble the Stage D dynamic ``<system-reminder>`` block for the last turn."""
     del reply_aspects  # Legacy parameter kept for call-site compatibility; never fed.
+    del target_seq  # Legacy parameter kept for call-site compatibility; never rendered.
 
     sections: list[str] = []
     if include_datetime and timestamp is not None and tz is not None:
@@ -397,22 +399,28 @@ def format_director_dynamic_reminder(
         for t in (newcomer_profiles_text, jargon_text, unmute_text)
         if (s := _strip_outer_reminder_tag(t))
     )
-    if active_topics:
-        board = []
-        for t in active_topics:
-            tid = int(getattr(t, "id", 0))
-            title = str(getattr(t, "title", "") or "").strip() or f"话题#{tid}"
-            mark = " ★本次聚焦话题" if target_topic_id == tid else ""
-            board.append(f"- #{tid} {title}{mark}")
-        sections.append("当前活跃话题：\n" + "\n".join(board))
+    if active_topics and target_topic_id is not None:
+        matched_topic = next(
+            (t for t in active_topics if int(getattr(t, "id", 0)) == target_topic_id),
+            None,
+        )
+        if matched_topic is not None:
+            tid = int(getattr(matched_topic, "id", 0))
+            title = (
+                str(getattr(matched_topic, "title", "") or "").strip() or f"话题#{tid}"
+            )
+            sections.append(f"当前活跃话题：{title}")
     brief_lines: list[str] = []
     t_sender = str(target_sender or "").strip()
-    if t_sender and target_seq is not None:
-        brief_lines.append(f"【回复对象】{t_sender} #{int(target_seq)}")
-    elif t_sender:
-        brief_lines.append(f"【回复对象】{t_sender}")
-    elif target_seq is not None:
-        brief_lines.append(f"【回复对象】#{int(target_seq)}")
+    if t_sender:
+        if target_timestamp is not None and int(target_timestamp) > 0:
+            resolved_tz = tz if tz is not None else ZoneInfo(tz_name)
+            hh_mm = datetime.fromtimestamp(
+                int(target_timestamp), tz=resolved_tz
+            ).strftime("%H:%M")
+            brief_lines.append(f"【回复对象】{t_sender} ({hh_mm})")
+        else:
+            brief_lines.append(f"【回复对象】{t_sender}")
     b_intent = ""
     if reply_brief is not None:
         if isinstance(reply_brief, Mapping):
@@ -460,8 +468,8 @@ def format_director_dynamic_reminder(
             elif rhetorical_allowed:
                 budget_lines.append(
                     "篇幅：1 条气泡为主，最多 2 条；说完就停，不主动追问。"
-                    "仅允许 1 句简短情绪反问（≤8 字、不含「你」及"
-                    "「吗/要不要/准备/打算/是不是」）。"
+                    "仅允许 1 句简短情绪反问（≤14 字、不含「你」及"
+                    "「吗/要不要/准备/打算」）。"
                 )
             else:
                 budget_lines.append(
@@ -1194,18 +1202,20 @@ class SessionStore:
         floor_id: int,
         batch_min_id: int,
         batch_first_ts: int,
+        include_dry_run: bool = False,
     ) -> int:
         """Walk backwards from ``batch_min_id`` to absorb user lead-in rows."""
         if batch_min_id <= floor_id:
             return batch_min_id
 
         query_limit = self._config.lead_in_max_messages + 1
+        dry_clause = "" if include_dry_run else " AND is_dry_run = 0"
         if group_id is not None:
             rows = await self._db.fetchall(
                 f"""
                 SELECT {_MESSAGE_COLUMNS}
                 FROM messages
-                WHERE group_id = ? AND id >= ? AND id < ?
+                WHERE group_id = ? AND id >= ? AND id < ?{dry_clause}
                 ORDER BY id DESC
                 LIMIT ?
                 """,
@@ -1216,7 +1226,10 @@ class SessionStore:
                 f"""
                 SELECT {_MESSAGE_COLUMNS}
                 FROM messages
-                WHERE group_id IS NULL AND user_id = ? AND id >= ? AND id < ?
+                WHERE group_id IS NULL
+                  AND user_id = ?
+                  AND id >= ?
+                  AND id < ?{dry_clause}
                 ORDER BY id DESC
                 LIMIT ?
                 """,
@@ -1247,10 +1260,12 @@ class SessionStore:
         start_id: int,
         end_id: int,
         limit: int,
+        include_dry_run: bool = False,
     ) -> list[MessageRecord]:
         """Fetch up to ``limit`` non-empty tail rows in ``[start_id, end_id]``."""
         if end_id < start_id or limit <= 0:
             return []
+        dry_clause = "" if include_dry_run else "\n                  AND is_dry_run = 0"
         if group_id is not None:
             rows = await self._db.fetchall(
                 f"""
@@ -1259,7 +1274,7 @@ class SessionStore:
                 WHERE group_id = ?
                   AND id >= ?
                   AND id <= ?
-                  AND length(trim(content)) > 0
+                  AND length(trim(content)) > 0{dry_clause}
                 ORDER BY id DESC
                 LIMIT ?
                 """,
@@ -1274,7 +1289,7 @@ class SessionStore:
                   AND user_id = ?
                   AND id >= ?
                   AND id <= ?
-                  AND length(trim(content)) > 0
+                  AND length(trim(content)) > 0{dry_clause}
                 ORDER BY id DESC
                 LIMIT ?
                 """,
@@ -1357,6 +1372,7 @@ class SessionStore:
             Callable[[], Awaitable[Sequence[str]]] | None
         ) = None,
         advance_extracted_on_close: bool = True,
+        include_dry_run: bool = False,
     ) -> EpisodeResolution:
         """Decide whether an inbound batch continues or starts a new episode.
 
@@ -1529,6 +1545,7 @@ class SessionStore:
             floor_id=session.window_start_id,
             batch_min_id=batch_min_id,
             batch_first_ts=batch_first_ts,
+            include_dry_run=include_dry_run,
         )
 
         should_continue = False
@@ -1566,6 +1583,7 @@ class SessionStore:
                     start_id=session.window_start_id,
                     end_id=cluster_start_id - 1,
                     limit=self._config.continuity_tail_messages,
+                    include_dry_run=include_dry_run,
                 )
                 if not tail:
                     should_continue = False
@@ -1755,20 +1773,22 @@ class SessionStore:
         window_start_id: int,
         up_to_id: int | None,
         limit: int,
+        include_dry_run: bool = False,
     ) -> list[MessageRecord]:
         """Fetch bounded active window messages in ascending ``id`` order."""
+        dry_clause = "" if include_dry_run else "AND is_dry_run = 0 "
         if group_id is not None:
             if up_to_id is None:
                 sql = (
                     f"SELECT {_MESSAGE_COLUMNS} FROM messages "
-                    "WHERE group_id = ? AND id >= ? "
+                    f"WHERE group_id = ? AND id >= ? {dry_clause}"
                     "ORDER BY id DESC LIMIT ?"
                 )
                 params: tuple[Any, ...] = (str(group_id), window_start_id, limit)
             else:
                 sql = (
                     f"SELECT {_MESSAGE_COLUMNS} FROM messages "
-                    "WHERE group_id = ? AND id >= ? AND id <= ? "
+                    f"WHERE group_id = ? AND id >= ? AND id <= ? {dry_clause}"
                     "ORDER BY id DESC LIMIT ?"
                 )
                 params = (str(group_id), window_start_id, int(up_to_id), limit)
@@ -1776,7 +1796,7 @@ class SessionStore:
             if up_to_id is None:
                 sql = (
                     f"SELECT {_MESSAGE_COLUMNS} FROM messages "
-                    "WHERE group_id IS NULL AND user_id = ? AND id >= ? "
+                    f"WHERE group_id IS NULL AND user_id = ? AND id >= ? {dry_clause}"
                     "ORDER BY id DESC LIMIT ?"
                 )
                 params = (str(user_id), window_start_id, limit)
@@ -1784,7 +1804,7 @@ class SessionStore:
                 sql = (
                     f"SELECT {_MESSAGE_COLUMNS} FROM messages "
                     "WHERE group_id IS NULL AND user_id = ? AND id >= ? AND id <= ? "
-                    "ORDER BY id DESC LIMIT ?"
+                    f"{dry_clause}ORDER BY id DESC LIMIT ?"
                 )
                 params = (str(user_id), window_start_id, int(up_to_id), limit)
 
@@ -1800,6 +1820,7 @@ class SessionStore:
         start_id: int,
         up_to_id: int | None,
         include_later_assistant: bool = False,
+        include_dry_run: bool = False,
     ) -> list[MessageRecord]:
         """Fetch all messages in ``[start_id, up_to_id]`` ordered ascending.
 
@@ -1807,11 +1828,12 @@ class SessionStore:
         explicit ``up_to_id``, also includes persisted ``role='assistant'``
         rows with ``id > up_to_id`` so PK-inverted replies remain visible.
         """
+        dry_clause = "" if include_dry_run else "AND is_dry_run = 0 "
         if group_id is not None:
             if up_to_id is None:
                 sql = (
                     f"SELECT {_MESSAGE_COLUMNS} FROM messages "
-                    "WHERE group_id = ? AND id >= ? "
+                    f"WHERE group_id = ? AND id >= ? {dry_clause}"
                     "ORDER BY id ASC"
                 )
                 params: tuple[Any, ...] = (str(group_id), start_id)
@@ -1819,14 +1841,14 @@ class SessionStore:
                 sql = (
                     f"SELECT {_MESSAGE_COLUMNS} FROM messages "
                     "WHERE group_id = ? AND id >= ? "
-                    "AND (id <= ? OR role = 'assistant') "
+                    f"AND (id <= ? OR role = 'assistant') {dry_clause}"
                     "ORDER BY id ASC"
                 )
                 params = (str(group_id), start_id, int(up_to_id))
             else:
                 sql = (
                     f"SELECT {_MESSAGE_COLUMNS} FROM messages "
-                    "WHERE group_id = ? AND id >= ? AND id <= ? "
+                    f"WHERE group_id = ? AND id >= ? AND id <= ? {dry_clause}"
                     "ORDER BY id ASC"
                 )
                 params = (str(group_id), start_id, int(up_to_id))
@@ -1834,7 +1856,7 @@ class SessionStore:
             if up_to_id is None:
                 sql = (
                     f"SELECT {_MESSAGE_COLUMNS} FROM messages "
-                    "WHERE group_id IS NULL AND user_id = ? AND id >= ? "
+                    f"WHERE group_id IS NULL AND user_id = ? AND id >= ? {dry_clause}"
                     "ORDER BY id ASC"
                 )
                 params = (str(user_id), start_id)
@@ -1842,7 +1864,7 @@ class SessionStore:
                 sql = (
                     f"SELECT {_MESSAGE_COLUMNS} FROM messages "
                     "WHERE group_id IS NULL AND user_id = ? AND id >= ? AND id <= ? "
-                    "ORDER BY id ASC"
+                    f"{dry_clause}ORDER BY id ASC"
                 )
                 params = (str(user_id), start_id, int(up_to_id))
 
@@ -1918,6 +1940,7 @@ class SessionStore:
         up_to_id: int | None = None,
         min_keep_id: int | None = None,
         now: int | None = None,
+        include_dry_run: bool = False,
     ) -> list[dict[str, Any]]:
         """Project a session's active message window into OpenAI chat messages.
 
@@ -1964,6 +1987,7 @@ class SessionStore:
             window_start_id=effective_start_id,
             up_to_id=up_to_id,
             limit=fetch_limit,
+            include_dry_run=include_dry_run,
         )
         if (
             min_keep_id is not None
@@ -1975,6 +1999,7 @@ class SessionStore:
                 user_id=user_id,
                 start_id=min_keep_id,
                 up_to_id=up_to_id,
+                include_dry_run=include_dry_run,
             )
 
         if len(active) > self._config.window_max_messages:
@@ -2138,6 +2163,7 @@ class SessionStore:
         ) = None,
         pending_idle_reset_reason: str | None = None,
         now: int | None = None,
+        include_dry_run: bool = False,
     ) -> DirectorGroupContextState:
         """Maintain 2-tier idle reset & zero-LLM block compaction for group Director."""
         if not session_key.startswith("group:") or not str(group_id).strip():
@@ -2222,6 +2248,7 @@ class SessionStore:
             )
 
         hard_sec = self._config.group_idle_reset_hard_hours * 3600.0
+        dry_clause = "" if include_dry_run else " AND is_dry_run = 0"
         if pending_idle_reset_reason in ("idle_hard", "idle_no_active"):
             win_id = (
                 session.window_start_id
@@ -2230,7 +2257,7 @@ class SessionStore:
             )
             cnt_row = await self._db.fetchone(
                 "SELECT COUNT(*) AS cnt FROM messages "
-                "WHERE group_id = ? AND id >= ? AND id <= ?",
+                f"WHERE group_id = ? AND id >= ? AND id <= ?{dry_clause}",
                 (gid, int(win_id), int(batch_max_id)),
             )
             over_max = (
@@ -2242,6 +2269,7 @@ class SessionStore:
                     user_id="",
                     start_id=win_id,
                     up_to_id=batch_max_id,
+                    include_dry_run=include_dry_run,
                 )
                 win_id = _pick_keep_start(rows, trim_keep=True)
                 compacted = format_compacted_prefix_summary(
@@ -2269,7 +2297,7 @@ class SessionStore:
             if 0 < session.window_start_id <= first_new_msg_id:
                 cnt_row = await self._db.fetchone(
                     "SELECT COUNT(*) AS cnt FROM messages "
-                    "WHERE group_id = ? AND id >= ? AND id <= ?",
+                    f"WHERE group_id = ? AND id >= ? AND id <= ?{dry_clause}",
                     (gid, int(session.window_start_id), int(batch_max_id)),
                 )
                 over_max = (
@@ -2280,6 +2308,7 @@ class SessionStore:
                     user_id="",
                     start_id=session.window_start_id,
                     up_to_id=batch_max_id,
+                    include_dry_run=include_dry_run,
                 )
                 win_id = _pick_keep_start(rows, trim_keep=over_max)
                 if over_max:
@@ -2290,7 +2319,8 @@ class SessionStore:
             else:
                 raw_rows = await self._db.fetchall(
                     f"SELECT {_MESSAGE_COLUMNS} FROM messages WHERE group_id = ? "
-                    "AND id <= ? AND created_at >= ? ORDER BY id DESC LIMIT ?",
+                    f"AND id <= ? AND created_at >= ?{dry_clause} "
+                    "ORDER BY id DESC LIMIT ?",
                     (
                         gid,
                         int(batch_max_id),
@@ -2308,7 +2338,7 @@ class SessionStore:
 
         prev_row = await self._db.fetchone(
             "SELECT MAX(created_at) AS prev_ts FROM messages "
-            "WHERE group_id = ? AND id < ?",
+            f"WHERE group_id = ? AND id < ?{dry_clause}",
             (gid, int(first_new_msg_id)),
         )
         prev_ts = (
@@ -2342,7 +2372,7 @@ class SessionStore:
         effective_start = session.window_start_id or first_new_msg_id
         cnt_row = await self._db.fetchone(
             "SELECT COUNT(*) AS cnt FROM messages "
-            "WHERE group_id = ? AND id >= ? AND id <= ?",
+            f"WHERE group_id = ? AND id >= ? AND id <= ?{dry_clause}",
             (gid, int(effective_start), int(batch_max_id)),
         )
         if (
@@ -2353,6 +2383,7 @@ class SessionStore:
                 user_id="",
                 start_id=effective_start,
                 up_to_id=batch_max_id,
+                include_dry_run=include_dry_run,
             )
             new_start_id = _pick_keep_start(active, trim_keep=True)
             return await _reset_and_persist(
@@ -2392,6 +2423,7 @@ class SessionStore:
         group_id: str,
         start_id: int,
         up_to_id: int | None = None,
+        include_dry_run: bool = False,
     ) -> list[str]:
         """Return non-empty message texts currently visible in a group window."""
         rows = await self._fetch_range_messages(
@@ -2400,6 +2432,7 @@ class SessionStore:
             start_id=start_id,
             up_to_id=up_to_id,
             include_later_assistant=True,
+            include_dry_run=include_dry_run,
         )
         return [r.content for r in rows if r.content.strip()]
 
@@ -2413,6 +2446,7 @@ class SessionStore:
         up_to_id: int | None = None,
         dynamic_reminder: str = "",
         fallback_batch: Sequence[Any] = (),
+        include_dry_run: bool = False,
     ) -> list[dict[str, Any]]:
         """Assemble the 4-stage append-only cache-friendly OpenAI messages array."""
         validated_dialogs = validate_begin_dialogs(begin_dialogs)
@@ -2443,6 +2477,7 @@ class SessionStore:
             start_id=session.window_start_id,
             up_to_id=up_to_id,
             include_later_assistant=True,
+            include_dry_run=include_dry_run,
         ):
             if rec.role == "assistant":
                 formatted = clean_assistant_text(rec.content)
@@ -2509,10 +2544,18 @@ class SessionStore:
         )
         return res.rowcount > 0
 
-    async def has_goodnight_sent(self, sleep_date: str, group_id: str | int) -> bool:
+    async def has_goodnight_sent(
+        self,
+        sleep_date: str,
+        group_id: str | int,
+        *,
+        include_dry_run: bool = False,
+    ) -> bool:
         """Return whether bedtime goodnight was already sent to ``group_id``."""
+        dry_clause = "" if include_dry_run else " AND dry_run = 0"
         row = await self._db.fetchone(
-            "SELECT 1 FROM goodnight_log WHERE sleep_date = ? AND group_id = ?",
+            "SELECT 1 FROM goodnight_log "
+            f"WHERE sleep_date = ? AND group_id = ?{dry_clause}",
             (sleep_date, str(group_id).strip()),
         )
         return row is not None
@@ -2525,27 +2568,46 @@ class SessionStore:
         sent_at: int,
         dry_run: bool = False,
     ) -> bool:
-        """Persist idempotent bedtime goodnight log for ``(sleep_date, group_id)``."""
+        """Persist idempotent bedtime goodnight log for ``(sleep_date, group_id)``.
+
+        A live send (``dry_run=False``) is allowed to overwrite a same-day
+        dry-run record so earlier dry-run testing never locks out live bedtime
+        goodnight delivery.
+        """
+        gid = str(group_id).strip()
+        if dry_run:
+            res = await self._db.execute(
+                """
+                INSERT OR IGNORE INTO goodnight_log (
+                    sleep_date, group_id, sent_at, dry_run
+                )
+                VALUES (?, ?, ?, 1)
+                """,
+                (sleep_date, gid, int(sent_at)),
+            )
+            return res.rowcount > 0
         res = await self._db.execute(
             """
-            INSERT OR IGNORE INTO goodnight_log (
+            INSERT INTO goodnight_log (
                 sleep_date, group_id, sent_at, dry_run
             )
-            VALUES (?, ?, ?, ?)
+            VALUES (?, ?, ?, 0)
+            ON CONFLICT(sleep_date, group_id) DO UPDATE SET
+                sent_at = excluded.sent_at,
+                dry_run = 0
+            WHERE goodnight_log.dry_run = 1
             """,
-            (
-                sleep_date,
-                str(group_id).strip(),
-                int(sent_at),
-                1 if dry_run else 0,
-            ),
+            (sleep_date, gid, int(sent_at)),
         )
         return res.rowcount > 0
 
-    async def list_goodnight_groups(self, sleep_date: str) -> set[str]:
+    async def list_goodnight_groups(
+        self, sleep_date: str, *, include_dry_run: bool = False
+    ) -> set[str]:
         """Return group IDs (str) that already received goodnight on ``sleep_date``."""
+        dry_clause = "" if include_dry_run else " AND dry_run = 0"
         rows = await self._db.fetchall(
-            "SELECT group_id FROM goodnight_log WHERE sleep_date = ?",
+            f"SELECT group_id FROM goodnight_log WHERE sleep_date = ?{dry_clause}",
             (sleep_date,),
         )
         return {str(row["group_id"]) for row in rows}

@@ -430,7 +430,8 @@ async def test_goodnight_respects_global_and_per_group_dry_run(
             and t["dry_run"] is True
             for t in _read_traces(cfg.trace.path)
         )
-        assert bot._is_sleep_blocked("88888", "u1") is True
+        # PR #81: dry-run goodnight does NOT lock out live replies in memory.
+        assert bot._is_sleep_blocked("88888", "u1") is False
     finally:
         await bot.close()
 

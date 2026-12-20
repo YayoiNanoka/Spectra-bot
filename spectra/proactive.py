@@ -633,6 +633,11 @@ class ProactiveChatScheduler:
                     else impression
                 )
 
+        dry_run = bool(
+            getattr(self._adapter, "is_dry_run", lambda _g=None: False)(None)
+            if self._adapter is not None
+            else self._config.napcat.dry_run
+        )
         context_messages = await self._session_store.build_context(
             session_key=session_key,
             group_id=None,
@@ -640,6 +645,7 @@ class ProactiveChatScheduler:
             system_prompt=effective_system_prompt,
             begin_dialogs=persona.begin_dialogs,
             now=now_ts,
+            include_dry_run=dry_run,
         )
 
         tz_label = local_dt.strftime("%Z") or self._config.session.timezone
@@ -761,6 +767,7 @@ class ProactiveChatScheduler:
                 recent_rows = await self._message_store.get_private_messages(
                     uid,
                     limit=4,
+                    include_dry_run=dry_run,
                 )
                 resolved_stickers = (
                     await self._sticker_store.resolve_stickers_for_queries(
@@ -809,6 +816,7 @@ class ProactiveChatScheduler:
                     role="assistant",
                     content=POKE_OUTBOUND_ACTION_TEXT,
                     created_at=now_ts,
+                    is_dry_run=dry_run,
                 )
                 await self._session_store.record_proactive_turn(
                     session_key,
@@ -847,7 +855,7 @@ class ProactiveChatScheduler:
                 sent_res = await self._adapter.send_reply(reply_text, **send_kwargs)
                 if isinstance(sent_res, int) and not isinstance(sent_res, bool):
                     reply_db_id = sent_res
-            if resolved_stickers and self._sticker_store is not None:
+            if not dry_run and resolved_stickers and self._sticker_store is not None:
                 await self._sticker_store.record_used([r.id for r in resolved_stickers])
             await self._session_store.record_proactive_turn(
                 session_key,
@@ -861,11 +869,6 @@ class ProactiveChatScheduler:
             capture = bool(
                 self._config.trace.capture_payloads
                 and self._trace_payload_store is not None
-            )
-            dry_run = bool(
-                getattr(self._adapter, "is_dry_run", lambda _g=None: False)(None)
-                if self._adapter is not None
-                else self._config.napcat.dry_run
             )
             entry = TraceEntry(
                 timestamp=datetime.fromtimestamp(now_ts, tz=ZoneInfo("UTC")).isoformat(

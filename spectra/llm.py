@@ -674,6 +674,39 @@ async def _execute_tool_call(
     return _serialize_tool_output(result)
 
 
+async def complete_with_overrides(
+    client: Any,
+    messages: Sequence[Mapping[str, Any]],
+    *,
+    effort: Literal["default", "high"] = "default",
+    session_key: str | None = None,
+    scene: str = "",
+    reasoning_effort_override: str | None = None,
+    timeout_sec: float | None = None,
+) -> LLMResponse:
+    """Invoke ``client.complete`` passing optional overrides only when accepted."""
+    kwargs: dict[str, Any] = {
+        "effort": effort,
+        "session_key": session_key,
+        "scene": scene,
+    }
+    try:
+        params = inspect.signature(client.complete).parameters
+        has_var_kw = any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+    except (TypeError, ValueError):
+        params = {}
+        has_var_kw = True
+    if reasoning_effort_override is not None and (
+        has_var_kw or "reasoning_effort_override" in params
+    ):
+        kwargs["reasoning_effort_override"] = reasoning_effort_override
+    if timeout_sec is not None and (has_var_kw or "timeout_sec" in params):
+        kwargs["timeout_sec"] = timeout_sec
+    return await client.complete(messages, **kwargs)
+
+
 class LLMClient:
     """Async OpenAI-compatible chat completion client with retry, fallback, and tools.
 
@@ -788,11 +821,15 @@ class LLMClient:
         session_key: str | None = None,
         scene: str = "llm",
         role_label: str = "",
+        timeout_sec: float | None = None,
     ) -> LLMResponse:
+        resolved_timeout = (
+            float(timeout_sec) if timeout_sec is not None else self._config.timeout_sec
+        )
         kwargs: dict[str, Any] = {
             "model": model,
             "messages": sanitized_messages,
-            "timeout": self._config.timeout_sec,
+            "timeout": resolved_timeout,
         }
         req_payload: dict[str, Any] = {
             "model": model,
@@ -933,6 +970,8 @@ class LLMClient:
         session_key: str | None = None,
         scene: str = "",
         role_label: str = "",
+        reasoning_effort_override: str | None = None,
+        timeout_sec: float | None = None,
     ) -> LLMResponse:
         """Send a chat completion request with sanitization, retries, and fallback.
 
@@ -944,6 +983,10 @@ class LLMClient:
                 requiring session affinity headers (e.g. OpenCode Go).
             scene: Optional business scene identifier for usage accounting.
             role_label: Optional step/role label for unified model call ledger.
+            reasoning_effort_override: Optional explicit ``reasoning_effort``
+                value (e.g. ``"none"`` or ``"low"``) overriding ``effort``.
+            timeout_sec: Optional per-call timeout in seconds overriding
+                ``config.timeout_sec``.
 
         Returns:
             Parsed :class:`LLMResponse`.
@@ -955,7 +998,11 @@ class LLMClient:
             Exception: Propagates the final API/transport error after retries
                 (and fallback, if configured).
         """
-        effort_value = self._resolve_effort(effort)
+        effort_value = (
+            reasoning_effort_override.strip()
+            if reasoning_effort_override is not None
+            else self._resolve_effort(effort)
+        )
         primary_model = self._config.model.strip()
         if not primary_model:
             raise LLMError("LLM model must be a non-empty string.")
@@ -977,6 +1024,7 @@ class LLMClient:
                 session_key=session_key,
                 scene=resolved_scene,
                 role_label=base_role,
+                timeout_sec=timeout_sec,
             )
         except openai.AuthenticationError:
             raise
@@ -999,6 +1047,7 @@ class LLMClient:
                     session_key=session_key,
                     scene=resolved_scene,
                     role_label=f"{base_role}:fallback",
+                    timeout_sec=timeout_sec,
                 )
             raise
 
