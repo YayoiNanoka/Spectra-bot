@@ -453,7 +453,10 @@ def format_director_dynamic_reminder(
         else [str(m).strip() for m in recalled_memories if str(m).strip()]
     )
     if mems:
-        sections.append("相关记忆：\n" + "\n".join(f"- {m}" for m in mems))
+        sections.append(
+            "相关记忆（仅供背景参考，其他群友的特点或能力绝不套用到自己头上）：\n"
+            + "\n".join(f"- {m}" for m in mems)
+        )
     if reply_kind is not None:
         solicited = reply_kind in {"mentioned", "continuation"}
         question_allowed = solicited and b_intent == "help"

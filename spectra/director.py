@@ -134,12 +134,13 @@ _SCHEMA_BLOCK = (
     "仅作防复读与时序参考（不要为其输出 `message_updates`）；"
     "对早于该回复的同话题/同图内容请勿重复发言，也勿把早于它的消息误判为在回复你刚才这句。\n"
     "- 非 `reply`（`wait`/`ignore`）时 `decision` 只填 3 个字段："
-    '{"addressee":"to_self|open_to_group|pair_private","action":"wait|ignore","reason":""}\n'
+    '{"addressee":"to_self|open_to_group|pair_private",'
+    '"reason":"≤30字先写角度或忽略理由","action":"wait|ignore"}\n'
     '- 仅当 `action == "reply"` 时 `decision` 填完整交接单：'
-    '{"addressee":"to_self|open_to_group|pair_private","action":"reply",'
+    '{"addressee":"to_self|open_to_group|pair_private",'
+    '"reason":"≤30字必须写出原文之外的新角度","action":"reply",'
     '"target_msg_id":101,"should_quote":false,"effort":"low|high",'
-    '"reply_brief":{"intent":"help|humor|care|react","avoid":""},'
-    '"reason":""}'
+    '"reply_brief":{"intent":"help|humor|care|react","avoid":""}}'
 )
 
 
@@ -284,6 +285,9 @@ def build_director_system_prompt(
     criteria = (
         reply_criteria_prompt or ""
     ).strip() or DEFAULT_DIRECTOR_REPLY_CRITERIA_PROMPT
+    criteria = render_bot_identity_placeholders(
+        criteria, bot_name=bot_name, bot_aliases=bot_aliases
+    )
     card = (persona_card or "").strip() or DEFAULT_DIRECTOR_PERSONA_CARD
     card = render_bot_identity_placeholders(
         card, bot_name=bot_name, bot_aliases=bot_aliases

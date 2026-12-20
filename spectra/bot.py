@@ -217,17 +217,19 @@ def _merge_director_batches(
 
 _GROUP_SPEAKER_NO_EMPTY_TALK_PROMPT = (
     "【群聊系统边界】\n"
-    "多人 QQ 群聊环境中混杂大量群友互聊与 `@他人`，只聚焦回应本轮提示指定的对象，"
-    "不揽入他人互 `@` 对话。只有 `assistant` 轮次是你自己的发言，"
-    "严禁认领其他群成员的身份、自嘲、外号梗或经历。\n"
-    "只在群里文字聊天，不假装能连麦/联机/线下赴约（被拉玩时自然当云观众/军师）。"
-    "看不到视频画面与未抓取链接正文，仅可就可见标题或附言接梗，严禁假装看过。"
-    "客观事实（卡牌/机制/数值/新游情报等）不确定绝不硬编，"
-    "有联网搜索工具（如 `web_search_anysearch`）先查证，查不到直说记不清。\n"
-    "有真实第一反应即可，4–15 字单句直接表态、吐槽或接梗完全够用；"
-    "不必全面复述截图，尽量一句短话直接接，"
-    "严禁先复述对方原话/图里标题再接“这…”式点评；"
-    "若实在接不上话，直接只输出 `[NO_REPLY]`。"
+    "多人 QQ 群聊环境只聚焦回应本轮提示指定的对象，不揽入 `@他人` 对话；"
+    "只有 `assistant` 轮次是你自己的发言，严禁认领其他群友的身份、外号或经历。\n"
+    "只在群里文字聊天（被拉连麦/联机时自然当云观众），"
+    "看不到视频画面与未抓取链接正文；客观事实不确定绝不硬编，"
+    "有 `web_search_anysearch` 先查证，查不到直说记不清。\n"
+    "短反应即可（4–15 字单句足够，需拆多气泡用 `\\n`，配图用 `&&动作描述&&`），"
+    "不必全面复述截图，严禁先复述对方原话/图里主语再点评；"
+    "对群友认真分享的穿搭、照片或作品保持温和，不做刻薄打分或难听比喻；"
+    "接不上话直接只输出 `[NO_REPLY]`。\n"
+    "反复述对照：\n"
+    "- ❌「这波猫猫打翻水杯太真实了」→ ✅「救命我手滑打翻过两次键盘」\n"
+    "- ❌「这个标题写着凌晨三点还在改需求好扎心」→ ✅「听着我都替你头皮发麻了」\n"
+    "- ❌「图里老板画大饼确实离谱」→ ✅「这大饼噎得我先喝口水」"
 )
 
 _NO_REPLY_STRIP_CHARS = " \t\r\n`\"'“”‘’.,。!！?？*"
@@ -388,6 +390,308 @@ def _compute_mentioned_other_names(
         active_other_members=active_other_members,
     )
     return other_names
+
+
+_AT_OTHER_STRONG_WINDOW_SEC = 30
+_AT_OTHER_WEAK_WINDOW_SEC = 60
+_AT_OTHER_UNRELATED_CLEAR_COUNT = 2
+_AT_BOT_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_])@Bot(?![A-Za-z0-9_])", re.IGNORECASE)
+_AT_USER_MENTION_RE = re.compile(
+    r"(?<![A-Za-z0-9._%+-])@([^@\n]+?)\(([A-Za-z0-9_-]+)\)"
+)
+_NON_SUBSTANTIVE_RE = re.compile(
+    r"[\s\.,!?;:\"'`~\-_=+\(\)\[\]\{\}<>/\\|@#$%^&*"
+    r"，。！？、；：“”‘’（）【】《》…—～·]+"
+)
+
+
+@dataclass(slots=True, frozen=True)
+class _AtOtherFollowupInfo:
+    """Inherited ``@other`` followup metadata for a pending group message."""
+
+    target_qq: str
+    target_name: str
+    gap_sec: int
+    is_strong: bool
+
+
+@dataclass(slots=True, frozen=True)
+class _FollowupTimelineItem:
+    """Normalized chronological group message for ``continues_at_other`` scans."""
+
+    db_id: int
+    role: str
+    user_id: str
+    sender_name: str
+    content: str
+    created_at: int
+    platform_message_id: str | None = None
+    reply_to_message_id: str | None = None
+    is_mentioned_bot: bool = False
+
+
+def _strip_leading_reply_prefix(text: str) -> str:
+    """Strip leading ``[回复 ...]`` blocks (supporting nested brackets)."""
+    s = str(text or "").lstrip()
+    while s.startswith("[回复"):
+        depth = 0
+        end_idx = -1
+        for idx, ch in enumerate(s):
+            if ch == "[":
+                depth += 1
+            elif ch == "]":
+                depth -= 1
+                if depth == 0:
+                    end_idx = idx
+                    break
+        if end_idx == -1:
+            break
+        s = s[end_idx + 1 :].lstrip()
+    return s
+
+
+def _extract_leading_reply_name(text: str) -> str | None:
+    """Extract the quoted sender name from a leading ``[回复 name...]`` prefix."""
+    s = str(text or "").lstrip()
+    if not s.startswith("[回复 "):
+        return None
+    rest = s[4:]
+    end_bracket = rest.find("]")
+    if end_bracket == -1:
+        return None
+    header = rest[:end_bracket]
+    colon = header.find(":")
+    if colon != -1:
+        header = header[:colon]
+    name = header.strip()
+    return name or None
+
+
+def _is_substantive_group_message(text: str) -> bool:
+    """Return True if ``text`` has >= 2 non-whitespace/non-punctuation chars."""
+    body = _strip_leading_reply_prefix(text)
+    cleaned = _NON_SUBSTANTIVE_RE.sub("", body)
+    return len(cleaned) >= 2
+
+
+def _parse_at_other_targets(
+    content: str,
+    *,
+    self_id: str,
+) -> tuple[list[tuple[str, str]], bool]:
+    """Parse non-bot ``@name(qq)`` targets and whether message is pure ``@other``."""
+    body = _strip_leading_reply_prefix(content)
+    if not body:
+        return [], False
+    sid = str(self_id or "").strip()
+    targets: list[tuple[str, str]] = []
+    seen_qq: set[str] = set()
+    spans: list[tuple[int, int]] = []
+    for match in _AT_USER_MENTION_RE.finditer(body):
+        name = match.group(1).strip()
+        qq = match.group(2).strip()
+        if not qq or (sid and qq == sid):
+            continue
+        spans.append((match.start(), match.end()))
+        if qq not in seen_qq:
+            seen_qq.add(qq)
+            targets.append((qq, name or qq))
+    if not targets:
+        return [], False
+    # Pure @other iff stripping all @other spans and punctuation leaves nothing.
+    pieces: list[str] = []
+    cursor = 0
+    for start, end in spans:
+        pieces.append(body[cursor:start])
+        cursor = end
+    pieces.append(body[cursor:])
+    remainder = _NON_SUBSTANTIVE_RE.sub("", "".join(pieces))
+    return targets, (len(remainder) == 0)
+
+
+def _message_mentions_bot_identity(
+    content: str,
+    *,
+    is_mentioned_bot: bool,
+    bot_name: str,
+    bot_aliases: Sequence[str] = (),
+    active_other_members: Sequence[str] = (),
+) -> bool:
+    """Return True if a message explicitly ``@Bot`` or names the bot/aliases."""
+    if is_mentioned_bot:
+        return True
+    body = _strip_leading_reply_prefix(content)
+    if not body:
+        return False
+    if _AT_BOT_TOKEN_RE.search(body):
+        return True
+    mentions_bot, _ = _resolve_identity_mentions(
+        body,
+        starts_with_at_other=False,
+        is_mentioned_bot=False,
+        bot_name=bot_name,
+        bot_aliases=bot_aliases,
+        active_other_members=active_other_members,
+    )
+    return mentions_bot
+
+
+def _compute_at_other_followups(
+    history_rows: Sequence[MessageRecord],
+    batch: Sequence[InboundMessage],
+    *,
+    self_id: str,
+    bot_name: str,
+    bot_aliases: Sequence[str] = (),
+    active_other_members: Sequence[str] = (),
+    replied_authors: Mapping[str, tuple[str, str]] = {},
+) -> dict[int, _AtOtherFollowupInfo]:
+    """Compute stateless two-tier ``continues_at_other`` inheritance for ``batch``.
+
+    Scans ``history_rows`` plus earlier items in ``batch`` (no in-memory dict).
+    Strong tier: prior pure ``@other`` by same user within 0..30s.
+    Weak tier: prior text + ``@other`` within 0..60s, or pure ``@other`` within 31..60s.
+    """
+    sid = str(self_id or "").strip()
+    timeline_by_id: dict[int, _FollowupTimelineItem] = {}
+    for r in history_rows:
+        timeline_by_id[r.id] = _FollowupTimelineItem(
+            db_id=r.id,
+            role=r.role,
+            user_id=str(r.user_id or ""),
+            sender_name=str(r.sender_name or ""),
+            content=str(r.content or ""),
+            created_at=int(r.created_at),
+            platform_message_id=r.platform_message_id,
+            reply_to_message_id=r.reply_to_message_id,
+            is_mentioned_bot=False,
+        )
+    for m in batch:
+        timeline_by_id[m.db_id] = _FollowupTimelineItem(
+            db_id=m.db_id,
+            role="user",
+            user_id=str(m.user_id or ""),
+            sender_name=str(m.sender_name or ""),
+            content=str(m.content or ""),
+            created_at=int(m.timestamp),
+            platform_message_id=m.message_id or None,
+            reply_to_message_id=m.reply_to_message_id,
+            is_mentioned_bot=bool(m.is_mentioned_bot),
+        )
+    timeline = [timeline_by_id[k] for k in sorted(timeline_by_id)]
+
+    results: dict[int, _AtOtherFollowupInfo] = {}
+    for m in batch:
+        if m.is_mentioned_bot or m.starts_with_at_other:
+            continue
+        if _message_mentions_bot_identity(
+            str(m.content or ""),
+            is_mentioned_bot=False,
+            bot_name=bot_name,
+            bot_aliases=bot_aliases,
+            active_other_members=active_other_members,
+        ):
+            continue
+        m_targets, _ = _parse_at_other_targets(str(m.content or ""), self_id=sid)
+        if m_targets:
+            # Rule 3: M itself @-mentions another user -> single-message rule.
+            continue
+
+        u_id = str(m.user_id or "")
+        m_ts = int(m.timestamp)
+        between: list[_FollowupTimelineItem] = []
+
+        for e in reversed(timeline):
+            if e.db_id >= m.db_id:
+                continue
+            gap_sec = m_ts - e.created_at
+            if gap_sec > _AT_OTHER_WEAK_WINDOW_SEC:
+                break
+            if gap_sec < 0:
+                if e.role == "user" and e.user_id == u_id:
+                    break
+                continue
+
+            if e.role == "user" and e.user_id == u_id:
+                if _message_mentions_bot_identity(
+                    e.content,
+                    is_mentioned_bot=e.is_mentioned_bot,
+                    bot_name=bot_name,
+                    bot_aliases=bot_aliases,
+                    active_other_members=active_other_members,
+                ):
+                    # Rule 5: U explicitly addressed Bot in between -> clear.
+                    break
+                e_targets, e_is_pure = _parse_at_other_targets(e.content, self_id=sid)
+                if e_targets:
+                    target_qq, target_name = e_targets[0]
+                    target_qq_set = {qq for qq, _ in e_targets}
+                    target_name_cf = {name.casefold() for _, name in e_targets}
+                    # Rule 2: M explicitly replied to third party or Bot -> clear.
+                    if m.reply_to_message_id:
+                        replied = replied_authors.get(m.reply_to_message_id)
+                        if replied is not None:
+                            r_role, r_uid = replied
+                            if r_role == "assistant" or (sid and r_uid == sid):
+                                break
+                            if r_uid not in target_qq_set and r_uid != u_id:
+                                break
+                        else:
+                            r_name = _extract_leading_reply_name(str(m.content or ""))
+                            sender_cf = str(m.sender_name or "").strip().casefold()
+                            if not (
+                                r_name
+                                and (
+                                    r_name.casefold() in target_name_cf
+                                    or r_name in target_qq_set
+                                    or (sender_cf and r_name.casefold() == sender_cf)
+                                )
+                            ):
+                                break
+
+                    # Rule 4: check intervening messages between prev and M.
+                    unrelated_substantive = 0
+                    cleared = False
+                    for b in between:
+                        if b.role == "user" and b.user_id == u_id:
+                            if b.reply_to_message_id:
+                                b_replied = replied_authors.get(b.reply_to_message_id)
+                                if b_replied is not None:
+                                    br_role, br_uid = b_replied
+                                    if (
+                                        br_role == "assistant"
+                                        or (sid and br_uid == sid)
+                                        or (
+                                            br_uid not in target_qq_set
+                                            and br_uid != u_id
+                                        )
+                                    ):
+                                        cleared = True
+                                        break
+                            continue
+                        if b.role == "user" and b.user_id in target_qq_set:
+                            # Original @other target replied -> do NOT clear!
+                            continue
+                        if _is_substantive_group_message(b.content):
+                            unrelated_substantive += 1
+                            if unrelated_substantive >= _AT_OTHER_UNRELATED_CLEAR_COUNT:
+                                cleared = True
+                                break
+                    if not cleared:
+                        is_strong = e_is_pure and (
+                            0 <= gap_sec <= _AT_OTHER_STRONG_WINDOW_SEC
+                        )
+                        results[m.db_id] = _AtOtherFollowupInfo(
+                            target_qq=target_qq,
+                            target_name=target_name,
+                            gap_sec=gap_sec,
+                            is_strong=is_strong,
+                        )
+                    break
+                between.append(e)
+            else:
+                between.append(e)
+    return results
 
 
 def _select_recall_queries(
@@ -4661,6 +4965,44 @@ class SpectraBot:
             bot_name=self._config.napcat.bot_name,
             bot_aliases=self._config.napcat.bot_aliases,
         )
+        replied_authors: dict[str, tuple[str, str]] = {}
+        for r in history_rows:
+            if r.platform_message_id:
+                replied_authors[r.platform_message_id] = (r.role, str(r.user_id or ""))
+        for m in batch:
+            if m.message_id:
+                replied_authors[m.message_id] = ("user", str(m.user_id or ""))
+        missing_reply_ids = {
+            m.reply_to_message_id
+            for m in batch
+            if m.reply_to_message_id and m.reply_to_message_id not in replied_authors
+        } | {
+            r.reply_to_message_id
+            for r in history_rows
+            if r.reply_to_message_id
+            and r.reply_to_message_id not in replied_authors
+            and batch_ts > 0
+            and 0 <= (batch_ts - int(r.created_at)) <= _AT_OTHER_WEAK_WINDOW_SEC
+        }
+        for pid in missing_reply_ids:
+            ref_id = await self._message_store.resolve_platform_message_id(
+                platform_message_id=pid,
+                group_id=group_id,
+                user_id="",
+            )
+            if ref_id is not None:
+                ref_rec = await self._message_store.get_message(ref_id)
+                if ref_rec is not None:
+                    replied_authors[pid] = (ref_rec.role, str(ref_rec.user_id or ""))
+        msg_at_other_followups = _compute_at_other_followups(
+            history_rows,
+            batch,
+            self_id=batch_self_id,
+            bot_name=self._config.napcat.bot_name,
+            bot_aliases=self._config.napcat.bot_aliases,
+            active_other_members=active_other_members,
+            replied_authors=replied_authors,
+        )
         msg_identity_flags: dict[int, tuple[bool, list[str]]] = {}
         msg_meta: dict[int, dict[str, Any]] = {}
         pending_payload: list[dict[str, Any]] = []
@@ -4681,20 +5023,23 @@ class SpectraBot:
                 active_other_members=active_other_members,
             )
             msg_identity_flags[m.db_id] = (m_mentions_bot, m_mentioned_others)
-            pending_payload.append(
-                {
-                    "id": m.db_id,
-                    "group_seq": gseq,
-                    "user_id": m.user_id,
-                    "sender_name": m.sender_name,
-                    "content": m.content,
-                    "is_mentioned_bot": m.is_mentioned_bot,
-                    "starts_with_at_other": bool(m.starts_with_at_other),
-                    "mentions_bot_name": m_mentions_bot,
-                    "mentioned_other_names": m_mentioned_others,
-                    "reply_to_message_id": m.reply_to_message_id,
-                }
-            )
+            pending_item: dict[str, Any] = {
+                "id": m.db_id,
+                "group_seq": gseq,
+                "user_id": m.user_id,
+                "sender_name": m.sender_name,
+                "content": m.content,
+                "is_mentioned_bot": m.is_mentioned_bot,
+                "starts_with_at_other": bool(m.starts_with_at_other),
+                "mentions_bot_name": m_mentions_bot,
+                "mentioned_other_names": m_mentioned_others,
+                "reply_to_message_id": m.reply_to_message_id,
+            }
+            followup_info = msg_at_other_followups.get(m.db_id)
+            if followup_info is not None:
+                pending_item["continues_at_other"] = followup_info.target_name
+                pending_item["continues_at_other_gap_sec"] = followup_info.gap_sec
+            pending_payload.append(pending_item)
 
         extra_context: dict[str, Any] | None = None
         if wait_context == "resumed":
@@ -4778,15 +5123,24 @@ class SpectraBot:
             if dir_res.decision.target_msg_id is not None
             else None
         )
+
+        def _is_strong_at_other_followup(msg: InboundMessage) -> bool:
+            info = msg_at_other_followups.get(msg.db_id)
+            return info is not None and info.is_strong
+
         if (
             batch_mentioned
             and explicit_target is not None
-            and _is_msg_at_other_only(explicit_target)
+            and (
+                _is_msg_at_other_only(explicit_target)
+                or _is_strong_at_other_followup(explicit_target)
+            )
         ):
             target_msg = target
         else:
             target_msg = explicit_target or target
 
+        target_followup = msg_at_other_followups.get(target_msg.db_id)
         target_aff = (
             affinity
             if target_msg.user_id == target.user_id
@@ -4797,6 +5151,8 @@ class SpectraBot:
             if dir_res.decision.action == "reply":
                 if _is_msg_at_other_only(target_msg):
                     post_director_block = "filtered_at_other"
+                elif _is_strong_at_other_followup(target_msg):
+                    post_director_block = "filtered_at_other_followup"
                 elif dir_res.decision.addressee == "pair_private":
                     post_director_block = "filtered_pair_private"
 
@@ -4804,6 +5160,8 @@ class SpectraBot:
                 if explicit_target is not None:
                     if _is_msg_at_other_only(explicit_target):
                         post_director_block = "filtered_at_other"
+                    elif _is_strong_at_other_followup(explicit_target):
+                        post_director_block = "filtered_at_other_followup"
                 else:
                     to_self_msgs = [
                         batch_by_id[u.msg_id]
@@ -4813,9 +5171,23 @@ class SpectraBot:
                     if to_self_msgs:
                         if all(_is_msg_at_other_only(m) for m in to_self_msgs):
                             target_msg = to_self_msgs[-1]
+                            target_followup = msg_at_other_followups.get(
+                                target_msg.db_id
+                            )
                             post_director_block = "filtered_at_other"
+                        elif all(
+                            _is_msg_at_other_only(m) or _is_strong_at_other_followup(m)
+                            for m in to_self_msgs
+                        ):
+                            target_msg = to_self_msgs[-1]
+                            target_followup = msg_at_other_followups.get(
+                                target_msg.db_id
+                            )
+                            post_director_block = "filtered_at_other_followup"
                     elif _is_msg_at_other_only(target_msg):
                         post_director_block = "filtered_at_other"
+                    elif _is_strong_at_other_followup(target_msg):
+                        post_director_block = "filtered_at_other_followup"
 
         is_dry_run = self._is_dry_run(group_id)
         reply_kind: ReplyKind | None = None
@@ -4843,7 +5215,7 @@ class SpectraBot:
             )
             if (
                 raw_is_to_self
-                and target_mentioned_others
+                and (target_mentioned_others or target_followup is not None)
                 and not batch_mentioned
                 and not target_mentions_bot
             ):
@@ -4984,6 +5356,9 @@ class SpectraBot:
             director_payload["mentions_bot_name"] = True
         if target_mentioned_others:
             director_payload["mentioned_other_names"] = list(target_mentioned_others)
+        if target_followup is not None:
+            director_payload["continues_at_other"] = target_followup.target_name
+            director_payload["continues_at_other_gap_sec"] = target_followup.gap_sec
         if addressee_overridden:
             director_payload["addressee_overridden_from_to_self"] = True
         if kb_recall is not None:
