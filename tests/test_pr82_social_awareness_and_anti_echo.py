@@ -858,6 +858,10 @@ def test_speaker_reminder_memory_boundary_and_prompt_anti_echo() -> None:
 
     assert _GROUP_SPEAKER_NO_EMPTY_TALK_PROMPT.count("❌") >= 3
     assert _GROUP_SPEAKER_NO_EMPTY_TALK_PROMPT.count("✅") >= 3
+    assert "2–12 字" in _GROUP_SPEAKER_NO_EMPTY_TALK_PROMPT
+    assert "无复杂修辞" in _GROUP_SPEAKER_NO_EMPTY_TALK_PROMPT
+    assert "头皮发麻" not in _GROUP_SPEAKER_NO_EMPTY_TALK_PROMPT
+    assert "噎得我先喝口水" not in _GROUP_SPEAKER_NO_EMPTY_TALK_PROMPT
     assert "穿搭" in _GROUP_SPEAKER_NO_EMPTY_TALK_PROMPT
     assert "刻薄打分" in _GROUP_SPEAKER_NO_EMPTY_TALK_PROMPT
     assert "[NO_REPLY]" in _GROUP_SPEAKER_NO_EMPTY_TALK_PROMPT
