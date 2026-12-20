@@ -25,6 +25,7 @@ from spectra.bot import (
     _GROUP_SPEAKER_NO_EMPTY_TALK_PROMPT,
     SpectraBot,
     _compute_at_other_followups,
+    _extract_leading_reply_name,
     _parse_at_other_targets,
     _strip_leading_reply_prefix,
 )
@@ -226,6 +227,8 @@ def test_strip_reply_prefix_and_parse_at_other_targets() -> None:
     assert (
         _strip_leading_reply_prefix("[回复 张三: [图片]] @李四(1002)") == "@李四(1002)"
     )
+    assert _extract_leading_reply_name("[回复 [AFK]张三: 你好] 确实") == "[AFK]张三"
+    assert _extract_leading_reply_name("[回复 [VIP]李四]") == "[VIP]李四"
     # Quoted @other inside [回复 ...] must NOT be mistaken for an @other target.
     targets, is_pure = _parse_at_other_targets(
         "[回复 张三: @王五(1003) 哈哈] 这张图不错", self_id="bot1"
@@ -498,6 +501,94 @@ def test_compute_at_other_followups_clearing_and_tiers() -> None:
     assert (
         _compute_at_other_followups(
             [history[0]], [m_expired], self_id="bot1", bot_name="Spectra"
+        )
+        == {}
+    )
+
+    # (i) Peer nickname overlapping bot_name/bot_aliases MUST NOT false-clear.
+    history_colliding = [
+        MessageRecord(
+            id=1,
+            group_id="g82",
+            user_id="u10",
+            sender_name="小甲",
+            role="user",
+            content="@小谱同学(u22)",
+            created_at=base_ts,
+        ),
+    ]
+    m_col = _mk_inbound(
+        2,
+        user_id="u10",
+        sender_name="小甲",
+        content="[图片: 截图]",
+        timestamp=base_ts + 5,
+    )
+    res_col = _compute_at_other_followups(
+        history_colliding,
+        [m_col],
+        self_id="bot1",
+        bot_name="Spectra",
+        bot_aliases=["小谱"],
+        active_other_members=[],
+    )
+    assert 2 in res_col
+    assert res_col[2].target_qq == "u22"
+    assert res_col[2].target_name == "小谱同学"
+    assert res_col[2].is_strong is True
+
+    # Explicitly addressing bot alias outside @other span DOES clear.
+    history_col_and_bot = [
+        MessageRecord(
+            id=1,
+            group_id="g82",
+            user_id="u10",
+            sender_name="小甲",
+            role="user",
+            content="@小谱同学(u22) 顺便问下小谱",
+            created_at=base_ts,
+        ),
+    ]
+    assert (
+        _compute_at_other_followups(
+            history_col_and_bot,
+            [m_col],
+            self_id="bot1",
+            bot_name="Spectra",
+            bot_aliases=["小谱"],
+            active_other_members=[],
+        )
+        == {}
+    )
+
+    # (j) Intervening message by U replying to an unresolved third party -> CLEARED.
+    history_mid_reply_third = [
+        history[0],
+        MessageRecord(
+            id=2,
+            group_id="g82",
+            user_id="u10",
+            sender_name="小甲",
+            role="user",
+            content="[回复 [AFK]路人丙: 哈哈] 确实",
+            created_at=base_ts + 4,
+            reply_to_message_id="p_missing_third",
+        ),
+    ]
+    m_after_mid = _mk_inbound(
+        3,
+        user_id="u10",
+        sender_name="小甲",
+        content="[图片: 截图]",
+        timestamp=base_ts + 8,
+    )
+    assert (
+        _compute_at_other_followups(
+            history_mid_reply_third,
+            [m_after_mid],
+            self_id="bot1",
+            bot_name="Spectra",
+            replied_authors={},
         )
         == {}
     )

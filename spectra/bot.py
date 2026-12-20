@@ -455,11 +455,19 @@ def _extract_leading_reply_name(text: str) -> str | None:
     s = str(text or "").lstrip()
     if not s.startswith("[回复 "):
         return None
-    rest = s[4:]
-    end_bracket = rest.find("]")
-    if end_bracket == -1:
+    depth = 0
+    end_idx = -1
+    for idx, ch in enumerate(s):
+        if ch == "[":
+            depth += 1
+        elif ch == "]":
+            depth -= 1
+            if depth == 0:
+                end_idx = idx
+                break
+    if end_idx == -1:
         return None
-    header = rest[:end_bracket]
+    header = s[4:end_idx]
     colon = header.find(":")
     if colon != -1:
         header = header[:colon]
@@ -513,6 +521,7 @@ def _message_mentions_bot_identity(
     content: str,
     *,
     is_mentioned_bot: bool,
+    self_id: str = "",
     bot_name: str,
     bot_aliases: Sequence[str] = (),
     active_other_members: Sequence[str] = (),
@@ -525,8 +534,15 @@ def _message_mentions_bot_identity(
         return False
     if _AT_BOT_TOKEN_RE.search(body):
         return True
-    mentions_bot, _ = _resolve_identity_mentions(
+    sid = str(self_id or "").strip()
+    # Strip non-bot @name(qq) mentions before substring name matching so a
+    # peer nickname containing bot_name/bot_aliases never false-matches Bot.
+    body_without_at_other = _AT_USER_MENTION_RE.sub(
+        lambda m: m.group(0) if (sid and m.group(2).strip() == sid) else " ",
         body,
+    )
+    mentions_bot, _ = _resolve_identity_mentions(
+        body_without_at_other,
         starts_with_at_other=False,
         is_mentioned_bot=False,
         bot_name=bot_name,
@@ -534,6 +550,37 @@ def _message_mentions_bot_identity(
         active_other_members=active_other_members,
     )
     return mentions_bot
+
+
+def _is_reply_outside_at_other_pair(
+    *,
+    reply_to_message_id: str | None,
+    content: str,
+    sender_name: str,
+    sender_user_id: str,
+    self_id: str,
+    target_qq_set: frozenset[str],
+    target_name_cf: frozenset[str],
+    replied_authors: Mapping[str, tuple[str, str]],
+) -> bool:
+    """Return True if an explicit reply targets Bot or a third party."""
+    if not reply_to_message_id:
+        return False
+    replied = replied_authors.get(reply_to_message_id)
+    if replied is not None:
+        r_role, r_uid = replied
+        if r_role == "assistant" or (self_id and r_uid == self_id):
+            return True
+        return r_uid not in target_qq_set and r_uid != sender_user_id
+    r_name = _extract_leading_reply_name(content)
+    sender_cf = str(sender_name or "").strip().casefold()
+    if r_name and (
+        r_name.casefold() in target_name_cf
+        or r_name in target_qq_set
+        or (sender_cf and r_name.casefold() == sender_cf)
+    ):
+        return False
+    return True
 
 
 def _compute_at_other_followups(
@@ -587,6 +634,7 @@ def _compute_at_other_followups(
         if _message_mentions_bot_identity(
             str(m.content or ""),
             is_mentioned_bot=False,
+            self_id=sid,
             bot_name=bot_name,
             bot_aliases=bot_aliases,
             active_other_members=active_other_members,
@@ -616,6 +664,7 @@ def _compute_at_other_followups(
                 if _message_mentions_bot_identity(
                     e.content,
                     is_mentioned_bot=e.is_mentioned_bot,
+                    self_id=sid,
                     bot_name=bot_name,
                     bot_aliases=bot_aliases,
                     active_other_members=active_other_members,
@@ -625,49 +674,38 @@ def _compute_at_other_followups(
                 e_targets, e_is_pure = _parse_at_other_targets(e.content, self_id=sid)
                 if e_targets:
                     target_qq, target_name = e_targets[0]
-                    target_qq_set = {qq for qq, _ in e_targets}
-                    target_name_cf = {name.casefold() for _, name in e_targets}
+                    target_qq_set = frozenset(qq for qq, _ in e_targets)
+                    target_name_cf = frozenset(name.casefold() for _, name in e_targets)
                     # Rule 2: M explicitly replied to third party or Bot -> clear.
-                    if m.reply_to_message_id:
-                        replied = replied_authors.get(m.reply_to_message_id)
-                        if replied is not None:
-                            r_role, r_uid = replied
-                            if r_role == "assistant" or (sid and r_uid == sid):
-                                break
-                            if r_uid not in target_qq_set and r_uid != u_id:
-                                break
-                        else:
-                            r_name = _extract_leading_reply_name(str(m.content or ""))
-                            sender_cf = str(m.sender_name or "").strip().casefold()
-                            if not (
-                                r_name
-                                and (
-                                    r_name.casefold() in target_name_cf
-                                    or r_name in target_qq_set
-                                    or (sender_cf and r_name.casefold() == sender_cf)
-                                )
-                            ):
-                                break
+                    if _is_reply_outside_at_other_pair(
+                        reply_to_message_id=m.reply_to_message_id,
+                        content=str(m.content or ""),
+                        sender_name=str(m.sender_name or ""),
+                        sender_user_id=u_id,
+                        self_id=sid,
+                        target_qq_set=target_qq_set,
+                        target_name_cf=target_name_cf,
+                        replied_authors=replied_authors,
+                    ):
+                        break
 
                     # Rule 4: check intervening messages between prev and M.
                     unrelated_substantive = 0
                     cleared = False
                     for b in between:
                         if b.role == "user" and b.user_id == u_id:
-                            if b.reply_to_message_id:
-                                b_replied = replied_authors.get(b.reply_to_message_id)
-                                if b_replied is not None:
-                                    br_role, br_uid = b_replied
-                                    if (
-                                        br_role == "assistant"
-                                        or (sid and br_uid == sid)
-                                        or (
-                                            br_uid not in target_qq_set
-                                            and br_uid != u_id
-                                        )
-                                    ):
-                                        cleared = True
-                                        break
+                            if _is_reply_outside_at_other_pair(
+                                reply_to_message_id=b.reply_to_message_id,
+                                content=b.content,
+                                sender_name=b.sender_name,
+                                sender_user_id=u_id,
+                                self_id=sid,
+                                target_qq_set=target_qq_set,
+                                target_name_cf=target_name_cf,
+                                replied_authors=replied_authors,
+                            ):
+                                cleared = True
+                                break
                             continue
                         if b.role == "user" and b.user_id in target_qq_set:
                             # Original @other target replied -> do NOT clear!
