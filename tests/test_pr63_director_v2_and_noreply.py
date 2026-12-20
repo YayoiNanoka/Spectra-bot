@@ -187,7 +187,8 @@ def test_director_stage1_persona_card_zero_bot_words_and_hot_reload() -> None:
     assert "大肥鱼妈妈" not in sys_prompt
     assert "关怀雷达" in sys_prompt
     assert "华莱士" in sys_prompt and "ConnectTimeout" in sys_prompt
-    assert "Claude" in sys_prompt and "凌晨三点" in sys_prompt
+    assert "Claude" not in sys_prompt and "DeepSeek" not in sys_prompt
+    assert "凌晨三点" in sys_prompt
     assert "刚吃完晚饭" in sys_prompt and "好困啊" in sys_prompt
     assert "persona_fit" not in _SCHEMA_BLOCK
     assert "knowledge_fit" not in _SCHEMA_BLOCK
