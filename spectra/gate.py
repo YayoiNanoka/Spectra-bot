@@ -388,6 +388,7 @@ class EntryGate:
             rows = await self._message_store.get_private_messages(
                 user_id,
                 limit=fetch_limit,
+                include_dry_run=self._config.napcat.is_dry_run(None),
             )
 
             prior_rows = [rec for rec in rows if rec.id < min_batch_db_id]
@@ -677,6 +678,7 @@ class EntryGate:
         now_ts: float | None = None,
         window_messages: int = _RECENT_SHARE_WINDOW_MESSAGES,
         window_sec: float = _RECENT_SHARE_WINDOW_SEC,
+        include_dry_run: bool = False,
     ) -> bool:
         """Return True if bot spoke within ``window_messages`` AND ``window_sec``."""
         if window_messages <= 0 or window_sec <= 0.0:
@@ -684,6 +686,7 @@ class EntryGate:
         rows = await self._message_store.get_group_messages(
             group_id,
             limit=window_messages,
+            include_dry_run=include_dry_run,
         )
         assistant_rows = [r for r in rows if r.role == "assistant"]
         if not assistant_rows:

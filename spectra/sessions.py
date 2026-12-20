@@ -413,7 +413,7 @@ def format_director_dynamic_reminder(
     brief_lines: list[str] = []
     t_sender = str(target_sender or "").strip()
     if t_sender:
-        if target_timestamp is not None:
+        if target_timestamp is not None and int(target_timestamp) > 0:
             resolved_tz = tz if tz is not None else ZoneInfo(tz_name)
             hh_mm = datetime.fromtimestamp(
                 int(target_timestamp), tz=resolved_tz

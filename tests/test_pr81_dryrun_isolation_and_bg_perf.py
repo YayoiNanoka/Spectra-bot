@@ -541,6 +541,30 @@ async def test_gate_hot_reload_clears_dry_run_runtime_state(tmp_path: Path) -> N
         assert bot.gate.get_group_rate_snapshot("g1")["hourly_used"] == 0
         assert bot.gate.get_group_rate_snapshot("g2")["hourly_used"] == 1
 
+        # has_recent_bot_share respects include_dry_run (P1 fix)
+        assert bot.message_store is not None
+        await bot.message_store.append_message(
+            group_id="g1",
+            user_id="bot",
+            sender_name="Bot",
+            role="assistant",
+            content="干跑回复",
+            created_at=1_700_000_000,
+            is_dry_run=True,
+        )
+        assert (
+            await bot.gate.has_recent_bot_share(
+                "g1", now_ts=1_700_000_010.0, include_dry_run=False
+            )
+            is False
+        )
+        assert (
+            await bot.gate.has_recent_bot_share(
+                "g1", now_ts=1_700_000_010.0, include_dry_run=True
+            )
+            is True
+        )
+
 
 # ---------------------------------------------------------------------------
 # 6. Background reasoning effort split & 120s timeout
@@ -813,9 +837,11 @@ def test_dynamic_reminder_single_topic_and_sender_hhmm() -> None:
         target_topic_id=None,
         target_sender="Bob",
         target_seq=7,
+        target_timestamp=0,
     )
     assert "当前活跃话题" not in rem_no_topic
     assert "【回复对象】Bob" in rem_no_topic
+    assert "(08:00)" not in rem_no_topic
     assert "#7" not in rem_no_topic
 
 

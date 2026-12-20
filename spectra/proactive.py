@@ -633,6 +633,11 @@ class ProactiveChatScheduler:
                     else impression
                 )
 
+        dry_run = bool(
+            getattr(self._adapter, "is_dry_run", lambda _g=None: False)(None)
+            if self._adapter is not None
+            else self._config.napcat.dry_run
+        )
         context_messages = await self._session_store.build_context(
             session_key=session_key,
             group_id=None,
@@ -640,6 +645,7 @@ class ProactiveChatScheduler:
             system_prompt=effective_system_prompt,
             begin_dialogs=persona.begin_dialogs,
             now=now_ts,
+            include_dry_run=dry_run,
         )
 
         tz_label = local_dt.strftime("%Z") or self._config.session.timezone
@@ -761,6 +767,7 @@ class ProactiveChatScheduler:
                 recent_rows = await self._message_store.get_private_messages(
                     uid,
                     limit=4,
+                    include_dry_run=dry_run,
                 )
                 resolved_stickers = (
                     await self._sticker_store.resolve_stickers_for_queries(
@@ -798,11 +805,6 @@ class ProactiveChatScheduler:
             )
             return False
 
-        dry_run = bool(
-            getattr(self._adapter, "is_dry_run", lambda _g=None: False)(None)
-            if self._adapter is not None
-            else self._config.napcat.dry_run
-        )
         reply_db_id: int | None = None
         reply_sent = False
         if not reply_text and not outbound_stickers:

@@ -1850,6 +1850,7 @@ class SpectraBot:
                 system_prompt=effective_system_prompt,
                 begin_dialogs=persona.begin_dialogs,
                 now=now_ts,
+                include_dry_run=self._is_dry_run(None),
             )
 
             facts_text = (
@@ -1955,7 +1956,9 @@ class SpectraBot:
                 if prob_hit:
                     recent_rows = (
                         await self._message_store.get_private_messages(
-                            owner_qq, limit=4
+                            owner_qq,
+                            limit=4,
+                            include_dry_run=self._is_dry_run(None),
                         )
                         if self._message_store is not None
                         else []
@@ -3219,7 +3222,7 @@ class SpectraBot:
                                 proactive=not decision.batch_mentioned,
                                 target_user_id=decision.user_id,
                                 reply_db_id=poke_reply_db_id,
-                                dry_run=self._is_dry_run(decision.group_id),
+                                dry_run=session_dry_run,
                             )
                         logger.warning(
                             "Pre-send deterministic stale gate cancelled reply "
@@ -3619,7 +3622,7 @@ class SpectraBot:
                     proactive=not decision.batch_mentioned,
                     target_user_id=decision.user_id,
                     reply_db_id=reply_db_id,
-                    dry_run=self._is_dry_run(decision.group_id),
+                    dry_run=session_dry_run,
                 )
             if pending_injected_ids:
                 await self._session_store.record_injected_speakers(
@@ -4871,6 +4874,7 @@ class SpectraBot:
                 recent_share_hit = await self._gate.has_recent_bot_share(
                     group_id,
                     now_ts=float(self._wall_clock_fn()),
+                    include_dry_run=is_dry_run,
                 )
                 if is_dry_run:
                     would_backoff = self._gate.would_unanswered_backoff(group_id)

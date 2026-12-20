@@ -2184,7 +2184,8 @@ class MemoryConfig(BaseModel):
         title="画像任务思考强度",
         description=(
             "后台画像观察（profile_observe）与每日画像综合（profile_synthesis）"
-            "的 reasoning_effort 覆盖值（默认 none 以降低耗时与 token 消耗）。"
+            "的 reasoning_effort 覆盖值（默认 none 以降低耗时与 token 消耗；"
+            "留空回退 llm.default_effort）。"
         ),
     )
     memory_extract_reasoning_effort: str = Field(
@@ -2192,7 +2193,7 @@ class MemoryConfig(BaseModel):
         title="记忆提取思考强度",
         description=(
             "后台长期记忆与群黑话提取（memory_extract）的 reasoning_effort 覆盖值"
-            "（默认 low 保持提取精度）。"
+            "（默认 low 保持提取精度；留空回退 llm.default_effort）。"
         ),
     )
     consolidation_timeout_sec: float = Field(
