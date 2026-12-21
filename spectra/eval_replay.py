@@ -39,7 +39,12 @@ from pathlib import Path
 from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
-from spectra.bot import SpectraBot
+from spectra.bot import (
+    _AT_BOT_TOKEN_RE,
+    _AT_USER_MENTION_RE,
+    SpectraBot,
+    _strip_leading_reply_prefix,
+)
 from spectra.config import AppConfig, load_config, parse_hhmm
 from spectra.db import Database
 from spectra.messages import MessageStore
@@ -53,8 +58,6 @@ from spectra.vision import find_cached_media_file, resolve_media_cache_dir
 logger = logging.getLogger(__name__)
 
 EVAL_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
-_AT_USER_RE = re.compile(r"@([^@\n()]{1,64})\((\d{4,20})\)")
-_REPLY_PREFIX_RE = re.compile(r"^\[回复[^\]]*\]\s*")
 _STICKER_TAG_RE = re.compile(
     r"\[(?:表情包|动画表情|图片|梗图|表情)(?:\s*[:：][^\]]*)?\]"
 )
@@ -272,16 +275,6 @@ class DatasetEvent:
     is_pure_sticker: bool
 
 
-def _strip_reply_prefixes(text: str) -> str:
-    s = str(text or "").lstrip()
-    while True:
-        m = _REPLY_PREFIX_RE.match(s)
-        if not m:
-            break
-        s = s[m.end() :].lstrip()
-    return s
-
-
 def _derive_event_flags(
     *,
     content: str,
@@ -291,24 +284,26 @@ def _derive_event_flags(
     assistant_platform_ids: frozenset[str],
 ) -> tuple[bool, bool, bool]:
     """Derive ``(is_mentioned_bot, starts_with_at_other, is_pure_sticker)``."""
-    body = _strip_reply_prefixes(content)
+    body = _strip_leading_reply_prefix(content)
 
-    # 1. is_mentioned_bot
+    # 1. is_mentioned_bot (matches @Bot token, @name(bot_qq), or reply to assistant)
     is_mentioned_bot = False
     if reply_to_message_id and reply_to_message_id in assistant_platform_ids:
         is_mentioned_bot = True
+    if not is_mentioned_bot and _AT_BOT_TOKEN_RE.search(body):
+        is_mentioned_bot = True
     if not is_mentioned_bot and bot_user_ids:
-        for match in _AT_USER_RE.finditer(body):
+        for match in _AT_USER_MENTION_RE.finditer(body):
             if match.group(2) in bot_user_ids:
                 is_mentioned_bot = True
                 break
 
-    # 2. starts_with_at_other
+    # 2. starts_with_at_other (supports spaces/parens in nickname via bot regex)
     starts_with_at_other = False
-    lead_match = _AT_USER_RE.match(body)
+    lead_match = _AT_USER_MENTION_RE.match(body)
     if lead_match is not None:
-        lead_qq = lead_match.group(2)
-        if lead_qq not in bot_user_ids:
+        lead_qq = lead_match.group(2).strip()
+        if lead_qq not in bot_user_ids and lead_qq.lower() != "all":
             starts_with_at_other = True
 
     # 3. is_pure_sticker
@@ -637,6 +632,17 @@ def export_dataset(
             if reply_targets:
                 anchor_rows_by_id: dict[int, sqlite3.Row] = {}
                 target_list = sorted(reply_targets)
+                anchor_group_sql = ""
+                anchor_group_params: list[Any] = []
+                if group_filter:
+                    g_ph = ",".join("?" for _ in group_filter)
+                    anchor_group_sql = f" AND group_id IN ({g_ph})"
+                    anchor_group_params = list(group_filter)
+                anchor_m_group_sql = (
+                    anchor_group_sql.replace("group_id", "m.group_id")
+                    if anchor_group_sql
+                    else ""
+                )
                 for idx in range(0, len(target_list), 400):
                     chunk = target_list[idx : idx + 400]
                     ph = ",".join("?" for _ in chunk)
@@ -650,9 +656,9 @@ def export_dataset(
                           AND recalled = 0
                           AND is_dry_run = 0
                           AND created_at < ?
-                          AND platform_message_id IN ({ph})
+                          AND platform_message_id IN ({ph}){anchor_group_sql}
                         """,
-                        [resolved_start, *chunk],
+                        [resolved_start, *chunk, *anchor_group_params],
                     ).fetchall()
                     for r in rows_a:
                         anchor_rows_by_id[int(r["id"])] = r
@@ -668,9 +674,9 @@ def export_dataset(
                               AND m.recalled = 0
                               AND m.is_dry_run = 0
                               AND m.created_at < ?
-                              AND mp.platform_message_id IN ({ph})
+                              AND mp.platform_message_id IN ({ph}){anchor_m_group_sql}
                             """,
-                            [resolved_start, *chunk],
+                            [resolved_start, *chunk, *anchor_group_params],
                         ).fetchall()
                         for r in rows_b:
                             anchor_rows_by_id.setdefault(int(r["id"]), r)
@@ -777,14 +783,21 @@ def export_dataset(
         and effective_media_dir.exists()
         and referenced_shas
     ):
+        media_root = effective_media_dir.resolve()
         dst_media_dir = dataset_dir / "media_cache"
         dst_media_dir.mkdir(parents=True, exist_ok=True)
         for sha in sorted(referenced_shas):
-            found = find_cached_media_file(effective_media_dir, sha)
-            if found is not None and found.is_file():
-                target_file = dst_media_dir / found.name
+            found = find_cached_media_file(media_root, sha)
+            if found is None:
+                continue
+            media_path, _mime = found
+            resolved_media = media_path.resolve()
+            if not resolved_media.is_relative_to(media_root):
+                continue
+            if resolved_media.is_file():
+                target_file = dst_media_dir / resolved_media.name
                 if not target_file.exists():
-                    shutil.copy2(found, target_file)
+                    shutil.copy2(resolved_media, target_file)
                     copied_media_files += 1
 
     manifest: dict[str, Any] = {
@@ -864,11 +877,14 @@ class ReplayNapCatAdapter:
         del group_id
         return False
 
-    def get_cached_member_is_robot(self, group_id: str, user_id: str) -> bool | None:
+    def get_cached_member_is_robot(
+        self, group_id: str, user_id: str
+    ) -> tuple[bool, bool | None]:
+        """Return ``(cache_hit, is_robot)`` matching ``NapCatAdapter`` contract."""
         info = self._members.get((str(group_id), str(user_id)))
         if info is None:
-            return None
-        return bool(info.get("is_robot", False))
+            return False, None
+        return True, bool(info.get("is_robot", False))
 
     async def probe_member_is_robot(
         self,
@@ -878,7 +894,8 @@ class ReplayNapCatAdapter:
         self_id: str | None = None,
     ) -> bool | None:
         del self_id
-        return self.get_cached_member_is_robot(group_id, user_id)
+        hit, val = self.get_cached_member_is_robot(group_id, user_id)
+        return val if hit else None
 
     async def get_group_member_info(
         self,
@@ -896,11 +913,44 @@ class ReplayNapCatAdapter:
             "is_robot": bool(info.get("is_robot", False)),
         }
 
-    async def get_msg(self, message_id: str) -> dict[str, Any] | None:
+    async def get_msg(
+        self,
+        message_id: str,
+        *,
+        group_id: str | None = None,
+        user_id: str = "",
+    ) -> dict[str, Any] | None:
         mid = str(message_id or "").strip()
         if not mid:
             return None
-        rec = await self._message_store.get_by_platform_id(mid)
+        rec_id: int | None = None
+        if group_id is not None:
+            rec_id = await self._message_store.resolve_platform_message_id(
+                platform_message_id=mid,
+                group_id=group_id,
+                user_id=user_id,
+            )
+        else:
+            row = await self._message_store._db.fetchone(
+                "SELECT id FROM messages WHERE platform_message_id = ? "
+                "ORDER BY id DESC LIMIT 1",
+                (mid,),
+            )
+            if row is not None:
+                rec_id = int(row["id"])
+            else:
+                row2 = await self._message_store._db.fetchone(
+                    "SELECT message_id FROM message_platform_ids "
+                    "WHERE platform_message_id = ? ORDER BY message_id DESC LIMIT 1",
+                    (mid,),
+                )
+                if row2 is not None:
+                    rec_id = int(row2["message_id"])
+        rec = (
+            await self._message_store.get_message(rec_id)
+            if rec_id is not None
+            else None
+        )
         if rec is not None:
             return {
                 "message_id": mid,
@@ -1447,15 +1497,26 @@ def _hydrate_baseline_into_replay_db(
             if not common:
                 continue
             col_sql = ", ".join(f'"{c}"' for c in common)
-            where_sql = ""
+            clauses: list[str] = []
             params: list[Any] = []
             if t_col and t_col in common:
-                where_sql = f' WHERE "{t_col}" < ?'
+                clauses.append(f'"{t_col}" < ?')
                 params.append(int(slice_start_ts))
+            if target_table == "memory_items" and "updated_at" in common:
+                clauses.append('"updated_at" < ?')
+                params.append(int(slice_start_ts))
+            where_sql = f" WHERE {' AND '.join(clauses)}" if clauses else ""
             rows = src.execute(
                 f'SELECT {col_sql} FROM "{b_table}"{where_sql}',
                 params,
             ).fetchall()
+            if target_table == "kb_alias" and "entity_id" in common and rows:
+                valid_eids = {
+                    int(r[0])
+                    for r in dst.execute('SELECT "id" FROM "kb_entity"').fetchall()
+                }
+                eid_idx = common.index("entity_id")
+                rows = [r for r in rows if int(r[eid_idx]) in valid_eids]
             if not rows:
                 loaded[target_table] = 0
                 continue
@@ -1816,7 +1877,6 @@ def _prepare_replay_config(
         p = Path(persona_file).resolve()
         if not p.exists():
             raise FileNotFoundError(f"Persona file not found: {p}")
-        data["session"]["prompts_dir"] = p.parent
     return AppConfig.model_validate(data)
 
 
@@ -1979,11 +2039,21 @@ async def run_replay(
             persona_text = await asyncio.to_thread(
                 Path(persona_file).read_text, encoding="utf-8"
             )
-            active_p = await bot._persona_store.get_default_persona()
-            if active_p is not None:
+            default_pid = replay_cfg.session.default_persona_id
+            existing_p = await bot._persona_store.get_persona(default_pid)
+            if existing_p is not None:
                 await bot._persona_store.update_persona(
-                    active_p.persona_id,
-                    content=persona_text,
+                    default_pid,
+                    system_prompt=persona_text,
+                    begin_dialogs=existing_p.begin_dialogs,
+                    custom_error_message=existing_p.custom_error_message,
+                    now=int(clock.wall_now()),
+                )
+            else:
+                await bot._persona_store.create_persona(
+                    default_pid,
+                    system_prompt=persona_text,
+                    now=int(clock.wall_now()),
                 )
 
         # Hydrate allowed baseline strictly < resolved_start (zero future events).
@@ -2023,6 +2093,8 @@ async def run_replay(
         )
         boundary_idx = 0
 
+        media_db_ids: set[int] = set()
+
         async def _ingest_event(ev: DatasetEvent) -> InboundMessage:
             nonlocal processed_events
             assert bot is not None and bot._message_store is not None
@@ -2030,6 +2102,7 @@ async def run_replay(
                 parsed_media = json.loads(ev.media_json) if ev.media_json else None
             except ValueError:
                 parsed_media = None
+            has_media = isinstance(parsed_media, list) and len(parsed_media) > 0
             db_id = await bot._message_store.append_message(
                 group_id=ev.group_id,
                 user_id=ev.user_id,
@@ -2039,10 +2112,44 @@ async def run_replay(
                 created_at=ev.created_at,
                 platform_message_id=ev.platform_message_id,
                 reply_to_message_id=ev.reply_to_message_id,
-                media=parsed_media if isinstance(parsed_media, list) else None,
+                media=parsed_media if has_media else None,
                 is_dry_run=False,
             )
+            if has_media:
+                media_db_ids.add(db_id)
             processed_events += 1
+            with clock.scoped(float(ev.created_at)):
+                # Synchronously persist L0 protocol is_robot flag (deterministic).
+                uid = str(ev.user_id or "").strip()
+                hit, cached_is_robot = adapter.get_cached_member_is_robot(
+                    ev.group_id, uid
+                )
+                if (
+                    hit
+                    and cached_is_robot is True
+                    and uid
+                    and uid != bot_self_id
+                    and not replay_cfg.access.is_owner(uid)
+                    and bot._memory_store is not None
+                    and uid not in bot._robot_probe_persisted
+                ):
+                    await bot._memory_store.set_user_bot_status(
+                        uid,
+                        is_bot=True,
+                        reason="QQ官方机器人(协议is_robot=true)",
+                        respect_lock=True,
+                        now=ev.created_at,
+                    )
+                    bot._robot_probe_persisted.add(uid)
+                # Clear unanswered backoff when a non-bot user addresses Bot.
+                if bot._gate is not None and ev.is_mentioned_bot:
+                    sender_is_bot = False
+                    if uid and bot._memory_store is not None:
+                        sender_is_bot = (
+                            await bot._memory_store.get_user_bot_flags([uid])
+                        ).get(uid, False)
+                    if not sender_is_bot:
+                        bot._gate.record_group_engagement(ev.group_id)
             return InboundMessage(
                 db_id=db_id,
                 message_id=ev.platform_message_id or str(db_id),
@@ -2063,6 +2170,9 @@ async def run_replay(
             clock.advance_to(boundary.timestamp)
             with clock.scoped(boundary.timestamp):
                 if boundary.kind == "nightly_reset":
+                    for st in group_states.values():
+                        st.held_wait_batch = ()
+                        st.wait_timeout_at = None
                     await bot.run_nightly_context_reset_once(
                         now_ts=int(boundary.timestamp),
                         force=False,
@@ -2105,7 +2215,7 @@ async def run_replay(
                 should_hold=bool(should_hold),
                 ran_director=bool(stage_flags.get("director", False)),
                 ran_speaker=bool(stage_flags.get("speaker", False)),
-                had_media=False,
+                had_media=any(m.db_id in media_db_ids for m in batch),
                 wall_latency_sec=wall_lat,
             )
 
@@ -2196,7 +2306,8 @@ async def run_replay(
                 if kind == "ingest":
                     continue
                 if len(ready_to_run) > 0 and act_ts > earliest_ts:
-                    # Keep strict chronological order across distinct timestamps.
+                    # Only parallelize groups ready at the exact same virtual timestamp
+                    # so global chronological order remains strictly deterministic.
                     break
                 if act_ts > next_boundary_ts:
                     break
@@ -2410,7 +2521,15 @@ def build_cli_parser() -> argparse.ArgumentParser:
         action=argparse.BooleanOptionalAction,
         default=True,
     )
-    p_run.add_argument("--group-parallelism", type=int, default=2)
+    p_run.add_argument(
+        "--group-parallelism",
+        type=int,
+        default=2,
+        help=(
+            "Max concurrent groups dispatched at the same virtual timestamp "
+            "(strict global chronological order is preserved across timestamps)."
+        ),
+    )
     p_run.add_argument("--rpm-limit", type=int, default=0)
     p_run.add_argument("--overwrite", action="store_true")
 

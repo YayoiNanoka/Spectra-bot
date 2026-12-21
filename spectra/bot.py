@@ -1709,6 +1709,8 @@ class SpectraBot:
                     memory_store=self._memory_store,
                     llm_client=self._llm_client,
                     kb=self._kb,
+                    clock_fn=self._clock_fn,
+                    time_fn=self._wall_clock_fn,
                 )
             if (
                 self._profile_synthesizer is None
@@ -5868,7 +5870,7 @@ class SpectraBot:
                     now_ts=float(self._wall_clock_fn()),
                     include_dry_run=is_dry_run,
                 )
-                if is_dry_run:
+                if is_dry_run or self._gate_shadow_backoff_only:
                     would_backoff = self._gate.would_unanswered_backoff(group_id)
             if target_is_bot:
                 (

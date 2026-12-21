@@ -19,6 +19,8 @@ from spectra.eval_replay import (
     DatasetEvent,
     GroupDESState,
     LatencyModel,
+    ReplayNapCatAdapter,
+    VirtualClock,
     build_nightly_boundaries,
     export_dataset,
     inspect_run,
@@ -347,34 +349,29 @@ def _seed_source_db(src_path: Path, *, start_ts: int, end_ts: int) -> None:
         "created_at, platform_message_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
         ("g1", "9999", "Bot", "assistant", "hi there", start_ts - 300, "p_bot_1"),
     )
-    # Window messages (one quoting anchor, one @bot, one recalled, one future)
+    # Window messages: anchor quote, @Bot, nested reply+@other, media, recalled, future
+    sha_hex = "a" * 64
+    media_json = json.dumps([{"kind": "image", "sha256": sha_hex}])
     conn.execute(
         "INSERT INTO messages (group_id, user_id, sender_name, role, content, "
-        "created_at, platform_message_id, reply_to_message_id) VALUES "
-        "(?, ?, ?, ?, ?, ?, ?, ?)",
+        "created_at, platform_message_id, reply_to_message_id, media_json) VALUES "
+        "(?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             "g1",
             "u2",
             "Bob",
             "user",
-            "replying to anchor",
+            "[回复 Alice: [图片: 猫] 哈哈] @Charlie (VIP)(55555) 看这个",
             start_ts + 10,
             "p_w1",
             "p_anchor_1",
+            media_json,
         ),
     )
     conn.execute(
         "INSERT INTO messages (group_id, user_id, sender_name, role, content, "
         "created_at, platform_message_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
-        (
-            "g1",
-            "u_robot",
-            "OfficialBot",
-            "user",
-            "@Bot(9999) ping",
-            start_ts + 20,
-            "p_w2",
-        ),
+        ("g1", "u_robot", "OfficialBot", "user", "@Bot ping", start_ts + 20, "p_w2"),
     )
     conn.execute(
         "INSERT INTO messages (group_id, user_id, sender_name, role, content, "
@@ -422,6 +419,11 @@ def _seed_source_db(src_path: Path, *, start_ts: int, end_ts: int) -> None:
 def test_export_dataset_strict_window_and_zero_future_leak(tmp_path: Path) -> None:
     src_db = tmp_path / "prod.db"
     eval_dir = tmp_path / "eval"
+    media_cache = tmp_path / "media_cache"
+    media_cache.mkdir()
+    sha_hex = "a" * 64
+    (media_cache / f"{sha_hex}.png").write_bytes(b"\x89PNG\r\n\x1a\nfake")
+
     start_ts = 1_700_100_000
     end_ts = start_ts + 3600
     _seed_source_db(src_db, start_ts=start_ts, end_ts=end_ts)
@@ -432,12 +434,18 @@ def test_export_dataset_strict_window_and_zero_future_leak(tmp_path: Path) -> No
         eval_dir=eval_dir,
         start_ts=start_ts,
         end_ts=end_ts,
+        media_cache_dir=media_cache,
     )
     assert manifest["dataset_id"] == "ds_test_1"
     assert manifest["total_events"] == 2
+    assert manifest["media_events"] == 1
+    assert manifest["copied_media_files"] == 1
     assert manifest["reply_events"] == 1
     assert manifest["quoted_anchors"] == 1
     assert len(manifest["sha256"]) == 64
+    assert (
+        eval_dir / "datasets" / "ds_test_1" / "media_cache" / f"{sha_hex}.png"
+    ).is_file()
 
     ds_db = eval_dir / "datasets" / "ds_test_1" / "dataset.db"
     conn = sqlite3.connect(str(ds_db))
@@ -446,7 +454,9 @@ def test_export_dataset_strict_window_and_zero_future_leak(tmp_path: Path) -> No
         evs = conn.execute(
             "SELECT * FROM dataset_events ORDER BY created_at ASC, orig_msg_id ASC"
         ).fetchall()
-        assert [e["content"] for e in evs] == ["replying to anchor", "@Bot(9999) ping"]
+        assert evs[0]["starts_with_at_other"] == 1
+        assert evs[0]["is_mentioned_bot"] == 0
+        assert evs[1]["content"] == "@Bot ping"
         assert evs[1]["is_mentioned_bot"] == 1
 
         anchors = conn.execute("SELECT * FROM dataset_quoted_anchors").fetchall()
@@ -654,26 +664,38 @@ class _FakeDirectorClient:
                 assert self.future_marker not in str(item.get("content", ""))
         self.calls.append(dict(kwargs))
 
-        # Reply to the latest message in history
-        latest = history[-1] if history else {}
-        target_id = latest.get("id")
-        return DirectorResult(
-            message_updates=(
-                [
+        # Reply to the latest pending message and create/assign a real topic
+        pending = kwargs.get("pending_messages") or []
+        unassigned = kwargs.get("unassigned_msg_ids") or []
+        active_topics = kwargs.get("active_topics") or []
+        target_id = int(pending[-1]["id"]) if pending else None
+        updates: list[DirectorMessageUpdate] = []
+        if target_id is not None:
+            if active_topics:
+                updates.append(
                     DirectorMessageUpdate(
-                        msg_id=int(target_id),
-                        topic_op="create",
-                        title="晚间闲聊",
-                        summary="大家在聊日常",
+                        msg_id=target_id,
+                        topic_op="assign",
+                        topic_id=int(active_topics[0]["id"]),
                         addressee="to_self",
                     )
-                ]
-                if target_id is not None
-                else []
-            ),
+                )
+            elif unassigned:
+                updates.append(
+                    DirectorMessageUpdate(
+                        msg_id=target_id,
+                        topic_op="promote_new",
+                        title="晚间闲聊",
+                        summary="大家在聊日常",
+                        seed_msg_ids=tuple(int(x) for x in unassigned),
+                        addressee="to_self",
+                    )
+                )
+        return DirectorResult(
+            message_updates=updates,
             decision=DirectorDecision(
                 action="reply",
-                target_msg_id=int(target_id) if target_id is not None else None,
+                target_msg_id=target_id,
                 should_quote=False,
                 effort="default",
                 reason="test_reply",
@@ -694,6 +716,8 @@ class _FakeLLMClient:
 
     def __init__(self) -> None:
         self.calls = 0
+        self.speaker_system_prompts: list[str] = []
+        self.complete_scenes: list[str] = []
 
     async def run_tool_loop(
         self,
@@ -702,6 +726,8 @@ class _FakeLLMClient:
     ) -> AgentResult:
         del kwargs
         self.calls += 1
+        if messages and messages[0].get("role") == "system":
+            self.speaker_system_prompts.append(str(messages[0].get("content") or ""))
         return AgentResult(
             content="收到啦！",
             steps=1,
@@ -710,48 +736,75 @@ class _FakeLLMClient:
             model="fake-llm",
         )
 
-    async def chat(self, messages: list[dict[str, Any]], **kwargs: Any) -> LLMResponse:
-        del kwargs
+    async def complete(
+        self,
+        messages: list[dict[str, Any]],
+        **kwargs: Any,
+    ) -> LLMResponse:
+        del messages
         self.calls += 1
-        joined = "\n".join(str(m.get("content") or "") for m in messages)
-        # Return valid JSON when called by consolidation / profile / diary pipelines
-        if "JSON" in joined or "json" in joined:
-            if "diary" in joined.lower() or "日记" in joined:
-                payload = {
-                    "title": "充实的一天",
-                    "mood": "开心",
-                    "tier": "normal",
-                    "public_diary": "今天大家聊得很开心。",
-                    "private_diary": "记录下今天的群聊点滴。",
-                    "owner_brief": "今日群聊平稳。",
-                    "worth_score": 0.8,
-                    "summary": "群友晚间聊天。",
-                    "highlights": ["一起聊天"],
-                    "unspoken_thought": "挺热闹的",
-                    "owner_watch_item": "",
-                }
-                return LLMResponse(
-                    content=json.dumps(payload, ensure_ascii=False),
-                    model="fake-llm",
-                    usage=TokenUsage(input_other=50, input_cached=10, output=30),
-                )
-            return LLMResponse(
-                content=json.dumps(
+        scene = str(kwargs.get("scene") or "")
+        self.complete_scenes.append(scene)
+        if scene == "memory_extract":
+            payload: dict[str, Any] = {
+                "memory_ops": [
                     {
-                        "memories": [],
-                        "jargon": [],
-                        "profile_observations": [],
-                        "external_bot_candidates": [],
+                        "action": "add",
+                        "kind": "fact",
+                        "content": "Alice 喜欢晚上在群里打招呼",
+                        "owner_user_id": "u1",
+                        "visibility": "group_only",
+                        "confidence": 0.9,
+                    }
+                ],
+                "jargon_ops": [],
+            }
+        elif scene == "profile_observe":
+            payload = {
+                "group_note": "晚间氛围轻松友好。",
+                "user_notes": [
+                    {
+                        "user_id": "u1",
+                        "aliases": ["Alice"],
+                        "note": "活跃友善的群友。",
                     },
-                    ensure_ascii=False,
-                ),
-                model="fake-llm",
-                usage=TokenUsage(input_other=50, input_cached=10, output=20),
-            )
+                    {
+                        "user_id": "u2",
+                        "aliases": ["Bob"],
+                        "note": "按固定模板回复。",
+                        "bot_signal": "固定模板自动播报",
+                    },
+                ],
+            }
+        elif scene == "profile_synthesis":
+            payload = {
+                "group_profile": "这是一个晚间活跃、氛围轻松的闲聊群。",
+                "user_brief_profiles": [],
+                "affinity_deltas": {},
+            }
+        elif scene == "diary_session":
+            payload = {
+                "mood": "开心",
+                "summary": "群友晚间聊天很热闹。",
+                "highlights": ["一起道晚安"],
+                "unspoken_thought": "挺温馨的",
+                "owner_watch_item": "",
+            }
+        elif scene == "diary_summary":
+            payload = {
+                "title": "充实的一天",
+                "mood": "开心",
+                "tier": "normal",
+                "public_diary": "今天大家聊得很开心。",
+                "private_diary": "记录下今天的群聊点滴。",
+                "owner_brief": "今日群聊平稳。",
+            }
+        else:
+            payload = {}
         return LLMResponse(
-            content="收到啦！",
+            content=json.dumps(payload, ensure_ascii=False),
             model="fake-llm",
-            usage=TokenUsage(input_other=80, input_cached=20, output=10),
+            usage=TokenUsage(input_other=50, input_cached=10, output=20),
         )
 
     async def close(self) -> None:
@@ -763,6 +816,14 @@ class _FakeJevClient:
         del args, kwargs
         return None
 
+    async def evaluate_diary_worth(
+        self,
+        items: list[dict[str, Any]],
+        **kwargs: Any,
+    ) -> dict[int, float]:
+        del kwargs
+        return {idx: 0.9 for idx in range(len(items))}
+
     async def close(self) -> None:
         return None
 
@@ -772,10 +833,12 @@ async def test_end_to_end_offline_replay_across_virtual_midnight(
     tmp_path: Path,
 ) -> None:
     tz = ZoneInfo("Asia/Shanghai")
-    # Day 1 23:00 -> Day 2 05:00 (crosses 03:45 nightly reset and 04:00 synthesis/diary)
-    t_day1_2300 = int(datetime(2026, 4, 1, 23, 0, 0, tzinfo=tz).timestamp())
+    # Use a historical date well beyond message_retention_days to also verify
+    # MemoryConsolidator uses virtual clock and never prunes replay messages!
+    t_day1_2300 = int(datetime(2025, 4, 1, 23, 0, 0, tzinfo=tz).timestamp())
     t_day1_2320 = t_day1_2300 + 1200  # >15m recent_share, <60m unanswered_backoff
-    t_day2_0500 = int(datetime(2026, 4, 2, 5, 0, 0, tzinfo=tz).timestamp())
+    t_day1_2330 = t_day1_2300 + 1800  # human @Bot clears shadow backoff
+    t_day2_0500 = int(datetime(2025, 4, 2, 5, 0, 0, tzinfo=tz).timestamp())
 
     # Verify nightly boundaries helper detects both 03:45 and 04:00
     boundaries = build_nightly_boundaries(
@@ -791,7 +854,7 @@ async def test_end_to_end_offline_replay_across_virtual_midnight(
         "nightly_synthesis_and_diary",
     ]
 
-    # Build source DB and export dataset
+    # Build source DB (with official L0 robot profile) and export dataset
     src_db = tmp_path / "source.db"
     conn = sqlite3.connect(str(src_db))
     conn.executescript(
@@ -810,22 +873,45 @@ async def test_end_to_end_offline_replay_across_virtual_midnight(
             is_dry_run INTEGER NOT NULL DEFAULT 0,
             recalled INTEGER NOT NULL DEFAULT 0
         );
+        CREATE TABLE user_profiles (
+            user_id TEXT PRIMARY KEY,
+            updated_at INTEGER NOT NULL,
+            is_bot INTEGER NOT NULL DEFAULT 0,
+            is_bot_reason TEXT NOT NULL DEFAULT ''
+        );
         """
     )
     conn.execute(
-        "INSERT INTO messages (group_id, user_id, sender_name, role, content, "
-        "created_at, platform_message_id) VALUES (?, ?, ?, 'user', ?, ?, ?)",
-        ("g1", "u1", "Alice", "晚上好呀大家", t_day1_2300, "pm_1"),
+        "INSERT INTO user_profiles (user_id, updated_at, is_bot, is_bot_reason) "
+        "VALUES ('u_robot', ?, 1, 'napcat_is_robot=true')",
+        (t_day1_2300 - 100,),
     )
     conn.execute(
         "INSERT INTO messages (group_id, user_id, sender_name, role, content, "
         "created_at, platform_message_id) VALUES (?, ?, ?, 'user', ?, ?, ?)",
-        ("g1", "u2", "Bob", "明天早上见", t_day1_2320, "pm_2"),
+        ("g1", "u1", "Alice", "晚上好呀大家今天过得怎么样", t_day1_2300, "pm_1"),
     )
     conn.execute(
         "INSERT INTO messages (group_id, user_id, sender_name, role, content, "
         "created_at, platform_message_id) VALUES (?, ?, ?, 'user', ?, ?, ?)",
-        ("g1", "u1", "Alice", "FUTURE_LEAK_TOKEN 早安", t_day2_0500, "pm_3"),
+        ("g1", "u2", "Bob", "明天早上见记得早起哦", t_day1_2320, "pm_2"),
+    )
+    conn.execute(
+        "INSERT INTO messages (group_id, user_id, sender_name, role, content, "
+        "created_at, platform_message_id) VALUES (?, ?, ?, 'user', ?, ?, ?)",
+        ("g1", "u1", "Alice", "@Bot 辛苦啦晚安", t_day1_2330, "pm_2b"),
+    )
+    conn.execute(
+        "INSERT INTO messages (group_id, user_id, sender_name, role, content, "
+        "created_at, platform_message_id) VALUES (?, ?, ?, 'user', ?, ?, ?)",
+        (
+            "g1",
+            "u_robot",
+            "OfficialBot",
+            "FUTURE_LEAK_TOKEN 早安播报",
+            t_day2_0500,
+            "pm_3",
+        ),
     )
     conn.commit()
     conn.close()
@@ -837,6 +923,11 @@ async def test_end_to_end_offline_replay_across_virtual_midnight(
         eval_dir=eval_dir,
         start_ts=t_day1_2300,
         end_ts=t_day2_0500,
+    )
+
+    persona_override = tmp_path / "custom_persona.md"
+    persona_override.write_text(
+        "CUSTOM_EVAL_PERSONA_MARKER 你是测试人设。", encoding="utf-8"
     )
 
     cfg = AppConfig()
@@ -854,9 +945,12 @@ async def test_end_to_end_offline_replay_across_virtual_midnight(
     cfg.memory.enabled = True
     cfg.memory.consolidation_enabled = True
     cfg.memory.profile_synthesis_enabled = True
+    cfg.memory.min_group_messages_for_profile = 1
+    cfg.memory.min_group_observations_for_profile = 1
     cfg.diary.enabled = True
     cfg.diary.settle_hour = 4
     cfg.diary.settle_minute = 0
+    cfg.diary.min_user_messages = 1
     cfg.proactive.enabled = False
     cfg.vision.enabled = False
     cfg.web_search.enabled = False
@@ -872,6 +966,7 @@ async def test_end_to_end_offline_replay_across_virtual_midnight(
         config=cfg,
         eval_dir=eval_dir,
         mode="cold",
+        persona_file=persona_override,
         include_nightly=True,
         group_parallelism=1,
         director_client=fake_director,
@@ -880,30 +975,41 @@ async def test_end_to_end_offline_replay_across_virtual_midnight(
     )
 
     assert meta["status"] == "completed"
-    assert meta["processed_events"] == 3
-    assert meta["total_events"] == 3
-    assert meta["total_batches"] == 3
+    assert meta["processed_events"] == 4
+    assert meta["total_events"] == 4
+    assert meta["total_batches"] == 4
 
     kpis = meta["kpis"]
-    assert kpis["total_user_messages"] == 3
-    assert kpis["total_batches"] == 3
-    # Shadow unanswered backoff (threshold=1) exposed signal without hard-locking!
+    assert kpis["total_user_messages"] == 4
+    assert kpis["total_batches"] == 4
+    # Batch 2 saw shadow in_unanswered_backoff=True; Batch 3 (@Bot by human) cleared it!
     assert fake_director.calls[1]["group_rhythm"]["in_unanswered_backoff"] is True
-    assert kpis["total_replies"] == 3
-    assert kpis["reply_rate_pct"] == 100.0
-    assert kpis["reply_len_median"] == 4.0
-    assert kpis["reply_le_10_pct"] == 100.0
+    assert fake_director.calls[2]["group_rhythm"]["in_unanswered_backoff"] is False
+    # Custom --persona-file actually took effect in Speaker system prompt
+    assert any(
+        "CUSTOM_EVAL_PERSONA_MARKER" in sp for sp in fake_llm.speaker_system_prompts
+    )
+    # Full consolidation + profile synthesis + diary pipelines genuinely ran!
+    assert kpis["memories_created"] >= 1
+    assert kpis["profiles_synthesized"] >= 1
+    assert kpis["diaries_generated"] >= 1
+    assert any(b["user_id"] == "u_robot" for b in kpis["detected_external_bots"])
     assert kpis["error_count"] == 0
     assert kpis["db_locked_count"] == 0
 
-    # Verify nightly_cleanup_log was executed at virtual 03:45
+    # Verify nightly_cleanup_log ran at virtual 03:45 and trace recorded would_backoff
     replay_db = eval_dir / "runs" / "run_e2e_01" / "replay.db"
     rconn = sqlite3.connect(str(replay_db))
     try:
         cleanup_rows = rconn.execute(
             "SELECT cleanup_date FROM nightly_cleanup_log"
         ).fetchall()
-        assert "2026-04-02" in {r[0] for r in cleanup_rows}
+        assert "2025-04-02" in {r[0] for r in cleanup_rows}
+        # Historical messages were NOT pruned by real-clock retention cleanup!
+        msg_cnt = rconn.execute(
+            "SELECT COUNT(*) FROM messages WHERE role = 'user'"
+        ).fetchone()[0]
+        assert int(msg_cnt) == 4
     finally:
         rconn.close()
 
@@ -911,7 +1017,7 @@ async def test_end_to_end_offline_replay_across_virtual_midnight(
     runs = list_runs(eval_dir)
     assert len(runs) == 1 and runs[0]["run_id"] == "run_e2e_01"
     inspected = inspect_run("run_e2e_01", eval_dir=eval_dir)
-    assert inspected["kpis"]["total_replies"] == 3
+    assert inspected["kpis"]["memories_created"] >= 1
 
     assert eval_cli_main(["list-datasets", "--eval-dir", str(eval_dir)]) == 0
     assert eval_cli_main(["list-runs", "--eval-dir", str(eval_dir)]) == 0
@@ -921,3 +1027,55 @@ async def test_end_to_end_offline_replay_across_virtual_midnight(
         )
         == 0
     )
+
+
+@pytest.mark.asyncio
+async def test_replay_adapter_robot_cache_and_get_msg_contract(
+    tmp_path: Path,
+) -> None:
+    cfg = AppConfig()
+    db = Database(tmp_path / "adapter.db")
+    await db.connect()
+    try:
+        msg_store = MessageStore(db)
+        await msg_store.init()
+        clock = VirtualClock(1_700_000_000.0)
+        adapter = ReplayNapCatAdapter(
+            cfg,
+            msg_store,
+            clock,
+            quoted_anchors={
+                "p_anchor": {
+                    "user_id": "u1",
+                    "sender_name": "Alice",
+                    "content": "quoted text",
+                    "created_at": 1_699_999_000,
+                }
+            },
+            members={
+                ("g1", "u_bot"): {"sender_name": "Bot", "is_robot": 1},
+                ("g1", "u_human"): {"sender_name": "Human", "is_robot": 0},
+            },
+        )
+        assert adapter.get_cached_member_is_robot("g1", "u_bot") == (True, True)
+        assert adapter.get_cached_member_is_robot("g1", "u_human") == (True, False)
+        assert adapter.get_cached_member_is_robot("g1", "u_unknown") == (False, None)
+        assert await adapter.probe_member_is_robot("g1", "u_bot") is True
+        assert await adapter.probe_member_is_robot("g1", "u_unknown") is None
+
+        # Persist a reply and verify get_msg resolves both replay.db and anchors
+        pids: list[str] = []
+        await adapter.send_reply(
+            "hello",
+            group_id="g1",
+            user_id="u1",
+            platform_ids_out=pids,
+        )
+        assert len(pids) == 1
+        found_live = await adapter.get_msg(pids[0])
+        assert found_live is not None and found_live["raw_message"] == "hello"
+
+        found_anchor = await adapter.get_msg("p_anchor")
+        assert found_anchor is not None and found_anchor["raw_message"] == "quoted text"
+    finally:
+        await db.close()
