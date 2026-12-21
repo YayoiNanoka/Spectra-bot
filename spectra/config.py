@@ -380,8 +380,8 @@ DEFAULT_PRIVATE_PROFILE_SYNTHESIS_PROMPT = (
 
 DEFAULT_STICKER_USAGE_PROMPT = (
     "【表情包使用指南】\n"
-    "当配上一张表情包能让语气更自然、更生动时（日常闲聊约每 3～4 轮配 1 次即可；"
-    "严肃排障、正经解答或沉重哀悼场景请勿随意配图，除非轻柔抱抱确实恰当），"
+    "当配上一张表情包能让语气更自然、更生动时"
+    "（严肃排障、正经解答或沉重哀悼场景请勿随意配图，除非轻柔抱抱确实恰当），"
     "可在回复末尾另起一行附加 `&&简短态度或动作画面描述&&`"
     "（若只想单发一张表情包，可只输出 `&&描述&&` 不附文字）。\n"
     "规则：\n"
@@ -2914,6 +2914,31 @@ class StickerConfig(BaseModel):
         title="自动注入表情使用提示词",
         description="当当前会话存在可用表情包时，自动向系统提示词追加表情使用指南。",
     )
+    prompt_nudge_enabled: bool = Field(
+        default=True,
+        title="启用动态配图轻推",
+        description=(
+            "开启后，在群聊满足冷却轮次且意图适合时，"
+            "按抽签概率向动态尾段提醒追加一行可选配图轻提示。"
+        ),
+    )
+    prompt_nudge_cooldown_turns: int = Field(
+        default=2,
+        ge=0,
+        le=50,
+        title="动态配图轻推冷却轮数",
+        description=(
+            "距上次实际选中发出贴纸至少间隔多少轮纯文字回复后，才允许再次轻推（0~50）。"
+        ),
+    )
+    prompt_nudge_probability: float = Field(
+        default=0.35,
+        ge=0.0,
+        le=1.0,
+        allow_inf_nan=False,
+        title="动态配图轻推抽签概率",
+        description="满足冷却与意图条件时，触发动态尾段配图轻提示的概率（0~1）。",
+    )
     sync_qq_favorites_on_start: bool = Field(
         default=False,
         title="连接后自动同步 QQ 收藏表情",
@@ -4201,6 +4226,13 @@ HOT_RELOAD_DIRECTOR_FIELDS: frozenset[str] = frozenset(
         "reply_criteria_prompt",
     }
 )
+HOT_RELOAD_STICKERS_FIELDS: frozenset[str] = frozenset(
+    {
+        "prompt_nudge_enabled",
+        "prompt_nudge_cooldown_turns",
+        "prompt_nudge_probability",
+    }
+)
 HOT_RELOAD_FIELDS_BY_SECTION: dict[str, frozenset[str]] = {
     "napcat": HOT_RELOAD_NAPCAT_FIELDS,
     "access": HOT_RELOAD_ACCESS_FIELDS,
@@ -4210,6 +4242,7 @@ HOT_RELOAD_FIELDS_BY_SECTION: dict[str, frozenset[str]] = {
     "jev": HOT_RELOAD_JEV_FIELDS,
     "sleep": HOT_RELOAD_SLEEP_FIELDS,
     "director": HOT_RELOAD_DIRECTOR_FIELDS,
+    "stickers": HOT_RELOAD_STICKERS_FIELDS,
 }
 
 

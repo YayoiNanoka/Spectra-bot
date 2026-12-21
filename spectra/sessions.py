@@ -501,6 +501,7 @@ def format_director_dynamic_reminder(
     mentioned_other_names: Sequence[str] = (),
     active_other_bots: Sequence[str] = (),
     director_degraded: bool = False,
+    sticker_nudge: bool = False,
 ) -> str:
     """Assemble the Stage D dynamic ``<system-reminder>`` block for the last turn."""
     del reply_aspects  # Legacy parameter kept for call-site compatibility; never fed.
@@ -586,11 +587,11 @@ def format_director_dynamic_reminder(
             "相关记忆（仅供背景参考，其他群友的特点或能力绝不套用到自己头上）：\n"
             + "\n".join(f"- {m}" for m in mems)
         )
+    budget_lines: list[str] = []
     if reply_kind is not None:
         solicited = reply_kind in {"mentioned", "continuation"}
         question_allowed = solicited and b_intent == "help"
         rhetorical_allowed = b_intent in {"humor", "react"}
-        budget_lines: list[str] = []
         if not (director_degraded and reply_kind == "mentioned"):
             if question_allowed:
                 budget_lines.append(
@@ -609,8 +610,13 @@ def format_director_dynamic_reminder(
                 )
         if reply_kind == "initiation":
             budget_lines.append("如果觉得没什么特别想说的，直接只输出 `[NO_REPLY]`。")
-        if budget_lines:
-            sections.append("\n".join(budget_lines))
+    if sticker_nudge:
+        budget_lines.append(
+            "配图可选：这句情绪到位的话，可在末尾另起一行加 &&通用表情动作&&"
+            "（或只发一个 &&描述&& 不附文字），不合适就不配。"
+        )
+    if budget_lines:
+        sections.append("\n".join(budget_lines))
     return (
         "<system-reminder>\n" + "\n\n".join(sections) + "\n</system-reminder>"
         if sections
