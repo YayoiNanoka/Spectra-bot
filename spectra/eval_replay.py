@@ -2051,7 +2051,7 @@ async def run_replay(
                 )
             else:
                 await bot._persona_store.create_persona(
-                    default_pid,
+                    persona_id=default_pid,
                     system_prompt=persona_text,
                     now=int(clock.wall_now()),
                 )
