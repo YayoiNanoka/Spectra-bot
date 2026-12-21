@@ -1035,6 +1035,9 @@ class SpectraBot:
         wall_clock_fn: Callable[[], float] = time.time,
         rand_fn: Callable[[], float] = random.random,
         vision_wait_timeout_sec: float = 8.0,
+        gate_shadow_backoff_only: bool = False,
+        model_call_max_rows: int = 5000,
+        disable_background_schedulers: bool = False,
     ) -> None:
         self._config = config
         self._db = db
@@ -1100,6 +1103,9 @@ class SpectraBot:
         self._clock_fn = clock_fn
         self._wall_clock_fn = wall_clock_fn
         self._rand_fn = rand_fn
+        self._gate_shadow_backoff_only = bool(gate_shadow_backoff_only)
+        self._model_call_max_rows = int(model_call_max_rows)
+        self._disable_background_schedulers = bool(disable_background_schedulers)
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._robot_probe_inflight: set[tuple[str, str]] = set()
         self._robot_probe_persisted: set[str] = set()
@@ -1578,9 +1584,15 @@ class SpectraBot:
                 )
             await self._persona_store.init()
             self._trace_logger = TraceLogger(self._config.trace)
-            self._trace_payload_store = TracePayloadStore(self._db)
+            self._trace_payload_store = TracePayloadStore(
+                self._db,
+                time_fn=self._wall_clock_fn,
+            )
             await self._trace_payload_store.init()
-            self._model_call_store = ModelCallStore(self._db.db_path)
+            self._model_call_store = ModelCallStore(
+                self._db.db_path,
+                max_rows=self._model_call_max_rows,
+            )
             self._registered_model_call_observer = self._model_call_store.record
             self._prev_model_call_observer = set_global_model_call_observer(
                 self._registered_model_call_observer
@@ -1662,7 +1674,8 @@ class SpectraBot:
                     self._kb.record_search_evidence
                 )
             if (
-                self._config.memory.enabled
+                not self._disable_background_schedulers
+                and self._config.memory.enabled
                 and self._config.embedding.is_configured
                 and hasattr(self._memory_store, "start_reembed_task")
             ):
@@ -1673,10 +1686,12 @@ class SpectraBot:
                     self._config.stickers,
                     captioner=self._captioner,
                     embedding_client=self._embedding_client,
+                    time_fn=self._wall_clock_fn,
                 )
             await self._sticker_store.init()
             if (
-                self._config.stickers.enabled
+                not self._disable_background_schedulers
+                and self._config.stickers.enabled
                 and self._config.embedding.is_configured
                 and hasattr(self._sticker_store, "start_reembed_task")
             ):
@@ -1711,7 +1726,8 @@ class SpectraBot:
                     time_fn=self._wall_clock_fn,
                     sleep_fn=asyncio.sleep,
                 )
-                self._profile_synthesizer.start()
+                if not self._disable_background_schedulers:
+                    self._profile_synthesizer.start()
             self._tools = _merge_tools(
                 self._base_tools,
                 self._web_search.build_tools() if self._web_search is not None else (),
@@ -1728,6 +1744,7 @@ class SpectraBot:
                 clock_fn=self._clock_fn,
                 sleep_fn=self._sleep_fn,
                 rand_fn=self._rand_fn,
+                shadow_backoff_only=self._gate_shadow_backoff_only,
             )
             try:
                 wall_now = float(self._wall_clock_fn())
@@ -1787,7 +1804,8 @@ class SpectraBot:
                     self._adapter._on_self_connected = self._handle_self_connected
             if isinstance(self._adapter, NapCatAdapter):
                 await self._adapter.init_mute_store()
-                self._adapter.start_watchdog(self._napcat_webui)
+                if not self._disable_background_schedulers:
+                    self._adapter.start_watchdog(self._napcat_webui)
 
             episode_enqueue = (
                 self._on_episode_closed
@@ -1852,7 +1870,10 @@ class SpectraBot:
                     rand_fn=self._rand_fn,
                 )
             await self._proactive_scheduler.init()
-            if self._config.proactive.enabled:
+            if (
+                self._config.proactive.enabled
+                and not self._disable_background_schedulers
+            ):
                 self._proactive_scheduler.start()
 
             if self._signature_manager is None:
@@ -1883,7 +1904,7 @@ class SpectraBot:
                     sleep_fn=asyncio.sleep,
                     wall_clock_fn=self._wall_clock_fn,
                 )
-            if self._config.diary.enabled:
+            if self._config.diary.enabled and not self._disable_background_schedulers:
                 self._diary_manager.start()
 
             if self._session_store is not None:
@@ -1899,13 +1920,15 @@ class SpectraBot:
                         self._goodnight_sent_groups = {cur_sleep_date: sent}
 
             self._nightly_config_changed.clear()
-            self._nightly_reset_task = asyncio.create_task(
-                self._nightly_reset_loop(),
-                name="spectra-nightly-group-reset",
-            )
+            if not self._disable_background_schedulers:
+                self._nightly_reset_task = asyncio.create_task(
+                    self._nightly_reset_loop(),
+                    name="spectra-nightly-group-reset",
+                )
 
             if (
-                self._consolidator is not None
+                not self._disable_background_schedulers
+                and self._consolidator is not None
                 and self._topic_store is not None
                 and self._config.memory.enabled
                 and self._config.memory.consolidation_enabled
@@ -5009,12 +5032,38 @@ class SpectraBot:
                 refreshed.append(msg)
         return tuple(refreshed)
 
+    async def process_director_batch(
+        self,
+        group_id: str,
+        batch: tuple[InboundMessage, ...],
+        *,
+        wait_context: str | None = None,
+        stage_flags_out: dict[str, bool] | None = None,
+    ) -> bool:
+        """Process one group Director batch under the per-group session lock."""
+        async with self.get_session_lock(f"group:{group_id}"):
+            return await self._process_director_batch(
+                group_id,
+                batch,
+                wait_context=wait_context,
+                stage_flags_out=stage_flags_out,
+            )
+
+    async def drain_consolidator(self) -> None:
+        """Await all in-flight topic/episode consolidation and background tasks."""
+        if self._consolidator is not None:
+            await self._consolidator.flush()
+        while self._bg_tasks:
+            pending = list(self._bg_tasks)
+            await asyncio.gather(*pending, return_exceptions=True)
+
     async def _process_director_batch(
         self,
         group_id: str,
         batch: tuple[InboundMessage, ...],
         *,
         wait_context: str | None = None,
+        stage_flags_out: dict[str, bool] | None = None,
     ) -> bool:
         """Run Director evaluation, topic CRUD, hippocampus dispatch, and Speaker."""
         trace_id = new_trace_id()
@@ -5026,6 +5075,7 @@ class SpectraBot:
                 batch,
                 trace_id=trace_id,
                 wait_context=wait_context,
+                stage_flags_out=stage_flags_out,
             )
 
     async def _resolve_director_history_rows(
@@ -5131,6 +5181,7 @@ class SpectraBot:
         *,
         trace_id: str,
         wait_context: str | None = None,
+        stage_flags_out: dict[str, bool] | None = None,
     ) -> bool:
         assert self._topic_store is not None
         assert self._director_client is not None
@@ -5611,6 +5662,8 @@ class SpectraBot:
                 }
             }
 
+        if stage_flags_out is not None:
+            stage_flags_out["director"] = True
         dir_res = await self._director_client.evaluate(
             persona_card=persona_card,
             group_profile=group_profile,
@@ -6040,6 +6093,8 @@ class SpectraBot:
             dir_res.decision.effort,
             dec_latency_ms,
         )
+        if stage_flags_out is not None:
+            stage_flags_out["speaker"] = True
         await self._handle_trigger_locked(
             reply_dec,
             director_ctx={

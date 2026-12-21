@@ -146,6 +146,7 @@ class EntryGate:
         clock_fn: Callable[[], float] = time.monotonic,
         sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
         rand_fn: Callable[[], float] = random.random,
+        shadow_backoff_only: bool = False,
     ) -> None:
         self._config = config
         self._message_store = message_store
@@ -160,6 +161,7 @@ class EntryGate:
         self._clock = clock_fn
         self._sleep = sleep_fn
         self._rand = rand_fn
+        self._shadow_backoff_only = bool(shadow_backoff_only)
 
         self._sessions: dict[str, _SessionState] = {}
         self._tasks: set[asyncio.Task[None]] = set()
@@ -809,7 +811,7 @@ class EntryGate:
             while pro_dq and (done_now - pro_dq[0]) >= _HOUR_SECONDS:
                 pro_dq.popleft()
             gate_cfg = self._config.gate
-            if not dry_run:
+            if not dry_run and not self._shadow_backoff_only:
                 streak = self._unanswered_streak.get(group_id, 0) + 1
                 self._unanswered_streak[group_id] = streak
                 if (
@@ -892,7 +894,10 @@ class EntryGate:
             if dry_run is None
             else bool(dry_run)
         )
-        backoff_map = self._dry_run_backoff_until if is_dry else self._backoff_until
+        use_shadow_backoff = is_dry or self._shadow_backoff_only
+        backoff_map = (
+            self._dry_run_backoff_until if use_shadow_backoff else self._backoff_until
+        )
         backoff_until = backoff_map.get(group_id, 0.0)
         in_backoff = gate_cfg.unanswered_backoff_threshold > 0 and cur < backoff_until
         if not in_backoff and group_id in backoff_map and cur >= backoff_until:
@@ -1011,11 +1016,12 @@ class EntryGate:
             and self.density_factor(group_id, now)[0] <= 0.0
         ):
             return "filtered_density_cap"
-        backoff_until = self._backoff_until.get(group_id, 0.0)
-        if gate_cfg.unanswered_backoff_threshold > 0 and now < backoff_until:
-            return "filtered_unanswered_backoff"
-        if group_id in self._backoff_until and now >= backoff_until:
-            self._backoff_until.pop(group_id, None)
+        if not self._shadow_backoff_only:
+            backoff_until = self._backoff_until.get(group_id, 0.0)
+            if gate_cfg.unanswered_backoff_threshold > 0 and now < backoff_until:
+                return "filtered_unanswered_backoff"
+            if group_id in self._backoff_until and now >= backoff_until:
+                self._backoff_until.pop(group_id, None)
         ts_dq = self._proactive_timestamps[group_id]
         while ts_dq and (now - ts_dq[0]) >= _HOUR_SECONDS:
             ts_dq.popleft()
