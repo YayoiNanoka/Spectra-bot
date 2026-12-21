@@ -78,7 +78,23 @@ _MIGRATIONS: tuple[str, ...] = (
     """
     ALTER TABLE messages ADD COLUMN recalled INTEGER NOT NULL DEFAULT 0;
     """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_messages_active_group_user
+        ON messages (group_id, user_id, id)
+        WHERE group_id IS NOT NULL
+          AND role = 'user'
+          AND is_dry_run = 0
+          AND recalled = 0;
+    CREATE INDEX IF NOT EXISTS idx_messages_active_group_created
+        ON messages (group_id, created_at)
+        WHERE group_id IS NOT NULL
+          AND is_dry_run = 0
+          AND recalled = 0;
+    """,
 )
+
+_RECALL_TOMBSTONE_TTL_SEC = 180.0
+_RECALL_TOMBSTONE_MAX_SIZE = 2048
 
 _SELECT_COLUMNS = (
     "id, group_id, user_id, sender_name, role, content, created_at, "
@@ -198,12 +214,60 @@ class MessageStore:
 
     def __init__(self, db: Database) -> None:
         self._db = db
+        self._recall_tombstones: dict[tuple[str, str], float] = {}
+
+    def _prune_recall_tombstones(self, now: float | None = None) -> None:
+        if not self._recall_tombstones:
+            return
+        cur = time.monotonic() if now is None else now
+        expired = [k for k, exp in self._recall_tombstones.items() if exp <= cur]
+        for k in expired:
+            self._recall_tombstones.pop(k, None)
+        while len(self._recall_tombstones) > _RECALL_TOMBSTONE_MAX_SIZE:
+            self._recall_tombstones.pop(next(iter(self._recall_tombstones)), None)
+
+    def _record_recall_tombstone(
+        self,
+        platform_message_id: str,
+        *,
+        group_id: str | None = None,
+    ) -> None:
+        now = time.monotonic()
+        self._prune_recall_tombstones(now)
+        gid_key = str(group_id).strip() if group_id is not None else ""
+        key = (gid_key, platform_message_id)
+        self._recall_tombstones.pop(key, None)
+        self._recall_tombstones[key] = now + _RECALL_TOMBSTONE_TTL_SEC
+        while len(self._recall_tombstones) > _RECALL_TOMBSTONE_MAX_SIZE:
+            self._recall_tombstones.pop(next(iter(self._recall_tombstones)), None)
+
+    def _consume_recall_tombstone(
+        self,
+        platform_ids: Sequence[str],
+        *,
+        group_id: str | None = None,
+    ) -> bool:
+        if not platform_ids or not self._recall_tombstones:
+            return False
+        now = time.monotonic()
+        self._prune_recall_tombstones(now)
+        gid_key = str(group_id).strip() if group_id is not None else ""
+        matched = False
+        for pid in platform_ids:
+            exp = self._recall_tombstones.pop((gid_key, pid), None)
+            if exp is not None and exp > now:
+                matched = True
+            if gid_key:
+                wild_exp = self._recall_tombstones.pop(("", pid), None)
+                if wild_exp is not None and wild_exp > now:
+                    matched = True
+        return matched
 
     async def init(self) -> None:
         """Apply schema migrations for the ``messages`` module."""
         await self._db.migrate("messages", _MIGRATIONS)
 
-    async def append_message_with_seq(
+    async def _append_message_internal(
         self,
         *,
         group_id: str | None,
@@ -217,14 +281,7 @@ class MessageStore:
         extra_platform_ids: Sequence[str] = (),
         media: Sequence[Mapping[str, Any]] | None = None,
         is_dry_run: bool = False,
-    ) -> tuple[int, int | None]:
-        """Insert a chat message row and return ``(id, group_seq)``.
-
-        For group messages (``group_id is not None``), atomically allocates a
-        monotonically increasing per-group ``group_seq`` within the same
-        SQLite transaction. For private messages (``group_id is None``),
-        ``group_seq`` remains ``None``.
-        """
+    ) -> MessageRecord:
         if role not in ("user", "assistant"):
             raise ValueError(f"Invalid message role: {role!r}")
         if isinstance(extra_platform_ids, (str, bytes, bytearray)):
@@ -250,13 +307,25 @@ class MessageStore:
                 seen_ids.add(pid)
 
         primary_platform_id = platform_ids[0] if platform_ids else None
-        media_json = _serialize_media_json(media)
+        media_items = (
+            [dict(item) for item in media if isinstance(item, Mapping)] if media else []
+        )
+        media_json = _serialize_media_json(media_items)
         dry_run_flag = 1 if is_dry_run else 0
 
         if group_id is not None or platform_ids:
             async with self._db.transaction() as tx:
                 group_seq: int | None = None
                 gid: str | None = str(group_id) if group_id is not None else None
+                recalled_on_insert = self._consume_recall_tombstone(
+                    platform_ids,
+                    group_id=gid,
+                )
+                insert_content = "[已撤回]" if recalled_on_insert else content
+                insert_media_json = "[]" if recalled_on_insert else media_json
+                insert_media = [] if recalled_on_insert else media_items
+                recalled_flag = 1 if recalled_on_insert else 0
+
                 if gid is not None:
                     ctr = await tx.fetchone(
                         "SELECT last_seq FROM group_seq_counters WHERE group_id = ?",
@@ -285,20 +354,21 @@ class MessageStore:
                 result = await tx.execute(
                     "INSERT INTO messages (group_id, user_id, sender_name, role, "
                     "content, created_at, platform_message_id, reply_to_message_id, "
-                    "media_json, group_seq, is_dry_run) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "media_json, group_seq, is_dry_run, recalled) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         gid,
                         str(user_id),
                         sender_name,
                         role,
-                        content,
+                        insert_content,
                         ts,
                         primary_platform_id,
                         norm_reply_to,
-                        media_json,
+                        insert_media_json,
                         group_seq,
                         dry_run_flag,
+                        recalled_flag,
                     ),
                 )
                 msg_id = result.lastrowid
@@ -308,12 +378,27 @@ class MessageStore:
                         "(message_id, platform_message_id) VALUES (?, ?)",
                         (msg_id, pid),
                     )
-            return msg_id, group_seq
+            return MessageRecord(
+                id=int(msg_id),
+                group_id=gid,
+                user_id=str(user_id),
+                sender_name=sender_name,
+                role=role,
+                content=insert_content,
+                created_at=ts,
+                platform_message_id=primary_platform_id,
+                reply_to_message_id=norm_reply_to,
+                media=insert_media,
+                group_seq=group_seq,
+                topic_id=None,
+                is_dry_run=bool(is_dry_run),
+                recalled=recalled_on_insert,
+            )
 
         result = await self._db.execute(
             "INSERT INTO messages (group_id, user_id, sender_name, role, content, "
             "created_at, platform_message_id, reply_to_message_id, media_json, "
-            "is_dry_run) VALUES (NULL, ?, ?, ?, ?, ?, NULL, ?, ?, ?)",
+            "is_dry_run, recalled) VALUES (NULL, ?, ?, ?, ?, ?, NULL, ?, ?, ?, 0)",
             (
                 str(user_id),
                 sender_name,
@@ -325,7 +410,93 @@ class MessageStore:
                 dry_run_flag,
             ),
         )
-        return result.lastrowid, None
+        return MessageRecord(
+            id=int(result.lastrowid),
+            group_id=None,
+            user_id=str(user_id),
+            sender_name=sender_name,
+            role=role,
+            content=content,
+            created_at=ts,
+            platform_message_id=None,
+            reply_to_message_id=norm_reply_to,
+            media=media_items,
+            group_seq=None,
+            topic_id=None,
+            is_dry_run=bool(is_dry_run),
+            recalled=False,
+        )
+
+    async def append_message_record(
+        self,
+        *,
+        group_id: str | None,
+        user_id: str,
+        sender_name: str,
+        role: MessageRole,
+        content: str,
+        created_at: int | None = None,
+        platform_message_id: str | None = None,
+        reply_to_message_id: str | None = None,
+        extra_platform_ids: Sequence[str] = (),
+        media: Sequence[Mapping[str, Any]] | None = None,
+        is_dry_run: bool = False,
+    ) -> MessageRecord:
+        """Insert a chat message row and return the persisted :class:`MessageRecord`.
+
+        If a matching recall tombstone was recorded before this insert arrived,
+        the row is stored directly as ``recalled=True, content='[已撤回]', media=[]``.
+        """
+        return await self._append_message_internal(
+            group_id=group_id,
+            user_id=user_id,
+            sender_name=sender_name,
+            role=role,
+            content=content,
+            created_at=created_at,
+            platform_message_id=platform_message_id,
+            reply_to_message_id=reply_to_message_id,
+            extra_platform_ids=extra_platform_ids,
+            media=media,
+            is_dry_run=is_dry_run,
+        )
+
+    async def append_message_with_seq(
+        self,
+        *,
+        group_id: str | None,
+        user_id: str,
+        sender_name: str,
+        role: MessageRole,
+        content: str,
+        created_at: int | None = None,
+        platform_message_id: str | None = None,
+        reply_to_message_id: str | None = None,
+        extra_platform_ids: Sequence[str] = (),
+        media: Sequence[Mapping[str, Any]] | None = None,
+        is_dry_run: bool = False,
+    ) -> tuple[int, int | None]:
+        """Insert a chat message row and return ``(id, group_seq)``.
+
+        For group messages (``group_id is not None``), atomically allocates a
+        monotonically increasing per-group ``group_seq`` within the same
+        SQLite transaction. For private messages (``group_id is None``),
+        ``group_seq`` remains ``None``.
+        """
+        rec = await self._append_message_internal(
+            group_id=group_id,
+            user_id=user_id,
+            sender_name=sender_name,
+            role=role,
+            content=content,
+            created_at=created_at,
+            platform_message_id=platform_message_id,
+            reply_to_message_id=reply_to_message_id,
+            extra_platform_ids=extra_platform_ids,
+            media=media,
+            is_dry_run=is_dry_run,
+        )
+        return rec.id, rec.group_seq
 
     async def append_message(self, **kwargs: Any) -> int:
         """Insert a single chat message row and return its generated ID."""
@@ -436,6 +607,10 @@ class MessageStore:
                     (norm_pid, norm_pid),
                 )
             if hit is None or hit["msg_id"] is None:
+                self._record_recall_tombstone(
+                    norm_pid,
+                    group_id=str(group_id).strip() if group_id is not None else None,
+                )
                 return None
             msg_id = int(hit["msg_id"])
             await tx.execute(

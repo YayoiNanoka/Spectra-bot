@@ -3363,6 +3363,12 @@ def create_webui_app(
                         "max_score": aff_cfg.max_score,
                         "default_score": aff_cfg.default_score,
                     },
+                    "profile_limits": {
+                        "brief_max_chars": cfg.memory.user_brief_profile_max_chars,
+                        "detailed_max_chars": (
+                            cfg.memory.user_detailed_profile_max_chars
+                        ),
+                    },
                     **result,
                 }
             ),

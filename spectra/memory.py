@@ -2723,27 +2723,12 @@ class MemoryStore:
                 else ""
             )
         )
-        msg_gid_union = (
-            """
-                UNION
-                SELECT group_id AS gid FROM messages
-                WHERE group_id IS NOT NULL
-                  AND length(trim(group_id)) > 0
-                  AND is_dry_run = 0
-                  AND recalled = 0
-            """
-            if has_messages
-            else ""
-        )
         gid_rows = await self._db.fetchall(
             f"""
             SELECT DISTINCT gid FROM (
-                SELECT group_id AS gid FROM group_profiles
-                {jargon_gid_union}
-                {msg_gid_union}
-                UNION
                 SELECT source_group_id AS gid FROM memory_items
                 WHERE source_group_id IS NOT NULL AND length(trim(source_group_id)) > 0
+                {jargon_gid_union}
             )
             WHERE gid IS NOT NULL AND length(trim(gid)) > 0
             ORDER BY gid ASC
@@ -2761,7 +2746,16 @@ class MemoryStore:
             ORDER BY uid ASC
             """
         )
-        group_ids = [str(r["gid"]) for r in gid_rows]
+        gid_set = {
+            str(g["group_id"]).strip()
+            for g in available_groups
+            if str(g.get("group_id") or "").strip()
+        }
+        for r in gid_rows:
+            gid_val = str(r["gid"] or "").strip()
+            if gid_val:
+                gid_set.add(gid_val)
+        group_ids = sorted(gid_set)
         user_ids = [str(r["uid"]) for r in uid_rows]
 
         # 1. memory_items (never serialize raw binary embedding bytes)
@@ -2935,7 +2929,16 @@ class MemoryStore:
 
         # 4. user_profiles (or group-scoped human speakers when group_id is provided)
         users: list[dict[str, Any]] = []
+        group_member_stats: dict[str, int] | None = None
         if norm_gid:
+            total_members, profiled_members = await self._query_group_member_stats(
+                norm_gid,
+                has_messages=has_messages,
+            )
+            group_member_stats = {
+                "total": total_members,
+                "profiled": profiled_members,
+            }
             if has_messages:
                 gm_where: list[str] = []
                 gm_params: list[Any] = [norm_gid]
@@ -3097,6 +3100,7 @@ class MemoryStore:
         return {
             "counts": counts,
             "available_groups": available_groups,
+            "group_member_stats": group_member_stats,
             "filter_options": {
                 "group_ids": group_ids,
                 "user_ids": user_ids,
@@ -3185,6 +3189,53 @@ class MemoryStore:
         )
         return result
 
+    async def _query_group_member_stats(
+        self,
+        group_id: str,
+        *,
+        has_messages: bool | None = None,
+    ) -> tuple[int, int]:
+        """Return ``(total, profiled)`` counts for active group human speakers."""
+        norm_gid = str(group_id or "").strip()
+        if not norm_gid:
+            return 0, 0
+        if has_messages is None:
+            has_messages = await self._table_exists("messages")
+        if not has_messages:
+            return 0, 0
+        stat_row = await self._db.fetchone(
+            """
+            WITH speakers AS (
+                SELECT DISTINCT user_id
+                FROM messages
+                WHERE group_id = ?
+                  AND role = 'user'
+                  AND is_dry_run = 0
+                  AND recalled = 0
+                  AND length(trim(user_id)) > 0
+            )
+            SELECT
+                COUNT(*) AS member_total,
+                SUM(
+                    CASE
+                        WHEN up.brief_profile IS NOT NULL
+                         AND length(trim(up.brief_profile)) > 0
+                        THEN 1
+                        ELSE 0
+                    END
+                ) AS profiled_member_count
+            FROM speakers s
+            LEFT JOIN user_profiles up ON up.user_id = s.user_id
+            """,
+            (norm_gid,),
+        )
+        if stat_row is None:
+            return 0, 0
+        return (
+            int(stat_row["member_total"] or 0),
+            int(stat_row["profiled_member_count"] or 0),
+        )
+
     async def get_webui_group_profile_detail(
         self,
         group_id: str,
@@ -3207,38 +3258,9 @@ class MemoryStore:
                 "updated_at": int(row["updated_at"]),
             }
 
-        member_total = 0
-        profiled_member_count = 0
-        if await self._table_exists("messages"):
-            stat_row = await self._db.fetchone(
-                """
-                WITH speakers AS (
-                    SELECT DISTINCT user_id
-                    FROM messages
-                    WHERE group_id = ?
-                      AND role = 'user'
-                      AND is_dry_run = 0
-                      AND recalled = 0
-                      AND length(trim(user_id)) > 0
-                )
-                SELECT
-                    COUNT(*) AS member_total,
-                    SUM(
-                        CASE
-                            WHEN up.brief_profile IS NOT NULL
-                             AND length(trim(up.brief_profile)) > 0
-                            THEN 1
-                            ELSE 0
-                        END
-                    ) AS profiled_member_count
-                FROM speakers s
-                LEFT JOIN user_profiles up ON up.user_id = s.user_id
-                """,
-                (norm_gid,),
-            )
-            if stat_row is not None:
-                member_total = int(stat_row["member_total"] or 0)
-                profiled_member_count = int(stat_row["profiled_member_count"] or 0)
+        member_total, profiled_member_count = await self._query_group_member_stats(
+            norm_gid
+        )
 
         return {
             "group_id": norm_gid,
