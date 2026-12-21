@@ -934,6 +934,13 @@ const state = {
   chatPollInFlight: false,
   chatUnreadNewCount: 0,
   chatSessionsSignature: "",
+  chatReplayRunId: null,
+  chatReplayRunMeta: null,
+  evalDatasets: [],
+  evalRuns: [],
+  evalLoading: false,
+  evalSelectedRunIds: [],
+  evalCompareOpen: false,
   mcModalOpen: false,
   mcModalSource: "", // "trace" | "detail"
   mcModalCalls: [],
@@ -991,6 +998,7 @@ function initElements() {
     navDirtyDot: document.getElementById("nav-dirty-dot"),
     modeOverview: document.getElementById("mode-overview"),
     modeChats: document.getElementById("mode-chats"),
+    modeEvalReplay: document.getElementById("mode-eval-replay"),
     modePersonas: document.getElementById("mode-personas"),
     modeStickers: document.getElementById("mode-stickers"),
     modeDiaries: document.getElementById("mode-diaries"),
@@ -1016,6 +1024,7 @@ function initElements() {
     bannerStack: document.getElementById("banner-stack"),
     overviewView: document.getElementById("overview-view"),
     chatsView: document.getElementById("chats-view"),
+    evalReplayView: document.getElementById("page-eval-replay"),
     personasView: document.getElementById("personas-view"),
     stickersView: document.getElementById("stickers-view"),
     diariesView: document.getElementById("diaries-view"),
@@ -1062,6 +1071,17 @@ function initElements() {
     chatActiveKey: document.getElementById("chat-active-key"),
     btnChatProfile: document.getElementById("btn-chat-profile"),
     chatAutoRefreshToggle: document.getElementById("chat-auto-refresh-toggle"),
+    chatReplayBanner: document.getElementById("chat-replay-banner"),
+    chatReplayBannerMeta: document.getElementById("chat-replay-banner-meta"),
+    btnChatReplayExit: document.getElementById("btn-chat-replay-exit"),
+    evalRunsCountBadge: document.getElementById("eval-runs-count-badge"),
+    evalDatasetsBar: document.getElementById("eval-datasets-bar"),
+    evalComparePanel: document.getElementById("eval-compare-panel"),
+    evalCompareTableHost: document.getElementById("eval-compare-table-host"),
+    evalRunsList: document.getElementById("eval-runs-list"),
+    btnEvalCompare: document.getElementById("btn-eval-compare"),
+    btnEvalCompareClose: document.getElementById("btn-eval-compare-close"),
+    btnEvalRefresh: document.getElementById("btn-eval-refresh"),
     btnChatMsgsRefresh: document.getElementById("btn-chat-msgs-refresh"),
     chatSubviewTabs: document.getElementById("chat-subview-tabs"),
     chatStreamFilters: document.getElementById("chat-stream-filters"),
@@ -3116,6 +3136,7 @@ function applyPageDom() {
   const navEntries = [
     ["overview", els.modeOverview, els.overviewView],
     ["chats", els.modeChats, els.chatsView],
+    ["eval-replay", els.modeEvalReplay, els.evalReplayView],
     ["personas", els.modePersonas, els.personasView],
     ["stickers", els.modeStickers, els.stickersView],
     ["diaries", els.modeDiaries, els.diariesView],
@@ -3253,8 +3274,15 @@ function switchPage(targetPage) {
     void loadOverview();
   } else if (targetPage === "chats") {
     reclampChatColumns();
+    syncChatReplayBannerDom();
     void loadChatSessions();
-    startChatPolling();
+    if (!state.chatReplayRunId) {
+      startChatPolling();
+    } else {
+      stopChatPolling();
+    }
+  } else if (targetPage === "eval-replay") {
+    void loadEvalReplayPage();
   } else if (targetPage === "personas") {
     void loadPersonas();
   } else if (targetPage === "stickers") {
@@ -6359,6 +6387,12 @@ function renderGroupDryRunToggle() {
   const sess = state.chatActiveSession;
   if (!btn) return;
 
+  if (state.chatReplayRunId) {
+    btn.classList.add("hidden");
+    if (hint) hint.classList.add("hidden");
+    return;
+  }
+
   if (!sess) {
     btn.classList.add("hidden");
     if (hint) hint.classList.add("hidden");
@@ -7300,7 +7334,11 @@ function makeProfileField(label, value, extraCls = "", { structured = false } = 
   return box;
 }
 
-function buildAffinityEditorBar(u, affCfg = {}, { compact = false, onUpdated = null } = {}) {
+function buildAffinityEditorBar(
+  u,
+  affCfg = {},
+  { compact = false, onUpdated = null, readOnly = false } = {}
+) {
   const affMin = Number.isFinite(Number(affCfg.min_score))
     ? Number(affCfg.min_score)
     : 0;
@@ -7330,6 +7368,11 @@ function buildAffinityEditorBar(u, affCfg = {}, { compact = false, onUpdated = n
     lockBadge.classList.add("hidden");
   }
   affLeft.appendChild(lockBadge);
+
+  if (readOnly || Boolean(u?.read_only) || Boolean(state.chatReplayRunId)) {
+    affBar.appendChild(affLeft);
+    return affBar;
+  }
 
   const affControls = document.createElement("div");
   affControls.className = "affinity-controls";
@@ -8740,11 +8783,11 @@ function renderBubbleMedia(bubbleEl, mediaItems) {
     let url = "";
     let mediaKey = "";
     if (stickerId != null && stickerId !== "") {
-      url = `/api/stickers/${encodeURIComponent(stickerId)}/image`;
-      mediaKey = `sticker:${stickerId}`;
+      url = withReplayRunIdUrl(`/api/stickers/${encodeURIComponent(stickerId)}/image`);
+      mediaKey = `sticker:${state.chatReplayRunId || ""}:${stickerId}`;
     } else if (sha256) {
-      url = `/api/media/${encodeURIComponent(sha256)}`;
-      mediaKey = `media:${sha256}`;
+      url = withReplayRunIdUrl(`/api/media/${encodeURIComponent(sha256)}`);
+      mediaKey = `media:${state.chatReplayRunId || ""}:${sha256}`;
     }
     const label = getMediaKindLabel(item);
     const caption = String(item.caption || "").trim();
@@ -9237,6 +9280,7 @@ function canScheduleChatPoll() {
   );
   return (
     !authModalOpen &&
+    !state.chatReplayRunId &&
     state.activePage === "chats" &&
     state.chatAutoRefresh === true &&
     document.visibilityState === "visible"
@@ -9727,6 +9771,7 @@ async function loadChatSessions({ keepSelection = true } = {}) {
   params.set("chat_type", state.chatTypeFilter || "all");
   if (state.chatSessionQuery) params.set("q", state.chatSessionQuery);
   params.set("limit", "100");
+  appendReplayRunIdParam(params);
   try {
     const res = await apiFetch(`/api/chats?${params.toString()}`);
     if (reqSeq !== state.chatSessionsReqSeq) return;
@@ -9802,6 +9847,7 @@ async function loadChatMessages({ reset = true } = {}) {
   if (!reset && state.chatOldestId != null) {
     params.set("before_id", String(state.chatOldestId));
   }
+  appendReplayRunIdParam(params);
 
   try {
     const res = await apiFetch(
@@ -10381,9 +10427,10 @@ async function openChatProfileDrawer() {
   }
 
   try {
-    const url = isGrp
+    const baseUrl = isGrp
       ? `/api/profiles/group/${encodeURIComponent(String(sess.group_id || ""))}`
       : `/api/profiles/user/${encodeURIComponent(String(sess.user_id || ""))}?scope=private`;
+    const url = withReplayRunIdUrl(baseUrl);
     const res = await apiFetch(url);
     if (
       reqSeq !== state.chatProfileReqSeq ||
@@ -10773,6 +10820,7 @@ async function openChatMemberPopover(
   try {
     const params = new URLSearchParams({ scope: "group" });
     if (groupId) params.set("group_id", groupId);
+    appendReplayRunIdParam(params);
     const res = await apiFetch(
       `/api/profiles/user/${encodeURIComponent(userId)}?${params.toString()}`
     );
@@ -10921,7 +10969,7 @@ async function openChatMemberPopover(
   }
 }
 
-function buildBotStatusBar(u, { onUpdated } = {}) {
+function buildBotStatusBar(u, { onUpdated, readOnly = false } = {}) {
   const bar = document.createElement("div");
   bar.className = "bot-status-bar";
 
@@ -10943,6 +10991,10 @@ function buildBotStatusBar(u, { onUpdated } = {}) {
     reasonEl.className = "bot-status-reason";
     reasonEl.textContent = `判定原因：${String(u.is_bot_reason)}`;
     bar.appendChild(reasonEl);
+  }
+
+  if (readOnly || Boolean(u?.read_only) || Boolean(state.chatReplayRunId)) {
+    return bar;
   }
 
   const actions = document.createElement("div");
@@ -11088,7 +11140,9 @@ async function selectChatTrace(
 
   renderChatTraceDrawer(summary, null, true);
   try {
-    const res = await apiFetch(`/api/traces/${encodeURIComponent(traceId)}`);
+    const res = await apiFetch(
+      withReplayRunIdUrl(`/api/traces/${encodeURIComponent(traceId)}`)
+    );
     if (state.chatSelectedTraceId !== traceId) return;
     if (res.status === 401) {
       openAuthModal("访问令牌无效或已过期，请重新验证。");
@@ -11839,7 +11893,11 @@ async function openModelCallDetailModal(callId, { title = "" } = {}) {
   state.mcModalLoading = true;
   renderMcModal();
   try {
-    const res = await apiFetch(`/api/model-calls/${encodeURIComponent(callId)}`);
+    const detailUrl =
+      state.activePage === "chats"
+        ? withReplayRunIdUrl(`/api/model-calls/${encodeURIComponent(callId)}`)
+        : `/api/model-calls/${encodeURIComponent(callId)}`;
+    const res = await apiFetch(detailUrl);
     if (reqSeq !== state.mcModalReqSeq || !state.mcModalOpen) return;
     if (res.status === 401) {
       closeMcModal();
@@ -11944,6 +12002,7 @@ async function loadChatBgCalls() {
   renderChatBgCalls();
   try {
     const params = new URLSearchParams({ session_key: sk, background_only: "1", limit: "50" });
+    appendReplayRunIdParam(params);
     const res = await apiFetch(`/api/model-calls?${params.toString()}`);
     if (reqSeq !== state.chatBgReqSeq || state.chatActiveSessionKey !== sk) return;
     if (res.status === 401) { stopAllPolling(); openAuthModal("访问令牌无效或已过期，请重新验证。"); return; }
@@ -13620,7 +13679,39 @@ function bindEvents() {
     els.modeOverview.addEventListener("click", () => switchPage("overview"));
   }
   if (els.modeChats) {
-    els.modeChats.addEventListener("click", () => switchPage("chats"));
+    els.modeChats.addEventListener("click", () => {
+      if (state.chatReplayRunId) {
+        exitChatReplayMode({ targetPage: "chats" });
+      } else {
+        switchPage("chats");
+      }
+    });
+  }
+  if (els.modeEvalReplay) {
+    els.modeEvalReplay.addEventListener("click", () => switchPage("eval-replay"));
+  }
+  if (els.btnChatReplayExit) {
+    els.btnChatReplayExit.addEventListener("click", () => {
+      exitChatReplayMode({ targetPage: "eval-replay" });
+    });
+  }
+  if (els.btnEvalRefresh) {
+    els.btnEvalRefresh.addEventListener("click", () => {
+      void loadEvalReplayPage();
+    });
+  }
+  if (els.btnEvalCompare) {
+    els.btnEvalCompare.addEventListener("click", () => {
+      if (state.evalSelectedRunIds.length !== 2) return;
+      state.evalCompareOpen = true;
+      renderEvalComparePanel();
+    });
+  }
+  if (els.btnEvalCompareClose) {
+    els.btnEvalCompareClose.addEventListener("click", () => {
+      state.evalCompareOpen = false;
+      renderEvalComparePanel();
+    });
   }
   if (els.modePersonas) {
     els.modePersonas.addEventListener("click", () => switchPage("personas"));
@@ -14829,6 +14920,513 @@ async function loadKbVetoes() {
     row.appendChild(label);
     row.appendChild(btnUndo);
     root.appendChild(row);
+  }
+}
+
+// =========================================================================
+// Eval Replay Lab & Read-Only Chatroom Reuse (PR #92)
+// =========================================================================
+
+function appendReplayRunIdParam(params) {
+  const rid = String(state.chatReplayRunId || "").trim();
+  if (rid && params instanceof URLSearchParams) {
+    params.set("run_id", rid);
+  }
+  return params;
+}
+
+function withReplayRunIdUrl(url) {
+  const rid = String(state.chatReplayRunId || "").trim();
+  if (!rid) return url;
+  const sep = url.includes("?") ? "&" : "?";
+  return `${url}${sep}run_id=${encodeURIComponent(rid)}`;
+}
+
+function formatEvalEpochShort(ts) {
+  const n = Number(ts);
+  if (!Number.isFinite(n) || n <= 0) return "--";
+  const d = new Date(n * 1000);
+  const pad = (x) => String(x).padStart(2, "0");
+  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function formatEvalStatusLabel(status) {
+  const s = String(status || "").toLowerCase();
+  if (s === "completed") return { text: "已完成", cls: "is-completed" };
+  if (s === "running") return { text: "运行中", cls: "is-running" };
+  if (s === "failed") return { text: "失败", cls: "is-failed" };
+  if (s === "cancelled") return { text: "已取消", cls: "is-cancelled" };
+  return { text: s || "未知", cls: "" };
+}
+
+function syncChatReplayBannerDom() {
+  const isReplay = Boolean(state.chatReplayRunId);
+  if (els.chatReplayBanner) {
+    els.chatReplayBanner.classList.toggle("hidden", !isReplay);
+  }
+  if (els.chatReplayBannerMeta) {
+    if (isReplay) {
+      const meta = state.chatReplayRunMeta || {};
+      const ds = String(meta.dataset_id || "--");
+      const replies =
+        meta.kpis && Number.isFinite(Number(meta.kpis.total_replies))
+          ? `${meta.kpis.total_replies} 条回复`
+          : "回放中";
+      els.chatReplayBannerMeta.textContent = `${state.chatReplayRunId} · 数据集 ${ds} · ${replies} · 严格只读隔离`;
+    } else {
+      els.chatReplayBannerMeta.textContent = "";
+    }
+  }
+  if (els.chatDryRunToggle) {
+    els.chatDryRunToggle.classList.toggle("hidden", isReplay);
+  }
+  if (els.chatGroupDryRunToggle && isReplay) {
+    els.chatGroupDryRunToggle.classList.add("hidden");
+  }
+  if (els.chatPrivateDryRunHint && isReplay) {
+    els.chatPrivateDryRunHint.classList.add("hidden");
+  }
+  if (els.chatAutoRefreshToggle) {
+    els.chatAutoRefreshToggle.disabled = isReplay;
+    if (isReplay) {
+      els.chatAutoRefreshToggle.classList.remove("is-active");
+      els.chatAutoRefreshToggle.setAttribute("aria-pressed", "false");
+      const lbl = els.chatAutoRefreshToggle.querySelector(".auto-refresh-label");
+      if (lbl) {
+        lbl.textContent = "自动刷新：回放禁用";
+      }
+    } else {
+      syncChatAutoRefreshButton();
+    }
+  }
+}
+
+function resetChatroomStateForModeSwitch() {
+  stopChatPolling();
+  state.chatSessionsReqSeq += 1;
+  state.chatMsgsReqSeq += 1;
+  state.chatBgReqSeq += 1;
+  state.chatProfileReqSeq += 1;
+  state.profilePopoverReqSeq += 1;
+  state.chatSessions = [];
+  state.chatSessionsSignature = "";
+  state.chatActiveSessionKey = "";
+  state.chatActiveSession = null;
+  state.chatMessages = [];
+  state.chatEpisodes = [];
+  state.chatTopicsMap = new Map();
+  state.chatTopicFilter = null;
+  state.chatTopicsSignature = "";
+  state.chatHasMore = false;
+  state.chatOldestId = null;
+  state.chatLoadingMore = false;
+  state.chatMsgsLoading = false;
+  state.chatTracesById = new Map();
+  state.chatTracesByMsgId = new Map();
+  state.chatCallBadgesByTraceId = new Map();
+  state.chatTracePayloadCache = new Map();
+  state.chatSelectedTraceId = "";
+  state.chatBgCalls = [];
+  state.chatBgLoading = false;
+  closeChatMemberPopover();
+  clearChatUnreadNewPill();
+  closeChatTraceDrawer();
+  renderChatTopicBar();
+  renderChatSessionList();
+  renderActiveChatHeader();
+  if (els.chatMessagesStream) {
+    els.chatMessagesStream.textContent = "";
+  }
+}
+
+function enterChatReplayMode(runMeta) {
+  if (!runMeta || !runMeta.run_id) return;
+  stopChatPolling();
+  state.chatReplayRunId = String(runMeta.run_id);
+  state.chatReplayRunMeta = runMeta;
+  resetChatroomStateForModeSwitch();
+  syncChatReplayBannerDom();
+  if (state.activePage === "chats") {
+    reclampChatColumns();
+    void loadChatSessions({ keepSelection: false });
+  } else {
+    switchPage("chats");
+  }
+}
+
+function exitChatReplayMode({ targetPage = "eval-replay" } = {}) {
+  state.chatReplayRunId = null;
+  state.chatReplayRunMeta = null;
+  resetChatroomStateForModeSwitch();
+  syncChatReplayBannerDom();
+  if (targetPage === "chats") {
+    if (state.activePage !== "chats") {
+      switchPage("chats");
+    } else {
+      reclampChatColumns();
+      void loadChatSessions({ keepSelection: false });
+      startChatPolling();
+    }
+  } else {
+    switchPage(targetPage);
+  }
+}
+
+function syncEvalCompareButton() {
+  if (!els.btnEvalCompare) return;
+  const count = state.evalSelectedRunIds.length;
+  els.btnEvalCompare.textContent = `对比所选 (${count})`;
+  els.btnEvalCompare.disabled = count !== 2;
+}
+
+function renderEvalDatasetsBar() {
+  const host = els.evalDatasetsBar;
+  if (!host) return;
+  host.textContent = "";
+  const datasets = Array.isArray(state.evalDatasets) ? state.evalDatasets : [];
+  if (datasets.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "eval-datasets-empty";
+    empty.textContent = "暂未导出离线数据集（可使用 python -m spectra.eval_replay export-dataset 导出）。";
+    host.appendChild(empty);
+    return;
+  }
+  const frag = document.createDocumentFragment();
+  for (const ds of datasets) {
+    const chip = document.createElement("div");
+    chip.className = "eval-dataset-chip";
+
+    const nameEl = document.createElement("div");
+    nameEl.className = "eval-dataset-name mono";
+    nameEl.textContent = String(ds.dataset_id || "--");
+
+    const groupsArr = Array.isArray(ds.groups) ? ds.groups : [];
+    const evCount = Number(ds.event_count ?? ds.total_events ?? 0);
+    const metaEl = document.createElement("div");
+    metaEl.className = "eval-dataset-meta mono";
+    metaEl.textContent = `${evCount} 条消息 · ${groupsArr.length} 个群 · ${formatEvalEpochShort(ds.start_ts)} ~ ${formatEvalEpochShort(ds.end_ts)}`;
+
+    chip.append(nameEl, metaEl);
+    frag.appendChild(chip);
+  }
+  host.appendChild(frag);
+}
+
+function _mkEvalKpiPill(label, value, extraCls = "") {
+  const pill = document.createElement("div");
+  pill.className = `eval-kpi-pill ${extraCls}`.trim();
+  const l = document.createElement("span");
+  l.className = "eval-kpi-label";
+  l.textContent = label;
+  const v = document.createElement("span");
+  v.className = "eval-kpi-value mono";
+  v.textContent = value;
+  pill.append(l, v);
+  return pill;
+}
+
+function renderEvalComparePanel() {
+  const panel = els.evalComparePanel;
+  const host = els.evalCompareTableHost;
+  if (!panel || !host) return;
+  if (!state.evalCompareOpen || state.evalSelectedRunIds.length !== 2) {
+    panel.classList.add("hidden");
+    host.textContent = "";
+    return;
+  }
+  const [idA, idB] = state.evalSelectedRunIds;
+  const runA = state.evalRuns.find((r) => r.run_id === idA);
+  const runB = state.evalRuns.find((r) => r.run_id === idB);
+  if (!runA || !runB) {
+    panel.classList.add("hidden");
+    host.textContent = "";
+    return;
+  }
+  const kA = runA.kpis || {};
+  const kB = runB.kpis || {};
+  const botsA = Array.isArray(kA.detected_external_bots) ? kA.detected_external_bots.length : 0;
+  const botsB = Array.isArray(kB.detected_external_bots) ? kB.detected_external_bots.length : 0;
+
+  const rows = [
+    ["回复数", Number(kA.total_replies || 0), Number(kB.total_replies || 0), ""],
+    ["回复率 (%)", Number(kA.reply_rate_pct || 0), Number(kB.reply_rate_pct || 0), "%"],
+    ["中位字数", Number(kA.reply_len_median || 0), Number(kB.reply_len_median || 0), ""],
+    ["≤10字占比 (%)", Number(kA.reply_le_10_pct || 0), Number(kB.reply_le_10_pct || 0), "%"],
+    ["表情包轻推", Number(kA.sticker_nudge_count || 0), Number(kB.sticker_nudge_count || 0), ""],
+    ["表情包检索 (&&)", Number(kA.sticker_query_count || 0), Number(kB.sticker_query_count || 0), ""],
+    ["表情包实发", Number(kA.sticker_sent_count || 0), Number(kB.sticker_sent_count || 0), ""],
+    ["表情包率 (%)", Number(kA.sticker_rate_pct || 0), Number(kB.sticker_rate_pct || 0), "%"],
+    ["识别外部 Bot 数", botsA, botsB, ""],
+    ["对 Bot 互回率 (%)", Number(kA.reply_to_bot_rate_pct || 0), Number(kB.reply_to_bot_rate_pct || 0), "%"],
+    ["模型调用数", Number(kA.model_calls_total || 0), Number(kB.model_calls_total || 0), ""],
+    ["总输入 Token", Number(kA.total_input_tokens || 0), Number(kB.total_input_tokens || 0), ""],
+    ["总输出 Token", Number(kA.total_output_tokens || 0), Number(kB.total_output_tokens || 0), ""],
+    ["报错数", Number(kA.error_count || 0), Number(kB.error_count || 0), ""],
+  ];
+
+  host.textContent = "";
+  const table = document.createElement("table");
+  table.className = "eval-compare-table";
+
+  const thead = document.createElement("thead");
+  const headTr = document.createElement("tr");
+  for (const text of ["指标", `Run A (${idA})`, `Run B (${idB})`, "差值 Δ (B - A)"]) {
+    const th = document.createElement("th");
+    th.textContent = text;
+    headTr.appendChild(th);
+  }
+  thead.appendChild(headTr);
+  table.appendChild(thead);
+
+  const tbody = document.createElement("tbody");
+  for (const [label, a, b, unit] of rows) {
+    const tr = document.createElement("tr");
+    const tdLabel = document.createElement("td");
+    tdLabel.textContent = label;
+    const tdA = document.createElement("td");
+    tdA.className = "mono";
+    tdA.textContent = `${a}${unit}`;
+    const tdB = document.createElement("td");
+    tdB.className = "mono";
+    tdB.textContent = `${b}${unit}`;
+    const delta = Math.round((b - a) * 100) / 100;
+    const tdDelta = document.createElement("td");
+    tdDelta.className = `mono eval-delta ${delta > 0 ? "is-pos" : delta < 0 ? "is-neg" : ""}`;
+    tdDelta.textContent = `${delta > 0 ? "+" : ""}${delta}${unit}`;
+    tr.append(tdLabel, tdA, tdB, tdDelta);
+    tbody.appendChild(tr);
+  }
+  table.appendChild(tbody);
+  host.appendChild(table);
+  panel.classList.remove("hidden");
+}
+
+function renderEvalRunsList() {
+  const host = els.evalRunsList;
+  if (!host) return;
+  host.textContent = "";
+  const runs = Array.isArray(state.evalRuns) ? state.evalRuns : [];
+  if (els.evalRunsCountBadge) {
+    els.evalRunsCountBadge.textContent = `${runs.length} 次回放`;
+  }
+  if (state.evalLoading && runs.length === 0) {
+    const ld = document.createElement("div");
+    ld.className = "loading-state";
+    ld.textContent = "正在加载回放记录...";
+    host.appendChild(ld);
+    return;
+  }
+  if (runs.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "empty-state";
+    empty.textContent = "暂无离线回放记录（可使用 python -m spectra.eval_replay run 执行回放）。";
+    host.appendChild(empty);
+    return;
+  }
+
+  const frag = document.createDocumentFragment();
+  for (const run of runs) {
+    const runId = String(run.run_id || "");
+    const statusInfo = formatEvalStatusLabel(run.status);
+    const isRunning = String(run.status || "").toLowerCase() === "running";
+    const kpis = run.kpis && typeof run.kpis === "object" ? run.kpis : {};
+    const isSelected = state.evalSelectedRunIds.includes(runId);
+
+    const card = document.createElement("article");
+    card.className = `eval-run-card ${isSelected ? "is-selected" : ""}`;
+    card.dataset.runId = runId;
+
+    const head = document.createElement("div");
+    head.className = "eval-run-card-head";
+
+    const left = document.createElement("div");
+    left.className = "eval-run-card-title-row";
+
+    const cb = document.createElement("input");
+    cb.type = "checkbox";
+    cb.className = "eval-run-select-cb";
+    cb.checked = isSelected;
+    cb.setAttribute("aria-label", `选择回放 ${runId} 进行对比`);
+    cb.addEventListener("change", () => {
+      if (cb.checked) {
+        if (!state.evalSelectedRunIds.includes(runId)) {
+          if (state.evalSelectedRunIds.length >= 2) {
+            state.evalSelectedRunIds.shift();
+          }
+          state.evalSelectedRunIds.push(runId);
+        }
+      } else {
+        state.evalSelectedRunIds = state.evalSelectedRunIds.filter((x) => x !== runId);
+        if (state.evalSelectedRunIds.length < 2) {
+          state.evalCompareOpen = false;
+        }
+      }
+      syncEvalCompareButton();
+      renderEvalComparePanel();
+      renderEvalRunsList();
+    });
+
+    const idEl = document.createElement("span");
+    idEl.className = "eval-run-id mono";
+    idEl.textContent = runId;
+
+    const statusBadge = document.createElement("span");
+    statusBadge.className = `pill eval-status-badge ${statusInfo.cls}`;
+    statusBadge.textContent = statusInfo.text;
+
+    const modeBadge = document.createElement("span");
+    modeBadge.className = "pill mono";
+    modeBadge.textContent = String(run.mode || "cold") === "warm" ? "热启动 (warm)" : "冷启动 (cold)";
+
+    left.append(cb, idEl, statusBadge, modeBadge);
+    if (run.git_commit) {
+      const commitBadge = document.createElement("span");
+      commitBadge.className = "pill mono";
+      commitBadge.textContent = `@${String(run.git_commit).slice(0, 7)}`;
+      left.appendChild(commitBadge);
+    }
+
+    const actions = document.createElement("div");
+    actions.className = "eval-run-card-actions";
+
+    const openBtn = document.createElement("button");
+    openBtn.type = "button";
+    openBtn.className = "btn btn-primary btn-sm";
+    openBtn.textContent = "打开聊天室回放";
+    openBtn.addEventListener("click", () => enterChatReplayMode(run));
+
+    const delBtn = document.createElement("button");
+    delBtn.type = "button";
+    delBtn.className = "btn btn-danger btn-sm";
+    delBtn.textContent = "删除";
+    delBtn.disabled = isRunning;
+    if (isRunning) {
+      delBtn.title = "运行中的回放任务禁止删除";
+    }
+    delBtn.addEventListener("click", () => {
+      void deleteEvalRun(runId);
+    });
+
+    actions.append(openBtn, delBtn);
+    head.append(left, actions);
+
+    const sub = document.createElement("div");
+    sub.className = "eval-run-card-sub mono";
+    const groupCount = Array.isArray(run.groups) ? run.groups.length : 0;
+    sub.textContent = `数据集：${run.dataset_id || "--"} · 切片：${formatEvalEpochShort(run.slice_start_ts)} ~ ${formatEvalEpochShort(run.slice_end_ts)} · ${groupCount} 个群 · 已处理 ${run.processed_events ?? 0}/${run.total_events ?? 0} 条`;
+
+    const kpiRow = document.createElement("div");
+    kpiRow.className = "eval-kpi-row";
+    const totalReplies = Number(kpis.total_replies || 0);
+    const replyRate = Number(kpis.reply_rate_pct || 0);
+    const lenMedian = Number(kpis.reply_len_median || 0);
+    const le10Pct = Number(kpis.reply_le_10_pct || 0);
+    const sNudge = Number(kpis.sticker_nudge_count || 0);
+    const sQuery = Number(kpis.sticker_query_count || 0);
+    const sSent = Number(kpis.sticker_sent_count || 0);
+    const botsCount = Array.isArray(kpis.detected_external_bots)
+      ? kpis.detected_external_bots.length
+      : 0;
+    const botRate = Number(kpis.reply_to_bot_rate_pct || 0);
+    const skipEntries = Object.entries(kpis.skip_reasons || {})
+      .sort((a, b) => Number(b[1]) - Number(a[1]))
+      .slice(0, 3)
+      .map(([k, v]) => `${k}:${v}`)
+      .join(" / ");
+    const totalTokens =
+      Number(kpis.total_input_tokens || 0) + Number(kpis.total_output_tokens || 0);
+    const errCount = Number(kpis.error_count || 0);
+
+    kpiRow.append(
+      _mkEvalKpiPill("回复数 & 回复率", `${totalReplies} (${replyRate}%)`),
+      _mkEvalKpiPill("中位字数 & ≤10字", `${lenMedian}字 · ${le10Pct}%`),
+      _mkEvalKpiPill("表情包 轻推→&&→实发", `${sNudge} → ${sQuery} → ${sSent}`),
+      _mkEvalKpiPill("外部 Bot & 互回率", `${botsCount} 个 · ${botRate}%`),
+      _mkEvalKpiPill("主要拦截分布", skipEntries || "无"),
+      _mkEvalKpiPill(
+        "Token & 报错",
+        `${totalTokens.toLocaleString()} tok · ${errCount} err`,
+        errCount > 0 ? "is-warn" : ""
+      )
+    );
+
+    card.append(head, sub, kpiRow);
+    frag.appendChild(card);
+  }
+  host.appendChild(frag);
+}
+
+async function deleteEvalRun(runId) {
+  if (!runId) return;
+  if (!window.confirm(`确认删除离线回放记录「${runId}」及其本地回放数据库吗？此操作不可撤销。`)) {
+    return;
+  }
+  try {
+    const res = await apiFetch(`/api/eval/runs/${encodeURIComponent(runId)}`, {
+      method: "DELETE",
+    });
+    if (res.status === 401) {
+      openAuthModal("访问令牌无效或已过期，请重新验证。");
+      return;
+    }
+    if (!res.ok) {
+      showToast(res.data?.detail || "删除回放记录失败。", "danger");
+      return;
+    }
+    state.evalSelectedRunIds = state.evalSelectedRunIds.filter((x) => x !== runId);
+    if (state.evalSelectedRunIds.length < 2) {
+      state.evalCompareOpen = false;
+    }
+    if (state.chatReplayRunId === runId) {
+      exitChatReplayMode({ targetPage: "eval-replay" });
+    }
+    showToast(`已删除回放记录：${runId}`, "success");
+    await loadEvalReplayPage();
+  } catch (err) {
+    showToast(
+      `删除回放记录失败：${err instanceof Error ? err.message : String(err)}`,
+      "danger"
+    );
+  }
+}
+
+async function loadEvalReplayPage() {
+  state.evalLoading = true;
+  syncEvalCompareButton();
+  try {
+    const [dsRes, runsRes] = await Promise.all([
+      apiFetch("/api/eval/datasets"),
+      apiFetch("/api/eval/runs"),
+    ]);
+    if (dsRes.status === 401 || runsRes.status === 401) {
+      stopAllPolling();
+      openAuthModal("访问令牌无效或已过期，请重新验证。");
+      return;
+    }
+    if (dsRes.ok) {
+      state.evalDatasets = Array.isArray(dsRes.data?.datasets) ? dsRes.data.datasets : [];
+    }
+    if (runsRes.ok) {
+      state.evalRuns = Array.isArray(runsRes.data?.runs) ? runsRes.data.runs : [];
+      const validIds = new Set(state.evalRuns.map((r) => r.run_id));
+      state.evalSelectedRunIds = state.evalSelectedRunIds.filter((id) => validIds.has(id));
+      if (state.evalSelectedRunIds.length < 2) {
+        state.evalCompareOpen = false;
+      }
+    } else {
+      showToast(runsRes.data?.detail || "加载回放记录失败。", "danger");
+    }
+  } catch (err) {
+    showToast(
+      `加载回放评测数据失败：${err instanceof Error ? err.message : String(err)}`,
+      "danger"
+    );
+  } finally {
+    state.evalLoading = false;
+    syncEvalCompareButton();
+    renderEvalDatasetsBar();
+    renderEvalComparePanel();
+    renderEvalRunsList();
   }
 }
 

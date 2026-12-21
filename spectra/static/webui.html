@@ -45,6 +45,10 @@
           <span class="rail-nav-icon" aria-hidden="true">&#128172;</span>
           <span class="rail-nav-label">聊天室调试</span>
         </button>
+        <button id="mode-eval-replay" class="rail-nav-item" type="button" role="tab" aria-selected="false" data-page="eval-replay">
+          <span class="rail-nav-icon" aria-hidden="true">&#9654;</span>
+          <span class="rail-nav-label">回放评测</span>
+        </button>
         <button id="mode-personas" class="rail-nav-item" type="button" role="tab" aria-selected="false">
           <span class="rail-nav-icon" aria-hidden="true">&#10022;</span>
           <span class="rail-nav-label">人格预设</span>
@@ -185,6 +189,13 @@
           ></div>
 
           <div class="chat-stream-pane">
+            <div id="chat-replay-banner" class="chat-replay-banner hidden" role="status" aria-live="polite">
+              <div class="chat-replay-banner-info">
+                <span class="pill chat-replay-pill">回放只读模式</span>
+                <span id="chat-replay-banner-meta" class="chat-replay-banner-meta mono"></span>
+              </div>
+              <button id="btn-chat-replay-exit" class="btn btn-secondary btn-sm" type="button">返回回放列表</button>
+            </div>
             <div class="chat-stream-topbar">
               <div class="chat-active-session">
                 <select id="chat-mobile-session-select" class="select-input chat-mobile-select" aria-label="切换会话">
@@ -631,6 +642,40 @@
             <div id="traces-list" class="traces-list">
               <div class="loading-state">正在加载决策遥测...</div>
             </div>
+          </div>
+        </section>
+
+        <section id="page-eval-replay" class="editor-view hidden" data-page="eval-replay">
+          <div class="persona-header">
+            <div>
+              <div class="sticker-title-row">
+                <h2 class="section-heading">回放评测实验室</h2>
+                <span id="eval-runs-count-badge" class="persona-badge persona-badge-accent">0 次回放</span>
+              </div>
+              <p class="section-desc">
+                离线回放成绩单总览、两版 KPI 并排对比，以及 100% 复用三栏聊天室的隔离只读回放检视。
+              </p>
+            </div>
+            <div class="persona-header-actions">
+              <button id="btn-eval-compare" type="button" class="btn btn-primary" disabled>对比所选 (0)</button>
+              <button id="btn-eval-refresh" type="button" class="btn btn-secondary">刷新</button>
+            </div>
+          </div>
+
+          <div id="eval-datasets-bar" class="eval-datasets-bar" aria-label="已导出数据集概览">
+            <div class="loading-state">正在加载离线数据集清单...</div>
+          </div>
+
+          <div id="eval-compare-panel" class="eval-compare-panel hidden" aria-label="两版 KPI 并排对比">
+            <div class="eval-compare-header">
+              <h3 class="eval-compare-title">KPI 并排对比</h3>
+              <button id="btn-eval-compare-close" type="button" class="btn btn-secondary btn-sm">收起对比</button>
+            </div>
+            <div id="eval-compare-table-host" class="eval-compare-table-host"></div>
+          </div>
+
+          <div id="eval-runs-list" class="eval-runs-list">
+            <div class="loading-state">正在加载回放记录...</div>
           </div>
         </section>
 
