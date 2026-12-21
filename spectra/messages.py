@@ -781,6 +781,73 @@ class MessageStore:
             )
         return [_row_to_record(row) for row in rows]
 
+    async def count_assistant_turns_since_last_sticker(
+        self,
+        *,
+        group_id: str | None,
+        user_id: str = "",
+        include_dry_run: bool = False,
+        limit: int = 20,
+    ) -> int | None:
+        """Count non-recalled assistant turns since the last sent sticker.
+
+        Scans up to ``limit`` most recent non-recalled ``role = 'assistant'``
+        messages in descending ``id`` order and inspects ``media_json`` for any
+        entry with ``kind == "sticker"``.
+
+        Returns:
+            ``0`` if the most recent assistant message sent a sticker, ``N`` if
+            ``N`` text-only assistant turns have elapsed since the last sticker,
+            or ``None`` if no sticker was sent within the last ``limit`` turns.
+        """
+        max_rows = int(limit)
+        if max_rows <= 0:
+            return None
+
+        dry_clause = "" if include_dry_run else " AND is_dry_run = 0"
+        if group_id is not None:
+            gid = str(group_id).strip()
+            if not gid:
+                return None
+            rows = await self._db.fetchall(
+                f"""
+                SELECT media_json
+                FROM messages
+                WHERE group_id = ?
+                  AND role = 'assistant'
+                  AND recalled = 0{dry_clause}
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (gid, max_rows),
+            )
+        else:
+            uid = str(user_id).strip()
+            if not uid:
+                return None
+            rows = await self._db.fetchall(
+                f"""
+                SELECT media_json
+                FROM messages
+                WHERE group_id IS NULL
+                  AND user_id = ?
+                  AND role = 'assistant'
+                  AND recalled = 0{dry_clause}
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (uid, max_rows),
+            )
+
+        for idx, row in enumerate(rows):
+            media_items = _parse_media_json(row["media_json"])
+            if any(
+                str(item.get("kind") or "").strip().lower() == "sticker"
+                for item in media_items
+            ):
+                return idx
+        return None
+
     async def get_group_messages(
         self,
         group_id: str,

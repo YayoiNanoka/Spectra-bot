@@ -28,6 +28,7 @@ from spectra.config import (
     HOT_RELOAD_NAPCAT_FIELDS,
     HOT_RELOAD_SESSION_FIELDS,
     HOT_RELOAD_SLEEP_FIELDS,
+    HOT_RELOAD_STICKERS_FIELDS,
     AppConfig,
     parse_hhmm,
     render_bot_identity_placeholders,
@@ -1429,6 +1430,12 @@ class SpectraBot:
                 self._config.director,
                 field_name,
                 getattr(new_config.director, field_name),
+            )
+        for field_name in HOT_RELOAD_STICKERS_FIELDS:
+            setattr(
+                self._config.stickers,
+                field_name,
+                getattr(new_config.stickers, field_name),
             )
 
         if (
@@ -3051,6 +3058,8 @@ class SpectraBot:
         sticker_queries: list[str] = []
         sticker_debug: list[dict[str, Any]] = []
         resolved_stickers: list[StickerRecord] = []
+        sticker_nudge = False
+        turns_since_last_sticker: int | None = None
         poke_sent_targets: list[str] = []
         reply_db_id: int | None = None
         skip_reason: str | None = None
@@ -3268,15 +3277,15 @@ class SpectraBot:
                     if effective_system_prompt
                     else _GROUP_SPEAKER_NO_EMPTY_TALK_PROMPT
                 )
-            if (
+            stickers_available = bool(
                 self._config.stickers.enabled
-                and self._config.stickers.inject_system_prompt
                 and self._sticker_store is not None
                 and await self._sticker_store.has_enabled_stickers(
                     group_id=decision.group_id,
                     user_id=decision.user_id,
                 )
-            ):
+            )
+            if stickers_available and self._config.stickers.inject_system_prompt:
                 usage_prompt = (
                     self._config.stickers.prompts.usage_system_prompt.strip()
                     or DEFAULT_STICKER_USAGE_PROMPT
@@ -3575,6 +3584,41 @@ class SpectraBot:
                         up_to_id=up_to_id,
                         visible_messages=visible_texts,
                     )
+                dir_reply_brief = (
+                    dir_res.decision.reply_brief if dir_res is not None else None
+                )
+                if (
+                    stickers_available
+                    and self._config.stickers.prompt_nudge_enabled
+                    and dir_res is not None
+                    and not dir_res.degraded
+                    and dir_reply_brief is not None
+                ):
+                    if isinstance(dir_reply_brief, Mapping):
+                        raw_intent = dir_reply_brief.get("intent")
+                    else:
+                        raw_intent = getattr(dir_reply_brief, "intent", "")
+                    norm_intent = str(raw_intent or "").strip().lower()
+                    if norm_intent == "engage":
+                        norm_intent = "react"
+                    if norm_intent in {"humor", "react", "care"}:
+                        cooldown = self._config.stickers.prompt_nudge_cooldown_turns
+                        count_fn = (
+                            self._message_store.count_assistant_turns_since_last_sticker
+                        )
+                        turns_since_last_sticker = await count_fn(
+                            group_id=decision.group_id,
+                            user_id=decision.user_id,
+                            include_dry_run=session_dry_run,
+                            limit=max(20, cooldown + 2),
+                        )
+                        if (
+                            turns_since_last_sticker is None
+                            or turns_since_last_sticker >= cooldown
+                        ):
+                            prob = self._config.stickers.prompt_nudge_probability
+                            if prob >= 1.0 or (prob > 0.0 and self._rand_fn() < prob):
+                                sticker_nudge = True
                 dynamic_reminder = format_director_dynamic_reminder(
                     timestamp=batch_ts,
                     tz=ZoneInfo(self._config.session.timezone),
@@ -3588,9 +3632,7 @@ class SpectraBot:
                     target_sender=dir_target_sender,
                     target_seq=dir_target_seq,
                     target_timestamp=dir_target_timestamp,
-                    reply_brief=(
-                        dir_res.decision.reply_brief if dir_res is not None else None
-                    ),
+                    reply_brief=dir_reply_brief,
                     recalled_memories=filtered_recalled_memories,
                     reply_kind=reply_kind,
                     mentioned_other_names=(
@@ -3606,6 +3648,7 @@ class SpectraBot:
                     director_degraded=(
                         bool(dir_res.degraded) if dir_res is not None else False
                     ),
+                    sticker_nudge=sticker_nudge,
                 )
                 context_messages = (
                     await self._session_store.build_director_group_messages(
@@ -4517,6 +4560,8 @@ class SpectraBot:
                             "reply_db_id": reply_db_id,
                             "skip_reason": skip_reason,
                             "stale_check": stale_check_payload,
+                            "sticker_nudge": sticker_nudge,
+                            "turns_since_last_sticker": turns_since_last_sticker,
                             "sticker_queries": sticker_queries,
                             "sticker_debug": sticker_debug,
                             "stickers_sent": [
