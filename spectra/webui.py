@@ -3724,6 +3724,28 @@ def create_webui_app(
             range_min = min(msg_ids) if msg_ids else 0
             range_max = max(msg_ids) if msg_ids else 0
 
+        user_uids = list(
+            dict.fromkeys(
+                str(m.get("user_id") or "").strip()
+                for m in page["messages"]
+                if m.get("role") != "assistant" and str(m.get("user_id") or "").strip()
+            )
+        )
+        bot_flags: dict[str, bool] = {}
+        if user_uids:
+            mem_store: MemoryStore | None = memory_store or owned_memory_store
+            if mem_store is None and message_store is None:
+                mem_store = await _get_memory_store()
+            if mem_store is not None and hasattr(mem_store, "get_user_bot_flags"):
+                bot_flags = await mem_store.get_user_bot_flags(user_uids)
+        for m in page["messages"]:
+            if m.get("role") == "assistant":
+                m["sender_is_bot"] = False
+            else:
+                m["sender_is_bot"] = bool(
+                    bot_flags.get(str(m.get("user_id") or "").strip(), False)
+                )
+
         def _matches_msg(mid: Any) -> bool:
             if not isinstance(mid, int):
                 return False

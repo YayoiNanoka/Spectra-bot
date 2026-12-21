@@ -2628,6 +2628,7 @@ body.is-chat-resizing {
 .chat-mini-badge.is-muted { color: var(--danger); border-color: var(--danger-soft); background: var(--danger-soft); }
 .chat-mini-badge.is-dryrun { color: var(--warning); border-color: var(--warning); background: var(--warning-soft); }
 .chat-mini-badge.is-source { color: var(--accent); border-color: var(--accent-soft); background: var(--accent-soft); }
+.chat-mini-badge.is-recalled { color: var(--text-subtle); border-color: var(--border); background: var(--bg-input); border-style: dashed; }
 
 /* Column 2: QQ-Style Chat Stream */
 .chat-stream-pane {
@@ -2856,6 +2857,13 @@ body.is-chat-resizing {
 .chat-bubble.is-dryrun { border: 1.5px dashed var(--warning) !important; background: var(--warning-soft) !important; }
 .chat-msg-row.trace-highlighted .chat-bubble {
   border-color: var(--accent) !important; box-shadow: 0 0 0 2px var(--accent-soft);
+}
+.chat-msg-row.is-recalled { opacity: 0.68; }
+.chat-msg-row.is-recalled .chat-bubble {
+  border-style: dashed; background: var(--bg-input); color: var(--text-muted);
+}
+.chat-bubble-text.is-recalled-placeholder {
+  font-style: italic; color: var(--text-subtle);
 }
 
 .chat-quote-strip {
