@@ -7528,6 +7528,9 @@ function buildMemoryUserCard(u, affCfg, { groupScoped = false } = {}) {
   title.className = displayName ? "" : "mono";
   title.textContent = displayName || `用户 ${u.user_id}`;
   identity.appendChild(title);
+  if (u.is_bot === true) {
+    identity.appendChild(makeDiaryBadge("机器人", "pill bot-identity-badge"));
+  }
   if (displayName) {
     identity.appendChild(makeDiaryBadge(u.user_id, "pill mono"));
   }
@@ -8934,6 +8937,8 @@ function getTracePillMeta(tr) {
     filtered_group_silent: "该群已设静默仅回@",
     filtered_at_other: "句首@他人拦截",
     filtered_pair_private: "群友双人私聊拦截",
+    filtered_bot_loop: "外部机器人防乒乓死循环拦截",
+    filtered_external_bot_cooldown: "外部机器人冷插话冷却中",
   };
   const labelReason = reasonMap[skipReason] || reasonMap[reason] || reason || "skip";
   const parts = ["已过滤", labelReason];
@@ -10753,6 +10758,9 @@ async function openChatMemberPopover(
     nameEl.className = "chat-member-popover-name";
     nameEl.textContent = displayName;
     nameRow.appendChild(nameEl);
+    if (u.is_bot === true) {
+      nameRow.appendChild(makeDiaryBadge("机器人", "pill bot-identity-badge"));
+    }
     const aliases = Array.isArray(u.aliases) ? u.aliases : [];
     for (const alias of aliases.slice(0, 3)) {
       if (alias && alias !== displayName) {
@@ -10795,6 +10803,23 @@ async function openChatMemberPopover(
     pop.appendChild(head);
 
     pop.appendChild(buildAffinityEditorBar(u, affCfg, { compact: true }));
+    pop.appendChild(
+      buildBotStatusBar(u, {
+        onUpdated: (updated) => {
+          u.is_bot = Boolean(updated.is_bot);
+          u.is_bot_locked = Boolean(updated.is_bot_locked);
+          u.is_bot_reason = String(updated.is_bot_reason || "");
+          u.bot_evidence_count = Number(updated.bot_evidence_count || 0);
+          void openChatMemberPopover(
+            anchorEl,
+            userId,
+            groupId,
+            fallbackName,
+            msgDbId
+          );
+        },
+      })
+    );
 
     const briefText = String(u.brief_profile || "").trim();
     if (u.has_profile && briefText) {
@@ -10832,6 +10857,112 @@ async function openChatMemberPopover(
     pop.appendChild(box);
     positionPopoverNearAnchor(pop, anchorCtx);
   }
+}
+
+function buildBotStatusBar(u, { onUpdated } = {}) {
+  const bar = document.createElement("div");
+  bar.className = "bot-status-bar";
+
+  const meta = document.createElement("div");
+  meta.className = "bot-status-meta";
+
+  const statusLabel = document.createElement("span");
+  statusLabel.className = "bot-status-label";
+  statusLabel.textContent = u.is_bot === true ? "身份：外部机器人" : "身份：群友（真人）";
+  meta.appendChild(statusLabel);
+
+  if (u.is_bot_locked === true) {
+    meta.appendChild(makeDiaryBadge("已锁定", "pill bot-locked-badge"));
+  }
+  bar.appendChild(meta);
+
+  if (u.is_bot === true && u.is_bot_reason) {
+    const reasonEl = document.createElement("div");
+    reasonEl.className = "bot-status-reason";
+    reasonEl.textContent = `判定原因：${String(u.is_bot_reason)}`;
+    bar.appendChild(reasonEl);
+  }
+
+  const actions = document.createElement("div");
+  actions.className = "bot-status-actions";
+
+  const statusMsg = document.createElement("span");
+  statusMsg.className = "bot-status-msg";
+
+  const sendUpdate = async (payload, btnEl) => {
+    btnEl.disabled = true;
+    statusMsg.textContent = "保存中...";
+    try {
+      const res = await apiFetch(
+        `/api/profiles/user/${encodeURIComponent(String(u.user_id || ""))}/bot-status`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        }
+      );
+      if (res.status === 401) {
+        btnEl.disabled = false;
+        statusMsg.textContent = "";
+        openAuthModal("访问令牌无效或已过期，请重新验证。");
+        return;
+      }
+      if (!res.ok) {
+        statusMsg.textContent = res.data?.detail || "更新失败";
+        btnEl.disabled = false;
+        return;
+      }
+      if (typeof onUpdated === "function") {
+        onUpdated(res.data || {});
+      }
+    } catch (err) {
+      statusMsg.textContent = err instanceof Error ? err.message : String(err);
+      btnEl.disabled = false;
+    }
+  };
+
+  const toggleBtn = document.createElement("button");
+  toggleBtn.type = "button";
+  toggleBtn.className = "btn btn-secondary btn-sm";
+  if (u.is_bot === true) {
+    toggleBtn.textContent = "恢复为真人";
+    toggleBtn.addEventListener("click", () => {
+      sendUpdate({ is_bot: false, locked: true, reason: "人工恢复为真人" }, toggleBtn);
+    });
+  } else {
+    toggleBtn.textContent = "标记为机器人";
+    if (u.is_owner === true) {
+      toggleBtn.disabled = true;
+      toggleBtn.title = "主人账号不可标记为机器人";
+    } else {
+      toggleBtn.addEventListener("click", () => {
+        sendUpdate({ is_bot: true, locked: true, reason: "人工标记为机器人" }, toggleBtn);
+      });
+    }
+  }
+  actions.appendChild(toggleBtn);
+
+  if (u.is_bot_locked === true) {
+    const unlockBtn = document.createElement("button");
+    unlockBtn.type = "button";
+    unlockBtn.className = "btn btn-secondary btn-sm";
+    unlockBtn.textContent = "恢复自动判定";
+    unlockBtn.addEventListener("click", () => {
+      sendUpdate(
+        {
+          is_bot: Boolean(u.is_bot),
+          locked: false,
+          reason: String(u.is_bot_reason || ""),
+        },
+        unlockBtn
+      );
+    });
+    actions.appendChild(unlockBtn);
+  }
+
+  actions.appendChild(statusMsg);
+  bar.appendChild(actions);
+  return bar;
 }
 
 function syncChatDrawerTabsDom(callsCount = 0) {
@@ -11044,6 +11175,9 @@ const TRACE_REASON_ZH = {
   filtered_group_silent: "该群已设静默仅回@",
   filtered_at_other: "句首@他人拦截 (filtered_at_other)",
   filtered_pair_private: "群友双人私聊拦截 (filtered_pair_private)",
+  filtered_bot_loop: "外部机器人防乒乓死循环拦截 (filtered_bot_loop)",
+  filtered_external_bot_cooldown:
+    "外部机器人冷插话冷却中 (filtered_external_bot_cooldown)",
 };
 
 function formatTraceReasonZh(reason) {

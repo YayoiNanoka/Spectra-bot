@@ -3317,6 +3317,11 @@ def create_webui_app(
             "affinity_tier_label": snap.tier_label,
             "affinity_locked": snap.locked,
             "affinity_updated_at": snap.updated_at,
+            "is_bot": bool(raw_u.get("is_bot", False)),
+            "bot_evidence_count": int(raw_u.get("bot_evidence_count", 0) or 0),
+            "is_bot_reason": str(raw_u.get("is_bot_reason") or ""),
+            "is_bot_locked": bool(raw_u.get("is_bot_locked", False)),
+            "is_owner": cfg.access.is_owner(uid),
         }
 
     @app.get("/api/memories")
@@ -3423,6 +3428,69 @@ def create_webui_app(
             "default_score": aff_cfg.default_score,
         }
         return jsonify(enriched), 200
+
+    @app.post("/api/profiles/user/<user_id>/bot-status")
+    async def _post_user_bot_status(
+        user_id: str,
+    ) -> Response | tuple[Response, int]:
+        for guard in (_check_same_origin(), _check_auth()):
+            if guard is not None:
+                return guard
+        uid = str(user_id or "").strip()
+        if not uid:
+            return _json_err(400, "Bad Request", "user_id 不能为空。")
+        body = await request.get_json(silent=True)
+        if not isinstance(body, dict):
+            return _json_err(400, "Bad Request", "请求体必须为合法 JSON 对象。")
+        raw_is_bot = body.get("is_bot")
+        if not isinstance(raw_is_bot, bool):
+            return _json_err(400, "Bad Request", "is_bot 必须为布尔值。")
+        raw_locked = body.get("locked")
+        if raw_locked is not None and not isinstance(raw_locked, bool):
+            return _json_err(400, "Bad Request", "locked 必须为布尔值。")
+        raw_reason = body.get("reason", "")
+        if raw_reason is None:
+            raw_reason = ""
+        if not isinstance(raw_reason, str):
+            return _json_err(400, "Bad Request", "reason 必须为字符串。")
+
+        cfg = await asyncio.to_thread(
+            _load_standalone_app_config,
+            resolved_config_path,
+        )
+        is_owner = cfg.access.is_owner(uid)
+        if is_owner and raw_is_bot:
+            return _json_err(400, "Bad Request", "不能将主人账号标记为外部机器人。")
+
+        store = await _get_memory_store()
+        await store.set_user_bot_status(
+            uid,
+            is_bot=raw_is_bot,
+            reason=raw_reason.strip(),
+            locked=raw_locked,
+            reset_evidence=(not raw_is_bot),
+            respect_lock=False,
+        )
+        (
+            is_bot,
+            evidence_count,
+            is_bot_reason,
+            is_bot_locked,
+        ) = await store.get_user_bot_status(uid)
+        return (
+            jsonify(
+                {
+                    "ok": True,
+                    "user_id": uid,
+                    "is_bot": is_bot,
+                    "bot_evidence_count": evidence_count,
+                    "is_bot_reason": is_bot_reason,
+                    "is_bot_locked": is_bot_locked,
+                    "is_owner": is_owner,
+                }
+            ),
+            200,
+        )
 
     @app.put("/api/memories/users/<user_id>/affinity")
     async def _put_user_affinity(user_id: str) -> Response | tuple[Response, int]:

@@ -159,6 +159,18 @@ _MIGRATIONS: tuple[str, ...] = (
     ALTER TABLE user_profiles ADD COLUMN affinity_locked INTEGER NOT NULL DEFAULT 0;
     ALTER TABLE user_profiles ADD COLUMN affinity_updated_at REAL;
     """,
+    """
+    ALTER TABLE user_profiles
+        ADD COLUMN is_bot INTEGER NOT NULL DEFAULT 0 CHECK (is_bot IN (0, 1));
+    ALTER TABLE user_profiles
+        ADD COLUMN bot_evidence_count INTEGER NOT NULL DEFAULT 0
+            CHECK (bot_evidence_count >= 0);
+    ALTER TABLE user_profiles
+        ADD COLUMN is_bot_reason TEXT NOT NULL DEFAULT '';
+    ALTER TABLE user_profiles
+        ADD COLUMN is_bot_locked INTEGER NOT NULL DEFAULT 0
+            CHECK (is_bot_locked IN (0, 1));
+    """,
 )
 
 _GROUP_PROFILE_COLUMNS = (
@@ -169,11 +181,13 @@ _USER_PROFILE_COLUMNS = (
     "user_id, aliases, interaction_style, topic_preferences, "
     "relationship, recent_focus, private_notes, updated_at, "
     "brief_profile, brief_last_msg_id, detailed_profile, detailed_last_msg_id, "
-    "affinity_score, affinity_locked, affinity_updated_at"
+    "affinity_score, affinity_locked, affinity_updated_at, "
+    "is_bot, bot_evidence_count, is_bot_reason, is_bot_locked"
 )
 _PUBLIC_USER_PROFILE_COLUMNS = (
     "user_id, aliases, interaction_style, topic_preferences, "
-    "relationship, recent_focus, updated_at, brief_profile, brief_last_msg_id"
+    "relationship, recent_focus, updated_at, brief_profile, brief_last_msg_id, "
+    "is_bot, bot_evidence_count, is_bot_reason, is_bot_locked"
 )
 _PROFILE_OBS_COLUMNS = (
     "id, scope, group_id, user_id, aliases_json, note, "
@@ -221,6 +235,10 @@ class UserProfile:
     affinity_score: int = 20
     affinity_locked: bool = False
     affinity_updated_at: float | None = None
+    is_bot: bool = False
+    bot_evidence_count: int = 0
+    is_bot_reason: str = ""
+    is_bot_locked: bool = False
 
 
 @dataclass(slots=True, frozen=True)
@@ -236,6 +254,10 @@ class PublicUserProfile:
     updated_at: int
     brief_profile: str = ""
     brief_last_msg_id: int = 0
+    is_bot: bool = False
+    bot_evidence_count: int = 0
+    is_bot_reason: str = ""
+    is_bot_locked: bool = False
 
 
 @dataclass(slots=True, frozen=True)
@@ -522,6 +544,10 @@ def _row_to_user_profile(row: aiosqlite.Row) -> UserProfile:
         affinity_score=int(row["affinity_score"]),
         affinity_locked=bool(row["affinity_locked"]),
         affinity_updated_at=(float(raw_aff_ts) if raw_aff_ts is not None else None),
+        is_bot=bool(row["is_bot"]),
+        bot_evidence_count=int(row["bot_evidence_count"]),
+        is_bot_reason=str(row["is_bot_reason"]),
+        is_bot_locked=bool(row["is_bot_locked"]),
     )
 
 
@@ -550,6 +576,10 @@ def _row_to_public_user_profile(row: aiosqlite.Row) -> PublicUserProfile:
         updated_at=int(row["updated_at"]),
         brief_profile=str(row["brief_profile"]),
         brief_last_msg_id=int(row["brief_last_msg_id"]),
+        is_bot=bool(row["is_bot"]),
+        bot_evidence_count=int(row["bot_evidence_count"]),
+        is_bot_reason=str(row["is_bot_reason"]),
+        is_bot_locked=bool(row["is_bot_locked"]),
     )
 
 
@@ -1564,6 +1594,189 @@ class MemoryStore:
             )
         assert updated is not None
         return _row_to_user_profile(updated)
+
+    async def get_user_bot_flags(
+        self,
+        user_ids: Sequence[str],
+    ) -> dict[str, bool]:
+        """Batch-query confirmed ``is_bot`` flags for ``user_ids``."""
+        norm_ids: list[str] = []
+        seen: set[str] = set()
+        for raw in user_ids:
+            uid = str(raw or "").strip()
+            if uid and uid not in seen:
+                seen.add(uid)
+                norm_ids.append(uid)
+        if not norm_ids:
+            return {}
+        flags: dict[str, bool] = dict.fromkeys(norm_ids, False)
+        placeholders = ",".join("?" for _ in norm_ids)
+        rows = await self._db.fetchall(
+            f"SELECT user_id, is_bot FROM user_profiles "
+            f"WHERE user_id IN ({placeholders})",
+            tuple(norm_ids),
+        )
+        for row in rows:
+            flags[str(row["user_id"])] = bool(row["is_bot"])
+        return flags
+
+    async def get_user_bot_status(
+        self,
+        user_id: str,
+    ) -> tuple[bool, int, str, bool]:
+        """Return ``(is_bot, bot_evidence_count, is_bot_reason, is_bot_locked)``."""
+        uid = str(user_id or "").strip()
+        if not uid:
+            return False, 0, "", False
+        row = await self._db.fetchone(
+            """
+            SELECT is_bot, bot_evidence_count, is_bot_reason, is_bot_locked
+            FROM user_profiles
+            WHERE user_id = ?
+            """,
+            (uid,),
+        )
+        if row is None:
+            return False, 0, "", False
+        return (
+            bool(row["is_bot"]),
+            int(row["bot_evidence_count"]),
+            str(row["is_bot_reason"]),
+            bool(row["is_bot_locked"]),
+        )
+
+    async def set_user_bot_status(
+        self,
+        user_id: str,
+        *,
+        is_bot: bool,
+        reason: str = "",
+        locked: bool | None = None,
+        reset_evidence: bool = False,
+        respect_lock: bool = False,
+        now: int | None = None,
+    ) -> bool:
+        """Atomically upsert external-bot classification for ``user_id``."""
+        uid = _require_non_empty(user_id, "user_id")
+        ts = _resolve_timestamp(now)
+        is_bot_int = 1 if is_bot else 0
+        eff_reason = str(reason or "").strip()
+
+        async with self._db.transaction() as tx:
+            row = await tx.fetchone(
+                """
+                SELECT bot_evidence_count, is_bot_locked
+                FROM user_profiles
+                WHERE user_id = ?
+                """,
+                (uid,),
+            )
+            if row is not None and respect_lock and bool(row["is_bot_locked"]):
+                return False
+            if locked is None:
+                eff_locked = bool(row["is_bot_locked"]) if row is not None else False
+            else:
+                eff_locked = bool(locked)
+            lock_int = 1 if eff_locked else 0
+            old_evidence = int(row["bot_evidence_count"]) if row is not None else 0
+            eff_evidence = 0 if (reset_evidence and not is_bot) else old_evidence
+            await tx.execute(
+                """
+                INSERT INTO user_profiles (
+                    user_id, updated_at, is_bot, bot_evidence_count,
+                    is_bot_reason, is_bot_locked
+                )
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    is_bot = excluded.is_bot,
+                    bot_evidence_count = excluded.bot_evidence_count,
+                    is_bot_reason = excluded.is_bot_reason,
+                    is_bot_locked = excluded.is_bot_locked,
+                    updated_at = MAX(user_profiles.updated_at, excluded.updated_at)
+                """,
+                (uid, ts, is_bot_int, eff_evidence, eff_reason, lock_int),
+            )
+        return True
+
+    async def record_bot_evidence(
+        self,
+        user_id: str,
+        *,
+        reason: str,
+        threshold: int = 2,
+        now: int | None = None,
+    ) -> tuple[bool, int]:
+        """Increment bot evidence for ``user_id`` and promote once threshold is met."""
+        uid = _require_non_empty(user_id, "user_id")
+        ts = _resolve_timestamp(now)
+        eff_threshold = max(1, int(threshold))
+        eff_reason = str(reason or "").strip()
+
+        async with self._db.transaction() as tx:
+            row = await tx.fetchone(
+                """
+                SELECT is_bot, bot_evidence_count, is_bot_reason, is_bot_locked
+                FROM user_profiles
+                WHERE user_id = ?
+                """,
+                (uid,),
+            )
+            if row is not None and bool(row["is_bot_locked"]):
+                return bool(row["is_bot"]), int(row["bot_evidence_count"])
+            old_is_bot = bool(row["is_bot"]) if row is not None else False
+            old_count = int(row["bot_evidence_count"]) if row is not None else 0
+            old_reason = str(row["is_bot_reason"]) if row is not None else ""
+            new_count = old_count + 1
+            new_is_bot = old_is_bot or (new_count >= eff_threshold)
+            final_reason = eff_reason or old_reason
+            await tx.execute(
+                """
+                INSERT INTO user_profiles (
+                    user_id, updated_at, is_bot, bot_evidence_count,
+                    is_bot_reason, is_bot_locked
+                )
+                VALUES (?, ?, ?, ?, ?, 0)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    is_bot = excluded.is_bot,
+                    bot_evidence_count = excluded.bot_evidence_count,
+                    is_bot_reason = excluded.is_bot_reason,
+                    updated_at = MAX(user_profiles.updated_at, excluded.updated_at)
+                """,
+                (uid, ts, 1 if new_is_bot else 0, new_count, final_reason),
+            )
+        return new_is_bot, new_count
+
+    async def clear_bot_evidence(
+        self,
+        user_id: str,
+        *,
+        reason: str = "",
+        now: int | None = None,
+    ) -> bool:
+        """Reset bot flag & evidence when ``is_bot_locked == 0``."""
+        uid = _require_non_empty(user_id, "user_id")
+        ts = _resolve_timestamp(now)
+        eff_reason = str(reason or "").strip()
+
+        async with self._db.transaction() as tx:
+            row = await tx.fetchone(
+                "SELECT is_bot_locked FROM user_profiles WHERE user_id = ?",
+                (uid,),
+            )
+            if row is None or bool(row["is_bot_locked"]):
+                return False
+            await tx.execute(
+                """
+                UPDATE user_profiles
+                SET is_bot = 0,
+                    bot_evidence_count = 0,
+                    is_bot_reason = ?,
+                    updated_at = MAX(updated_at, ?)
+                WHERE user_id = ? AND is_bot_locked = 0
+                """,
+                (eff_reason, ts, uid),
+            )
+        return True
 
     async def list_user_ids_by_min_affinity(
         self, min_score: int, *, default_score: int = 20
@@ -3006,7 +3219,11 @@ class MemoryStore:
                         up.updated_at,
                         up.affinity_score,
                         up.affinity_locked,
-                        up.affinity_updated_at
+                        up.affinity_updated_at,
+                        up.is_bot,
+                        up.bot_evidence_count,
+                        up.is_bot_reason,
+                        up.is_bot_locked
                     FROM group_members gm
                     LEFT JOIN user_profiles up ON up.user_id = gm.user_id
                 """
@@ -3048,6 +3265,16 @@ class MemoryStore:
                             "group_last_active_at": int(r["group_last_active_at"]),
                             "group_latest_name": str(r["group_latest_name"] or ""),
                             "has_profile": bool(brief.strip()),
+                            "is_bot": bool(r["is_bot"])
+                            if r["is_bot"] is not None
+                            else False,
+                            "bot_evidence_count": int(r["bot_evidence_count"])
+                            if r["bot_evidence_count"] is not None
+                            else 0,
+                            "is_bot_reason": str(r["is_bot_reason"] or ""),
+                            "is_bot_locked": bool(r["is_bot_locked"])
+                            if r["is_bot_locked"] is not None
+                            else False,
                         }
                     )
         else:
@@ -3093,6 +3320,10 @@ class MemoryStore:
                         if r["affinity_updated_at"] is not None
                         else None
                     ),
+                    "is_bot": bool(r["is_bot"]),
+                    "bot_evidence_count": int(r["bot_evidence_count"]),
+                    "is_bot_reason": str(r["is_bot_reason"]),
+                    "is_bot_locked": bool(r["is_bot_locked"]),
                 }
                 for r in usr_rows
             ]
@@ -3312,6 +3543,12 @@ class MemoryStore:
                 if row is not None and row["affinity_updated_at"] is not None
                 else None
             ),
+            "is_bot": bool(row["is_bot"]) if row is not None else False,
+            "bot_evidence_count": int(row["bot_evidence_count"])
+            if row is not None
+            else 0,
+            "is_bot_reason": str(row["is_bot_reason"]) if row is not None else "",
+            "is_bot_locked": bool(row["is_bot_locked"]) if row is not None else False,
         }
         if norm_scope == "private":
             payload["detailed_profile"] = (

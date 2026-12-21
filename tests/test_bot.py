@@ -399,16 +399,17 @@ async def test_bot_fullstack_e2e_group_mention_tool_loop_and_trace(
             }
 
             # Verify segmented outbound group reply: 2 segments, only first quotes 777.
-            assert len(rpc_calls) == 2
-            assert rpc_calls[0][0] == "send_group_msg"
-            assert rpc_calls[0][1]["group_id"] == 50001
-            assert rpc_calls[0][1]["message"] == [
+            send_calls = [c for c in rpc_calls if c[0] == "send_group_msg"]
+            assert len(send_calls) == 2
+            assert send_calls[0][0] == "send_group_msg"
+            assert send_calls[0][1]["group_id"] == 50001
+            assert send_calls[0][1]["message"] == [
                 {"type": "reply", "data": {"id": "777"}},
                 {"type": "text", "data": {"text": "上海今天晴！"}},
             ]
-            assert rpc_calls[1][0] == "send_group_msg"
-            assert rpc_calls[1][1]["group_id"] == 50001
-            assert rpc_calls[1][1]["message"] == [
+            assert send_calls[1][0] == "send_group_msg"
+            assert send_calls[1][1]["group_id"] == 50001
+            assert send_calls[1][1]["message"] == [
                 {"type": "text", "data": {"text": "22度适合出门走走。"}},
             ]
 
@@ -988,7 +989,8 @@ async def test_bot_fallback_user_turn_when_db_rows_missing(tmp_path: Path) -> No
                 "篇幅：1 条气泡为主，最多 2 条；说完就停，不提问、不以问句收尾。\n"
                 "</system-reminder>"
             )
-            assert len(rpc_calls) == 1
+            send_calls = [c for c in rpc_calls if c[0] == "send_group_msg"]
+            assert len(send_calls) == 1
     finally:
         await sdk_client.close()
         await llm_http.aclose()

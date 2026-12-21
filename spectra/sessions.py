@@ -85,6 +85,16 @@ _MIGRATIONS: tuple[str, ...] = (
         PRIMARY KEY (sleep_date, group_id)
     );
     """,
+    """
+    CREATE TABLE IF NOT EXISTS group_ext_bot_state (
+        group_id TEXT NOT NULL,
+        is_dry_run INTEGER NOT NULL DEFAULT 0 CHECK (is_dry_run IN (0, 1)),
+        last_ext_bot_reply_at INTEGER NOT NULL DEFAULT 0,
+        last_reply_target_is_bot INTEGER NOT NULL DEFAULT 0
+            CHECK (last_reply_target_is_bot IN (0, 1)),
+        PRIMARY KEY (group_id, is_dry_run)
+    );
+    """,
 )
 
 _SESSION_COLUMNS = (
@@ -489,6 +499,7 @@ def format_director_dynamic_reminder(
     visible_messages: Sequence[str] = (),
     reply_kind: str | None = None,
     mentioned_other_names: Sequence[str] = (),
+    active_other_bots: Sequence[str] = (),
     director_degraded: bool = False,
 ) -> str:
     """Assemble the Stage D dynamic ``<system-reminder>`` block for the last turn."""
@@ -551,6 +562,15 @@ def format_director_dynamic_reminder(
         brief_lines.append(
             f"- 身份边界警告：本条提到了其他群成员 [{names_label}]，"
             "绝不是在说你，严禁认领其身份或替其辩解。"
+        )
+    other_bots = list(
+        dict.fromkeys(s for raw in active_other_bots if (s := str(raw or "").strip()))
+    )
+    if other_bots:
+        bots_label = ", ".join(other_bots)
+        brief_lines.append(
+            f"- 外部机器人隔离：群内 [{bots_label}] 是其他独立机器人，绝不是你；"
+            "严禁认领其设定、外号、口癖或被群友互动的经历，也绝不模仿其句尾口癖。"
         )
     if brief_lines:
         sections.append("\n".join(brief_lines))
@@ -642,6 +662,71 @@ class SessionStore:
         """Apply schema migrations for the ``sessions`` module."""
         await self._db.migrate("sessions", _MIGRATIONS)
         await self._backfill_active_episodes()
+
+    async def get_ext_bot_reply_state(
+        self,
+        group_id: str,
+        *,
+        is_dry_run: bool,
+    ) -> tuple[int, bool]:
+        """Return ``(last_ext_bot_reply_at, last_reply_target_is_bot)`` for a group."""
+        gid = str(group_id or "").strip()
+        if not gid:
+            return 0, False
+        dry_int = 1 if is_dry_run else 0
+        row = await self._db.fetchone(
+            """
+            SELECT last_ext_bot_reply_at, last_reply_target_is_bot
+            FROM group_ext_bot_state
+            WHERE group_id = ? AND is_dry_run = ?
+            """,
+            (gid, dry_int),
+        )
+        if row is None:
+            return 0, False
+        return (
+            int(row["last_ext_bot_reply_at"] or 0),
+            bool(row["last_reply_target_is_bot"]),
+        )
+
+    async def record_group_reply_target(
+        self,
+        group_id: str,
+        *,
+        is_dry_run: bool,
+        target_is_bot: bool,
+        replied_at: int,
+    ) -> None:
+        """Persist whether the latest group reply targeted an external bot.
+
+        Replying to a human resets ``last_reply_target_is_bot`` to ``0`` (breaking
+        anti-loop ping-pong) while preserving ``last_ext_bot_reply_at`` so the
+        longer cold-reply cooldown remains intact.
+        """
+        gid = str(group_id or "").strip()
+        if not gid:
+            return
+        dry_int = 1 if is_dry_run else 0
+        target_int = 1 if target_is_bot else 0
+        ts = int(replied_at)
+        async with self._db.transaction() as tx:
+            await tx.execute(
+                """
+                INSERT INTO group_ext_bot_state (
+                    group_id, is_dry_run, last_ext_bot_reply_at,
+                    last_reply_target_is_bot
+                )
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(group_id, is_dry_run) DO UPDATE SET
+                    last_reply_target_is_bot = excluded.last_reply_target_is_bot,
+                    last_ext_bot_reply_at = CASE
+                        WHEN excluded.last_reply_target_is_bot = 1
+                        THEN excluded.last_ext_bot_reply_at
+                        ELSE group_ext_bot_state.last_ext_bot_reply_at
+                    END
+                """,
+                (gid, dry_int, ts if target_is_bot else 0, target_int),
+            )
 
     async def _backfill_active_episodes(self) -> None:
         """Backfill active session rows into ``episodes`` via ``INSERT OR IGNORE``."""

@@ -228,6 +228,9 @@ _GROUP_SPEAKER_NO_EMPTY_TALK_PROMPT = (
     "需拆多气泡用 `\\n`，配图用 `&&动作描述&&`），"
     "不必全面复述截图，严禁先复述对方原话/图里主语再点评；"
     "对群友认真分享的穿搭、照片或作品保持温和，不做刻薄打分或难听比喻；"
+    "保持自己的说话习惯，绝不模仿或沾染其他群友或外部 AI 的"
+    "专属句尾口癖（如「喵」「捏」「的说」等），"
+    "哪怕满屏刷屏也绝不跟带；"
     "接不上话直接只输出 `[NO_REPLY]`。\n"
     "反复述对照：\n"
     "- ❌「这酸味都快溢出屏幕了」→ ✅「酸完了」\n"
@@ -1097,6 +1100,8 @@ class SpectraBot:
         self._wall_clock_fn = wall_clock_fn
         self._rand_fn = rand_fn
         self._bg_tasks: set[asyncio.Task[Any]] = set()
+        self._robot_probe_inflight: set[tuple[str, str]] = set()
+        self._robot_probe_persisted: set[str] = set()
 
         self._message_store: MessageStore | None = None
         self._session_store: SessionStore | None = None
@@ -2066,15 +2071,82 @@ class SpectraBot:
                 now_ts=int(msg.timestamp),
             )
         if msg.group_id is not None:
+            self._schedule_member_robot_probe(
+                msg.group_id,
+                msg.user_id,
+                self_id=msg.self_id,
+            )
             if self._gate is not None and (
                 msg.is_mentioned_bot
                 or bool(getattr(msg, "is_direct_reply_to_bot", False))
             ):
-                self._gate.record_group_engagement(msg.group_id)
+                sender_uid = str(msg.user_id or "").strip()
+                sender_is_bot = False
+                if sender_uid and self._memory_store is not None:
+                    sender_is_bot = (
+                        await self._memory_store.get_user_bot_flags([sender_uid])
+                    ).get(sender_uid, False)
+                if not sender_is_bot:
+                    self._gate.record_group_engagement(msg.group_id)
             await self._submit_director_group_message(msg)
             return
         if self._gate is not None:
             await self._gate.submit(msg)
+
+    def _schedule_member_robot_probe(
+        self,
+        group_id: str,
+        user_id: str,
+        *,
+        self_id: str | None = None,
+    ) -> None:
+        """Fire-and-forget L0 ``is_robot`` probe for a group speaker (non-blocking)."""
+        if self._adapter is None or self._memory_store is None:
+            return
+        gid = str(group_id or "").strip()
+        uid = str(user_id or "").strip()
+        sid = str(self_id or "").strip()
+        if not gid or not uid or uid == sid or self._config.access.is_owner(uid):
+            return
+        probe_fn = getattr(self._adapter, "probe_member_is_robot", None)
+        if not callable(probe_fn):
+            return
+        cached_fn = getattr(self._adapter, "get_cached_member_is_robot", None)
+        if callable(cached_fn):
+            hit, cached_val = cached_fn(gid, uid)
+            if hit and (cached_val is not True or uid in self._robot_probe_persisted):
+                return
+        key = (gid, uid)
+        if key in self._robot_probe_inflight:
+            return
+        self._robot_probe_inflight.add(key)
+
+        async def _probe() -> None:
+            try:
+                is_robot = await probe_fn(gid, uid, self_id=sid or None)
+                if is_robot is True and self._memory_store is not None:
+                    await self._memory_store.set_user_bot_status(
+                        uid,
+                        is_bot=True,
+                        reason="QQ官方机器人(协议is_robot=true)",
+                        respect_lock=True,
+                    )
+                    self._robot_probe_persisted.add(uid)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug(
+                    "Background is_robot probe failed (group=%s, user=%s): %s",
+                    gid,
+                    uid,
+                    exc,
+                )
+            finally:
+                self._robot_probe_inflight.discard(key)
+
+        task = asyncio.create_task(_probe(), name=f"spectra-robot-probe-{gid}-{uid}")
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
 
     async def _dispatch_owner_inbound(self, event: OwnerInboundEvent) -> Any:
         """Route a non-QQ inbound owner event into the standard private chat flow."""
@@ -3526,6 +3598,11 @@ class SpectraBot:
                         if director_ctx is not None
                         else ()
                     ),
+                    active_other_bots=(
+                        director_ctx.get("active_other_bots", ())
+                        if director_ctx is not None
+                        else ()
+                    ),
                     director_degraded=(
                         bool(dir_res.degraded) if dir_res is not None else False
                     ),
@@ -3618,6 +3695,17 @@ class SpectraBot:
                         message_at=batch_ts,
                         message_id=reply_db_id,
                     )
+                    if is_director and decision.group_id is not None:
+                        await self._session_store.record_group_reply_target(
+                            decision.group_id,
+                            is_dry_run=session_dry_run,
+                            target_is_bot=bool(
+                                director_ctx.get("target_is_bot", False)
+                                if isinstance(director_ctx, Mapping)
+                                else False
+                            ),
+                            replied_at=batch_ts,
+                        )
                     logger.warning(
                         "Speaker abstained with [NO_REPLY] after send_poke "
                         "(session=%s, group=%s, poke_sent_targets=%s).",
@@ -3796,6 +3884,16 @@ class SpectraBot:
                                 target_user_id=decision.user_id,
                                 reply_db_id=poke_reply_db_id,
                                 dry_run=session_dry_run,
+                            )
+                            await self._session_store.record_group_reply_target(
+                                decision.group_id,
+                                is_dry_run=session_dry_run,
+                                target_is_bot=bool(
+                                    director_ctx.get("target_is_bot", False)
+                                    if isinstance(director_ctx, Mapping)
+                                    else False
+                                ),
+                                replied_at=batch_ts,
                             )
                         logger.warning(
                             "Pre-send deterministic stale gate cancelled reply "
@@ -4112,6 +4210,16 @@ class SpectraBot:
                             reply_db_id=reply_db_id,
                             dry_run=session_dry_run,
                         )
+                        await self._session_store.record_group_reply_target(
+                            decision.group_id,
+                            is_dry_run=session_dry_run,
+                            target_is_bot=bool(
+                                director_ctx.get("target_is_bot", False)
+                                if isinstance(director_ctx, Mapping)
+                                else False
+                            ),
+                            replied_at=batch_ts,
+                        )
                     if pending_injected_ids:
                         await self._session_store.record_injected_speakers(
                             decision.session_key,
@@ -4229,6 +4337,16 @@ class SpectraBot:
                     target_user_id=decision.user_id,
                     reply_db_id=reply_db_id,
                     dry_run=session_dry_run,
+                )
+                await self._session_store.record_group_reply_target(
+                    decision.group_id,
+                    is_dry_run=session_dry_run,
+                    target_is_bot=bool(
+                        director_ctx.get("target_is_bot", False)
+                        if isinstance(director_ctx, Mapping)
+                        else False
+                    ),
+                    replied_at=batch_ts,
                 )
             if pending_injected_ids:
                 await self._session_store.record_injected_speakers(
@@ -4979,8 +5097,6 @@ class SpectraBot:
         started = self._clock_fn()
         session_key = f"group:{group_id}"
         batch_mentioned = any(m.is_mentioned_bot for m in batch)
-        if batch_mentioned:
-            self._gate.record_group_engagement(group_id)
         batch_ts = max(int(m.timestamp) for m in batch)
         batch_min_id = min(int(m.db_id) for m in batch)
         batch_max_id = max(int(m.db_id) for m in batch)
@@ -5307,6 +5423,45 @@ class SpectraBot:
                 ref_rec = await self._message_store.get_message(ref_id)
                 if ref_rec is not None:
                     replied_authors[pid] = (ref_rec.role, str(ref_rec.user_id or ""))
+
+        bot_candidate_uids: list[str] = []
+        for r in history_rows:
+            if r.role == "user":
+                uid = str(r.user_id or "").strip()
+                if uid and uid != batch_self_id:
+                    bot_candidate_uids.append(uid)
+        for m in batch:
+            uid = str(m.user_id or "").strip()
+            if uid and uid != batch_self_id:
+                bot_candidate_uids.append(uid)
+        for ref_role, ref_uid in replied_authors.values():
+            if ref_role == "user":
+                uid = str(ref_uid or "").strip()
+                if uid and uid != batch_self_id:
+                    bot_candidate_uids.append(uid)
+        bot_flags: dict[str, bool] = (
+            await self._memory_store.get_user_bot_flags(bot_candidate_uids)
+            if self._memory_store is not None and bot_candidate_uids
+            else {}
+        )
+        active_other_bots: list[str] = []
+        seen_bot_names: set[str] = set()
+        for r in history_rows:
+            if r.role == "user":
+                uid = str(r.user_id or "").strip()
+                if uid and uid != batch_self_id and bot_flags.get(uid, False):
+                    bname = str(r.sender_name or "").strip() or uid
+                    if bname not in seen_bot_names:
+                        seen_bot_names.add(bname)
+                        active_other_bots.append(bname)
+        for m in batch:
+            uid = str(m.user_id or "").strip()
+            if uid and uid != batch_self_id and bot_flags.get(uid, False):
+                bname = str(m.sender_name or "").strip() or uid
+                if bname not in seen_bot_names:
+                    seen_bot_names.add(bname)
+                    active_other_bots.append(bname)
+
         msg_at_other_followups = _compute_at_other_followups(
             history_rows,
             batch,
@@ -5380,6 +5535,16 @@ class SpectraBot:
             if followup_info is not None:
                 pending_item["continues_at_other"] = followup_info.target_name
                 pending_item["continues_at_other_gap_sec"] = followup_info.gap_sec
+            if bot_flags.get(str(m.user_id or "").strip(), False):
+                pending_item["sender_is_bot"] = True
+            if m.reply_to_message_id:
+                ref_author = replied_authors.get(m.reply_to_message_id)
+                if (
+                    ref_author is not None
+                    and ref_author[0] == "user"
+                    and bot_flags.get(str(ref_author[1] or "").strip(), False)
+                ):
+                    pending_item["reply_to_is_bot"] = True
             pending_payload.append(pending_item)
 
         extra_context: dict[str, Any] | None = None
@@ -5442,6 +5607,7 @@ class SpectraBot:
             pending_messages=pending_payload,
             just_sent_self_replies=just_sent_self_replies,
             active_other_members=active_other_members,
+            active_other_bots=active_other_bots,
             extra_context=extra_context,
             session_key=f"spectra:director:{session_key}",
             tz=ZoneInfo(self._config.session.timezone),
@@ -5472,6 +5638,21 @@ class SpectraBot:
         else:
             target_msg = explicit_target or target
 
+        if batch_mentioned and bot_flags.get(
+            str(target_msg.user_id or "").strip(), False
+        ):
+            human_mentioned_msgs = [
+                m
+                for m in batch
+                if m.is_mentioned_bot
+                and not bot_flags.get(str(m.user_id or "").strip(), False)
+            ]
+            if human_mentioned_msgs:
+                target_msg = human_mentioned_msgs[-1]
+
+        target_is_bot = bool(
+            bot_flags.get(str(target_msg.user_id or "").strip(), False)
+        )
         target_followup = msg_at_other_followups.get(target_msg.db_id)
         target_aff = (
             affinity
@@ -5582,16 +5763,44 @@ class SpectraBot:
                 )
                 if is_dry_run:
                     would_backoff = self._gate.would_unanswered_backoff(group_id)
-            guardrail_block = self._gate.check_director_guardrails(
-                group_id,
-                batch,
-                batch_mentioned=batch_mentioned,
-                target_user_id=target_msg.user_id,
-                affinity=target_aff,
-                reply_kind=reply_kind,
-                recent_share_hit=recent_share_hit,
-            )
-            if guardrail_block is None and reply_kind == "continuation":
+            if target_is_bot:
+                (
+                    last_ext_bot_reply_at,
+                    last_reply_target_is_bot,
+                ) = await self._session_store.get_ext_bot_reply_state(
+                    group_id, is_dry_run=is_dry_run
+                )
+                anti_loop_win = float(
+                    self._config.gate.external_bot_anti_loop_window_sec
+                )
+                ext_bot_cd = float(self._config.gate.external_bot_reply_cooldown_sec)
+                if (
+                    anti_loop_win > 0
+                    and last_reply_target_is_bot
+                    and last_ext_bot_reply_at > 0
+                    and (batch_ts - last_ext_bot_reply_at) <= anti_loop_win
+                ):
+                    guardrail_block = "filtered_bot_loop"
+                elif (
+                    not batch_mentioned
+                    and ext_bot_cd > 0
+                    and last_ext_bot_reply_at > 0
+                    and (batch_ts - last_ext_bot_reply_at) < ext_bot_cd
+                ):
+                    guardrail_block = "filtered_external_bot_cooldown"
+            if guardrail_block is None:
+                guardrail_block = self._gate.check_director_guardrails(
+                    group_id,
+                    batch,
+                    batch_mentioned=batch_mentioned,
+                    target_user_id=target_msg.user_id,
+                    affinity=target_aff,
+                    reply_kind=reply_kind,
+                    recent_share_hit=recent_share_hit,
+                )
+            if guardrail_block is None and (
+                batch_mentioned or reply_kind == "continuation"
+            ):
                 self._gate.record_group_engagement(group_id)
             if guardrail_block == "filtered_unanswered_backoff":
                 would_backoff = True
@@ -5784,6 +5993,8 @@ class SpectraBot:
                 "would_backoff": would_backoff,
                 "kb_recall": kb_recall,
                 "mentioned_other_names": list(target_mentioned_others),
+                "active_other_bots": list(active_other_bots),
+                "target_is_bot": target_is_bot,
             },
         )
         return False
@@ -6600,6 +6811,8 @@ class SpectraBot:
                     task.cancel()
             await asyncio.gather(*list(self._bg_tasks), return_exceptions=True)
             self._bg_tasks.clear()
+        self._robot_probe_inflight.clear()
+        self._robot_probe_persisted.clear()
 
         steps: list[tuple[str, Callable[[], Awaitable[Any]]]] = []
         if self._diary_manager is not None:

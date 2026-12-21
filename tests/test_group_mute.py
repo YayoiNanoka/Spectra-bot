@@ -857,8 +857,8 @@ async def test_dry_run_bypasses_group_mute_short_circuit(tmp_path: Path) -> None
         )
         await asyncio.sleep(0.05)
         assert len(llm_payloads) == 1
-        # Still zero real QQ sends because of dry-run
-        assert recorder.calls == []
+        # Still zero real QQ sends because of dry-run (read-only member probe allowed)
+        assert [c for c in recorder.calls if c[0] != "get_group_member_info"] == []
         rows = await bot.message_store.get_group_messages(
             "10001", limit=10, include_dry_run=True
         )

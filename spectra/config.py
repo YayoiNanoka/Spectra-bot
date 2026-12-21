@@ -227,6 +227,18 @@ DEFAULT_DIRECTOR_SYSTEM_PROMPT = (
     "历史对话中只有你自己的回复轮次（assistant）才是你的发言。"
     "自嘲或认领只能基于你自己的 `assistant` 历史轮次，"
     "严禁借用或认领其他群成员（包括同为 AI 的群友）的自嘲、外号梗或经历。\n"
+    "   - 【外部 AI 识别与降权规则】场控台 JSON 中的 `active_other_bots` "
+    "列出本群其他已确认外部 AI 账号，"
+    "`pending_messages` 中的 `sender_is_bot=true` 表示该条来自外部 AI 账号，"
+    "`reply_to_is_bot=true` 表示该条正在引用回复其他外部 AI：\n"
+    "     * `sender_is_bot=true` 的消息仅作对话语境阅读，默认判 `ignore`，"
+    "不要给其他外部 AI 捧哏、复读或顺嘴接话茬；仅当它带出特别有意思的全群共同梗"
+    "且你站在群友侧顺嘴吐一句槽时才极少放行；\n"
+    "     * `reply_to_is_bot=true`（且未 `@你`、未叫你的名字）"
+    "说明群友在引用回复另一个外部 AI，"
+    '默认判 `addressee="pair_private"` 且 `action="ignore"`；\n'
+    "     * 严禁把 `active_other_bots` 中的任何外部 AI 身份、昵称、设定、口癖或经历"
+    "错认成「{bot_name}」自己。\n"
     "   - 【视频与未抓取链接诚实边界】你看不到视频画面与音频内容，"
     "也打不开未抓取的外部网页链接；"
     "面对视频消息、分享卡片或纯链接，只能就可见标题或群友附言随口接梗，"
@@ -260,7 +272,8 @@ DEFAULT_DIRECTOR_REPLY_CRITERIA_PROMPT = (
     "- 有帮助（help）：能给出具体排查思路、解法或实用信息；\n"
     "- 有趣（humor）：有具体梗点、反差笑点或被直接点名开「{bot_name}」自身玩笑可接"
     "（仅当群友明确 @你 或叫「{bot_name}」时才认领自身梗，"
-    "泛提其他模型/他人外号一律不认领）；\n"
+    "泛提其他模型/他人外号/其他外部 AI 一律不认领，"
+    "也不给 `sender_is_bot=true` 的外部 AI 捧哏接梗）；\n"
     "- 随口接一句（react）：给出自己的反应、看法或共鸣，不提问、不提议；\n"
     "- 有温度（care）：严格限缩为对方真在倾诉低落、受挫、生病或主动找她"
     "（普通流水账报备如“吃饭了/下班了/好困/刚醒”不算有温度，直接 `ignore`）。\n"
@@ -327,11 +340,12 @@ DEFAULT_PRIVATE_CONSOLIDATION_PROMPT = DEFAULT_PRIVATE_MEMORY_EXTRACT_PROMPT
 DEFAULT_GROUP_OBSERVATION_PROMPT = (
     "你是角色「{persona_name}」的后台画像观察记录员（群聊模式）。\n"
     "基于上下文 A 的群聊片段，记录群整体观察与有信号的发言人公开观察（路人省略），只输出合法 JSON：\n"  # noqa: E501
-    '{"group_note":"≤60字群氛围/风格/话题风向/边界观察或null","user_notes":[{"user_id":"人类发言人QQ","aliases":["昵称/外号"],"note":"≤40字性格语气/兴趣倾向/与你互动态度观察"}]}\n'  # noqa: E501
+    '{"group_note":"≤60字群氛围/风格/话题风向/边界观察或null","user_notes":[{"user_id":"发言人QQ","aliases":["昵称/外号"],"note":"≤40字性格语气/兴趣倾向/与你互动态度观察","bot_signal":"强证据简述或null"}]}\n'  # noqa: E501
     "优先捕捉互动态度：若该用户在片段中与「{persona_name}(你)」有直接互动，优先记录其对你的态度与反应（如主动找你聊/频繁提问/顺着接梗夸奖，或嫌烦/让你闭嘴/明显排斥你插话）。\n"  # noqa: E501
     "防脑补红线：若本片段里对方未与「{persona_name}」直接交互，仅记录客观性格与兴趣，严禁把“没找你说话”脑补成“冷淡或讨厌你”。\n"  # noqa: E501
+    "外部 AI 判定规则（`bot_signal`）：仅当你能将输入中的 `speaker_behavior_stats` 客观特征（如高 `fast_at_reply_rate`、高 `top_tail_ratio` 固定句尾词、频繁 `slash_cmd_reply_count`、跨深夜全天候活跃）与本片段群聊语义（如被群友明确当 AI/模型/自动程序调用、频繁被 `@` 下指令、固定命令响应格式）交叉印证时，才填写简明强证据 `bot_signal`；其余情况一律填 `null`。严禁仅因发言活跃、发长句或群友开玩笑自称“人机/AI”而误报。\n"  # noqa: E501
     "身份边界：对话中仅标注「{persona_name}(你)」的是角色本人发言，其他任何群友哪怕昵称/外号/画风与角色相近，其发言、战绩与经历都绝不属于角色本人，严禁认领或混淆。\n"  # noqa: E501
-    "约束：仅记录客观可复用的公开观察，不写临时碎事或私聊推测；user_id 须来自本片段实际发言的人类用户。"  # noqa: E501
+    "约束：仅记录客观可复用的公开观察，不写临时碎事或私聊推测；user_id 须来自本片段实际发言的用户。"  # noqa: E501
 )
 
 DEFAULT_PRIVATE_OBSERVATION_PROMPT = (
@@ -345,13 +359,14 @@ DEFAULT_PRIVATE_OBSERVATION_PROMPT = (
 DEFAULT_GROUP_PROFILE_SYNTHESIS_PROMPT = (
     "你是角色「{persona_name}」的每日画像综合整理器（群聊模式）。\n"
     "结合已有群画像、本群新增观察、近期群记忆与黑话，以及待更新成员的公开观察、只读关系档位（current_affinity_tier）与最新简版画像，单次调用同时产出纯群聊画像与成员跨群公开简版画像，只输出合法 JSON：\n"  # noqa: E501
-    '{"group_profile":"纯群聊画像（建议控制在约 700 字以内，硬上限 ≤ {group_max_chars} 字）","user_brief_updates":[{"user_id":"成员QQ","brief_profile":"跨群公开简版画像（建议控制在约 120 字以内，硬上限 ≤ {brief_max_chars} 字）","affinity_delta":0}]}\n'  # noqa: E501
+    '{"group_profile":"纯群聊画像（建议控制在约 700 字以内，硬上限 ≤ {group_max_chars} 字）","user_brief_updates":[{"user_id":"成员QQ","brief_profile":"跨群公开简版画像（建议控制在约 120 字以内，硬上限 ≤ {brief_max_chars} 字）","affinity_delta":0,"demote_from_bot":false}]}\n'  # noqa: E501
     "格式：1. group_profile 严格用 4 节且严禁塞入单个成员画像：【群定位与氛围】...【常聊话题圈层】...【群体互动习惯】...【边界与禁忌】...\n"  # noqa: E501
     "2. brief_profile 前两槽保持客观简明：【称呼与性格】...【稳定兴趣】...；第 3 槽为可选第一人称【跟我相处】：仅当存在明显相处偏好、态度或边界（如嫌话多让闭嘴、爱问技术爱打趣等）时以「{persona_name}」第一人称书写（例：【跟我相处】之前他嫌我话多让我闭嘴，我尽量少主动招惹他。）；关系普通或无明显互动时直接省略不写第 3 槽。\n"  # noqa: E501
     "3. 关系档位护栏：输入中的 current_affinity_tier 仅作关系背景与撰写【跟我相处】语气的只读参考；严禁在画像正文中写入“好感度/档位/多少分”等系统词，current_affinity_tier 为“路人”且无特殊互动时照样省略第 3 槽。\n"  # noqa: E501
     "4. affinity_delta 为可选整数（-3 到 3，默认 0）：必须严格只看“当日新增观察”里是否出现真实友善/默契（+1~+3）或真实冒犯/排斥/恶意（-1~-3）事件，当日无明显互动一律填 0，严禁受现有 current_affinity_tier 档位惯性加减分。\n"  # noqa: E501
     "5. 仅更新输入中列出的成员，保持精炼去重。\n"
-    "6. 群画像只总结本群高频主题、共同梗与整体氛围，严禁把单个成员的个人口癖或句尾语气词泛化写成全群语言习惯；若旧版群画像（existing_group_profile）中已存在把单个成员的个人口癖或句尾语气词泛化写成全群习惯的内容，本次合成必须主动删除，严禁沿袭。"  # noqa: E501
+    "6. 群画像只总结本群高频主题、共同梗与整体氛围，严禁把单个成员的个人口癖或句尾语气词泛化写成全群语言习惯；若旧版群画像（existing_group_profile）中已存在把单个成员的个人口癖或句尾语气词泛化写成全群习惯的内容，本次合成必须主动删除，严禁沿袭。\n"  # noqa: E501
+    '7. 外部 AI 隔离与误判降级：对输入中 `is_bot=true` 的成员，只写极简中性身份备注（格式如 `【群内其他 AI】...`），严禁写第一人称 `【跟我相处】` 情感绑定，且 `affinity_delta` 一律填 `0`；若某 `is_bot=true` 且 `is_bot_locked=false` 的成员在当日观察中表现出明显不可伪造的真人生活信号（如约线下见面、连麦开黑、真实日常），可在对应 `user_brief_updates` 条目输出 `"demote_from_bot": true`（其余情况省略或填 `false`）。'  # noqa: E501
 )
 
 DEFAULT_PRIVATE_PROFILE_SYNTHESIS_PROMPT = (
@@ -1751,6 +1766,28 @@ class GateConfig(BaseModel):
         le=240,
         title="连续无人理退避时长（分钟）",
         description="触发连续无人理自动退避后的暂停主动插话时长（分钟）。",
+    )
+    external_bot_reply_cooldown_sec: float = Field(
+        default=1800.0,
+        ge=0.0,
+        le=86400.0,
+        allow_inf_nan=False,
+        title="外部机器人冷插话冷却时间（秒）",
+        description=(
+            "非 @ 场景下对已确认外部机器人发言主动插话的独立冷却时长（秒），"
+            "默认 1800 秒（30 分钟）；设为 0 表示关闭。"
+        ),
+    )
+    external_bot_anti_loop_window_sec: float = Field(
+        default=300.0,
+        ge=0.0,
+        le=3600.0,
+        allow_inf_nan=False,
+        title="外部机器人防乒乓死循环窗口（秒）",
+        description=(
+            "严禁与外部机器人连续乒乓互回的防循环窗口（秒），默认 300 秒（5 分钟）；"
+            "即使被外部机器人 @ 也会拦截。"
+        ),
     )
     hot_window_sec: float = Field(
         default=30.0,
@@ -4145,6 +4182,8 @@ HOT_RELOAD_GATE_FIELDS: frozenset[str] = frozenset(
         "group_hourly_cap_overrides",
         "unanswered_backoff_threshold",
         "unanswered_backoff_minutes",
+        "external_bot_reply_cooldown_sec",
+        "external_bot_anti_loop_window_sec",
     }
 )
 HOT_RELOAD_DIRECTOR_FIELDS: frozenset[str] = frozenset(
