@@ -5698,6 +5698,15 @@ class SpectraBot:
         target_is_bot = bool(
             bot_flags.get(str(target_msg.user_id or "").strip(), False)
         )
+        target_reply_to_is_bot = False
+        if target_msg.reply_to_message_id:
+            ref_author = replied_authors.get(target_msg.reply_to_message_id)
+            if (
+                ref_author is not None
+                and ref_author[0] == "user"
+                and bot_flags.get(str(ref_author[1] or "").strip(), False)
+            ):
+                target_reply_to_is_bot = True
         target_followup = msg_at_other_followups.get(target_msg.db_id)
         target_aff = (
             affinity
@@ -5947,6 +5956,12 @@ class SpectraBot:
             director_payload["continues_at_other_gap_sec"] = target_followup.gap_sec
         if addressee_overridden:
             director_payload["addressee_overridden_from_to_self"] = True
+        if target_is_bot:
+            director_payload["target_is_bot"] = True
+        if target_reply_to_is_bot:
+            director_payload["reply_to_is_bot"] = True
+        if active_other_bots:
+            director_payload["active_other_bots"] = list(active_other_bots)
         if kb_recall is not None:
             director_payload["kb_layer_hits"] = dict(kb_recall.layer_hits)
             director_payload["kb_vector_shadow_trace"] = list(

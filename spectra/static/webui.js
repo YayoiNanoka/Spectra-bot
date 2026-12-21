@@ -8440,6 +8440,45 @@ function makeChatBadge(text, extraCls = "") {
   return span;
 }
 
+function makeChatSenderBotBadge() {
+  const badge = makeChatBadge("机器人", "bot-identity-badge chat-sender-bot-badge");
+  badge.dataset.chatBotBadge = "1";
+  badge.title = "外部机器人账号";
+  return badge;
+}
+
+function syncChatStreamUserBotBadges(userId, isBotFlag) {
+  const uid = String(userId || "").trim();
+  if (!uid) return;
+  const flag = Boolean(isBotFlag);
+  for (const m of state.chatMessages) {
+    if (m && m.role !== "assistant" && String(m.user_id || "").trim() === uid) {
+      m.sender_is_bot = flag;
+    }
+  }
+  if (!els.chatMessagesStream) return;
+  const rows = els.chatMessagesStream.querySelectorAll(".chat-msg-row[data-chat-user-id]");
+  for (const row of rows) {
+    if (row.dataset.chatUserId !== uid) continue;
+    const meta = row.querySelector(".chat-msg-meta");
+    if (!meta) continue;
+    const existing = meta.querySelector('[data-chat-bot-badge="1"]');
+    if (flag) {
+      if (!existing) {
+        const senderEl = meta.querySelector(".chat-msg-sender");
+        const badge = makeChatSenderBotBadge();
+        if (senderEl && senderEl.nextSibling) {
+          meta.insertBefore(badge, senderEl.nextSibling);
+        } else {
+          meta.appendChild(badge);
+        }
+      }
+    } else if (existing) {
+      existing.remove();
+    }
+  }
+}
+
 const _MEDIA_TAG_START_RE =
   /\[(图片|梗图|擦边\/色图|表情包|动画表情)(?:[:：]|\])/g;
 
@@ -8896,6 +8935,11 @@ function getTracePillMeta(tr) {
       cls: tr.dry_run ? "is-dryrun" : "is-replied",
     };
   }
+  if (skipReason === "cancelled_recalled" || reason === "cancelled_recalled") {
+    const parts = ["目标已撤回"];
+    if (lat) parts.push(lat);
+    return { label: parts.join(" · "), cls: "is-stale" };
+  }
   if (skipReason === "cancelled_stale" || reason === "cancelled_stale") {
     const parts = ["过时取消"];
     if (lat) parts.push(lat);
@@ -8934,8 +8978,10 @@ function getTracePillMeta(tr) {
     filtered_proactive_cooldown: "主动起话头冷却中",
     filtered_recent_share: "近期话语份额已满",
     cancelled_stale_deterministic: "发送前确定性过时取消",
+    cancelled_recalled: "发送前目标消息已撤回取消",
     filtered_group_silent: "该群已设静默仅回@",
     filtered_at_other: "句首@他人拦截",
+    filtered_at_other_followup: "跟进 @他人 对话拦截",
     filtered_pair_private: "群友双人私聊拦截",
     filtered_bot_loop: "外部机器人防乒乓死循环拦截",
     filtered_external_bot_cooldown: "外部机器人冷插话冷却中",
@@ -9998,11 +10044,14 @@ function renderChatStream() {
       .filter(Boolean);
 
     const isBot = msg.role === "assistant";
+    const isRecalled = msg.recalled === true;
     const primaryTrace = linkedTraces[0] || null;
     const row = document.createElement("div");
     row.className = "chat-msg-row";
     row.dataset.msgId = String(msg.id);
+    if (!isBot && msg.user_id) row.dataset.chatUserId = String(msg.user_id);
     if (isBot) row.classList.add("is-bot");
+    if (isRecalled) row.classList.add("is-recalled");
     if (linkedTraces.length > 0) row.classList.add("has-trace");
     if (highlightedIds.has(msg.id)) row.classList.add("trace-highlighted");
 
@@ -10050,7 +10099,14 @@ function renderChatStream() {
     }
     const time = document.createElement("span");
     time.textContent = formatChatTime(msg.created_at, false);
-    meta.append(sender, time);
+    meta.appendChild(sender);
+    if (!isBot && msg.sender_is_bot === true) {
+      meta.appendChild(makeChatSenderBotBadge());
+    }
+    meta.appendChild(time);
+    if (isRecalled) {
+      meta.appendChild(makeChatBadge("已撤回", "is-recalled"));
+    }
 
     if (typeof msg.topic_id === "number") {
       const topic = state.chatTopicsMap.get(msg.topic_id) || null;
@@ -10096,7 +10152,12 @@ function renderChatStream() {
     const displayContent = hasMedia
       ? stripRedundantMediaText(msg.content, msg.media)
       : msg.content;
-    if (!hasMedia || displayContent) {
+    if (isRecalled && !hasMedia && !String(displayContent || "").trim()) {
+      const recalledWrap = document.createElement("div");
+      recalledWrap.className = "chat-bubble-text is-recalled-placeholder";
+      recalledWrap.textContent = "（该消息已撤回）";
+      bubble.appendChild(recalledWrap);
+    } else if (!hasMedia || displayContent) {
       const textWrap = document.createElement("div");
       textWrap.className = "chat-bubble-text";
       renderBubbleContent(textWrap, displayContent);
@@ -10810,6 +10871,7 @@ async function openChatMemberPopover(
           u.is_bot_locked = Boolean(updated.is_bot_locked);
           u.is_bot_reason = String(updated.is_bot_reason || "");
           u.bot_evidence_count = Number(updated.bot_evidence_count || 0);
+          syncChatStreamUserBotBadges(userId, u.is_bot);
           void openChatMemberPopover(
             anchorEl,
             userId,
@@ -11155,12 +11217,19 @@ const DIRECTOR_TOPIC_OP_LABELS = {
   none: "散消息 (none)",
 };
 
+const DIRECTOR_REPLY_KIND_LABELS = {
+  mentioned: "直接唤醒 (mentioned)",
+  continuation: "延续对话 (continuation)",
+  initiation: "主动插话 (initiation)",
+};
+
 const TRACE_REASON_ZH = {
   filtered_sleep: "睡眠时段静默拦截 (filtered_sleep)",
   bedtime_goodnight: "睡前自然道晚安 (bedtime_goodnight)",
   cancelled_stale: "发送前过时取消 (cancelled_stale)",
   cancelled_stale_deterministic:
     "发送前确定性过时取消 (cancelled_stale_deterministic)",
+  cancelled_recalled: "发送前目标消息已撤回取消 (cancelled_recalled)",
   cancelled_low_value: "发前质检拦截（空话/低价值） (cancelled_low_value)",
   speaker_no_reply: "发言阶段主动弃权 [NO_REPLY] (speaker_no_reply)",
   director_mentioned: "直接唤醒/场控回复 (director_mentioned)",
@@ -11174,6 +11243,7 @@ const TRACE_REASON_ZH = {
   filtered_recent_share: "近期话语份额已满 (filtered_recent_share)",
   filtered_group_silent: "该群已设静默仅回@",
   filtered_at_other: "句首@他人拦截 (filtered_at_other)",
+  filtered_at_other_followup: "跟进 @他人 对话拦截 (filtered_at_other_followup)",
   filtered_pair_private: "群友双人私聊拦截 (filtered_pair_private)",
   filtered_bot_loop: "外部机器人防乒乓死循环拦截 (filtered_bot_loop)",
   filtered_external_bot_cooldown:
@@ -11212,6 +11282,9 @@ function renderDirectorTraceBlock(dir) {
   }
   if (dir.degraded) {
     head.appendChild(makeChatBadge("降级 Fail-Closed", "is-dryrun"));
+  }
+  if (dir.target_is_bot === true) {
+    head.appendChild(makeChatBadge("目标：外部机器人", "bot-identity-badge"));
   }
   box.appendChild(head);
 
@@ -11256,6 +11329,48 @@ function renderDirectorTraceBlock(dir) {
   }
   if (knowledgeFit !== undefined && knowledgeFit !== null) {
     kvItems.push(["知识契合 (knowledge_fit)", String(knowledgeFit)]);
+  }
+  if (dir.reply_kind) {
+    const rk = String(dir.reply_kind).trim();
+    kvItems.push(["回复类型 (reply_kind)", DIRECTOR_REPLY_KIND_LABELS[rk] || rk]);
+  }
+  if (dir.target_is_bot === true) {
+    kvItems.push(["目标发送者", "外部机器人 (target_is_bot)"]);
+  }
+  if (dir.reply_to_is_bot === true) {
+    kvItems.push(["引用外部机器人", "是"]);
+  }
+  if (Array.isArray(dir.active_other_bots) && dir.active_other_bots.length > 0) {
+    kvItems.push([
+      "窗口活跃外部机器人",
+      dir.active_other_bots.map((x) => String(x)).join(", "),
+    ]);
+  }
+  if (dir.continues_at_other) {
+    const gap = dir.continues_at_other_gap_sec;
+    const gapStr =
+      typeof gap === "number" && Number.isFinite(gap)
+        ? `（${Math.round(gap)}s 后）`
+        : "";
+    kvItems.push(["跟进 @他人", `${String(dir.continues_at_other)}${gapStr}`]);
+  }
+  if (dir.addressee_overridden_from_to_self === true) {
+    kvItems.push(["指向纠偏", "已从 to_self 降级"]);
+  }
+  if (dir.mentions_bot_name === true) {
+    kvItems.push(["点名命中自己", "是 (mentions_bot_name)"]);
+  }
+  if (
+    Array.isArray(dir.mentioned_other_names) &&
+    dir.mentioned_other_names.length > 0
+  ) {
+    kvItems.push([
+      "点名提及他人",
+      dir.mentioned_other_names.map((x) => String(x)).join(", "),
+    ]);
+  }
+  if (dir.would_backoff === true) {
+    kvItems.push(["演练退避模拟", "会触发无人理退避"]);
   }
   kvItems.push(["决策理由 (reason)", dec.reason || "—"]);
   box.appendChild(createTraceKvGrid(kvItems));
@@ -12356,26 +12471,30 @@ function renderChatTraceDrawer(summary, payloadRecord, loading = false) {
   // Stage 4: Sticker & Delivery
   const finalErr = deliv.error ?? sum.error;
   const delivSkipReason = deliv.skip_reason ?? sum.skip_reason ?? "";
+  const isRecalledCancelled = delivSkipReason === "cancelled_recalled";
   const isStaleCancelled = delivSkipReason === "cancelled_stale";
   const isLowValueCancelled = delivSkipReason === "cancelled_low_value";
   const isSpeakerNoReply = delivSkipReason === "speaker_no_reply";
   const hasDeliv =
     Boolean(payload?.delivery) ||
     Boolean(finalErr) ||
+    isRecalledCancelled ||
     isStaleCancelled ||
     isLowValueCancelled ||
     isSpeakerNoReply;
   const stage4Badge = finalErr
     ? "异常"
-    : isStaleCancelled
-      ? "过时取消"
-      : isLowValueCancelled
-        ? "低价值拦截"
-        : isSpeakerNoReply
-          ? "主动弃权"
-          : deliv.dry_run || sum.dry_run
-            ? "DRY-RUN"
-            : "";
+    : isRecalledCancelled
+      ? "目标已撤回"
+      : isStaleCancelled
+        ? "过时取消"
+        : isLowValueCancelled
+          ? "低价值拦截"
+          : isSpeakerNoReply
+            ? "主动弃权"
+            : deliv.dry_run || sum.dry_run
+              ? "DRY-RUN"
+              : "";
   els.chatDrawerBody.appendChild(
     createTraceStage(
       "④ 表情包与出站结果（Sticker & Delivery）",
@@ -12395,6 +12514,20 @@ function renderChatTraceDrawer(summary, payloadRecord, loading = false) {
         }
         if (delivSkipReason) {
           delivKv.push(["skip_reason", formatTraceReasonZh(delivSkipReason)]);
+        }
+        if (deliv.sticker_nudge !== undefined) {
+          delivKv.push([
+            "动态表情包轻推 (sticker_nudge)",
+            deliv.sticker_nudge ? "已触发（尾段已轻推）" : "未触发",
+          ]);
+        }
+        if (deliv.turns_since_last_sticker !== undefined) {
+          delivKv.push([
+            "距上次实发表情包",
+            deliv.turns_since_last_sticker === null
+              ? "近期无发送记录"
+              : `${deliv.turns_since_last_sticker} 轮`,
+          ]);
         }
         delivKv.push(
           [
