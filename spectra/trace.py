@@ -25,6 +25,37 @@ from spectra.gate import GateDecision
 
 logger = logging.getLogger(__name__)
 
+TRACE_REASON_LABELS: dict[str, str] = {
+    "filtered_sleep": "睡眠时段静默拦截",
+    "filtered_group_muted": "群禁言跳过",
+    "filtered_unanswered_backoff": "连续无人理退避中",
+    "filtered_proactive_cooldown": "主动起话头冷却中",
+    "filtered_recent_share": "近期话语份额已满",
+    "filtered_group_silent": "该群已设静默仅回@",
+    "filtered_at_other": "句首@他人拦截",
+    "filtered_at_other_followup": "跟进@他人拦截",
+    "filtered_pair_private": "群友双人私聊拦截",
+    "filtered_bot_loop": "外部机器人防乒乓死循环拦截",
+    "filtered_external_bot_cooldown": "外部机器人冷插话冷却中",
+}
+
+
+def classify_trace_reason(reason: str | None) -> str:
+    """Return a canonical category for a trace ``reason`` / ``skip_reason``."""
+    key = str(reason or "").strip()
+    if key in ("filtered_bot_loop", "filtered_external_bot_cooldown"):
+        return "filtered_external_bot"
+    if key.startswith("filtered_"):
+        return "filtered"
+    if key.startswith("cancelled_"):
+        return "cancelled"
+    if key in ("director_reply", "director_mentioned"):
+        return "replied"
+    if key.startswith("director_"):
+        return "director"
+    return "other"
+
+
 _TRACE_PAYLOAD_MIGRATIONS: tuple[str, ...] = (
     """
     CREATE TABLE IF NOT EXISTS trace_payloads (

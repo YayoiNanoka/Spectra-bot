@@ -9,9 +9,12 @@ from __future__ import annotations
 import json
 import re
 import time
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any, Literal
+from zoneinfo import ZoneInfo
 
 import aiosqlite
 
@@ -104,6 +107,12 @@ _SELECT_COLUMNS = (
 _MEDIA_TAG_RE = re.compile(
     r"\[(?:表情包|图片|梗图|擦边/色图|表情)(?:\s*[:：][^\]]*)?\]"
 )
+_BRACKET_TAG_RE = re.compile(
+    r"\[(?:表情包|图片|梗图|擦边/色图|动画表情|表情|回复|语音|视频|文件|合并转发|图片识别中|表情包识别中)(?:[^\]]*)\]"
+)
+_AT_MENTION_QQ_RE = re.compile(r"@[^\s@()]*?\((\d+)\)|@(\d+)\b")
+_TAIL_PUNCT_STRIP_CHARS = " \t\r\n。！？!?,，、~～…·.()（）[]【】"
+_FAST_REPLY_WINDOW_SEC = 15
 _NON_CONTENT_RE = re.compile(
     r"[\s\.,!?;:\"'`~\-_=+\(\)\[\]\{\}<>/\\|@#$%^&*"
     r"，。！？、；：“”‘’（）【】《》…—～·]+"
@@ -1254,6 +1263,154 @@ class MessageStore:
             gid = str(row["group_id"])
             grouped.setdefault(gid, []).append(float(row["created_at"]))
         return grouped
+
+    async def get_group_user_behavior_stats(
+        self,
+        group_id: str,
+        user_ids: Sequence[str],
+        *,
+        lookback_days: int = 7,
+        now: int | None = None,
+        tz: ZoneInfo | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        """Compute objective L1 behavior features for group speakers in one SQL scan."""
+        gid = str(group_id or "").strip()
+        if not gid:
+            return {}
+        target_ids: list[str] = []
+        target_set: set[str] = set()
+        for raw in user_ids:
+            uid = str(raw or "").strip()
+            if uid and uid not in target_set:
+                target_set.add(uid)
+                target_ids.append(uid)
+        if not target_ids:
+            return {}
+
+        now_ts = int(time.time()) if now is None else int(now)
+        since_ts = now_ts - max(1, int(lookback_days)) * 86400
+        rows = await self._db.fetchall(
+            """
+            SELECT id, user_id, role, content, created_at
+            FROM messages
+            WHERE group_id = ?
+              AND is_dry_run = 0
+              AND recalled = 0
+              AND created_at >= ?
+            ORDER BY created_at ASC, id ASC
+            """,
+            (gid, since_ts),
+        )
+        if not rows:
+            return {}
+
+        msg_counts: dict[str, int] = dict.fromkeys(target_ids, 0)
+        at_triggers: dict[str, int] = dict.fromkeys(target_ids, 0)
+        fast_at_replies: dict[str, int] = dict.fromkeys(target_ids, 0)
+        pending_at_ts: dict[str, list[int]] = {u: [] for u in target_ids}
+        tail_counters: dict[str, Counter[str]] = {u: Counter() for u in target_ids}
+        valid_tail_counts: dict[str, int] = dict.fromkeys(target_ids, 0)
+        active_hours: dict[str, set[int]] = {u: set() for u in target_ids}
+        late_night_counts: dict[str, int] = dict.fromkeys(target_ids, 0)
+        slash_cmd_replies: dict[str, int] = dict.fromkeys(target_ids, 0)
+
+        last_cmd_ts: int | None = None
+        last_cmd_uid: str = ""
+        cmd_replied_users: set[str] = set()
+
+        for row in rows:
+            role = str(row["role"])
+            uid = str(row["user_id"] or "").strip()
+            content = str(row["content"] or "")
+            ts = int(row["created_at"])
+
+            if role == "user" and uid in target_set:
+                msg_counts[uid] += 1
+                dt = (
+                    datetime.fromtimestamp(ts, tz=tz)
+                    if tz is not None
+                    else datetime.fromtimestamp(ts)
+                )
+                active_hours[uid].add(dt.hour)
+                if 1 <= dt.hour <= 5:
+                    late_night_counts[uid] += 1
+
+                # Match pending @-mentions targeting this user within <= 15s.
+                pend = pending_at_ts[uid]
+                if pend:
+                    matched = sum(
+                        1
+                        for trig_ts in pend
+                        if 0 <= (ts - trig_ts) <= _FAST_REPLY_WINDOW_SEC
+                    )
+                    if matched:
+                        fast_at_replies[uid] += matched
+                    pend.clear()
+
+                # Match fast reply after a / or # command by someone else.
+                if (
+                    last_cmd_ts is not None
+                    and uid != last_cmd_uid
+                    and uid not in cmd_replied_users
+                    and 0 <= (ts - last_cmd_ts) <= _FAST_REPLY_WINDOW_SEC
+                ):
+                    slash_cmd_replies[uid] += 1
+                    cmd_replied_users.add(uid)
+
+                # Extract last substantive character after stripping tags & punctuation.
+                stripped_tags = _BRACKET_TAG_RE.sub("", content)
+                cleaned_tail = stripped_tags.strip(_TAIL_PUNCT_STRIP_CHARS)
+                if cleaned_tail:
+                    valid_tail_counts[uid] += 1
+                    tail_counters[uid][cleaned_tail[-1]] += 1
+
+            # Record @-mentions targeting any monitored user from another speaker.
+            if content:
+                mentioned_in_msg: set[str] = set()
+                for m in _AT_MENTION_QQ_RE.finditer(content):
+                    mentioned_uid = m.group(1) or m.group(2)
+                    if (
+                        mentioned_uid
+                        and mentioned_uid in target_set
+                        and mentioned_uid != uid
+                    ):
+                        mentioned_in_msg.add(mentioned_uid)
+                for mentioned_uid in mentioned_in_msg:
+                    at_triggers[mentioned_uid] += 1
+                    pending_at_ts[mentioned_uid].append(ts)
+
+                # Track latest / or # command trigger message.
+                if role == "user":
+                    cmd_body = _BRACKET_TAG_RE.sub("", content).strip()
+                    if cmd_body.startswith(("/", "#")) and len(cmd_body) >= 2:
+                        last_cmd_ts = ts
+                        last_cmd_uid = uid
+                        cmd_replied_users.clear()
+
+        result: dict[str, dict[str, Any]] = {}
+        for uid in target_ids:
+            count = msg_counts[uid]
+            if count < 3:
+                continue
+            trig = at_triggers[uid]
+            fast_rate = round(fast_at_replies[uid] / trig, 3) if trig > 0 else 0.0
+            stat: dict[str, Any] = {
+                "msg_count": count,
+                "at_trigger_count": trig,
+                "fast_at_reply_rate": fast_rate,
+                "active_hours_span": len(active_hours[uid]),
+                "late_night_msgs": late_night_counts[uid],
+                "slash_cmd_reply_count": slash_cmd_replies[uid],
+            }
+            valid_n = valid_tail_counts[uid]
+            if valid_n >= 5 and tail_counters[uid]:
+                top_char, top_cnt = tail_counters[uid].most_common(1)[0]
+                ratio = round(top_cnt / valid_n, 3)
+                if ratio >= 0.4:
+                    stat["top_tail_char"] = top_char
+                    stat["top_tail_ratio"] = ratio
+            result[uid] = stat
+        return result
 
     async def cleanup_expired_messages(
         self,

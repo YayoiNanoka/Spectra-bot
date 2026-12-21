@@ -4561,3 +4561,57 @@ body.is-chat-resizing {
   border: 1px solid var(--accent);
   font-weight: 600;
 }
+
+.bot-identity-badge {
+  background: color-mix(in srgb, var(--warning) 18%, transparent);
+  color: var(--warning);
+  border: 1px solid color-mix(in srgb, var(--warning) 55%, transparent);
+  font-weight: 600;
+}
+
+.bot-locked-badge {
+  background: var(--bg-input);
+  color: var(--text-muted);
+  border: 1px solid var(--border);
+}
+
+.bot-status-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  font-size: 12px;
+}
+
+.bot-status-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.bot-status-label {
+  font-weight: 600;
+  color: var(--text);
+}
+
+.bot-status-reason {
+  color: var(--text-muted);
+  line-height: 1.4;
+  word-break: break-word;
+}
+
+.bot-status-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.bot-status-msg {
+  color: var(--text-muted);
+  font-size: 11px;
+}

@@ -357,6 +357,7 @@ def build_director_user_payload(
     pending_messages: Sequence[Mapping[str, Any]] = (),
     just_sent_self_replies: Sequence[Mapping[str, Any]] = (),
     active_other_members: Sequence[str] = (),
+    active_other_bots: Sequence[str] = (),
     extra_context: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Assemble the compact Stage-3 dynamic JSON payload for the final ``user`` turn."""
@@ -371,6 +372,12 @@ def build_director_user_payload(
         out["active_other_members"] = [
             s for s in (str(x or "").strip() for x in active_other_members) if s
         ]
+    if active_other_bots:
+        out["active_other_bots"] = list(
+            dict.fromkeys(
+                s for s in (str(x or "").strip() for x in active_other_bots) if s
+            )
+        )
     if just_sent_self_replies:
         out["just_sent_self_replies"] = [dict(r) for r in just_sent_self_replies]
     if unassigned_messages:
@@ -581,6 +588,7 @@ class DirectorClient:
         pending_messages: Sequence[Mapping[str, Any]] = (),
         just_sent_self_replies: Sequence[Mapping[str, Any]] = (),
         active_other_members: Sequence[str] = (),
+        active_other_bots: Sequence[str] = (),
         extra_context: Mapping[str, Any] | None = None,
         session_key: str | None = None,
         tz: ZoneInfo | None = None,
@@ -613,6 +621,7 @@ class DirectorClient:
             pending_messages=pending_messages,
             just_sent_self_replies=just_sent_self_replies,
             active_other_members=active_other_members,
+            active_other_bots=active_other_bots,
             extra_context=extra_context,
         )
         try:

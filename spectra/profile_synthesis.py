@@ -337,12 +337,16 @@ class ProfileSynthesisManager:
             if o.user_id:
                 u_map.setdefault(o.user_id, []).append(o)
         sel_users, sel_uids, obs_als, done_ids = [], set(), {}, [o.id for o in g_obs]
+        user_bot_meta: dict[str, tuple[bool, bool]] = {}
         for uid, uo in u_map.items():
             pub = await self._mem.get_public_user_profile(uid)
             existing_brief = _extract_public_brief_text(pub) if pub else ""
             min_uo = m.min_user_observations_for_profile
             if not force and not existing_brief and len(uo) < min_uo:
                 continue
+            is_bot = bool(pub.is_bot) if pub else False
+            is_bot_locked = bool(pub.is_bot_locked) if pub else False
+            user_bot_meta[uid] = (is_bot, is_bot_locked)
             sel_uids.add(uid)
             obs_als[uid] = [a for o in uo for a in o.aliases]
             sel_users.append(
@@ -354,6 +358,8 @@ class ProfileSynthesisManager:
                     "current_affinity_tier": await self._resolve_affinity_tier_label(
                         uid
                     ),
+                    "is_bot": is_bot,
+                    "is_bot_locked": is_bot_locked,
                     "observations": [o.note for o in uo],
                 }
             )
@@ -432,12 +438,21 @@ class ProfileSynthesisManager:
                     await self._mem.upsert_user_brief_profile(
                         nuid, bt, add_aliases=als, last_msg_id=max_id, now=now_ts
                     )
-                    await self._apply_affinity_delta(
-                        nuid,
-                        item.get("affinity_delta"),
-                        now_ts,
-                        daily_applied=daily_applied,
-                    )
+                    was_bot, is_bot_locked = user_bot_meta.get(nuid, (False, False))
+                    demoted = False
+                    if (
+                        item.get("demote_from_bot") is True
+                        and was_bot
+                        and not is_bot_locked
+                    ):
+                        demoted = await self._mem.clear_bot_evidence(nuid, now=now_ts)
+                    if not was_bot or demoted:
+                        await self._apply_affinity_delta(
+                            nuid,
+                            item.get("affinity_delta"),
+                            now_ts,
+                            daily_applied=daily_applied,
+                        )
                     done_ids.extend(o.id for o in u_map[nuid])
                     bu += 1
         if not has_gp and bu == 0:

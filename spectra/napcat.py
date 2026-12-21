@@ -36,6 +36,7 @@ _DEFAULT_SEGMENTED_REGEX = r".*?[。？！~…]+|.+$"
 _DEFAULT_INTERVAL = (1.5, 3.5)
 _DEFAULT_LOG_BASE = 2.6
 _MEMBER_CACHE_MAX_SIZE = 4096
+_MEMBER_ROBOT_CACHE_TTL_SEC = 86400.0
 _REPLY_SUMMARY_MAX_LEN = 200
 _REPLY_LOCAL_SUMMARY_MAX_LEN = 180
 _REPLY_CACHE_DOWNLOAD_TIMEOUT_SEC = 2.0
@@ -225,6 +226,25 @@ class InboundMessage:
     reply_to_message_id: str | None = None
     is_pure_sticker: bool = False
     vision_call_ids: tuple[int, ...] = ()
+
+
+def _parse_is_robot_flag(info: Mapping[str, Any] | None) -> bool | None:
+    """Extract NapCat's optional ``is_robot`` boolean flag from member info."""
+    if not isinstance(info, Mapping) or "is_robot" not in info:
+        return None
+    raw = info.get("is_robot")
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str):
+        norm = raw.strip().lower()
+        if norm == "true":
+            return True
+        if norm == "false":
+            return False
+        return None
+    if isinstance(raw, int) and raw in (0, 1):
+        return bool(raw)
+    return None
 
 
 def _extract_inner_summary(summary: str) -> str:
@@ -654,6 +674,9 @@ class NapCatAdapter:
             api_timeout_sec=60,
         )
         self._member_cache: OrderedDict[tuple[str, str], str] = OrderedDict()
+        self._member_robot_cache: OrderedDict[
+            tuple[str, str], tuple[bool | None, float]
+        ] = OrderedDict()
         self._group_name_cache: OrderedDict[str, str] = OrderedDict()
         self._user_name_cache: OrderedDict[str, str] = OrderedDict()
         self._self_muted_groups: dict[str, GroupMuteState] = {}
@@ -798,6 +821,87 @@ class NapCatAdapter:
         while len(self._member_cache) > _MEMBER_CACHE_MAX_SIZE:
             self._member_cache.popitem(last=False)
 
+    def _cache_member_robot(
+        self,
+        group_id: str,
+        user_id: str,
+        is_robot: bool | None,
+        *,
+        now: float | None = None,
+    ) -> None:
+        key = (str(group_id).strip(), str(user_id).strip())
+        if not key[0] or not key[1]:
+            return
+        cur = time.monotonic() if now is None else float(now)
+        self._member_robot_cache[key] = (is_robot, cur + _MEMBER_ROBOT_CACHE_TTL_SEC)
+        self._member_robot_cache.move_to_end(key)
+        while len(self._member_robot_cache) > _MEMBER_CACHE_MAX_SIZE:
+            self._member_robot_cache.popitem(last=False)
+
+    def get_cached_member_is_robot(
+        self,
+        group_id: str | None,
+        user_id: str,
+        *,
+        now: float | None = None,
+    ) -> tuple[bool, bool | None]:
+        """Return ``(hit, is_robot)`` from the 24h in-memory TTL cache."""
+        if group_id is None:
+            return False, None
+        key = (str(group_id).strip(), str(user_id).strip())
+        if not key[0] or not key[1]:
+            return False, None
+        entry = self._member_robot_cache.get(key)
+        if entry is None:
+            return False, None
+        val, expires_at = entry
+        cur = time.monotonic() if now is None else float(now)
+        if expires_at <= cur:
+            self._member_robot_cache.pop(key, None)
+            return False, None
+        self._member_robot_cache.move_to_end(key)
+        return True, val
+
+    async def probe_member_is_robot(
+        self,
+        group_id: str | None,
+        user_id: str,
+        *,
+        self_id: str | None = None,
+    ) -> bool | None:
+        """Return cached or live ``is_robot`` flag via ``get_group_member_info``."""
+        if group_id is None:
+            return None
+        gid = str(group_id).strip()
+        uid = str(user_id).strip()
+        if not gid or not uid:
+            return None
+        hit, cached_val = self.get_cached_member_is_robot(gid, uid)
+        if hit:
+            return cached_val
+        _, routing = self._build_routing(self_id or self._last_self_id)
+        try:
+            info = await self._call_action(
+                "get_group_member_info",
+                group_id=_maybe_int(gid),
+                user_id=_maybe_int(uid),
+                no_cache=False,
+                **routing,
+            )
+        except Exception as exc:
+            logger.debug(
+                "Failed to probe member is_robot for (%s, %s): %s", gid, uid, exc
+            )
+            return None
+        if not isinstance(info, Mapping):
+            return None
+        name = str(info.get("card") or info.get("nickname") or "").strip()
+        if name and (gid, uid) not in self._member_cache:
+            self._cache_member_name(gid, uid, name)
+        parsed = _parse_is_robot_flag(info)
+        self._cache_member_robot(gid, uid, parsed)
+        return parsed
+
     def get_cached_member_name(
         self,
         group_id: str | None,
@@ -842,6 +946,7 @@ class NapCatAdapter:
 
         if not isinstance(info, Mapping):
             return None
+        self._cache_member_robot(group_id, qq, _parse_is_robot_flag(info))
         name = str(info.get("card") or info.get("nickname") or "").strip()
         if not name:
             return None
