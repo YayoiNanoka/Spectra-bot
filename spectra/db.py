@@ -220,6 +220,13 @@ class Transaction:
             )
 
 
+def build_readonly_sqlite_uri(db_path: Path, *, immutable: bool = False) -> str:
+    """Build a read-only SQLite file URI with optional ``immutable=1``."""
+    base = db_path.resolve().as_uri()
+    suffix = "mode=ro&immutable=1" if immutable else "mode=ro"
+    return f"{base}?{suffix}"
+
+
 class Database:
     """Async SQLite connection wrapper with reader-writer isolation and migrations.
 
@@ -235,9 +242,22 @@ class Database:
             in-memory database.
     """
 
-    def __init__(self, db_path: Path | str) -> None:
+    def __init__(
+        self,
+        db_path: Path | str,
+        *,
+        read_only: bool = False,
+        immutable: bool = False,
+    ) -> None:
         self._is_memory = str(db_path) == ":memory:"
         self._db_path = Path(db_path)
+        self._read_only = bool(read_only)
+        self._immutable = bool(immutable) if self._read_only else False
+        self._sqlite_uri: str | None = (
+            build_readonly_sqlite_uri(self._db_path, immutable=self._immutable)
+            if self._read_only and not self._is_memory
+            else None
+        )
         self._conn: aiosqlite.Connection | None = None
         self._write_lock = asyncio.Lock()
         self._can_read = asyncio.Event()
@@ -250,6 +270,16 @@ class Database:
     def db_path(self) -> Path:
         """Return the configured database path."""
         return self._db_path
+
+    @property
+    def read_only(self) -> bool:
+        """Return whether this database is opened in read-only mode."""
+        return self._read_only
+
+    @property
+    def sqlite_uri(self) -> str | None:
+        """Return the read-only SQLite URI when opened in read-only mode."""
+        return self._sqlite_uri
 
     def _require_conn(self) -> aiosqlite.Connection:
         if self._conn is None:
@@ -300,6 +330,22 @@ class Database:
             return
         async with self._exclusive_guard():
             if self._conn is not None:
+                return
+            if self._read_only and self._sqlite_uri is not None:
+                conn = await aiosqlite.connect(
+                    self._sqlite_uri, uri=True, isolation_level=None
+                )
+                try:
+                    conn.row_factory = aiosqlite.Row
+                    async with conn.execute("PRAGMA query_only=ON"):
+                        pass
+                    if not self._immutable:
+                        async with conn.execute("PRAGMA busy_timeout=5000"):
+                            pass
+                except BaseException:
+                    await conn.close()
+                    raise
+                self._conn = conn
                 return
             if not self._is_memory:
                 await asyncio.to_thread(

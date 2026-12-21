@@ -11,10 +11,13 @@ import ipaddress
 import json
 import logging
 import re
+import shutil
 import socket
 import sqlite3
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
 from datetime import date, datetime
 from html import escape as html_escape
 from pathlib import Path
@@ -28,7 +31,7 @@ from hypercorn.config import Config as HypercornConfig
 from hypercorn.config import Sockets
 from hypercorn.logging import Logger as HypercornLogger
 from pydantic import ValidationError
-from quart import Quart, Response, jsonify, request
+from quart import Quart, Response, g, jsonify, request
 
 from spectra.affinity import make_affinity_snapshot
 from spectra.character_detective import CharacterDetective, DetectiveRequest
@@ -45,7 +48,7 @@ from spectra.config import (
     load_config,
     save_config,
 )
-from spectra.db import Database
+from spectra.db import Database, build_readonly_sqlite_uri
 from spectra.diary import (
     DailyDiaryRecord,
     DiaryManager,
@@ -54,6 +57,13 @@ from spectra.diary import (
     diary_date_for_dt,
 )
 from spectra.embedding import EmbeddingClient
+from spectra.eval_replay import (
+    inspect_run,
+    list_datasets,
+    list_runs,
+    resolve_eval_subdir,
+    validate_eval_id,
+)
 from spectra.kb import VALID_BASES, KnowledgeBase
 from spectra.log_system import RingBufferLogHandler, read_log_file_tail, redact_secrets
 from spectra.memory import MemoryStore
@@ -73,6 +83,7 @@ from spectra.personas import (
 from spectra.qrcode_gen import render_qr_png
 from spectra.sessions import SessionStore
 from spectra.stickers import StickerRecord, StickerStore
+from spectra.topics import TopicStore
 from spectra.trace import TracePayloadStore, read_recent_traces
 from spectra.usage import (
     VALID_USAGE_KINDS,
@@ -950,6 +961,358 @@ def _resolve_relative_path(raw_path: Path, base_dir: Path) -> Path:
     return raw_path if raw_path.is_absolute() else (base_dir / raw_path)
 
 
+_SEALED_REPLAY_STATUSES: frozenset[str] = frozenset(
+    {"completed", "failed", "cancelled"}
+)
+
+
+def _load_replay_group_names(
+    meta: dict[str, Any],
+    eval_dir: Path,
+) -> dict[str, str]:
+    """Extract read-only group_id -> group_name mapping for a replay run.
+
+    Priority:
+    1. ``meta["groups"]`` (supports both ``[{group_id, group_name}, ...]`` and
+       ``{group_id: group_name}``).
+    2. Fallback to ``datasets/<dataset_id>/dataset.db`` ``dataset_groups`` table.
+    """
+    groups: dict[str, str] = {}
+    raw_groups = meta.get("groups")
+    if isinstance(raw_groups, dict):
+        for k, v in raw_groups.items():
+            gid = str(k or "").strip()
+            gname = str(v or "").strip()
+            if gid and gname:
+                groups[gid] = gname
+    elif isinstance(raw_groups, list):
+        for item in raw_groups:
+            if isinstance(item, dict):
+                gid = str(item.get("group_id") or "").strip()
+                gname = str(item.get("group_name") or "").strip()
+                if gid and gname:
+                    groups[gid] = gname
+
+    dataset_id = str(meta.get("dataset_id") or "").strip()
+    if dataset_id:
+        try:
+            ds_dir = resolve_eval_subdir(eval_dir, "datasets", dataset_id)
+        except ValueError:
+            ds_dir = None
+        if ds_dir is not None:
+            ds_db = ds_dir / "dataset.db"
+            if ds_db.is_file():
+                conn: sqlite3.Connection | None = None
+                try:
+                    uri = build_readonly_sqlite_uri(ds_db, immutable=True)
+                    conn = sqlite3.connect(uri, uri=True, check_same_thread=False)
+                    rows = conn.execute(
+                        "SELECT group_id, group_name FROM dataset_groups"
+                    ).fetchall()
+                    for row in rows:
+                        gid = str(row[0] or "").strip()
+                        gname = str(row[1] or "").strip()
+                        if gid and gname and not groups.get(gid):
+                            groups[gid] = gname
+                except sqlite3.Error:
+                    pass
+                finally:
+                    if conn is not None:
+                        conn.close()
+    return groups
+
+
+def _replay_file_fingerprint(
+    replay_db_path: Path,
+    meta_path: Path,
+) -> tuple[int, int, int, int, int, int]:
+    """Return ``(ino, mtime_ns, size)`` for ``replay.db`` and ``meta.json``."""
+    db_st = replay_db_path.stat()
+    meta_st = meta_path.stat()
+    return (
+        db_st.st_ino,
+        db_st.st_mtime_ns,
+        db_st.st_size,
+        meta_st.st_ino,
+        meta_st.st_mtime_ns,
+        meta_st.st_size,
+    )
+
+
+@dataclass(slots=True)
+class ReplayRunHandle:
+    """Isolated read-only store bundle for a single offline replay run."""
+
+    run_id: str
+    run_dir: Path
+    replay_db_path: Path
+    meta: dict[str, Any]
+    immutable: bool
+    file_fingerprint: tuple[int, int, int, int, int, int]
+    db: Database
+    message_store: MessageStore
+    session_store: SessionStore
+    topic_store: TopicStore
+    trace_payload_store: TracePayloadStore
+    model_call_store: ModelCallStore
+    memory_store: MemoryStore
+    kb_store: KnowledgeBase
+    diary_store: DiaryStore
+    sticker_store: StickerStore
+    group_names: dict[str, str]
+    dataset_media_cache_dir: Path | None
+    _active_refs: int = 0
+    _pending_close: bool = False
+    _closed: bool = False
+    _closed_event: asyncio.Event = field(default_factory=asyncio.Event)
+
+    async def close(self) -> None:
+        """Idempotently close all underlying SQLite connections for this handle."""
+        if self._closed:
+            self._closed_event.set()
+            return
+        self._closed = True
+        try:
+            self.model_call_store.close()
+            await self.db.close()
+        finally:
+            self._closed_event.set()
+
+
+class ReplayRunRegistry:
+    """Bounded LRU registry of read-only :class:`ReplayRunHandle` instances."""
+
+    def __init__(self, *, max_open: int = 4) -> None:
+        self._max_open = max(1, int(max_open))
+        self._lock = asyncio.Lock()
+        self._handles: OrderedDict[str, ReplayRunHandle] = OrderedDict()
+        self._draining: dict[str, list[ReplayRunHandle]] = {}
+
+    @property
+    def max_open(self) -> int:
+        return self._max_open
+
+    @property
+    def open_run_ids(self) -> list[str]:
+        return list(self._handles.keys())
+
+    async def _checkout(
+        self,
+        run_id: str,
+        *,
+        eval_dir: Path,
+        app_config: AppConfig,
+        hold_ref: bool,
+    ) -> ReplayRunHandle:
+        safe_id = validate_eval_id(run_id)
+        run_dir = resolve_eval_subdir(eval_dir, "runs", safe_id)
+        meta_path = run_dir / "meta.json"
+        replay_db_path = run_dir / "replay.db"
+        if (
+            not run_dir.is_dir()
+            or not meta_path.is_file()
+            or not replay_db_path.is_file()
+        ):
+            raise FileNotFoundError(f"Replay run not found: {safe_id}")
+
+        try:
+            current_fp = await asyncio.to_thread(
+                _replay_file_fingerprint, replay_db_path, meta_path
+            )
+        except OSError as exc:
+            raise FileNotFoundError(f"Replay run not found: {safe_id}") from exc
+
+        to_close: list[ReplayRunHandle] = []
+        async with self._lock:
+            existing = self._handles.get(safe_id)
+            if existing is not None:
+                if (
+                    existing.replay_db_path == replay_db_path
+                    and existing.file_fingerprint == current_fp
+                ):
+                    if hold_ref:
+                        existing._active_refs += 1
+                    self._handles.move_to_end(safe_id)
+                    return existing
+                # File fingerprint changed (status transition, meta update, or
+                # CLI --overwrite replacing inode): rotate handle safely.
+                self._handles.pop(safe_id, None)
+                existing._pending_close = True
+                if existing._active_refs == 0:
+                    to_close.append(existing)
+                else:
+                    self._draining.setdefault(safe_id, []).append(existing)
+
+            meta = await asyncio.to_thread(inspect_run, safe_id, eval_dir=eval_dir)
+            status = str(meta.get("status") or "").strip().lower()
+            immutable = status in _SEALED_REPLAY_STATUSES
+
+            group_names = await asyncio.to_thread(
+                _load_replay_group_names, meta, eval_dir
+            )
+            dataset_media_cache_dir: Path | None = None
+            dataset_id = str(meta.get("dataset_id") or "").strip()
+            if dataset_id:
+                try:
+                    ds_dir = resolve_eval_subdir(eval_dir, "datasets", dataset_id)
+                    candidate = ds_dir / "media_cache"
+                    if candidate.is_dir():
+                        dataset_media_cache_dir = candidate
+                except ValueError:
+                    dataset_media_cache_dir = None
+
+            db = Database(replay_db_path, read_only=True, immutable=immutable)
+            await db.connect()
+            try:
+                msg_store = MessageStore(db)
+                sess_store = SessionStore(db, msg_store, app_config.session)
+                topic_store = TopicStore(db)
+                tp_store = TracePayloadStore(db)
+                mc_store = await asyncio.to_thread(
+                    ModelCallStore,
+                    replay_db_path,
+                    read_only=True,
+                    immutable=immutable,
+                )
+                mem_store = MemoryStore(db, app_config.memory)
+                kb_store = KnowledgeBase(db, app_config.kb)
+                diary_store = DiaryStore(db, app_config)
+                sticker_store = StickerStore(db, app_config.stickers)
+            except BaseException:
+                await db.close()
+                raise
+
+            handle = ReplayRunHandle(
+                run_id=safe_id,
+                run_dir=run_dir,
+                replay_db_path=replay_db_path,
+                meta=meta,
+                immutable=immutable,
+                file_fingerprint=current_fp,
+                db=db,
+                message_store=msg_store,
+                session_store=sess_store,
+                topic_store=topic_store,
+                trace_payload_store=tp_store,
+                model_call_store=mc_store,
+                memory_store=mem_store,
+                kb_store=kb_store,
+                diary_store=diary_store,
+                sticker_store=sticker_store,
+                group_names=group_names,
+                dataset_media_cache_dir=dataset_media_cache_dir,
+                _active_refs=1 if hold_ref else 0,
+            )
+            self._handles[safe_id] = handle
+            self._handles.move_to_end(safe_id)
+            while len(self._handles) > self._max_open:
+                ev_id, evicted = self._handles.popitem(last=False)
+                evicted._pending_close = True
+                if evicted._active_refs == 0:
+                    to_close.append(evicted)
+                else:
+                    self._draining.setdefault(ev_id, []).append(evicted)
+
+        for old in to_close:
+            await old.close()
+        return handle
+
+    async def _release(self, handle: ReplayRunHandle) -> None:
+        should_close = False
+        async with self._lock:
+            handle._active_refs = max(0, handle._active_refs - 1)
+            if (
+                handle._pending_close
+                and handle._active_refs == 0
+                and not handle._closed
+            ):
+                should_close = True
+        if should_close:
+            await handle.close()
+            async with self._lock:
+                bucket = self._draining.get(handle.run_id)
+                if bucket is not None:
+                    self._draining[handle.run_id] = [
+                        h for h in bucket if h is not handle
+                    ]
+                    if not self._draining[handle.run_id]:
+                        self._draining.pop(handle.run_id, None)
+
+    @asynccontextmanager
+    async def acquire(
+        self,
+        run_id: str,
+        *,
+        eval_dir: Path,
+        app_config: AppConfig,
+    ) -> AsyncIterator[ReplayRunHandle]:
+        """Borrow a reference-counted read-only handle safe against LRU eviction."""
+        handle = await self._checkout(
+            run_id,
+            eval_dir=eval_dir,
+            app_config=app_config,
+            hold_ref=True,
+        )
+        try:
+            yield handle
+        finally:
+            await self._release(handle)
+
+    async def get(
+        self,
+        run_id: str,
+        *,
+        eval_dir: Path,
+        app_config: AppConfig,
+    ) -> ReplayRunHandle:
+        """Return a cached or newly opened read-only handle for ``run_id``."""
+        return await self._checkout(
+            run_id,
+            eval_dir=eval_dir,
+            app_config=app_config,
+            hold_ref=False,
+        )
+
+    async def evict(self, run_id: str) -> None:
+        """Remove ``run_id`` from the cache and wait until all handles are closed."""
+        to_close: list[ReplayRunHandle] = []
+        to_wait: list[ReplayRunHandle] = []
+        async with self._lock:
+            handle = self._handles.pop(run_id, None)
+            if handle is not None:
+                handle._pending_close = True
+                if handle._active_refs == 0:
+                    to_close.append(handle)
+                else:
+                    self._draining.setdefault(run_id, []).append(handle)
+            for draining in self._draining.get(run_id, ()):
+                to_wait.append(draining)
+        for h in to_close:
+            await h.close()
+        for h in to_wait:
+            await h._closed_event.wait()
+
+    async def close_all(self) -> None:
+        """Evict and close every open replay handle, waiting for active borrows."""
+        to_close: list[ReplayRunHandle] = []
+        to_wait: list[ReplayRunHandle] = []
+        async with self._lock:
+            handles = list(self._handles.values())
+            self._handles.clear()
+            for handle in handles:
+                handle._pending_close = True
+                if handle._active_refs == 0:
+                    to_close.append(handle)
+                else:
+                    self._draining.setdefault(handle.run_id, []).append(handle)
+            for bucket in self._draining.values():
+                to_wait.extend(bucket)
+        for handle in to_close:
+            await handle.close()
+        for handle in to_wait:
+            await handle._closed_event.wait()
+
+
 def _load_persona_storage_paths(config_path: Path) -> tuple[Path, Path]:
     """Resolve SQLite DB path and prompts directory for standalone WebUI mode."""
     base_dir = config_path.parent
@@ -1257,6 +1620,7 @@ def create_webui_app(
     owner_channel: OwnerChannel | None = None,
     log_buffer: RingBufferLogHandler | None = None,
     media_cache_dir: Path | None = None,
+    eval_dir: Path | str | None = None,
     on_config_saved: Callable[[AppConfig], Awaitable[None]] | None = None,
     bind_host: str | None = None,
     allowed_import_roots: Sequence[Path | str] | None = None,
@@ -1279,6 +1643,8 @@ def create_webui_app(
         Configured :class:`quart.Quart` ASGI application.
     """
     resolved_config_path = Path(config_path)
+    explicit_eval_dir = Path(eval_dir) if eval_dir is not None else None
+    replay_registry = ReplayRunRegistry(max_open=4)
     effective_bind_host = webui_config.host if bind_host is None else bind_host
     expected_token = webui_config.auth_token.strip()
     auth_required = bool(expected_token)
@@ -1322,6 +1688,84 @@ def create_webui_app(
     app = Quart(__name__, static_folder=None)
     app.config["MAX_CONTENT_LENGTH"] = max_body_bytes
     app.config["JSON_SORT_KEYS"] = False
+    app.config["replay_registry"] = replay_registry
+
+    async def _resolve_eval_dir() -> Path:
+        if explicit_eval_dir is not None:
+            return explicit_eval_dir
+        for st in (
+            message_store,
+            session_store,
+            memory_store,
+            trace_payload_store,
+            owned_message_store,
+            owned_memory_store,
+        ):
+            st_db = getattr(st, "_db", None)
+            st_path = getattr(st_db, "db_path", None)
+            if isinstance(st_path, Path) and str(st_path) != ":memory:":
+                return st_path.parent / "eval"
+        if owned_db is not None and str(owned_db.db_path) != ":memory:":
+            return owned_db.db_path.parent / "eval"
+        cfg = await asyncio.to_thread(
+            _load_standalone_app_config,
+            resolved_config_path,
+        )
+        db_path = _resolve_relative_path(cfg.db.path, resolved_config_path.parent)
+        return db_path.parent / "eval"
+
+    async def _resolve_replay_handle(
+        *,
+        cfg: AppConfig | None = None,
+    ) -> tuple[ReplayRunHandle | None, tuple[Response, int] | None]:
+        raw_run_id = request.args.get("run_id", "").strip()
+        if not raw_run_id:
+            return None, None
+        try:
+            safe_id = validate_eval_id(raw_run_id)
+        except ValueError:
+            return None, _json_err(400, "Bad Request", f"无效的 run_id：{raw_run_id}")
+        target_eval_dir = await _resolve_eval_dir()
+        resolved_cfg = (
+            cfg
+            if cfg is not None
+            else await asyncio.to_thread(
+                _load_standalone_app_config,
+                resolved_config_path,
+            )
+        )
+        try:
+            handle = await replay_registry._checkout(
+                safe_id,
+                eval_dir=target_eval_dir,
+                app_config=resolved_cfg,
+                hold_ref=True,
+            )
+        except ValueError as exc:
+            return None, _json_err(400, "Bad Request", str(exc))
+        except FileNotFoundError:
+            return None, _json_err(404, "Not Found", f"未找到回放记录：{safe_id}")
+        acquired: list[ReplayRunHandle] | None = getattr(
+            g, "_acquired_replay_handles", None
+        )
+        if acquired is None:
+            acquired = []
+            g._acquired_replay_handles = acquired
+        acquired.append(handle)
+        return handle, None
+
+    @app.teardown_request
+    async def _release_request_replay_handles(
+        _exc: BaseException | None,
+    ) -> None:
+        acquired: list[ReplayRunHandle] | None = getattr(
+            g, "_acquired_replay_handles", None
+        )
+        if not acquired:
+            return
+        g._acquired_replay_handles = []
+        for handle in acquired:
+            await replay_registry._release(handle)
 
     async def _ensure_owned_db(db_path: Path) -> Database:
         nonlocal owned_db
@@ -1802,6 +2246,7 @@ def create_webui_app(
             owned_persona_store = None
             owned_db = None
             avatar_cache.clear()
+        await replay_registry.close_all()
         if mc_store is not None:
             mc_store.close()
         if nc_webui is not None:
@@ -1874,6 +2319,23 @@ def create_webui_app(
                 ),
                 403,
             )
+        return None
+
+    @app.before_request
+    async def _guard_replay_read_only_writes() -> tuple[Response, int] | None:
+        if request.method not in {"POST", "PUT", "PATCH", "DELETE"}:
+            return None
+        path = request.path or ""
+        if not path.startswith("/api/") or path.startswith("/api/eval/"):
+            return None
+        if not _is_authenticated():
+            return None
+        if request.args.get("run_id", "").strip():
+            return _json_err(403, "Forbidden", "回放只读模式禁止修改数据。")
+        if request.is_json:
+            body = await request.get_json(silent=True)
+            if isinstance(body, dict) and str(body.get("run_id") or "").strip():
+                return _json_err(403, "Forbidden", "回放只读模式禁止修改数据。")
         return None
 
     def _forbidden_cross_origin() -> tuple[Response, int]:
@@ -2464,7 +2926,14 @@ def create_webui_app(
         denied = _check_auth()
         if denied is not None:
             return denied
-        store = await _get_sticker_store()
+        replay_handle, replay_err = await _resolve_replay_handle()
+        if replay_err is not None:
+            return replay_err
+        store = (
+            replay_handle.sticker_store
+            if replay_handle is not None
+            else await _get_sticker_store()
+        )
         rec = await store.get_sticker(sticker_id)
         if rec is None:
             return (
@@ -2478,9 +2947,10 @@ def create_webui_app(
             cfg = await asyncio.to_thread(
                 _load_standalone_app_config, resolved_config_path
             )
-            fallback_dir = _resolve_relative_path(
-                cfg.stickers.storage_dir, resolved_config_path.parent
-            )
+            fallback_dir = cfg.stickers.storage_dir
+        fallback_dir = _resolve_relative_path(
+            Path(fallback_dir), resolved_config_path.parent
+        )
         raw_bytes = await asyncio.to_thread(
             _read_sticker_bytes, Path(rec.file_path), fallback_dir
         )
@@ -2783,17 +3253,25 @@ def create_webui_app(
                 400,
             )
         limit = max(1, min(90, limit))
-        store = await _get_diary_store()
-        rows = await store.list_recent_daily_diaries(limit=limit)
-        return (
-            jsonify(
-                {
-                    "diaries": [_serialize_daily_summary(r) for r in rows],
-                    "can_generate": diary_manager is not None,
-                }
-            ),
-            200,
+        replay_handle, replay_err = await _resolve_replay_handle()
+        if replay_err is not None:
+            return replay_err
+        store = (
+            replay_handle.diary_store
+            if replay_handle is not None
+            else await _get_diary_store()
         )
+        rows = await store.list_recent_daily_diaries(limit=limit)
+        payload: dict[str, Any] = {
+            "diaries": [_serialize_daily_summary(r) for r in rows],
+            "can_generate": (
+                False if replay_handle is not None else diary_manager is not None
+            ),
+        }
+        if replay_handle is not None:
+            payload["read_only"] = True
+            payload["run_id"] = replay_handle.run_id
+        return jsonify(payload), 200
 
     @app.get("/api/diaries/<diary_date>")
     async def _get_diary(diary_date: str) -> Response | tuple[Response, int]:
@@ -2811,7 +3289,14 @@ def create_webui_app(
                 ),
                 400,
             )
-        store = await _get_diary_store()
+        replay_handle, replay_err = await _resolve_replay_handle()
+        if replay_err is not None:
+            return replay_err
+        store = (
+            replay_handle.diary_store
+            if replay_handle is not None
+            else await _get_diary_store()
+        )
         daily = await store.get_daily_diary(target)
         sessions = await store.get_session_diaries(target)
         if daily is None and not sessions:
@@ -2824,17 +3309,14 @@ def create_webui_app(
                 ),
                 404,
             )
-        return (
-            jsonify(
-                {
-                    "diary": (
-                        _serialize_daily_detail(daily) if daily is not None else None
-                    ),
-                    "sessions": [_serialize_session_diary(s) for s in sessions],
-                }
-            ),
-            200,
-        )
+        payload: dict[str, Any] = {
+            "diary": (_serialize_daily_detail(daily) if daily is not None else None),
+            "sessions": [_serialize_session_diary(s) for s in sessions],
+        }
+        if replay_handle is not None:
+            payload["read_only"] = True
+            payload["run_id"] = replay_handle.run_id
+        return jsonify(payload), 200
 
     @app.post("/api/diaries/generate")
     async def _generate_diary() -> Response | tuple[Response, int]:
@@ -3344,7 +3826,14 @@ def create_webui_app(
             _load_standalone_app_config,
             resolved_config_path,
         )
-        store = await _get_memory_store()
+        replay_handle, replay_err = await _resolve_replay_handle(cfg=cfg)
+        if replay_err is not None:
+            return replay_err
+        store = (
+            replay_handle.memory_store
+            if replay_handle is not None
+            else await _get_memory_store()
+        )
         result = await store.query_webui_memories(
             status=status,
             kind=kind,
@@ -3358,27 +3847,24 @@ def create_webui_app(
         result["users"] = [
             _enrich_user_affinity(raw_u, cfg) for raw_u in (result.get("users") or ())
         ]
-        return (
-            jsonify(
-                {
-                    "enabled": cfg.memory.enabled,
-                    "affinity_config": {
-                        "enabled": aff_cfg.enabled,
-                        "min_score": aff_cfg.min_score,
-                        "max_score": aff_cfg.max_score,
-                        "default_score": aff_cfg.default_score,
-                    },
-                    "profile_limits": {
-                        "brief_max_chars": cfg.memory.user_brief_profile_max_chars,
-                        "detailed_max_chars": (
-                            cfg.memory.user_detailed_profile_max_chars
-                        ),
-                    },
-                    **result,
-                }
-            ),
-            200,
-        )
+        resp_body: dict[str, Any] = {
+            "enabled": cfg.memory.enabled,
+            "affinity_config": {
+                "enabled": aff_cfg.enabled,
+                "min_score": aff_cfg.min_score,
+                "max_score": aff_cfg.max_score,
+                "default_score": aff_cfg.default_score,
+            },
+            "profile_limits": {
+                "brief_max_chars": cfg.memory.user_brief_profile_max_chars,
+                "detailed_max_chars": (cfg.memory.user_detailed_profile_max_chars),
+            },
+            **result,
+        }
+        if replay_handle is not None:
+            resp_body["read_only"] = True
+            resp_body["run_id"] = replay_handle.run_id
+        return jsonify(resp_body), 200
 
     @app.get("/api/profiles/group/<group_id>")
     async def _get_group_profile_detail(
@@ -3390,8 +3876,17 @@ def create_webui_app(
         gid = str(group_id or "").strip()
         if not gid:
             return _json_err(400, "Bad Request", "group_id 不能为空。")
-        store = await _get_memory_store()
+        replay_handle, replay_err = await _resolve_replay_handle()
+        if replay_err is not None:
+            return replay_err
+        store = (
+            replay_handle.memory_store
+            if replay_handle is not None
+            else await _get_memory_store()
+        )
         detail = await store.get_webui_group_profile_detail(gid)
+        if replay_handle is not None:
+            detail = {**detail, "read_only": True, "run_id": replay_handle.run_id}
         return jsonify(detail), 200
 
     @app.get("/api/profiles/user/<user_id>")
@@ -3410,7 +3905,14 @@ def create_webui_app(
             _load_standalone_app_config,
             resolved_config_path,
         )
-        store = await _get_memory_store()
+        replay_handle, replay_err = await _resolve_replay_handle(cfg=cfg)
+        if replay_err is not None:
+            return replay_err
+        store = (
+            replay_handle.memory_store
+            if replay_handle is not None
+            else await _get_memory_store()
+        )
         detail = await store.get_webui_user_profile_detail(
             uid,
             scope=raw_scope,
@@ -3427,6 +3929,9 @@ def create_webui_app(
             "max_score": aff_cfg.max_score,
             "default_score": aff_cfg.default_score,
         }
+        if replay_handle is not None:
+            enriched["read_only"] = True
+            enriched["run_id"] = replay_handle.run_id
         return jsonify(enriched), 200
 
     @app.post("/api/profiles/user/<user_id>/bot-status")
@@ -3573,7 +4078,15 @@ def create_webui_app(
             limit = 100
 
         cfg = await asyncio.to_thread(_load_standalone_app_config, resolved_config_path)
-        raw_sessions = await (await _get_message_store()).list_chat_sessions(
+        replay_handle, replay_err = await _resolve_replay_handle(cfg=cfg)
+        if replay_err is not None:
+            return replay_err
+        msg_store = (
+            replay_handle.message_store
+            if replay_handle is not None
+            else await _get_message_store()
+        )
+        raw_sessions = await msg_store.list_chat_sessions(
             chat_type=chat_type, q="", limit=max(limit * 2, 200) if q else limit
         )
         bot_name = cfg.napcat.bot_name.strip() or "Spectra"
@@ -3581,6 +4094,18 @@ def create_webui_app(
         async def _resolve_name(sess: dict[str, Any]) -> str:
             is_grp = sess["chat_type"] == "group"
             tid = str(sess.get("group_id" if is_grp else "user_id") or "")
+            if replay_handle is not None:
+                if is_grp:
+                    gname = replay_handle.group_names.get(tid, "").strip()
+                    if gname:
+                        return gname
+                    return f"群 {tid}" if tid else sess["session_key"]
+                last = str(sess.get("last_sender_name") or "").strip()
+                return (
+                    last
+                    if (last and last != bot_name)
+                    else (tid or sess["session_key"])
+                )
             fn = getattr(
                 adapter, "get_group_name" if is_grp else "get_user_nickname", None
             )
@@ -3599,7 +4124,13 @@ def create_webui_app(
         names = await asyncio.gather(*(_resolve_name(s) for s in raw_sessions))
         needle, enriched = q.lower(), []
         mute_fn = (
-            getattr(adapter, "is_group_muted", None) if adapter is not None else None
+            None
+            if replay_handle is not None
+            else (
+                getattr(adapter, "is_group_muted", None)
+                if adapter is not None
+                else None
+            )
         )
         for sess, display_name in zip(raw_sessions, names, strict=True):
             gid = sess.get("group_id")
@@ -3607,8 +4138,10 @@ def create_webui_app(
                 **sess,
                 "display_name": display_name,
                 "is_muted": bool(gid and callable(mute_fn) and mute_fn(gid)),
-                "is_dry_run": bool(
-                    cfg.napcat.is_dry_run(gid) if gid else cfg.napcat.dry_run
+                "is_dry_run": (
+                    False
+                    if replay_handle is not None
+                    else bool(cfg.napcat.is_dry_run(gid) if gid else cfg.napcat.dry_run)
                 ),
             }
             if needle:
@@ -3628,7 +4161,11 @@ def create_webui_app(
             enriched.append(item)
             if len(enriched) >= limit:
                 break
-        return jsonify({"sessions": enriched, "total": len(enriched)}), 200
+        resp_body: dict[str, Any] = {"sessions": enriched, "total": len(enriched)}
+        if replay_handle is not None:
+            resp_body["read_only"] = True
+            resp_body["run_id"] = replay_handle.run_id
+        return jsonify(resp_body), 200
 
     @app.get("/api/chats/<session_key>/messages")
     async def _get_chat_messages(session_key: str) -> Response | tuple[Response, int]:
@@ -3670,8 +4207,15 @@ def create_webui_app(
         q = request.args.get("q", "").strip()
 
         cfg = await asyncio.to_thread(_load_standalone_app_config, resolved_config_path)
+        replay_handle, replay_err = await _resolve_replay_handle(cfg=cfg)
+        if replay_err is not None:
+            return replay_err
         sk = session_key.strip()
-        msg_store = await _get_message_store()
+        msg_store = (
+            replay_handle.message_store
+            if replay_handle is not None
+            else await _get_message_store()
+        )
         if after_id is not None:
             records = await msg_store.get_chat_messages_after(
                 sk, after_id, limit=limit, q=q
@@ -3733,9 +4277,12 @@ def create_webui_app(
         )
         bot_flags: dict[str, bool] = {}
         if user_uids:
-            mem_store: MemoryStore | None = memory_store or owned_memory_store
-            if mem_store is None and message_store is None:
-                mem_store = await _get_memory_store()
+            if replay_handle is not None:
+                mem_store: MemoryStore | None = replay_handle.memory_store
+            else:
+                mem_store = memory_store or owned_memory_store
+                if mem_store is None and message_store is None:
+                    mem_store = await _get_memory_store()
             if mem_store is not None and hasattr(mem_store, "get_user_bot_flags"):
                 bot_flags = await mem_store.get_user_bot_flags(user_uids)
         for m in page["messages"]:
@@ -3757,7 +4304,11 @@ def create_webui_app(
         seen_tids: set[str] = set()
         has_scope = range_max > 0 if after_id is not None else bool(msg_id_set)
         if has_scope:
-            tp_store = await _get_trace_payload_store()
+            tp_store = (
+                replay_handle.trace_payload_store
+                if replay_handle is not None
+                else await _get_trace_payload_store()
+            )
             summaries = (
                 await tp_store.list_summaries_for_session_range(
                     sk, range_min, range_max
@@ -3772,38 +4323,39 @@ def create_webui_app(
                 if tid and tid not in seen_tids:
                     seen_tids.add(tid)
                     traces.append(summary)
-            trace_path = _resolve_relative_path(
-                cfg.trace.path, resolved_config_path.parent
-            )
-            recent = await asyncio.to_thread(
-                read_recent_traces, trace_path, session_key=sk, limit=200
-            )
-            for idx, rec in enumerate(reversed(recent.get("entries") or [])):
-                if rec.get("session_key") != sk:
-                    continue
-                reply_id, batch_ids = (
-                    rec.get("reply_db_id"),
-                    rec.get("batch_db_ids") or [],
+            if replay_handle is None:
+                trace_path = _resolve_relative_path(
+                    cfg.trace.path, resolved_config_path.parent
                 )
-                if not (
-                    _matches_msg(reply_id)
-                    or (
-                        isinstance(batch_ids, list)
-                        and any(_matches_msg(m) for m in batch_ids)
-                    )
-                ):
-                    continue
-                tid = (
-                    str(rec.get("trace_id") or "").strip()
-                    or f"legacy:{rec.get('timestamp', '')}:{idx}"
+                recent = await asyncio.to_thread(
+                    read_recent_traces, trace_path, session_key=sk, limit=200
                 )
-                if tid not in seen_tids:
-                    seen_tids.add(tid)
-                    traces.append(
-                        rec
-                        if rec.get("trace_id")
-                        else {**rec, "trace_id": tid, "has_payload": False}
+                for idx, rec in enumerate(reversed(recent.get("entries") or [])):
+                    if rec.get("session_key") != sk:
+                        continue
+                    reply_id, batch_ids = (
+                        rec.get("reply_db_id"),
+                        rec.get("batch_db_ids") or [],
                     )
+                    if not (
+                        _matches_msg(reply_id)
+                        or (
+                            isinstance(batch_ids, list)
+                            and any(_matches_msg(m) for m in batch_ids)
+                        )
+                    ):
+                        continue
+                    tid = (
+                        str(rec.get("trace_id") or "").strip()
+                        or f"legacy:{rec.get('timestamp', '')}:{idx}"
+                    )
+                    if tid not in seen_tids:
+                        seen_tids.add(tid)
+                        traces.append(
+                            rec
+                            if rec.get("trace_id")
+                            else {**rec, "trace_id": tid, "has_payload": False}
+                        )
 
         traces_by_msg_id: dict[str, list[str]] = {}
         for tr in traces:
@@ -3829,11 +4381,14 @@ def create_webui_app(
             )
             if t and not t.startswith("legacy:")
         ]
+        mc_store_for_badges = (
+            replay_handle.model_call_store
+            if replay_handle is not None
+            else (await _get_model_call_store() if tids else None)
+        )
         call_badges_by_trace_id = (
-            await asyncio.to_thread(
-                (await _get_model_call_store()).get_badges_by_trace_ids, tids
-            )
-            if tids
+            await asyncio.to_thread(mc_store_for_badges.get_badges_by_trace_ids, tids)
+            if tids and mc_store_for_badges is not None
             else {}
         )
         for msg in page["messages"]:
@@ -3847,7 +4402,12 @@ def create_webui_app(
 
         episodes: list[dict[str, Any]] = []
         if has_scope and gid is None:
-            episodes = await (await _get_session_store()).list_episodes_for_range(
+            sess_store = (
+                replay_handle.session_store
+                if replay_handle is not None
+                else await _get_session_store()
+            )
+            episodes = await sess_store.list_episodes_for_range(
                 sk,
                 range_min,
                 range_max,
@@ -3871,25 +4431,28 @@ def create_webui_app(
             else []
         )
 
-        return (
-            jsonify(
-                {
-                    **page,
-                    "session_key": sk,
-                    "bot_name": cfg.napcat.bot_name.strip() or "Spectra",
-                    "bot_self_id": getattr(adapter, "self_id", None)
-                    if adapter is not None
-                    else None,
-                    "traces": traces,
-                    "traces_by_msg_id": traces_by_msg_id,
-                    "call_badges_by_trace_id": call_badges_by_trace_id,
-                    "episodes": episodes,
-                    "topics": topics,
-                    "topic_by_msg_id": topic_by_msg_id,
-                }
+        resp_payload: dict[str, Any] = {
+            **page,
+            "session_key": sk,
+            "bot_name": cfg.napcat.bot_name.strip() or "Spectra",
+            "bot_self_id": (
+                None
+                if replay_handle is not None
+                else (
+                    getattr(adapter, "self_id", None) if adapter is not None else None
+                )
             ),
-            200,
-        )
+            "traces": traces,
+            "traces_by_msg_id": traces_by_msg_id,
+            "call_badges_by_trace_id": call_badges_by_trace_id,
+            "episodes": episodes,
+            "topics": topics,
+            "topic_by_msg_id": topic_by_msg_id,
+        }
+        if replay_handle is not None:
+            resp_payload["read_only"] = True
+            resp_payload["run_id"] = replay_handle.run_id
+        return jsonify(resp_payload), 200
 
     @app.get("/api/media/<sha256>")
     async def _get_cached_media(sha256: str) -> Response | tuple[Response, int]:
@@ -3901,8 +4464,37 @@ def create_webui_app(
                 "Bad Request",
                 "无效的媒体哈希，必须为 64 位小写十六进制 SHA-256。",
             )
-        cache_dir = await _resolve_media_cache_dir()
-        found = await asyncio.to_thread(find_cached_media_file, cache_dir, sha256)
+        replay_handle, replay_err = await _resolve_replay_handle()
+        if replay_err is not None:
+            return replay_err
+        found: tuple[Path, str] | None = None
+        if (
+            replay_handle is not None
+            and replay_handle.dataset_media_cache_dir is not None
+        ):
+            ds_cache_dir = replay_handle.dataset_media_cache_dir
+            ds_found = await asyncio.to_thread(
+                find_cached_media_file, ds_cache_dir, sha256
+            )
+            if ds_found is not None:
+                ds_file_path, ds_mime = ds_found
+                try:
+                    if ds_file_path.resolve().is_relative_to(ds_cache_dir.resolve()):
+                        found = (ds_file_path, ds_mime)
+                except OSError:
+                    found = None
+        if found is None:
+            cache_dir = await _resolve_media_cache_dir()
+            live_found = await asyncio.to_thread(
+                find_cached_media_file, cache_dir, sha256
+            )
+            if live_found is not None and cache_dir is not None:
+                live_file_path, live_mime = live_found
+                try:
+                    if live_file_path.resolve().is_relative_to(cache_dir.resolve()):
+                        found = (live_file_path, live_mime)
+                except OSError:
+                    found = None
         if found is None:
             return _json_err(404, "Not Found", "未找到对应的缓存媒体文件。")
         file_path, mime_type = found
@@ -3926,8 +4518,20 @@ def create_webui_app(
     async def _get_trace_payload(trace_id: str) -> Response | tuple[Response, int]:
         if (denied := _check_auth()) is not None:
             return denied
-        data = await (await _get_trace_payload_store()).get_payload(trace_id)
-        mc_store = await _get_model_call_store()
+        replay_handle, replay_err = await _resolve_replay_handle()
+        if replay_err is not None:
+            return replay_err
+        tp_store = (
+            replay_handle.trace_payload_store
+            if replay_handle is not None
+            else await _get_trace_payload_store()
+        )
+        mc_store = (
+            replay_handle.model_call_store
+            if replay_handle is not None
+            else await _get_model_call_store()
+        )
+        data = await tp_store.get_payload(trace_id)
         calls = await asyncio.to_thread(
             mc_store.get_calls_by_trace_id, trace_id, include_payload=True
         )
@@ -3941,6 +4545,9 @@ def create_webui_app(
     async def _get_model_calls() -> Response | tuple[Response, int]:
         if (denied := _check_auth()) is not None:
             return denied
+        replay_handle, replay_err = await _resolve_replay_handle()
+        if replay_err is not None:
+            return replay_err
         truthy = {"1", "true", "yes"}
         try:
             limit = max(1, min(200, int(request.args.get("limit", "50"))))
@@ -3951,7 +4558,11 @@ def create_webui_app(
             before_id = int(before_raw) if before_raw else None
         except ValueError:
             return _json_err(400, "Bad Request", "before_id 必须为整数。")
-        mc_store = await _get_model_call_store()
+        mc_store = (
+            replay_handle.model_call_store
+            if replay_handle is not None
+            else await _get_model_call_store()
+        )
         rows = await asyncio.to_thread(
             mc_store.list_calls,
             session_key=request.args.get("session_key", "").strip() or None,
@@ -3965,22 +4576,92 @@ def create_webui_app(
         )
         has_more, calls = len(rows) > limit, rows[:limit]
         next_before = calls[-1]["id"] if has_more and calls else None
-        return jsonify(
-            {"calls": calls, "has_more": has_more, "next_before_id": next_before}
-        ), 200
+        resp_body: dict[str, Any] = {
+            "calls": calls,
+            "has_more": has_more,
+            "next_before_id": next_before,
+        }
+        if replay_handle is not None:
+            resp_body["read_only"] = True
+            resp_body["run_id"] = replay_handle.run_id
+        return jsonify(resp_body), 200
 
     @app.get("/api/model-calls/<int:call_id>")
     async def _get_model_call_detail(call_id: int) -> Response | tuple[Response, int]:
         if (denied := _check_auth()) is not None:
             return denied
-        detail = await asyncio.to_thread(
-            (await _get_model_call_store()).get_call_detail, call_id
+        replay_handle, replay_err = await _resolve_replay_handle()
+        if replay_err is not None:
+            return replay_err
+        mc_store = (
+            replay_handle.model_call_store
+            if replay_handle is not None
+            else await _get_model_call_store()
         )
+        detail = await asyncio.to_thread(mc_store.get_call_detail, call_id)
         return (
             (jsonify(detail), 200)
             if detail is not None
             else _json_err(404, "Not Found", "未找到对应的模型调用记录。")
         )
+
+    @app.get("/api/eval/datasets")
+    async def _list_eval_datasets() -> Response | tuple[Response, int]:
+        if (denied := _check_auth()) is not None:
+            return denied
+        target_eval_dir = await _resolve_eval_dir()
+        datasets = await asyncio.to_thread(list_datasets, target_eval_dir)
+        return jsonify({"datasets": datasets, "total": len(datasets)}), 200
+
+    @app.get("/api/eval/runs")
+    async def _list_eval_runs() -> Response | tuple[Response, int]:
+        if (denied := _check_auth()) is not None:
+            return denied
+        target_eval_dir = await _resolve_eval_dir()
+        runs = await asyncio.to_thread(list_runs, target_eval_dir)
+        return jsonify({"runs": runs, "total": len(runs)}), 200
+
+    @app.get("/api/eval/runs/<run_id>")
+    async def _get_eval_run(run_id: str) -> Response | tuple[Response, int]:
+        if (denied := _check_auth()) is not None:
+            return denied
+        target_eval_dir = await _resolve_eval_dir()
+        try:
+            meta = await asyncio.to_thread(
+                inspect_run, run_id, eval_dir=target_eval_dir
+            )
+        except ValueError as exc:
+            return _json_err(400, "Bad Request", str(exc))
+        except FileNotFoundError:
+            return _json_err(404, "Not Found", f"未找到回放记录：{run_id}")
+        return jsonify(meta), 200
+
+    @app.delete("/api/eval/runs/<run_id>")
+    async def _delete_eval_run(run_id: str) -> Response | tuple[Response, int]:
+        for guard in (_check_same_origin(), _check_auth()):
+            if guard is not None:
+                return guard
+        target_eval_dir = await _resolve_eval_dir()
+        try:
+            safe_id = validate_eval_id(run_id)
+            run_dir = resolve_eval_subdir(target_eval_dir, "runs", safe_id)
+        except ValueError as exc:
+            return _json_err(400, "Bad Request", str(exc))
+        if not run_dir.exists() or not run_dir.is_dir():
+            return _json_err(404, "Not Found", f"未找到回放记录：{safe_id}")
+        meta_path = run_dir / "meta.json"
+        if meta_path.is_file():
+            try:
+                meta = await asyncio.to_thread(
+                    inspect_run, safe_id, eval_dir=target_eval_dir
+                )
+            except (OSError, ValueError):
+                meta = {}
+            if str(meta.get("status") or "").strip().lower() == "running":
+                return _json_err(409, "Conflict", "运行中的回放任务禁止删除。")
+        await replay_registry.evict(safe_id)
+        await asyncio.to_thread(shutil.rmtree, run_dir)
+        return jsonify({"ok": True, "run_id": safe_id}), 200
 
     @app.get("/api/avatar/<kind>/<target_id>")
     async def _get_avatar(kind: str, target_id: str) -> Response | tuple[Response, int]:
@@ -5253,6 +5934,7 @@ class WebUIServer:
         owner_channel: OwnerChannel | None = None,
         log_buffer: RingBufferLogHandler | None = None,
         media_cache_dir: Path | None = None,
+        eval_dir: Path | str | None = None,
         on_config_saved: Callable[[AppConfig], Awaitable[None]] | None = None,
         allowed_import_roots: Sequence[Path | str] | None = None,
     ) -> None:
@@ -5290,6 +5972,7 @@ class WebUIServer:
             owner_channel=owner_channel,
             log_buffer=log_buffer,
             media_cache_dir=media_cache_dir,
+            eval_dir=eval_dir,
             on_config_saved=on_config_saved,
             bind_host=self._bind_host,
             allowed_import_roots=allowed_import_roots,
@@ -5308,6 +5991,11 @@ class WebUIServer:
     def app(self) -> Quart:
         """Return the underlying :class:`quart.Quart` ASGI app."""
         return self._app
+
+    @property
+    def replay_registry(self) -> ReplayRunRegistry:
+        """Return the bounded LRU replay registry attached to this server."""
+        return self._app.config["replay_registry"]
 
     @property
     def config(self) -> WebUIConfig:
@@ -5438,6 +6126,10 @@ class WebUIServer:
         """Wait until the running Hypercorn server task finishes."""
         if self._serve_task is not None:
             await self._serve_task
+
+    async def stop(self) -> None:
+        """Alias for :meth:`close` to stop the server and release resources."""
+        await self.close()
 
     async def close(self) -> None:
         """Idempotently stop the Hypercorn server and release all sockets."""

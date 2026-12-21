@@ -16,6 +16,7 @@ from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
+from spectra.db import build_readonly_sqlite_uri
 from spectra.model_transport import (
     ModelCallEvent,
     sanitize_error_body,
@@ -138,10 +139,19 @@ class ModelCallStore:
         prune_every: int = 50,
         queue_maxsize: int = _DEFAULT_QUEUE_MAXSIZE,
         busy_timeout_ms: int = _DEFAULT_BUSY_TIMEOUT_MS,
+        read_only: bool = False,
+        immutable: bool = False,
     ) -> None:
         raw = str(db_path).strip()
         self._is_memory = raw == ":memory:"
         self._db_path = raw if self._is_memory else str(Path(raw))
+        self._read_only = bool(read_only)
+        self._immutable = bool(immutable) if self._read_only else False
+        self._sqlite_uri: str | None = (
+            build_readonly_sqlite_uri(Path(self._db_path), immutable=self._immutable)
+            if self._read_only and not self._is_memory
+            else None
+        )
         self._max_rows = int(max_rows)
         self._prune_every = max(1, int(prune_every))
         self._queue_maxsize = max(1, int(queue_maxsize))
@@ -156,6 +166,11 @@ class ModelCallStore:
         self._closed = False
         self._mem_conn: sqlite3.Connection | None = None
         self._initialized = False
+        self._queue: queue.Queue[Any] = queue.Queue(maxsize=self._queue_maxsize)
+        self._writer_thread: threading.Thread | None = None
+        if self._read_only:
+            self._initialized = True
+            return
         try:
             with self._lock, self._connection() as conn:
                 conn.executescript(_SCHEMA_SQL)
@@ -164,13 +179,22 @@ class ModelCallStore:
                 self._initialized = True
         except Exception:
             logger.warning("Failed to init model_calls table.", exc_info=True)
-        self._queue: queue.Queue[Any] = queue.Queue(maxsize=self._queue_maxsize)
         self._writer_thread = threading.Thread(
             target=self._writer_loop,
             name="spectra-model-calls-writer",
             daemon=True,
         )
         self._writer_thread.start()
+
+    @property
+    def read_only(self) -> bool:
+        """Return whether this store is opened in read-only mode."""
+        return self._read_only
+
+    @property
+    def sqlite_uri(self) -> str | None:
+        """Return the read-only SQLite URI when opened in read-only mode."""
+        return self._sqlite_uri
 
     def _seed_next_id(self, conn: sqlite3.Connection) -> None:
         row = conn.execute("SELECT COALESCE(MAX(id), 0) FROM model_calls").fetchone()
@@ -189,10 +213,12 @@ class ModelCallStore:
 
     def flush(self, timeout: float = _FLUSH_TIMEOUT_SEC) -> bool:
         """Wait for currently queued writes to finish (up to ``timeout`` seconds)."""
+        if self._read_only:
+            return True
         with self._id_lock:
             if self._pending_writes <= 0:
                 return True
-        if not self._writer_thread.is_alive():
+        if self._writer_thread is None or not self._writer_thread.is_alive():
             return False
         deadline = time.monotonic() + max(0.0, float(timeout))
         done = threading.Event()
@@ -215,6 +241,8 @@ class ModelCallStore:
             if self._closed:
                 return
             self._closed = True
+        if self._read_only:
+            return
         deadline = time.monotonic() + max(0.1, float(timeout))
         enqueued = False
         while time.monotonic() < deadline:
@@ -250,7 +278,7 @@ class ModelCallStore:
                 "Timed out enqueuing stop sentinel for ModelCallStore writer."
             )
         remaining = max(0.0, deadline - time.monotonic())
-        if self._writer_thread.is_alive():
+        if self._writer_thread is not None and self._writer_thread.is_alive():
             self._writer_thread.join(timeout=remaining)
             if self._writer_thread.is_alive():
                 logger.warning(
@@ -279,6 +307,23 @@ class ModelCallStore:
                 self._mem_conn = sqlite3.connect(":memory:", check_same_thread=False)
                 self._mem_conn.row_factory = sqlite3.Row
             yield self._mem_conn
+            return
+        if self._read_only and self._sqlite_uri is not None:
+            timeout_sec = self._busy_timeout_ms / 1000.0
+            conn = sqlite3.connect(
+                self._sqlite_uri,
+                uri=True,
+                timeout=timeout_sec,
+                check_same_thread=False,
+            )
+            conn.row_factory = sqlite3.Row
+            try:
+                conn.execute("PRAGMA query_only=ON")
+                if not self._immutable:
+                    conn.execute(f"PRAGMA busy_timeout={self._busy_timeout_ms}")
+                yield conn
+            finally:
+                conn.close()
             return
         path = Path(self._db_path)
         if path.parent and not path.parent.exists():
@@ -439,6 +484,8 @@ class ModelCallStore:
         Never blocks on SQLite I/O; drops the event with a warning if the bounded
         write queue is full or the store is already closed.
         """
+        if self._read_only:
+            return None
         try:
             with self._id_lock:
                 if self._closed:
@@ -470,6 +517,8 @@ class ModelCallStore:
         trace_id: str,
         session_key: str | None = None,
     ) -> int:
+        if self._read_only:
+            return 0
         tid = (trace_id or "").strip()
         ids = [
             int(c)
