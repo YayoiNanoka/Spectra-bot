@@ -57,13 +57,6 @@ from spectra.diary import (
     diary_date_for_dt,
 )
 from spectra.embedding import EmbeddingClient
-from spectra.eval_replay import (
-    inspect_run,
-    list_datasets,
-    list_runs,
-    resolve_eval_subdir,
-    validate_eval_id,
-)
 from spectra.kb import VALID_BASES, KnowledgeBase
 from spectra.log_system import RingBufferLogHandler, read_log_file_tail, redact_secrets
 from spectra.memory import MemoryStore
@@ -995,6 +988,8 @@ def _load_replay_group_names(
 
     dataset_id = str(meta.get("dataset_id") or "").strip()
     if dataset_id:
+        from spectra.eval_replay import resolve_eval_subdir
+
         try:
             ds_dir = resolve_eval_subdir(eval_dir, "datasets", dataset_id)
         except ValueError:
@@ -1104,6 +1099,12 @@ class ReplayRunRegistry:
         app_config: AppConfig,
         hold_ref: bool,
     ) -> ReplayRunHandle:
+        from spectra.eval_replay import (
+            inspect_run,
+            resolve_eval_subdir,
+            validate_eval_id,
+        )
+
         safe_id = validate_eval_id(run_id)
         run_dir = resolve_eval_subdir(eval_dir, "runs", safe_id)
         meta_path = run_dir / "meta.json"
@@ -1721,6 +1722,8 @@ def create_webui_app(
         raw_run_id = request.args.get("run_id", "").strip()
         if not raw_run_id:
             return None, None
+        from spectra.eval_replay import validate_eval_id
+
         try:
             safe_id = validate_eval_id(raw_run_id)
         except ValueError:
@@ -4609,6 +4612,8 @@ def create_webui_app(
     async def _list_eval_datasets() -> Response | tuple[Response, int]:
         if (denied := _check_auth()) is not None:
             return denied
+        from spectra.eval_replay import list_datasets
+
         target_eval_dir = await _resolve_eval_dir()
         datasets = await asyncio.to_thread(list_datasets, target_eval_dir)
         return jsonify({"datasets": datasets, "total": len(datasets)}), 200
@@ -4617,6 +4622,8 @@ def create_webui_app(
     async def _list_eval_runs() -> Response | tuple[Response, int]:
         if (denied := _check_auth()) is not None:
             return denied
+        from spectra.eval_replay import list_runs
+
         target_eval_dir = await _resolve_eval_dir()
         runs = await asyncio.to_thread(list_runs, target_eval_dir)
         return jsonify({"runs": runs, "total": len(runs)}), 200
@@ -4625,6 +4632,8 @@ def create_webui_app(
     async def _get_eval_run(run_id: str) -> Response | tuple[Response, int]:
         if (denied := _check_auth()) is not None:
             return denied
+        from spectra.eval_replay import inspect_run
+
         target_eval_dir = await _resolve_eval_dir()
         try:
             meta = await asyncio.to_thread(
@@ -4641,6 +4650,12 @@ def create_webui_app(
         for guard in (_check_same_origin(), _check_auth()):
             if guard is not None:
                 return guard
+        from spectra.eval_replay import (
+            inspect_run,
+            resolve_eval_subdir,
+            validate_eval_id,
+        )
+
         target_eval_dir = await _resolve_eval_dir()
         try:
             safe_id = validate_eval_id(run_id)

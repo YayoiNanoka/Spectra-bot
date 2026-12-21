@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import subprocess
+import sys
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -1079,3 +1081,124 @@ async def test_replay_adapter_robot_cache_and_get_msg_contract(
         assert found_anchor is not None and found_anchor["raw_message"] == "quoted text"
     finally:
         await db.close()
+
+
+@pytest.mark.asyncio
+async def test_replay_persona_file_creates_missing_custom_default_persona(
+    tmp_path: Path,
+) -> None:
+    """PR #93 regression: cold replay with missing default_persona_id + persona file."""
+    tz = ZoneInfo("Asia/Shanghai")
+    t0 = int(datetime(2025, 4, 1, 20, 0, 0, tzinfo=tz).timestamp())
+
+    src_db = tmp_path / "source.db"
+    conn = sqlite3.connect(str(src_db))
+    conn.executescript(
+        """
+        CREATE TABLE messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            group_id TEXT,
+            user_id TEXT NOT NULL,
+            sender_name TEXT NOT NULL,
+            role TEXT NOT NULL,
+            content TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            platform_message_id TEXT,
+            reply_to_message_id TEXT,
+            media_json TEXT NOT NULL DEFAULT '[]',
+            is_dry_run INTEGER NOT NULL DEFAULT 0,
+            recalled INTEGER NOT NULL DEFAULT 0
+        );
+        """
+    )
+    conn.execute(
+        "INSERT INTO messages (group_id, user_id, sender_name, role, content, "
+        "created_at, platform_message_id) VALUES (?, ?, ?, 'user', ?, ?, ?)",
+        ("g1", "u1", "Alice", "@Bot 晚上好呀", t0, "pm_1"),
+    )
+    conn.commit()
+    conn.close()
+
+    eval_dir = tmp_path / "eval"
+    export_dataset(
+        source_db=src_db,
+        dataset_id="ds_custom_persona",
+        eval_dir=eval_dir,
+        start_ts=t0,
+        end_ts=t0 + 60,
+    )
+
+    persona_text = "CUSTOM_MAMA_PERSONA_MARKER 你是温柔体贴的测试妈妈人设。"
+    persona_override = tmp_path / "custom_mama.md"
+    persona_override.write_text(persona_text, encoding="utf-8")
+
+    cfg = AppConfig()
+    cfg.session.default_persona_id = "custom_mama_persona"
+    cfg.session.timezone = "Asia/Shanghai"
+    cfg.sleep.enabled = False
+    cfg.gate.group_debounce_sec = 0.0
+    cfg.gate.max_batch_wait_sec = 0.0
+    cfg.gate.proactive_cooldown_sec = 0.0
+    cfg.gate.proactive_max_per_hour = 20
+    cfg.gate.density_limit_enabled = False
+    cfg.memory.enabled = False
+    cfg.diary.enabled = False
+    cfg.proactive.enabled = False
+    cfg.vision.enabled = False
+    cfg.web_search.enabled = False
+    cfg.stickers.enabled = False
+
+    fake_director = _FakeDirectorClient(future_marker="NEVER_PRESENT")
+    fake_llm = _FakeLLMClient()
+    fake_jev = _FakeJevClient()
+
+    meta = await run_replay(
+        dataset_id="ds_custom_persona",
+        run_id="run_custom_persona",
+        config=cfg,
+        eval_dir=eval_dir,
+        mode="cold",
+        persona_file=persona_override,
+        include_nightly=False,
+        group_parallelism=1,
+        director_client=fake_director,
+        llm_client=fake_llm,
+        jev_client=fake_jev,
+    )
+
+    assert meta["status"] == "completed"
+    assert meta["kpis"]["error_count"] == 0
+    assert any(
+        "CUSTOM_MAMA_PERSONA_MARKER" in sp for sp in fake_llm.speaker_system_prompts
+    )
+
+    replay_db = eval_dir / "runs" / "run_custom_persona" / "replay.db"
+    rconn = sqlite3.connect(str(replay_db))
+    try:
+        row = rconn.execute(
+            "SELECT system_prompt FROM personas WHERE persona_id = ?",
+            ("custom_mama_persona",),
+        ).fetchone()
+        assert row is not None
+        assert row[0] == persona_text
+    finally:
+        rconn.close()
+
+
+def test_python_m_eval_replay_emits_no_runtime_warning() -> None:
+    """PR #93 regression: python -m spectra.eval_replay emits no runpy warning."""
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-W",
+            "error::RuntimeWarning",
+            "-m",
+            "spectra.eval_replay",
+            "--help",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "RuntimeWarning" not in proc.stderr
