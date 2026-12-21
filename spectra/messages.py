@@ -108,11 +108,35 @@ _MEDIA_TAG_RE = re.compile(
     r"\[(?:表情包|图片|梗图|擦边/色图|表情)(?:\s*[:：][^\]]*)?\]"
 )
 _BRACKET_TAG_RE = re.compile(
-    r"\[(?:表情包|图片|梗图|擦边/色图|动画表情|表情|回复|语音|视频|文件|合并转发|图片识别中|表情包识别中)(?:[^\]]*)\]"
+    r"\[(?:表情包|图片|梗图|擦边/色图|动画表情|表情|回复|语音|视频|文件|合并转发|分享卡片|图片识别中|表情包识别中)(?:[^\]]*)\]"
 )
-_AT_MENTION_QQ_RE = re.compile(r"@[^\s@()]*?\((\d+)\)|@(\d+)\b")
+_AT_MENTION_QQ_RE = re.compile(
+    r"(?<![A-Za-z0-9._%+-])@([^@\n]+?)\((\d+)\)|(?<![A-Za-z0-9._%+-])@(\d+)\b"
+)
 _TAIL_PUNCT_STRIP_CHARS = " \t\r\n。！？!?,，、~～…·.()（）[]【】"
 _FAST_REPLY_WINDOW_SEC = 15
+
+
+def _strip_leading_reply_prefix(text: str) -> str:
+    """Strip leading ``[回复 ...]`` blocks (supporting nested brackets)."""
+    s = str(text or "").lstrip()
+    while s.startswith("[回复"):
+        depth = 0
+        end_idx = -1
+        for idx, ch in enumerate(s):
+            if ch == "[":
+                depth += 1
+            elif ch == "]":
+                depth -= 1
+                if depth == 0:
+                    end_idx = idx
+                    break
+        if end_idx == -1:
+            break
+        s = s[end_idx + 1 :].lstrip()
+    return s
+
+
 _NON_CONTENT_RE = re.compile(
     r"[\s\.,!?;:\"'`~\-_=+\(\)\[\]\{\}<>/\\|@#$%^&*"
     r"，。！？、；：“”‘’（）【】《》…—～·]+"
@@ -1322,6 +1346,7 @@ class MessageStore:
             role = str(row["role"])
             uid = str(row["user_id"] or "").strip()
             content = str(row["content"] or "")
+            body_no_reply = _strip_leading_reply_prefix(content)
             ts = int(row["created_at"])
 
             if role == "user" and uid in target_set:
@@ -1357,18 +1382,18 @@ class MessageStore:
                     slash_cmd_replies[uid] += 1
                     cmd_replied_users.add(uid)
 
-                # Extract last substantive character after stripping tags & punctuation.
-                stripped_tags = _BRACKET_TAG_RE.sub("", content)
+                # Extract last substantive character after stripping reply/tags/punct.
+                stripped_tags = _BRACKET_TAG_RE.sub("", body_no_reply)
                 cleaned_tail = stripped_tags.strip(_TAIL_PUNCT_STRIP_CHARS)
                 if cleaned_tail:
                     valid_tail_counts[uid] += 1
                     tail_counters[uid][cleaned_tail[-1]] += 1
 
             # Record @-mentions targeting any monitored user from another speaker.
-            if content:
+            if body_no_reply:
                 mentioned_in_msg: set[str] = set()
-                for m in _AT_MENTION_QQ_RE.finditer(content):
-                    mentioned_uid = m.group(1) or m.group(2)
+                for m in _AT_MENTION_QQ_RE.finditer(body_no_reply):
+                    mentioned_uid = m.group(2) or m.group(3)
                     if (
                         mentioned_uid
                         and mentioned_uid in target_set
@@ -1381,7 +1406,7 @@ class MessageStore:
 
                 # Track latest / or # command trigger message.
                 if role == "user":
-                    cmd_body = _BRACKET_TAG_RE.sub("", content).strip()
+                    cmd_body = _BRACKET_TAG_RE.sub("", body_no_reply).strip()
                     if cmd_body.startswith(("/", "#")) and len(cmd_body) >= 2:
                         last_cmd_ts = ts
                         last_cmd_uid = uid

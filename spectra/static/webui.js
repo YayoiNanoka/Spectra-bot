@@ -10810,13 +10810,13 @@ async function openChatMemberPopover(
           u.is_bot_locked = Boolean(updated.is_bot_locked);
           u.is_bot_reason = String(updated.is_bot_reason || "");
           u.bot_evidence_count = Number(updated.bot_evidence_count || 0);
-          openChatMemberPopover({
+          void openChatMemberPopover(
             anchorEl,
             userId,
             groupId,
             fallbackName,
-            msgDbId,
-          });
+            msgDbId
+          );
         },
       })
     );
@@ -10902,6 +10902,8 @@ function buildBotStatusBar(u, { onUpdated } = {}) {
         }
       );
       if (res.status === 401) {
+        btnEl.disabled = false;
+        statusMsg.textContent = "";
         openAuthModal("访问令牌无效或已过期，请重新验证。");
         return;
       }

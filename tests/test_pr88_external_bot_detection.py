@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 from datetime import datetime
@@ -962,3 +963,235 @@ def test_webui_static_has_bot_controls_and_trace_labels() -> None:
     assert "标记为机器人" in js_text
     assert "恢复为真人" in js_text
     assert "恢复自动判定" in js_text
+    # P1-1 regression: positional call to openChatMemberPopover & 401 button restore.
+    assert "void openChatMemberPopover(\n            anchorEl," in js_text
+    assert "openChatMemberPopover({" not in js_text
+    assert "if (res.status === 401) {\n        btnEl.disabled = false;" in js_text
+
+
+async def test_l1_stats_space_nickname_and_nested_reply_strip() -> None:
+    tz = ZoneInfo("Asia/Shanghai")
+    base_ts = int(datetime(2026, 6, 1, 12, 0, 0, tzinfo=tz).timestamp())
+    async with Database(":memory:") as db:
+        store = MessageStore(db)
+        await store.init()
+
+        # 1) Nickname with spaces: @Foo Bar(40001) must be detected as @-trigger.
+        await store.append_message(
+            group_id="61001",
+            user_id="10001",
+            sender_name="Alice",
+            role="user",
+            content="@Foo Bar(40001) 查一下",
+            created_at=base_ts,
+        )
+        await store.append_message(
+            group_id="61001",
+            user_id="40001",
+            sender_name="Foo Bar",
+            role="user",
+            content="[回复 Alice: [图片: 截图] 哈哈] 收到喵！",
+            created_at=base_ts + 3,
+        )
+        # 2) Quoted message contains @Foo Bar(40001) inside [回复 ...] -> must NOT
+        #    count as a new @-trigger!
+        await store.append_message(
+            group_id="61001",
+            user_id="10002",
+            sender_name="Bob",
+            role="user",
+            content="[回复 Alice: [图片: x] @Foo Bar(40001) 旧消息] 普通评论",
+            created_at=base_ts + 100,
+        )
+        # More messages with nested reply + share card tags to verify tail char '喵'.
+        for idx in range(4):
+            await store.append_message(
+                group_id="61001",
+                user_id="40001",
+                sender_name="Foo Bar",
+                role="user",
+                content=(
+                    f"[回复 Bob: [表情包: 笑] 哈哈] 回复{idx}喵~ [分享卡片: 标题]"
+                ),
+                created_at=base_ts + 200 + idx * 10,
+            )
+
+        stats = await store.get_group_user_behavior_stats(
+            "61001", ["40001"], lookback_days=7, now=base_ts + 3600, tz=tz
+        )
+        s = stats["40001"]
+        assert s["msg_count"] == 5
+        assert s["at_trigger_count"] == 1  # quoted @Foo Bar(40001) ignored!
+        assert s["fast_at_reply_rate"] == 1.0
+        assert s["top_tail_char"] == "喵"
+        assert s["top_tail_ratio"] == 1.0
+
+
+async def test_l0_probe_runs_in_dry_run_dedupes_persisted_and_clears_on_close(
+    tmp_path: Path,
+) -> None:
+    cfg = AppConfig()
+    cfg.db.path = tmp_path / "l0_probe.db"
+    cfg.session.prompts_dir = tmp_path / "prompts"
+    cfg.trace.path = tmp_path / "trace.jsonl"
+    cfg.napcat.dry_run_groups = ["88001"]
+
+    bot = SpectraBot(cfg)
+    async with bot:
+        assert bot.adapter is not None
+        assert bot.memory_store is not None
+        calls: list[tuple[str, dict[str, Any]]] = []
+
+        async def fake_call_action(action: str, **params: Any) -> dict[str, Any]:
+            calls.append((action, params))
+            return {"card": "OfficialBot", "is_robot": True}
+
+        bot.adapter.bot.call_action = fake_call_action  # type: ignore[method-assign]
+
+        # 1st probe in dry_run group -> MUST still execute read-only probe & persist.
+        bot._schedule_member_robot_probe("88001", "45001", self_id="99999")
+        await asyncio.gather(*list(bot._bg_tasks), return_exceptions=True)
+        assert len(calls) == 1
+        assert (await bot.memory_store.get_user_bot_status("45001"))[0] is True
+        assert "45001" in bot._robot_probe_persisted
+
+        # 2nd probe for same uid (cached True + already persisted) -> zero new tasks!
+        bot._schedule_member_robot_probe("88001", "45001", self_id="99999")
+        assert len(bot._bg_tasks) == 0
+        assert len(calls) == 1
+
+    # After close(), both sets are cleared.
+    assert len(bot._robot_probe_inflight) == 0
+    assert len(bot._robot_probe_persisted) == 0
+
+
+async def test_consolidation_dedupes_bot_signal_and_filters_int_owner() -> None:
+    cfg = AppConfig()
+    cfg.memory.min_memory_confidence = 0.5
+    async with Database(":memory:") as db:
+        msg_store = MessageStore(db)
+        await msg_store.init()
+        sess_store = SessionStore(db, msg_store, SessionConfig())
+        await sess_store.init()
+        mem_store = MemoryStore(db, cfg.memory)
+        await mem_store.init()
+
+        await mem_store.set_user_bot_status("40001", is_bot=True, reason="confirmed")
+        base_ts = int(time.time()) - 60
+        m1 = await msg_store.append_message(
+            group_id="71001",
+            user_id="40001",
+            sender_name="ExtBot",
+            role="user",
+            content="机器人宣言",
+            created_at=base_ts,
+        )
+        m2 = await msg_store.append_message(
+            group_id="71001",
+            user_id="40002",
+            sender_name="Suspect",
+            role="user",
+            content="回复1",
+            created_at=base_ts + 5,
+        )
+
+        # Integer owner_user_id (40001) must still be filtered as confirmed bot!
+        extract_json = json.dumps(
+            {
+                "memory_ops": [
+                    {
+                        "action": "add",
+                        "kind": "fact",
+                        "content": "整型 owner 的 bot 记忆",
+                        "owner_user_id": 40001,
+                        "visibility": "group_only",
+                        "confidence": 0.9,
+                    }
+                ],
+                "jargon_ops": [],
+            },
+            ensure_ascii=False,
+        )
+        # Duplicate user_notes entries for 40002 in ONE episode -> count only once!
+        observe_json = json.dumps(
+            {
+                "group_note": None,
+                "user_notes": [
+                    {"user_id": "40002", "note": "观察A", "bot_signal": "证据1"},
+                    {"user_id": "40002", "note": "观察B", "bot_signal": "证据2"},
+                ],
+            },
+            ensure_ascii=False,
+        )
+        llm = _FakeLLMClient([extract_json, observe_json])
+        consolidator = MemoryConsolidator(
+            config=cfg,
+            message_store=msg_store,
+            session_store=sess_store,
+            memory_store=mem_store,
+            llm_client=llm,  # type: ignore[arg-type]
+        )
+        ep = ClosedEpisode("group:71001", "71001", "", 1, m1, m2, base_ts + 10)
+        res = await consolidator.consolidate_episode(ep)
+        assert res.memories_added == 0
+        assert await mem_store.list_active_memories(group_id="71001") == []
+        # Deduped within single episode: evidence=1, NOT promoted to is_bot=True!
+        is_bot, cnt, _, _ = await mem_store.get_user_bot_status("40002")
+        assert (is_bot, cnt) == (False, 1)
+
+
+async def test_filtered_bot_loop_does_not_reset_group_engagement(
+    tmp_path: Path,
+) -> None:
+    cfg = AppConfig()
+    cfg.db.path = tmp_path / "bot_eng.db"
+    cfg.session.prompts_dir = tmp_path / "prompts"
+    cfg.trace.path = tmp_path / "trace.jsonl"
+    cfg.gate.external_bot_anti_loop_window_sec = 300.0
+
+    director = _AlwaysReplyDirector()
+    bot = SpectraBot(cfg, director_client=director)  # type: ignore[arg-type]
+    async with bot:
+        assert bot.memory_store is not None
+        assert bot.message_store is not None
+        assert bot.session_store is not None
+        assert bot._gate is not None
+
+        await bot.memory_store.set_user_bot_status("40001", is_bot=True, reason="bot")
+        t0 = 1_750_000_000
+        await bot.session_store.record_group_reply_target(
+            "91001", is_dry_run=False, target_is_bot=True, replied_at=t0
+        )
+
+        engagements: list[str] = []
+        orig_record = bot._gate.record_group_engagement
+
+        def spy_record(gid: str) -> None:
+            engagements.append(gid)
+            orig_record(gid)
+
+        bot._gate.record_group_engagement = spy_record  # type: ignore[method-assign]
+
+        db_id = await bot.message_store.append_message(
+            group_id="91001",
+            user_id="40001",
+            sender_name="ExtBot",
+            role="user",
+            content="@Bot ping",
+            created_at=t0 + 30,
+            platform_message_id="p_loop_1",
+        )
+        m = InboundMessage(
+            db_id=db_id,
+            message_id="p_loop_1",
+            self_id="99999",
+            group_id="91001",
+            user_id="40001",
+            sender_name="ExtBot",
+            content="@Bot ping",
+            is_mentioned_bot=True,
+            starts_with_at_other=False,
+            timestamp=t0 + 30,
+        )
+        await bot._process_director_batch_body("91001", (m,), trace_id="t_loop")
+        assert engagements == []

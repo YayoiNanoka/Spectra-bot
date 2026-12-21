@@ -463,8 +463,8 @@ async def test_spectra_bot_end_to_end_dry_run_flow(tmp_path: Path) -> None:
         async with asyncio.timeout(3.0):
             await trace_done.wait()
 
-        # Zero outbound OneBot WS calls were made
-        assert recorder.calls == []
+        # Zero outbound OneBot send calls were made (read-only member probe allowed)
+        assert [c for c in recorder.calls if c[0] != "get_group_member_info"] == []
 
         # Assistant reply was persisted in MessageStore with is_dry_run=True
         live_rows = await bot.message_store.get_group_messages("10001", limit=10)

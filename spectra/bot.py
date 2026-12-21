@@ -1101,6 +1101,7 @@ class SpectraBot:
         self._rand_fn = rand_fn
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._robot_probe_inflight: set[tuple[str, str]] = set()
+        self._robot_probe_persisted: set[str] = set()
 
         self._message_store: MessageStore | None = None
         self._session_store: SessionStore | None = None
@@ -2079,7 +2080,14 @@ class SpectraBot:
                 msg.is_mentioned_bot
                 or bool(getattr(msg, "is_direct_reply_to_bot", False))
             ):
-                self._gate.record_group_engagement(msg.group_id)
+                sender_uid = str(msg.user_id or "").strip()
+                sender_is_bot = False
+                if sender_uid and self._memory_store is not None:
+                    sender_is_bot = (
+                        await self._memory_store.get_user_bot_flags([sender_uid])
+                    ).get(sender_uid, False)
+                if not sender_is_bot:
+                    self._gate.record_group_engagement(msg.group_id)
             await self._submit_director_group_message(msg)
             return
         if self._gate is not None:
@@ -2098,13 +2106,7 @@ class SpectraBot:
         gid = str(group_id or "").strip()
         uid = str(user_id or "").strip()
         sid = str(self_id or "").strip()
-        if (
-            not gid
-            or not uid
-            or uid == sid
-            or self._is_dry_run(gid)
-            or self._config.access.is_owner(uid)
-        ):
+        if not gid or not uid or uid == sid or self._config.access.is_owner(uid):
             return
         probe_fn = getattr(self._adapter, "probe_member_is_robot", None)
         if not callable(probe_fn):
@@ -2112,7 +2114,7 @@ class SpectraBot:
         cached_fn = getattr(self._adapter, "get_cached_member_is_robot", None)
         if callable(cached_fn):
             hit, cached_val = cached_fn(gid, uid)
-            if hit and cached_val is not True:
+            if hit and (cached_val is not True or uid in self._robot_probe_persisted):
                 return
         key = (gid, uid)
         if key in self._robot_probe_inflight:
@@ -2129,6 +2131,7 @@ class SpectraBot:
                         reason="QQ官方机器人(协议is_robot=true)",
                         respect_lock=True,
                     )
+                    self._robot_probe_persisted.add(uid)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -3692,6 +3695,17 @@ class SpectraBot:
                         message_at=batch_ts,
                         message_id=reply_db_id,
                     )
+                    if is_director and decision.group_id is not None:
+                        await self._session_store.record_group_reply_target(
+                            decision.group_id,
+                            is_dry_run=session_dry_run,
+                            target_is_bot=bool(
+                                director_ctx.get("target_is_bot", False)
+                                if isinstance(director_ctx, Mapping)
+                                else False
+                            ),
+                            replied_at=batch_ts,
+                        )
                     logger.warning(
                         "Speaker abstained with [NO_REPLY] after send_poke "
                         "(session=%s, group=%s, poke_sent_targets=%s).",
@@ -5083,8 +5097,6 @@ class SpectraBot:
         started = self._clock_fn()
         session_key = f"group:{group_id}"
         batch_mentioned = any(m.is_mentioned_bot for m in batch)
-        if batch_mentioned:
-            self._gate.record_group_engagement(group_id)
         batch_ts = max(int(m.timestamp) for m in batch)
         batch_min_id = min(int(m.db_id) for m in batch)
         batch_max_id = max(int(m.db_id) for m in batch)
@@ -5786,7 +5798,9 @@ class SpectraBot:
                     reply_kind=reply_kind,
                     recent_share_hit=recent_share_hit,
                 )
-            if guardrail_block is None and reply_kind == "continuation":
+            if guardrail_block is None and (
+                batch_mentioned or reply_kind == "continuation"
+            ):
                 self._gate.record_group_engagement(group_id)
             if guardrail_block == "filtered_unanswered_backoff":
                 would_backoff = True
@@ -6797,6 +6811,8 @@ class SpectraBot:
                     task.cancel()
             await asyncio.gather(*list(self._bg_tasks), return_exceptions=True)
             self._bg_tasks.clear()
+        self._robot_probe_inflight.clear()
+        self._robot_probe_persisted.clear()
 
         steps: list[tuple[str, Callable[[], Awaitable[Any]]]] = []
         if self._diary_manager is not None:

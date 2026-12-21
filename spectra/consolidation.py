@@ -971,22 +971,21 @@ class MemoryConsolidator:
                 assert episode.group_id is not None
                 source_group_id: str | None = episode.group_id
                 raw_owner = raw_op.get("owner_user_id")
-                if (
-                    isinstance(raw_owner, str)
-                    and raw_owner.strip() in confirmed_bot_ids
-                ):
+                norm_owner: str | None = None
+                if isinstance(raw_owner, str):
+                    norm_owner = raw_owner.strip() or None
+                elif isinstance(raw_owner, int) and not isinstance(raw_owner, bool):
+                    norm_owner = str(raw_owner)
+                if norm_owner is not None and norm_owner in confirmed_bot_ids:
                     logger.info(
                         "Filtered memory_op (%s) owned by external bot %s (group=%s).",
                         action,
-                        raw_owner.strip(),
+                        norm_owner,
                         episode.group_id,
                     )
                     continue
-                if (
-                    isinstance(raw_owner, str)
-                    and raw_owner.strip() in human_speaker_set
-                ):
-                    owner_user_id: str | None = raw_owner.strip()
+                if norm_owner is not None and norm_owner in human_speaker_set:
+                    owner_user_id: str | None = norm_owner
                 else:
                     if raw_owner is not None:
                         logger.warning(
@@ -1284,6 +1283,7 @@ class MemoryConsolidator:
             if g_note and g_note.strip():
                 await _save("group", g_note.strip(), group_id=episode.group_id)
             raw_users = obs_payload.get("user_notes")
+            bot_signal_recorded_uids: set[str] = set()
             for entry in raw_users if isinstance(raw_users, list) else ():
                 if not isinstance(entry, Mapping):
                     continue
@@ -1309,8 +1309,10 @@ class MemoryConsolidator:
                 if (
                     bot_signal
                     and bot_signal.lower() not in {"null", "none", "n/a", "无"}
+                    and uid not in bot_signal_recorded_uids
                     and not self._config.access.is_owner(uid)
                 ):
+                    bot_signal_recorded_uids.add(uid)
                     try:
                         await self._memory_store.record_bot_evidence(
                             uid,
