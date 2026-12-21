@@ -2640,10 +2640,10 @@ class TraceConfig(BaseModel):
     )
     payload_max_entries: int = Field(
         default=2000,
-        ge=50,
+        ge=0,
         title="调试载荷最大保留条数",
         description=(
-            "trace_payloads 表保留的最新轮次上限，"
+            "trace_payloads 表保留的最新轮次上限（0 表示不裁剪，用于离线回放全量留存），"  # noqa: E501
             "超出后自动淘汰最早记录以控制数据库体积。"
         ),
     )

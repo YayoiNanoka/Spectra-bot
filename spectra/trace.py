@@ -13,7 +13,7 @@ import logging
 import time
 import uuid
 import zlib
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -467,8 +467,14 @@ class TraceLogger:
 class TracePayloadStore:
     """SQLite store for zlib-compressed full-pipeline debug trace payloads."""
 
-    def __init__(self, db: Database) -> None:
+    def __init__(
+        self,
+        db: Database,
+        *,
+        time_fn: Callable[[], float] = time.time,
+    ) -> None:
         self._db = db
+        self._time_fn = time_fn
 
     async def init(self) -> None:
         """Apply schema migrations for the ``trace_payloads`` module."""
@@ -480,11 +486,13 @@ class TracePayloadStore:
         payload: dict[str, Any],
         *,
         max_entries: int = 2000,
+        max_rows: int | None = None,
         created_at: int | None = None,
     ) -> str:
         """Compress, upsert, and prune full trace payloads in SQLite."""
         trace_id = (entry.trace_id or "").strip() or new_trace_id()
-        ts = int(time.time()) if created_at is None else int(created_at)
+        ts = int(self._time_fn()) if created_at is None else int(created_at)
+        effective_max = int(max_entries if max_rows is None else max_rows)
         summary = {**entry.to_dict(), "trace_id": trace_id, "has_payload": True}
         summary_json = json.dumps(
             summary, ensure_ascii=False, separators=(",", ":"), default=str
@@ -525,12 +533,12 @@ class TracePayloadStore:
                     compressed,
                 ),
             )
-            if int(max_entries) > 0:
+            if effective_max > 0:
                 await tx.execute(
                     "DELETE FROM trace_payloads WHERE rowid NOT IN ("
                     "SELECT rowid FROM trace_payloads "
                     "ORDER BY created_at DESC, rowid DESC LIMIT ?)",
-                    (int(max_entries),),
+                    (effective_max,),
                 )
         return trace_id
 

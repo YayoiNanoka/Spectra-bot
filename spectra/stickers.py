@@ -456,11 +456,13 @@ class StickerStore:
         *,
         captioner: ImageCaptioner | None = None,
         embedding_client: EmbeddingClient | None = None,
+        time_fn: Callable[[], float] = time.time,
     ) -> None:
         self._db = db
         self._config = config
         self._captioner = captioner
         self._embedding_client = embedding_client
+        self._time_fn = time_fn
         self._reembed_task: asyncio.Task[tuple[int, int]] | None = None
 
     async def close(self) -> None:
@@ -815,7 +817,7 @@ class StickerStore:
         emb_blob, emb_model = await self._embed(
             _join_searchable(desc, tags, scenarios, ocr, category)
         )
-        ts = int(now if now is not None else time.time())
+        ts = int(now if now is not None else self._time_fn())
         res = await self._db.execute(
             "INSERT OR IGNORE INTO stickers ("
             "sha256, dhash, scope, enabled, pack_id, category, file_path, mime_type, "
@@ -901,7 +903,7 @@ class StickerStore:
                 int(new_en),
                 emb_blob,
                 emb_model,
-                int(time.time()),
+                int(self._time_fn()),
                 int(sticker_id),
             ),
         )
@@ -935,7 +937,7 @@ class StickerStore:
         self, sticker_ids: Sequence[int], *, now: int | None = None
     ) -> None:
         """Increment ``use_count`` and update ``last_used_at`` for sent stickers."""
-        ts = int(now if now is not None else time.time())
+        ts = int(now if now is not None else self._time_fn())
         for sid in sticker_ids:
             await self._db.execute(
                 "UPDATE stickers SET use_count=use_count+1, "
@@ -1109,7 +1111,7 @@ class StickerStore:
         q_vec = unpack_vector(q_emb.blob) if q_emb is not None else None
         q_model = q_emb.model_tag if q_emb is not None else ""
         min_sim = max(0.01, self._config.min_similarity)
-        now_ts = int(now if now is not None else time.time())
+        now_ts = int(now if now is not None else self._time_fn())
         cd_sec, cd_min = self._config.cooldown_seconds, self._config.cooldown_min_factor
 
         hits: list[StickerSearchHit] = []

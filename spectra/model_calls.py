@@ -142,7 +142,7 @@ class ModelCallStore:
         raw = str(db_path).strip()
         self._is_memory = raw == ":memory:"
         self._db_path = raw if self._is_memory else str(Path(raw))
-        self._max_rows = max(1, int(max_rows))
+        self._max_rows = int(max_rows)
         self._prune_every = max(1, int(prune_every))
         self._queue_maxsize = max(1, int(queue_maxsize))
         self._busy_timeout_ms = max(
@@ -394,7 +394,7 @@ class ModelCallStore:
                     with self._id_lock:
                         self._next_id = max(self._next_id, int(cur.lastrowid))
             self._write_count += 1
-            if self._write_count % self._prune_every == 0:
+            if self._max_rows > 0 and self._write_count % self._prune_every == 0:
                 cnt = conn.execute("SELECT COUNT(*) FROM model_calls").fetchone()[0]
                 if (excess := int(cnt) - self._max_rows) > 0:
                     conn.execute(
