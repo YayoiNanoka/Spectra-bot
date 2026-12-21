@@ -4814,6 +4814,11 @@ body.is-chat-resizing {
   color: var(--danger);
 }
 
+.eval-status-badge.is-cancelled {
+  background: var(--warning-soft);
+  color: var(--warning);
+}
+
 .eval-kpi-row {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));

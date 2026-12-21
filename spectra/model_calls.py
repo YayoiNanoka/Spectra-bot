@@ -484,6 +484,8 @@ class ModelCallStore:
         Never blocks on SQLite I/O; drops the event with a warning if the bounded
         write queue is full or the store is already closed.
         """
+        if self._read_only:
+            return None
         try:
             with self._id_lock:
                 if self._closed:
@@ -515,6 +517,8 @@ class ModelCallStore:
         trace_id: str,
         session_key: str | None = None,
     ) -> int:
+        if self._read_only:
+            return 0
         tid = (trace_id or "").strip()
         ids = [
             int(c)

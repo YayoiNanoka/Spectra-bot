@@ -3240,6 +3240,12 @@ function switchPage(targetPage) {
   if (prevPage === "chats" && targetPage !== "chats") {
     stopChatPolling();
     closeChatMemberPopover();
+    if (state.chatReplayRunId) {
+      state.chatReplayRunId = null;
+      state.chatReplayRunMeta = null;
+      resetChatroomStateForModeSwitch();
+      syncChatReplayBannerDom();
+    }
   }
   if (prevPage === "stickers" && targetPage !== "stickers") {
     stopStickerPolling();
@@ -7369,7 +7375,11 @@ function buildAffinityEditorBar(
   }
   affLeft.appendChild(lockBadge);
 
-  if (readOnly || Boolean(u?.read_only) || Boolean(state.chatReplayRunId)) {
+  if (
+    readOnly ||
+    Boolean(u?.read_only) ||
+    (state.activePage === "chats" && Boolean(state.chatReplayRunId))
+  ) {
     affBar.appendChild(affLeft);
     return affBar;
   }
@@ -9314,6 +9324,9 @@ function startChatPolling({ immediate = false } = {}) {
 }
 
 async function refreshChatSessionsSilent() {
+  if (state.chatReplayRunId || state.activePage !== "chats") {
+    return { unauthorized: false };
+  }
   const sessionsReqSeq = state.chatSessionsReqSeq;
   const typeSnapshot = state.chatTypeFilter || "all";
   const querySnapshot = state.chatSessionQuery;
@@ -9328,6 +9341,8 @@ async function refreshChatSessionsSilent() {
     }
     if (
       !res.ok ||
+      state.chatReplayRunId ||
+      state.activePage !== "chats" ||
       sessionsReqSeq !== state.chatSessionsReqSeq ||
       querySnapshot !== state.chatSessionQuery ||
       typeSnapshot !== (state.chatTypeFilter || "all")
@@ -9713,6 +9728,9 @@ async function pollChatIncremental() {
       }
     }
 
+    if (state.chatReplayRunId || !canScheduleChatPoll()) {
+      return;
+    }
     const listResult = await refreshChatSessionsSilent();
     if (listResult.unauthorized) {
       hitUnauthorized = true;
@@ -10549,17 +10567,19 @@ function renderChatGroupProfileDrawer(data, sess) {
   }
   wrap.appendChild(bodySection);
 
-  const actions = document.createElement("div");
-  actions.className = "chat-profile-drawer-actions";
-  const jumpBtn = document.createElement("button");
-  jumpBtn.type = "button";
-  jumpBtn.className = "btn btn-primary btn-sm";
-  jumpBtn.textContent = "在记忆库查看本群全员画像";
-  jumpBtn.addEventListener("click", () => {
-    jumpToMemories({ tab: "groups", groupId: gid });
-  });
-  actions.appendChild(jumpBtn);
-  wrap.appendChild(actions);
+  if (!state.chatReplayRunId && !data?.read_only) {
+    const actions = document.createElement("div");
+    actions.className = "chat-profile-drawer-actions";
+    const jumpBtn = document.createElement("button");
+    jumpBtn.type = "button";
+    jumpBtn.className = "btn btn-primary btn-sm";
+    jumpBtn.textContent = "在记忆库查看本群全员画像";
+    jumpBtn.addEventListener("click", () => {
+      jumpToMemories({ tab: "groups", groupId: gid });
+    });
+    actions.appendChild(jumpBtn);
+    wrap.appendChild(actions);
+  }
 
   els.chatDrawerBody.appendChild(wrap);
 }
@@ -10646,17 +10666,19 @@ function renderChatPrivateProfileDrawer(data, sess) {
   }
   wrap.appendChild(briefSection);
 
-  const actions = document.createElement("div");
-  actions.className = "chat-profile-drawer-actions";
-  const jumpBtn = document.createElement("button");
-  jumpBtn.type = "button";
-  jumpBtn.className = "btn btn-primary btn-sm";
-  jumpBtn.textContent = "在记忆库查看此人";
-  jumpBtn.addEventListener("click", () => {
-    jumpToMemories({ tab: "users", groupId: "", userId: uid });
-  });
-  actions.appendChild(jumpBtn);
-  wrap.appendChild(actions);
+  if (!state.chatReplayRunId && !data?.read_only) {
+    const actions = document.createElement("div");
+    actions.className = "chat-profile-drawer-actions";
+    const jumpBtn = document.createElement("button");
+    jumpBtn.type = "button";
+    jumpBtn.className = "btn btn-primary btn-sm";
+    jumpBtn.textContent = "在记忆库查看此人";
+    jumpBtn.addEventListener("click", () => {
+      jumpToMemories({ tab: "users", groupId: "", userId: uid });
+    });
+    actions.appendChild(jumpBtn);
+    wrap.appendChild(actions);
+  }
 
   els.chatDrawerBody.appendChild(wrap);
 }
@@ -10943,17 +10965,19 @@ async function openChatMemberPopover(
       pop.appendChild(hint);
     }
 
-    const footer = document.createElement("div");
-    footer.className = "chat-member-popover-footer";
-    const jumpBtn = document.createElement("button");
-    jumpBtn.type = "button";
-    jumpBtn.className = "btn btn-secondary btn-sm";
-    jumpBtn.textContent = "在记忆库查看此人";
-    jumpBtn.addEventListener("click", () => {
-      jumpToMemories({ tab: "users", groupId: "", userId: String(userId) });
-    });
-    footer.appendChild(jumpBtn);
-    pop.appendChild(footer);
+    if (!state.chatReplayRunId && !u?.read_only) {
+      const footer = document.createElement("div");
+      footer.className = "chat-member-popover-footer";
+      const jumpBtn = document.createElement("button");
+      jumpBtn.type = "button";
+      jumpBtn.className = "btn btn-secondary btn-sm";
+      jumpBtn.textContent = "在记忆库查看此人";
+      jumpBtn.addEventListener("click", () => {
+        jumpToMemories({ tab: "users", groupId: "", userId: String(userId) });
+      });
+      footer.appendChild(jumpBtn);
+      pop.appendChild(footer);
+    }
 
     positionPopoverNearAnchor(pop, anchorCtx);
   } catch (err) {
@@ -10993,7 +11017,11 @@ function buildBotStatusBar(u, { onUpdated, readOnly = false } = {}) {
     bar.appendChild(reasonEl);
   }
 
-  if (readOnly || Boolean(u?.read_only) || Boolean(state.chatReplayRunId)) {
+  if (
+    readOnly ||
+    Boolean(u?.read_only) ||
+    (state.activePage === "chats" && Boolean(state.chatReplayRunId))
+  ) {
     return bar;
   }
 
@@ -11139,11 +11167,17 @@ async function selectChatTrace(
   }
 
   renderChatTraceDrawer(summary, null, true);
+  const replayRunSnapshot = state.chatReplayRunId;
   try {
     const res = await apiFetch(
       withReplayRunIdUrl(`/api/traces/${encodeURIComponent(traceId)}`)
     );
-    if (state.chatSelectedTraceId !== traceId) return;
+    if (
+      state.chatSelectedTraceId !== traceId ||
+      state.chatReplayRunId !== replayRunSnapshot
+    ) {
+      return;
+    }
     if (res.status === 401) {
       openAuthModal("访问令牌无效或已过期，请重新验证。");
       return;
@@ -11159,7 +11193,10 @@ async function selectChatTrace(
     renderChatTraceDrawer(payloadRecord.summary || summary, payloadRecord);
     syncMcModalWithActiveTrace(payloadRecord);
   } catch {
-    if (state.chatSelectedTraceId === traceId) {
+    if (
+      state.chatSelectedTraceId === traceId &&
+      state.chatReplayRunId === replayRunSnapshot
+    ) {
       renderChatTraceDrawer(summary, null);
       syncMcModalWithActiveTrace(null);
     }
@@ -15008,6 +15045,8 @@ function resetChatroomStateForModeSwitch() {
   state.chatBgReqSeq += 1;
   state.chatProfileReqSeq += 1;
   state.profilePopoverReqSeq += 1;
+  state.mcModalReqSeq += 1;
+  closeMcModal();
   state.chatSessions = [];
   state.chatSessionsSignature = "";
   state.chatActiveSessionKey = "";

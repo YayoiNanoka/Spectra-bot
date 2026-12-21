@@ -15,8 +15,9 @@ import shutil
 import socket
 import sqlite3
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
 from datetime import date, datetime
 from html import escape as html_escape
 from pathlib import Path
@@ -30,7 +31,7 @@ from hypercorn.config import Config as HypercornConfig
 from hypercorn.config import Sockets
 from hypercorn.logging import Logger as HypercornLogger
 from pydantic import ValidationError
-from quart import Quart, Response, jsonify, request
+from quart import Quart, Response, g, jsonify, request
 
 from spectra.affinity import make_affinity_snapshot
 from spectra.character_detective import CharacterDetective, DetectiveRequest
@@ -1021,6 +1022,23 @@ def _load_replay_group_names(
     return groups
 
 
+def _replay_file_fingerprint(
+    replay_db_path: Path,
+    meta_path: Path,
+) -> tuple[int, int, int, int, int, int]:
+    """Return ``(ino, mtime_ns, size)`` for ``replay.db`` and ``meta.json``."""
+    db_st = replay_db_path.stat()
+    meta_st = meta_path.stat()
+    return (
+        db_st.st_ino,
+        db_st.st_mtime_ns,
+        db_st.st_size,
+        meta_st.st_ino,
+        meta_st.st_mtime_ns,
+        meta_st.st_size,
+    )
+
+
 @dataclass(slots=True)
 class ReplayRunHandle:
     """Isolated read-only store bundle for a single offline replay run."""
@@ -1030,6 +1048,7 @@ class ReplayRunHandle:
     replay_db_path: Path
     meta: dict[str, Any]
     immutable: bool
+    file_fingerprint: tuple[int, int, int, int, int, int]
     db: Database
     message_store: MessageStore
     session_store: SessionStore
@@ -1042,15 +1061,22 @@ class ReplayRunHandle:
     sticker_store: StickerStore
     group_names: dict[str, str]
     dataset_media_cache_dir: Path | None
-
-    async def stop(self) -> None:
-        """Alias for :meth:`close` to stop the server and release resources."""
-        await self.close()
+    _active_refs: int = 0
+    _pending_close: bool = False
+    _closed: bool = False
+    _closed_event: asyncio.Event = field(default_factory=asyncio.Event)
 
     async def close(self) -> None:
-        """Close all underlying SQLite connections for this replay handle."""
-        self.model_call_store.close()
-        await self.db.close()
+        """Idempotently close all underlying SQLite connections for this handle."""
+        if self._closed:
+            self._closed_event.set()
+            return
+        self._closed = True
+        try:
+            self.model_call_store.close()
+            await self.db.close()
+        finally:
+            self._closed_event.set()
 
 
 class ReplayRunRegistry:
@@ -1060,6 +1086,7 @@ class ReplayRunRegistry:
         self._max_open = max(1, int(max_open))
         self._lock = asyncio.Lock()
         self._handles: OrderedDict[str, ReplayRunHandle] = OrderedDict()
+        self._draining: dict[str, list[ReplayRunHandle]] = {}
 
     @property
     def max_open(self) -> int:
@@ -1069,14 +1096,14 @@ class ReplayRunRegistry:
     def open_run_ids(self) -> list[str]:
         return list(self._handles.keys())
 
-    async def get(
+    async def _checkout(
         self,
         run_id: str,
         *,
         eval_dir: Path,
         app_config: AppConfig,
+        hold_ref: bool,
     ) -> ReplayRunHandle:
-        """Return a cached or newly opened read-only handle for ``run_id``."""
         safe_id = validate_eval_id(run_id)
         run_dir = resolve_eval_subdir(eval_dir, "runs", safe_id)
         meta_path = run_dir / "meta.json"
@@ -1088,32 +1115,33 @@ class ReplayRunRegistry:
         ):
             raise FileNotFoundError(f"Replay run not found: {safe_id}")
 
+        try:
+            current_fp = await asyncio.to_thread(
+                _replay_file_fingerprint, replay_db_path, meta_path
+            )
+        except OSError as exc:
+            raise FileNotFoundError(f"Replay run not found: {safe_id}") from exc
+
         to_close: list[ReplayRunHandle] = []
         async with self._lock:
             existing = self._handles.get(safe_id)
             if existing is not None:
-                if existing.immutable and existing.replay_db_path == replay_db_path:
-                    self._handles.move_to_end(safe_id)
-                    return existing
-                # Non-sealed (e.g. running) handle: re-check status in case it sealed.
-                try:
-                    latest_meta = await asyncio.to_thread(
-                        inspect_run, safe_id, eval_dir=eval_dir
-                    )
-                except (OSError, ValueError):
-                    latest_meta = existing.meta
-                latest_status = str(latest_meta.get("status") or "").strip().lower()
-                latest_immutable = latest_status in _SEALED_REPLAY_STATUSES
                 if (
                     existing.replay_db_path == replay_db_path
-                    and latest_immutable == existing.immutable
+                    and existing.file_fingerprint == current_fp
                 ):
-                    existing.meta = latest_meta
+                    if hold_ref:
+                        existing._active_refs += 1
                     self._handles.move_to_end(safe_id)
                     return existing
-                # Status transitioned (e.g. running -> completed) or eval_dir changed.
+                # File fingerprint changed (status transition, meta update, or
+                # CLI --overwrite replacing inode): rotate handle safely.
                 self._handles.pop(safe_id, None)
-                to_close.append(existing)
+                existing._pending_close = True
+                if existing._active_refs == 0:
+                    to_close.append(existing)
+                else:
+                    self._draining.setdefault(safe_id, []).append(existing)
 
             meta = await asyncio.to_thread(inspect_run, safe_id, eval_dir=eval_dir)
             status = str(meta.get("status") or "").strip().lower()
@@ -1160,6 +1188,7 @@ class ReplayRunRegistry:
                 replay_db_path=replay_db_path,
                 meta=meta,
                 immutable=immutable,
+                file_fingerprint=current_fp,
                 db=db,
                 message_store=msg_store,
                 session_store=sess_store,
@@ -1172,31 +1201,116 @@ class ReplayRunRegistry:
                 sticker_store=sticker_store,
                 group_names=group_names,
                 dataset_media_cache_dir=dataset_media_cache_dir,
+                _active_refs=1 if hold_ref else 0,
             )
             self._handles[safe_id] = handle
             self._handles.move_to_end(safe_id)
             while len(self._handles) > self._max_open:
-                _, evicted = self._handles.popitem(last=False)
-                to_close.append(evicted)
+                ev_id, evicted = self._handles.popitem(last=False)
+                evicted._pending_close = True
+                if evicted._active_refs == 0:
+                    to_close.append(evicted)
+                else:
+                    self._draining.setdefault(ev_id, []).append(evicted)
 
         for old in to_close:
             await old.close()
         return handle
 
+    async def _release(self, handle: ReplayRunHandle) -> None:
+        should_close = False
+        async with self._lock:
+            handle._active_refs = max(0, handle._active_refs - 1)
+            if (
+                handle._pending_close
+                and handle._active_refs == 0
+                and not handle._closed
+            ):
+                should_close = True
+        if should_close:
+            await handle.close()
+            async with self._lock:
+                bucket = self._draining.get(handle.run_id)
+                if bucket is not None:
+                    self._draining[handle.run_id] = [
+                        h for h in bucket if h is not handle
+                    ]
+                    if not self._draining[handle.run_id]:
+                        self._draining.pop(handle.run_id, None)
+
+    @asynccontextmanager
+    async def acquire(
+        self,
+        run_id: str,
+        *,
+        eval_dir: Path,
+        app_config: AppConfig,
+    ) -> AsyncIterator[ReplayRunHandle]:
+        """Borrow a reference-counted read-only handle safe against LRU eviction."""
+        handle = await self._checkout(
+            run_id,
+            eval_dir=eval_dir,
+            app_config=app_config,
+            hold_ref=True,
+        )
+        try:
+            yield handle
+        finally:
+            await self._release(handle)
+
+    async def get(
+        self,
+        run_id: str,
+        *,
+        eval_dir: Path,
+        app_config: AppConfig,
+    ) -> ReplayRunHandle:
+        """Return a cached or newly opened read-only handle for ``run_id``."""
+        return await self._checkout(
+            run_id,
+            eval_dir=eval_dir,
+            app_config=app_config,
+            hold_ref=False,
+        )
+
     async def evict(self, run_id: str) -> None:
-        """Remove ``run_id`` from the cache and close its underlying connections."""
+        """Remove ``run_id`` from the cache and wait until all handles are closed."""
+        to_close: list[ReplayRunHandle] = []
+        to_wait: list[ReplayRunHandle] = []
         async with self._lock:
             handle = self._handles.pop(run_id, None)
-        if handle is not None:
-            await handle.close()
+            if handle is not None:
+                handle._pending_close = True
+                if handle._active_refs == 0:
+                    to_close.append(handle)
+                else:
+                    self._draining.setdefault(run_id, []).append(handle)
+            for draining in self._draining.get(run_id, ()):
+                to_wait.append(draining)
+        for h in to_close:
+            await h.close()
+        for h in to_wait:
+            await h._closed_event.wait()
 
     async def close_all(self) -> None:
-        """Evict and close every open replay handle."""
+        """Evict and close every open replay handle, waiting for active borrows."""
+        to_close: list[ReplayRunHandle] = []
+        to_wait: list[ReplayRunHandle] = []
         async with self._lock:
             handles = list(self._handles.values())
             self._handles.clear()
-        for handle in handles:
+            for handle in handles:
+                handle._pending_close = True
+                if handle._active_refs == 0:
+                    to_close.append(handle)
+                else:
+                    self._draining.setdefault(handle.run_id, []).append(handle)
+            for bucket in self._draining.values():
+                to_wait.extend(bucket)
+        for handle in to_close:
             await handle.close()
+        for handle in to_wait:
+            await handle._closed_event.wait()
 
 
 def _load_persona_storage_paths(config_path: Path) -> tuple[Path, Path]:
@@ -1621,16 +1735,37 @@ def create_webui_app(
             )
         )
         try:
-            handle = await replay_registry.get(
+            handle = await replay_registry._checkout(
                 safe_id,
                 eval_dir=target_eval_dir,
                 app_config=resolved_cfg,
+                hold_ref=True,
             )
         except ValueError as exc:
             return None, _json_err(400, "Bad Request", str(exc))
         except FileNotFoundError:
             return None, _json_err(404, "Not Found", f"未找到回放记录：{safe_id}")
+        acquired: list[ReplayRunHandle] | None = getattr(
+            g, "_acquired_replay_handles", None
+        )
+        if acquired is None:
+            acquired = []
+            g._acquired_replay_handles = acquired
+        acquired.append(handle)
         return handle, None
+
+    @app.teardown_request
+    async def _release_request_replay_handles(
+        _exc: BaseException | None,
+    ) -> None:
+        acquired: list[ReplayRunHandle] | None = getattr(
+            g, "_acquired_replay_handles", None
+        )
+        if not acquired:
+            return
+        g._acquired_replay_handles = []
+        for handle in acquired:
+            await replay_registry._release(handle)
 
     async def _ensure_owned_db(db_path: Path) -> Database:
         nonlocal owned_db
@@ -2812,9 +2947,10 @@ def create_webui_app(
             cfg = await asyncio.to_thread(
                 _load_standalone_app_config, resolved_config_path
             )
-            fallback_dir = _resolve_relative_path(
-                cfg.stickers.storage_dir, resolved_config_path.parent
-            )
+            fallback_dir = cfg.stickers.storage_dir
+        fallback_dir = _resolve_relative_path(
+            Path(fallback_dir), resolved_config_path.parent
+        )
         raw_bytes = await asyncio.to_thread(
             _read_sticker_bytes, Path(rec.file_path), fallback_dir
         )

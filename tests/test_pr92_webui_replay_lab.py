@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import sqlite3
@@ -763,3 +764,141 @@ def test_static_frontend_replay_lab_contract() -> None:
         check=False,
     )
     assert res.returncode == 0, res.stderr
+
+
+@pytest.mark.asyncio
+async def test_registry_concurrent_eviction_refcount_and_fingerprint_rotation(
+    tmp_path: Path,
+) -> None:
+    cfg = AppConfig()
+    cfg.db.path = tmp_path / "bot.db"
+    eval_dir = tmp_path / "eval"
+    _create_dataset_bundle(
+        eval_dir, dataset_id="ds_conc", group_id="1001", group_name="Conc Group"
+    )
+
+    for idx in range(1, 7):
+        rid = f"run_{idx}"
+        rdir = _write_run_meta(
+            eval_dir,
+            run_id=rid,
+            dataset_id="ds_conc",
+            status="running" if idx == 1 else "completed",
+            started_at=1700000000 + idx,
+        )
+        await _init_full_db(
+            rdir / "replay.db",
+            cfg,
+            group_id="1001",
+            user_id="2001",
+            msg_text=f"msg_{idx}",
+            reply_text=f"reply_{idx}",
+            trace_id=f"tr_{idx}",
+            model_name=f"model_{idx}",
+            group_summary=f"gsum_{idx}",
+            user_brief=f"ubrief_{idx}",
+            is_bot=False,
+            diary_date="2026-01-01",
+            diary_text=f"diary_{idx}",
+        )
+
+    registry = ReplayRunRegistry(max_open=4)
+
+    # 1. Hold run_1 in-flight while run_2..run_6 force LRU eviction + evict() wait
+    evict_task: asyncio.Task[None] | None = None
+    async with registry.acquire("run_1", eval_dir=eval_dir, app_config=cfg) as h1:
+        assert h1.immutable is False
+        # P2-3: read-only ModelCallStore write methods no-op immediately
+        assert (
+            h1.model_call_store.record(
+                ModelCallEvent(
+                    scene="speaker",
+                    role_label="speaker",
+                    protocol="openai_chat",
+                    provider_host="mock.local",
+                    endpoint_path="/v1/chat/completions",
+                    model="noop",
+                    status="ok",
+                    http_status=200,
+                    started_at=1700000000.0,
+                    latency_ms=1.0,
+                    usage=TokenUsage(),
+                    request_payload=None,
+                    response_payload=None,
+                    reasoning_content="",
+                    output_text="",
+                    error_code="",
+                    error_body="",
+                )
+            )
+            is None
+        )
+        assert h1.model_call_store.attach_trace_id([1], "tr_1") == 0
+
+        for idx in range(2, 7):
+            async with registry.acquire(
+                f"run_{idx}", eval_dir=eval_dir, app_config=cfg
+            ) as hx:
+                assert hx.db._conn is not None
+
+        # run_1 was evicted from _handles, yet remains open because h1 is in-flight!
+        assert "run_1" not in registry.open_run_ids
+        assert h1.db._conn is not None
+        sessions = await h1.message_store.list_chat_sessions(
+            chat_type="all", q="", limit=10
+        )
+        assert len(sessions) == 1
+
+        # Concurrent evict("run_1") must wait until h1 releases
+        evict_task = asyncio.create_task(registry.evict("run_1"))
+        await asyncio.sleep(0.02)
+        assert not evict_task.done()
+
+    assert evict_task is not None
+    await asyncio.wait_for(evict_task, timeout=2.0)
+    assert h1.db._conn is None
+
+    # 2. P2-1: status transition (running -> completed) + --overwrite inode change
+    _write_run_meta(
+        eval_dir,
+        run_id="run_1",
+        dataset_id="ds_conc",
+        status="completed",
+        started_at=1700000001,
+    )
+    async with registry.acquire("run_1", eval_dir=eval_dir, app_config=cfg) as h1_done:
+        assert h1_done.immutable is True
+        assert h1_done.db.sqlite_uri is not None
+        assert "mode=ro&immutable=1" in h1_done.db.sqlite_uri
+
+    # Simulate CLI --overwrite replacing replay.db with a brand new inode
+    run1_db = eval_dir / "runs" / "run_1" / "replay.db"
+    fresh_db = tmp_path / "fresh_replay.db"
+    await _init_full_db(
+        fresh_db,
+        cfg,
+        group_id="1001",
+        user_id="2001",
+        msg_text="OVERWRITTEN_MSG",
+        reply_text="OVERWRITTEN_REPLY",
+        trace_id="tr_overwritten",
+        model_name="overwritten-model",
+        group_summary="overwritten summary",
+        user_brief="overwritten brief",
+        is_bot=False,
+        diary_date="2026-01-01",
+        diary_text="overwritten diary",
+    )
+    fresh_db.replace(run1_db)
+
+    async with registry.acquire("run_1", eval_dir=eval_dir, app_config=cfg) as h1_new:
+        assert h1_new is not h1_done
+        assert h1_done.db._conn is None
+        page = await h1_new.message_store.get_chat_messages_page(
+            group_id="1001", user_id=None, before_id=None, limit=10, q=""
+        )
+        assert any(m["content"] == "OVERWRITTEN_MSG" for m in page["messages"])
+
+    await registry.close_all()
+    assert registry.open_run_ids == []
+    assert h1_new.db._conn is None
