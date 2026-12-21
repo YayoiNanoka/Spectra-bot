@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
@@ -47,6 +48,19 @@ class ProfileSynthesisReport:
 
 _SENTENCE_END_PUNCT = frozenset("。！？；!?;")
 _CLAUSE_PUNCT = frozenset("，、,：:")
+_MD_CODE_FENCE_RE = re.compile(
+    r"^```[a-zA-Z0-9_-]*\s*\n?(.*?)\n?```\s*$",
+    re.DOTALL,
+)
+
+
+def _strip_markdown_fences(text: str) -> str:
+    s = text.strip()
+    if s.startswith("```"):
+        match = _MD_CODE_FENCE_RE.match(s)
+        if match is not None:
+            return match.group(1).strip()
+    return s
 
 
 def _trunc(text: str, limit: int) -> str:
@@ -197,10 +211,12 @@ class ProfileSynthesisManager:
                 effort="default",
                 session_key=session_key,
                 scene="profile_compress",
-                reasoning_effort_override="none",
+                reasoning_effort_override=(
+                    self._cfg.memory.profile_reasoning_effort.strip() or None
+                ),
                 timeout_sec=self._cfg.memory.consolidation_timeout_sec,
             )
-            compressed = (resp.content or "").strip()
+            compressed = _strip_markdown_fences(resp.content or "")
             if compressed:
                 candidate = compressed
         except asyncio.CancelledError:

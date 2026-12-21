@@ -872,6 +872,7 @@ const state = {
   dryRunPending: false,
   memoriesSubTab: "items", // "items" | "groups" | "jargon" | "users"
   memoriesData: null,
+  memoriesReqSeq: 0,
   memoriesFilterTimer: null,
   memoriesGroupOnlyProfiled: true,
   memoriesGroupOnlyRel: false,
@@ -7574,10 +7575,20 @@ function buildMemoryUserCard(u, affCfg, { groupScoped = false } = {}) {
       ? String(u.private_notes).trim()
       : "";
 
+  const profileLimits = state.memoriesData?.profile_limits || {};
+  const briefLimit =
+    Number(profileLimits.brief_max_chars) > 0
+      ? Number(profileLimits.brief_max_chars)
+      : 160;
+  const detailedLimit =
+    Number(profileLimits.detailed_max_chars) > 0
+      ? Number(profileLimits.detailed_max_chars)
+      : 800;
+
   if (briefText || detailedText) {
     if (briefText) {
       card.appendChild(
-        makeProfileField("群聊精简版（公开 ≤100字）", briefText, "", {
+        makeProfileField(`群聊精简版（公开 ≤${briefLimit}字）`, briefText, "", {
           structured: true,
         })
       );
@@ -7590,7 +7601,7 @@ function buildMemoryUserCard(u, affCfg, { groupScoped = false } = {}) {
     if (detailedText) {
       card.appendChild(
         makeProfileField(
-          "私聊详细版（私密 ≤800字）",
+          `私聊详细版（私密 ≤${detailedLimit}字）`,
           detailedText,
           "memory-private-box",
           { structured: true }
@@ -7845,7 +7856,18 @@ function renderMemories() {
       }
 
       const allMembers = Array.isArray(data.users) ? data.users : [];
-      const profiledCount = allMembers.filter((u) => Boolean(u.has_profile)).length;
+      const backendStats =
+        data.group_member_stats && typeof data.group_member_stats === "object"
+          ? data.group_member_stats
+          : null;
+      const totalMemberCount =
+        backendStats && Number.isFinite(Number(backendStats.total))
+          ? Number(backendStats.total)
+          : allMembers.length;
+      const profiledCount =
+        backendStats && Number.isFinite(Number(backendStats.profiled))
+          ? Number(backendStats.profiled)
+          : allMembers.filter((u) => Boolean(u.has_profile)).length;
       const filteredMembers = allMembers.filter((u) => {
         if (state.memoriesGroupOnlyProfiled && !u.has_profile) return false;
         if (state.memoriesGroupOnlyRel && !hasRelationshipSlot(u.brief_profile)) {
@@ -7864,7 +7886,7 @@ function renderMemories() {
       const titleSpan = document.createElement("span");
       titleSpan.textContent = "本群成员画像";
       const statBadge = makeDiaryBadge(
-        `已沉淀 ${profiledCount} / 共 ${allMembers.length} 人`,
+        `已沉淀 ${profiledCount} / 共 ${totalMemberCount} 人`,
         "pill mono"
       );
       titleBox.append(titleSpan, statBadge);
@@ -7991,6 +8013,7 @@ function renderMemories() {
 }
 
 async function loadMemories() {
+  const reqSeq = ++state.memoriesReqSeq;
   try {
     const params = new URLSearchParams({ limit: "100" });
     const status = els.memoryStatusFilter?.value || "active";
@@ -8005,6 +8028,7 @@ async function loadMemories() {
     if (q) params.set("q", q);
 
     const res = await apiFetch(`/api/memories?${params.toString()}`);
+    if (reqSeq !== state.memoriesReqSeq) return;
     const data = res.data || {};
     if (res.status === 401) {
       openAuthModal("请输入访问令牌以查看长期记忆库。");
@@ -8030,6 +8054,7 @@ async function loadMemories() {
     );
     renderMemories();
   } catch (err) {
+    if (reqSeq !== state.memoriesReqSeq) return;
     showToast(
       `加载长期记忆库失败：${err instanceof Error ? err.message : String(err)}`,
       "danger"
@@ -9999,6 +10024,8 @@ function renderChatStream() {
       avatar.title = `点击查看 ${msg.sender_name || msg.user_id} 的画像资料卡`;
       avatar.classList.add("is-profile-clickable");
       sender.classList.add("is-profile-clickable");
+      avatar.dataset.profileAnchorUid = String(msg.user_id);
+      sender.dataset.profileAnchorUid = String(msg.user_id);
       const openMemberCard = (ev) => {
         ev.stopPropagation();
         const activeGid =
@@ -10009,7 +10036,8 @@ function renderChatStream() {
           ev.currentTarget,
           String(msg.user_id),
           activeGid,
-          String(msg.sender_name || "")
+          String(msg.sender_name || ""),
+          msg.id
         );
       };
       avatar.addEventListener("click", openMemberCard);
@@ -10529,15 +10557,92 @@ function closeChatMemberPopover() {
   }
 }
 
-function positionPopoverNearAnchor(popoverEl, anchorEl) {
-  if (!popoverEl || !anchorEl) return;
+function isRectUsableInViewport(rect) {
+  if (!rect) return false;
+  if (!(rect.width > 0 || rect.height > 0)) return false;
+  return (
+    rect.right > 0 &&
+    rect.left < window.innerWidth &&
+    rect.bottom > 0 &&
+    rect.top < window.innerHeight
+  );
+}
+
+function resolvePopoverAnchorRect(anchorOrCtx) {
+  if (!anchorOrCtx) return null;
+  const isElement = typeof Element !== "undefined" && anchorOrCtx instanceof Element;
+  const ctx = isElement ? { anchorEl: anchorOrCtx } : anchorOrCtx;
+  const anchorEl = ctx.anchorEl || null;
+
+  if (anchorEl && anchorEl.isConnected) {
+    const liveRect = anchorEl.getBoundingClientRect();
+    if (liveRect.width > 0 || liveRect.height > 0) {
+      return liveRect;
+    }
+  }
+
+  const stream = els.chatMessagesStream;
+  if (stream) {
+    if (ctx.msgDbId) {
+      const rows = stream.querySelectorAll("[data-msg-id]");
+      for (const row of rows) {
+        if (row.getAttribute("data-msg-id") === String(ctx.msgDbId)) {
+          const candidate = row.querySelector(".is-profile-clickable");
+          if (candidate && candidate.isConnected) {
+            const r = candidate.getBoundingClientRect();
+            if (r.width > 0 || r.height > 0) {
+              ctx.anchorEl = candidate;
+              return r;
+            }
+          }
+          break;
+        }
+      }
+    }
+    if (ctx.userId) {
+      const candidates = stream.querySelectorAll(".is-profile-clickable");
+      let firstValid = null;
+      for (const candidate of candidates) {
+        if (candidate.dataset?.profileAnchorUid !== String(ctx.userId)) continue;
+        const r = candidate.getBoundingClientRect();
+        if (isRectUsableInViewport(r)) {
+          ctx.anchorEl = candidate;
+          return r;
+        }
+        if (!firstValid && (r.width > 0 || r.height > 0)) {
+          firstValid = { el: candidate, rect: r };
+        }
+      }
+      if (firstValid) {
+        ctx.anchorEl = firstValid.el;
+        return firstValid.rect;
+      }
+    }
+  }
+
+  if (isRectUsableInViewport(ctx.fallbackRect)) {
+    return ctx.fallbackRect;
+  }
+  return null;
+}
+
+function positionPopoverNearAnchor(popoverEl, anchorOrCtx) {
+  if (!popoverEl) return;
   const margin = 12;
-  const rect = anchorEl.getBoundingClientRect();
   const popWidth = Math.min(360, window.innerWidth - margin * 2);
   popoverEl.style.width = `${popWidth}px`;
   popoverEl.style.left = `${margin}px`;
   popoverEl.style.top = `${margin}px`;
   const popRect = popoverEl.getBoundingClientRect();
+
+  const rect = resolvePopoverAnchorRect(anchorOrCtx);
+  if (!rect) {
+    const centeredLeft = Math.max(margin, (window.innerWidth - popRect.width) / 2);
+    const centeredTop = Math.max(margin, (window.innerHeight - popRect.height) / 2);
+    popoverEl.style.left = `${Math.round(centeredLeft)}px`;
+    popoverEl.style.top = `${Math.round(centeredTop)}px`;
+    return;
+  }
 
   let left = rect.right + 10;
   if (left + popRect.width > window.innerWidth - margin) {
@@ -10559,11 +10664,37 @@ function positionPopoverNearAnchor(popoverEl, anchorEl) {
   popoverEl.style.top = `${Math.round(top)}px`;
 }
 
-async function openChatMemberPopover(anchorEl, userId, groupId, fallbackName = "") {
+async function openChatMemberPopover(
+  anchorEl,
+  userId,
+  groupId,
+  fallbackName = "",
+  msgDbId = null
+) {
   const pop = els.chatMemberPopover;
   if (!pop || !userId) return;
   const reqSeq = ++state.profilePopoverReqSeq;
   state.profilePopoverOpen = true;
+
+  const rawRect =
+    anchorEl && anchorEl.isConnected ? anchorEl.getBoundingClientRect() : null;
+  const fallbackRect =
+    rawRect && (rawRect.width > 0 || rawRect.height > 0)
+      ? {
+          left: rawRect.left,
+          right: rawRect.right,
+          top: rawRect.top,
+          bottom: rawRect.bottom,
+          width: rawRect.width,
+          height: rawRect.height,
+        }
+      : null;
+  const anchorCtx = {
+    anchorEl,
+    userId: String(userId || ""),
+    msgDbId: msgDbId != null ? String(msgDbId) : "",
+    fallbackRect,
+  };
 
   pop.textContent = "";
   pop.classList.remove("hidden");
@@ -10571,7 +10702,7 @@ async function openChatMemberPopover(anchorEl, userId, groupId, fallbackName = "
   loading.className = "loading-state";
   loading.textContent = `正在加载 ${fallbackName || userId} 的资料卡...`;
   pop.appendChild(loading);
-  positionPopoverNearAnchor(pop, anchorEl);
+  positionPopoverNearAnchor(pop, anchorCtx);
 
   try {
     const params = new URLSearchParams({ scope: "group" });
@@ -10593,7 +10724,7 @@ async function openChatMemberPopover(anchorEl, userId, groupId, fallbackName = "
       err.className = "profile-empty-hint";
       err.textContent = res.data?.detail || "加载用户资料卡失败。";
       pop.appendChild(err);
-      positionPopoverNearAnchor(pop, anchorEl);
+      positionPopoverNearAnchor(pop, anchorCtx);
       return;
     }
 
@@ -10689,7 +10820,7 @@ async function openChatMemberPopover(anchorEl, userId, groupId, fallbackName = "
     footer.appendChild(jumpBtn);
     pop.appendChild(footer);
 
-    positionPopoverNearAnchor(pop, anchorEl);
+    positionPopoverNearAnchor(pop, anchorCtx);
   } catch (err) {
     if (reqSeq !== state.profilePopoverReqSeq || !state.profilePopoverOpen) {
       return;
@@ -10699,7 +10830,7 @@ async function openChatMemberPopover(anchorEl, userId, groupId, fallbackName = "
     box.className = "profile-empty-hint";
     box.textContent = `加载资料卡失败：${err instanceof Error ? err.message : String(err)}`;
     pop.appendChild(box);
-    positionPopoverNearAnchor(pop, anchorEl);
+    positionPopoverNearAnchor(pop, anchorCtx);
   }
 }
 
@@ -13654,11 +13785,6 @@ function bindEvents() {
     }
     closeChatMemberPopover();
   });
-  document.addEventListener("keydown", (ev) => {
-    if (ev.key === "Escape" && state.profilePopoverOpen) {
-      closeChatMemberPopover();
-    }
-  });
   if (els.btnChatCopyLlmMsgs) {
     els.btnChatCopyLlmMsgs.addEventListener("click", () => {
       const cached = state.chatTracePayloadCache.get(state.chatSelectedTraceId);
@@ -14065,10 +14191,18 @@ function bindEvents() {
       closeMobileRail();
       return;
     }
+    if (ev.key === "Escape" && state.profilePopoverOpen) {
+      ev.preventDefault();
+      closeChatMemberPopover();
+      return;
+    }
     if (
       ev.key === "Escape" &&
       state.activePage === "chats" &&
-      state.chatSelectedTraceId
+      (state.chatSelectedTraceId ||
+        (state.chatDrawerMode === "profile" &&
+          els.chatTraceDrawer &&
+          !els.chatTraceDrawer.classList.contains("collapsed")))
     ) {
       ev.preventDefault();
       closeChatTraceDrawer();

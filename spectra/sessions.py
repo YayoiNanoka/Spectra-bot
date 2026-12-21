@@ -125,7 +125,8 @@ def _find_top_level_media_tag_spans(content: str) -> list[tuple[int, int, str, s
                     end = j
                     break
         if end < 0:
-            break
+            i += 1
+            continue
         inner = content[i + 1 : end]
         if inner == "回复" or inner.startswith(("回复 ", "回复:", "回复：")):
             i = end + 1

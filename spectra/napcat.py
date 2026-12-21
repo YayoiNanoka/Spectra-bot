@@ -1606,17 +1606,40 @@ class NapCatAdapter:
 
         is_pure_sticker = saw_sticker and not has_non_sticker_content
 
-        db_id = await self._message_store.append_message(
-            group_id=group_id,
-            user_id=user_id,
-            sender_name=sender_name,
-            role="user",
-            content=content,
-            created_at=timestamp,
-            platform_message_id=message_id.strip() or None,
-            reply_to_message_id=reply_to_message_id,
-            media=media_items or None,
-        )
+        if hasattr(self._message_store, "append_message_record"):
+            saved_record = await self._message_store.append_message_record(
+                group_id=group_id,
+                user_id=user_id,
+                sender_name=sender_name,
+                role="user",
+                content=content,
+                created_at=timestamp,
+                platform_message_id=message_id.strip() or None,
+                reply_to_message_id=reply_to_message_id,
+                media=media_items or None,
+            )
+            db_id = saved_record.id
+            if saved_record.recalled:
+                logger.info(
+                    "Skipped deferred vision and inbound dispatch for "
+                    "recalled-before-save message (group=%s, message_id=%s, db_id=%d).",
+                    group_id,
+                    message_id,
+                    db_id,
+                )
+                return None
+        else:
+            db_id = await self._message_store.append_message(
+                group_id=group_id,
+                user_id=user_id,
+                sender_name=sender_name,
+                role="user",
+                content=content,
+                created_at=timestamp,
+                platform_message_id=message_id.strip() or None,
+                reply_to_message_id=reply_to_message_id,
+                media=media_items or None,
+            )
         inbound = InboundMessage(
             db_id=db_id,
             message_id=message_id,

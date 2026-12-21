@@ -2540,8 +2540,8 @@ async def test_webui_memories_profile_summary_and_two_tier_assets(
         js_text = await (await client.get("/static/webui.js")).get_data(as_text=True)
         css_text = await (await client.get("/static/webui.css")).get_data(as_text=True)
         assert "memory-summary-block" in js_text
-        assert "群聊精简版（公开 ≤100字）" in js_text
-        assert "私聊详细版（私密 ≤800字）" in js_text
+        assert "群聊精简版（公开 ≤${briefLimit}字）" in js_text
+        assert "私聊详细版（私密 ≤${detailedLimit}字）" in js_text
         assert ".memory-summary-block" in css_text
     finally:
         await db.close()
