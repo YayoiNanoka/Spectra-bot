@@ -16,6 +16,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Literal
+from urllib.parse import parse_qs, unquote, urlsplit
 from zoneinfo import ZoneInfo
 
 from aiocqhttp import CQHttp
@@ -42,6 +43,20 @@ _REPLY_LOCAL_SUMMARY_MAX_LEN = 180
 _REPLY_CACHE_DOWNLOAD_TIMEOUT_SEC = 2.0
 _FORWARD_SUMMARY_MAX_LEN = 300
 _CARD_FIELD_MAX_LEN = 200
+_QQ_MARKDOWN_MAX_LEN = 800
+_QQ_MD_IMG_SENTINEL = "\x00QQMDIMG\x00"
+_QQ_MD_META_ANCHOR_RE = re.compile(r"\[\]\(([^)\n]*)\)")
+_QQ_MD_IMAGE_RE = re.compile(r"!\[[^\]\n]*\]\([^)\n]+\)")
+_QQ_MD_IMG_RUN_RE = re.compile(
+    rf"{re.escape(_QQ_MD_IMG_SENTINEL)}(?:[\s#]*{re.escape(_QQ_MD_IMG_SENTINEL)})*"
+)
+_QQ_MD_MQQAPI_LINK_RE = re.compile(
+    r"\[([^\]\n]*)\]\((mqqapi://[^)\n]+)\)", re.IGNORECASE
+)
+_QQ_MD_BARE_MQQAPI_RE = re.compile(r"mqqapi://\S+", re.IGNORECASE)
+_QQ_MD_HEADING_PREFIX_RE = re.compile(r"(?m)^[ \t]*#{1,6}(?:[ \t]+|$)")
+_QQ_MD_TRAILING_WS_RE = re.compile(r"(?m)[ \t]+$")
+_QQ_MD_MULTI_NL_RE = re.compile(r"\n{3,}")
 _STICKER_SUB_TYPES = frozenset({1, 2, 3, 4, 7})
 _GENERIC_STICKER_SUMMARIES = frozenset({"[动画表情]", "[表情]", "[表情包]", "[图片]"})
 _HALLUCINATED_STICKER_RE = re.compile(r"\[(?:动画表情|已发表情包)(?:[:：][^\]\n]*)?\]")
@@ -378,19 +393,263 @@ def _format_json_card(raw_data: Any) -> str:
             fields.append(f"{label}: {_truncate(normalized, _CARD_FIELD_MAX_LEN)}")
 
     if not fields:
+        if isinstance(card_data, dict):
+            prompt = card_data.get("prompt")
+            if isinstance(prompt, str) and prompt.strip():
+                normalized = " ".join(prompt.split())
+                return f"[分享卡片: {_truncate(normalized, _CARD_FIELD_MAX_LEN)}]"
         return "[分享卡片]"
     return f"[分享卡片: {'; '.join(fields)}]"
 
 
-def _summarize_segments(segments: Any, *, max_len: int) -> str:
+def _normalize_markdown_dedup_text(text: str) -> str:
+    """Normalize plain text for exact markdown fallback deduplication."""
+    cleaned = _QQ_MD_HEADING_PREFIX_RE.sub("", text)
+    cleaned = cleaned.replace("＠", "@")
+    return " ".join(cleaned.split())
+
+
+def _format_qq_markdown_details(
+    raw_md: str,
+    *,
+    self_id: str = "",
+) -> tuple[str, set[str], str, str]:
+    """Return ``(cleaned_body, mentions, plain_no_mentions, plain_with_labels)``."""
+    if not raw_md or not raw_md.strip():
+        return "", set(), "", ""
+
+    text = raw_md.replace("\r\n", "\n").replace("\r", "\n")
+
+    def _strip_meta_anchor(match: re.Match[str]) -> str:
+        decoded = unquote(match.group(1)).strip()
+        if decoded.startswith("{") and decoded.endswith("}"):
+            return ""
+        return match.group(0)
+
+    text = _QQ_MD_META_ANCHOR_RE.sub(_strip_meta_anchor, text)
+    text = _QQ_MD_IMAGE_RE.sub(_QQ_MD_IMG_SENTINEL, text)
+
+    mention_targets: set[str] = set()
+    self_id_norm = str(self_id or "").strip()
+
+    body_parts: list[str] = []
+    dedup_no_mention_parts: list[str] = []
+    dedup_with_label_parts: list[str] = []
+    cursor = 0
+
+    for match in _QQ_MD_MQQAPI_LINK_RE.finditer(text):
+        prefix = text[cursor : match.start()]
+        body_parts.append(prefix)
+        dedup_no_mention_parts.append(prefix)
+        dedup_with_label_parts.append(prefix)
+        cursor = match.end()
+
+        raw_label = match.group(1)
+        raw_url = match.group(2).strip()
+        parsed = urlsplit(raw_url)
+        qs = parse_qs(parsed.query, keep_blank_values=False)
+        host = (parsed.netloc or "").lower()
+        path = (parsed.path or "").lower()
+
+        if host == "markdown" and path == "/mention":
+            at_type = (qs.get("at_type") or [""])[0].strip().lower()
+            at_tinyid = (qs.get("at_tinyid") or [""])[0].strip()
+            at_uin = (qs.get("at_uin") or [""])[0].strip()
+            display_name = raw_label.strip().lstrip("@＠").strip()
+            is_all = (
+                at_type == "all"
+                or at_tinyid.lower() == "all"
+                or at_uin.lower() == "all"
+            )
+            tinyid = at_tinyid if (at_tinyid and at_tinyid != "0") else ""
+            uin = at_uin if (at_uin and at_uin != "0") else ""
+            effective_id = tinyid or uin
+
+            if is_all:
+                mention_targets.add("all")
+                body_parts.append("＠全体成员")
+                dedup_with_label_parts.append(raw_label.strip() or "@全体成员")
+            elif self_id_norm and (tinyid == self_id_norm or uin == self_id_norm):
+                mention_targets.add(self_id_norm)
+                body_parts.append("＠Bot")
+                dedup_with_label_parts.append(raw_label.strip() or "@Bot")
+            elif effective_id:
+                if tinyid:
+                    mention_targets.add(tinyid)
+                if uin:
+                    mention_targets.add(uin)
+                if display_name:
+                    body_parts.append(f"＠{display_name}({effective_id})")
+                else:
+                    body_parts.append(f"＠{effective_id}")
+                dedup_with_label_parts.append(raw_label.strip())
+            else:
+                if at_tinyid == "0" or at_uin == "0":
+                    mention_targets.add("0")
+                if display_name:
+                    body_parts.append(f"＠{display_name}")
+                dedup_with_label_parts.append(raw_label.strip())
+        elif host == "aio" and path == "/inlinecmd":
+            cmd_label = raw_label.strip()
+            if cmd_label:
+                if cmd_label.startswith("[") and cmd_label.endswith("]"):
+                    body_parts.append(cmd_label)
+                else:
+                    body_parts.append(f"[{cmd_label}]")
+        else:
+            label_text = raw_label.strip()
+            if label_text:
+                body_parts.append(label_text)
+                dedup_no_mention_parts.append(label_text)
+                dedup_with_label_parts.append(label_text)
+
+    tail = text[cursor:]
+    body_parts.append(tail)
+    dedup_no_mention_parts.append(tail)
+    dedup_with_label_parts.append(tail)
+
+    body_text = "".join(body_parts)
+    dedup_no_mention_text = "".join(dedup_no_mention_parts)
+    dedup_with_label_text = "".join(dedup_with_label_parts)
+
+    body_text = _QQ_MD_BARE_MQQAPI_RE.sub("", body_text)
+    dedup_no_mention_text = _QQ_MD_BARE_MQQAPI_RE.sub("", dedup_no_mention_text)
+    dedup_with_label_text = _QQ_MD_BARE_MQQAPI_RE.sub("", dedup_with_label_text)
+
+    def _fold_img_run(match: re.Match[str]) -> str:
+        count = match.group(0).count(_QQ_MD_IMG_SENTINEL)
+        return f"[卡片图片×{count}]" if count > 1 else "[卡片图片]"
+
+    body_text = _QQ_MD_IMG_RUN_RE.sub(_fold_img_run, body_text)
+    dedup_no_mention_text = dedup_no_mention_text.replace(_QQ_MD_IMG_SENTINEL, " ")
+    dedup_with_label_text = dedup_with_label_text.replace(_QQ_MD_IMG_SENTINEL, " ")
+
+    body_text = _QQ_MD_HEADING_PREFIX_RE.sub("", body_text)
+    body_text = _QQ_MD_TRAILING_WS_RE.sub("", body_text)
+    body_text = _QQ_MD_MULTI_NL_RE.sub("\n\n", body_text).strip()
+    if body_text:
+        body_text = _truncate(body_text, _QQ_MARKDOWN_MAX_LEN)
+
+    plain_no_mentions = _normalize_markdown_dedup_text(dedup_no_mention_text)
+    plain_with_labels = _normalize_markdown_dedup_text(dedup_with_label_text)
+    return body_text, mention_targets, plain_no_mentions, plain_with_labels
+
+
+def _format_qq_markdown(
+    raw_md: str,
+    *,
+    self_id: str = "",
+) -> tuple[str, set[str], str]:
+    """Clean a QQ official-bot ``markdown`` card segment into readable text.
+
+    Returns ``(cleaned_body, mention_targets, plain_text_for_dedup)``.
+    All in-card mentions use full-width ``＠`` so they never trigger half-width
+    ``@Bot`` or ``@user(qq)`` heuristics downstream.
+    """
+    cleaned_body, mention_targets, plain_no_mentions, _ = _format_qq_markdown_details(
+        raw_md, self_id=self_id
+    )
+    return cleaned_body, mention_targets, plain_no_mentions
+
+
+def _dedup_markdown_fallback_segments(
+    raw_segments: Sequence[Mapping[str, Any]],
+    *,
+    self_id: str = "",
+) -> list[Mapping[str, Any]]:
+    """Drop exact fallback ``text``/``at`` duplicates paired with QQ ``markdown`` cards.
+
+    Runs before segment flag computation so redundant fallback ``at`` segments
+    do not falsely trigger ``is_mentioned_bot`` or ``starts_with_at_other``.
+    Preserves independent ``reply``, ``image``, and non-duplicate ``text``/``at``
+    segments untouched.
+    """
+    segments = [seg for seg in raw_segments if isinstance(seg, Mapping)]
+    md_candidates: list[tuple[set[str], set[str]]] = []
+    for seg in segments:
+        if str(seg.get("type") or "") != "markdown":
+            continue
+        data = seg.get("data")
+        if not isinstance(data, Mapping):
+            continue
+        raw_md = str(data.get("content") or data.get("markdown") or "")
+        if not raw_md.strip():
+            continue
+        cleaned_body, mentions, plain_no_mentions, plain_with_labels = (
+            _format_qq_markdown_details(raw_md, self_id=self_id)
+        )
+        if not cleaned_body:
+            continue
+        plain_variants = {p for p in (plain_no_mentions, plain_with_labels) if p}
+        if plain_variants:
+            md_candidates.append((plain_variants, mentions))
+
+    if not md_candidates:
+        return segments
+
+    def _is_exact_fallback_run(run: list[Mapping[str, Any]]) -> bool:
+        text_chunks: list[str] = []
+        at_targets: set[str] = set()
+        for seg in run:
+            seg_type = str(seg.get("type") or "")
+            data = seg.get("data")
+            if not isinstance(data, Mapping):
+                data = {}
+            if seg_type == "text":
+                text_chunks.append(str(data.get("text") or ""))
+            elif seg_type == "at":
+                qq = str(data.get("qq") or "").strip()
+                if qq.lower() == "all":
+                    at_targets.add("all")
+                elif qq:
+                    at_targets.add(qq)
+        run_plain = _normalize_markdown_dedup_text("".join(text_chunks))
+        if not run_plain:
+            return False
+        for plain_variants, md_mentions in md_candidates:
+            if run_plain not in plain_variants:
+                continue
+            if all(target == "0" or target in md_mentions for target in at_targets):
+                return True
+        return False
+
+    result: list[Mapping[str, Any]] = []
+    idx = 0
+    total = len(segments)
+    while idx < total:
+        seg_type = str(segments[idx].get("type") or "")
+        if seg_type in ("text", "at"):
+            end = idx + 1
+            while end < total and str(segments[end].get("type") or "") in (
+                "text",
+                "at",
+            ):
+                end += 1
+            run = segments[idx:end]
+            if not _is_exact_fallback_run(run):
+                result.extend(run)
+            idx = end
+        else:
+            result.append(segments[idx])
+            idx += 1
+    return result
+
+
+def _summarize_segments(
+    segments: Any,
+    *,
+    max_len: int,
+    self_id: str = "",
+) -> str:
     """Non-recursive summary of OneBot message segments for quotes and forwards."""
     if isinstance(segments, str):
         return _truncate(" ".join(segments.split()), max_len)
     if not isinstance(segments, list):
         return ""
 
+    deduped = _dedup_markdown_fallback_segments(segments, self_id=self_id)
     tokens: list[tuple[bool, str]] = []
-    for seg in segments:
+    for seg in deduped:
         if not isinstance(seg, Mapping):
             continue
         seg_type = str(seg.get("type") or "")
@@ -401,9 +660,11 @@ def _summarize_segments(segments: Any, *, max_len: int) -> str:
         if seg_type == "text":
             tokens.append((True, str(data.get("text") or "")))
         elif seg_type == "markdown":
-            tokens.append(
-                (True, str(data.get("content") or data.get("markdown") or ""))
-            )
+            raw_md = str(data.get("content") or data.get("markdown") or "")
+            cleaned_md, _, _ = _format_qq_markdown(raw_md, self_id=self_id)
+            if cleaned_md:
+                one_line = " ".join(cleaned_md.split())
+                tokens.append((False, f"[卡片消息: {one_line}]"))
         elif seg_type == "image":
             tokens.append((False, "[图片]"))
         elif seg_type == "at":
@@ -1001,13 +1262,18 @@ class NapCatAdapter:
         segments: Any,
         *,
         max_len: int,
+        self_id: str = "",
     ) -> str:
         """Summarize segments, restoring cached vision tags without calling VLM."""
+        effective_self_id = str(self_id or self._last_self_id or "").strip()
         if not isinstance(segments, list) or self._captioner is None:
-            return _summarize_segments(segments, max_len=max_len)
+            return _summarize_segments(
+                segments, max_len=max_len, self_id=effective_self_id
+            )
 
+        deduped = _dedup_markdown_fallback_segments(segments, self_id=effective_self_id)
         tokens: list[tuple[bool, str]] = []
-        for seg in segments:
+        for seg in deduped:
             if not isinstance(seg, Mapping):
                 continue
             seg_type = str(seg.get("type") or "")
@@ -1018,9 +1284,13 @@ class NapCatAdapter:
             if seg_type == "text":
                 tokens.append((True, str(data.get("text") or "")))
             elif seg_type == "markdown":
-                tokens.append(
-                    (True, str(data.get("content") or data.get("markdown") or ""))
+                raw_md = str(data.get("content") or data.get("markdown") or "")
+                cleaned_md, _, _ = _format_qq_markdown(
+                    raw_md, self_id=effective_self_id
                 )
+                if cleaned_md:
+                    one_line = " ".join(cleaned_md.split())
+                    tokens.append((False, f"[卡片消息: {one_line}]"))
             elif seg_type == "image":
                 raw_sub_type = data.get("sub_type", 0)
                 try:
@@ -1169,6 +1439,7 @@ class NapCatAdapter:
         summary = await self._summarize_segments_with_cache(
             resp.get("message"),
             max_len=_REPLY_SUMMARY_MAX_LEN,
+            self_id=self_id,
         )
         if summary:
             return f"[回复 {reply_name}: {summary}]", is_reply_to_bot
@@ -1223,7 +1494,11 @@ class NapCatAdapter:
             body = payload.get("content")
             if body is None:
                 body = payload.get("message")
-            text = _summarize_segments(body, max_len=_FORWARD_SUMMARY_MAX_LEN)
+            text = _summarize_segments(
+                body,
+                max_len=_FORWARD_SUMMARY_MAX_LEN,
+                self_id=self._last_self_id or "",
+            )
             if text:
                 entries.append(f"{name}: {text}")
 
@@ -1364,7 +1639,8 @@ class NapCatAdapter:
         deferred_slots: list[_DeferredVisionSlot] = []
         has_non_deferred_non_sticker = False
 
-        for seg in raw_segments:
+        segments = _dedup_markdown_fallback_segments(raw_segments, self_id=self_id)
+        for seg in segments:
             if not isinstance(seg, Mapping):
                 continue
             seg_type = str(seg.get("type") or "")
@@ -1378,7 +1654,8 @@ class NapCatAdapter:
                         saw_substantive_segment = True
                 elif seg_type == "markdown":
                     md = str(data.get("content") or data.get("markdown") or "")
-                    if md.strip():
+                    md_cleaned, _, _ = _format_qq_markdown(md, self_id=self_id)
+                    if md_cleaned:
                         saw_substantive_segment = True
                 elif seg_type == "at":
                     qq_val = str(data.get("qq") or "").strip()
@@ -1628,9 +1905,10 @@ class NapCatAdapter:
                 tokens.append((True, text_chunk))
             elif seg_type == "markdown":
                 md_chunk = str(data.get("content") or data.get("markdown") or "")
-                if md_chunk.strip():
+                md_cleaned, _, _ = _format_qq_markdown(md_chunk, self_id=self_id)
+                if md_cleaned:
                     has_non_sticker_content = True
-                tokens.append((True, md_chunk))
+                    tokens.append((False, f"[卡片消息]\n{md_cleaned}"))
             elif seg_type == "mface":
                 saw_sticker = True
                 source = str(data.get("url") or "").strip()

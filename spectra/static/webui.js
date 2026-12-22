@@ -8745,17 +8745,236 @@ export function stripRedundantMediaText(content, media) {
     .trim();
 }
 
+function extractLeadingReplyQuote(text) {
+  const s = String(text ?? "");
+  if (!s.startsWith("[回复")) return { quote: "", rest: s };
+  if (s.length > 3 && ![" ", "]", ":", "："].includes(s[3])) {
+    return { quote: "", rest: s };
+  }
+  let depth = 0;
+  let endIdx = -1;
+  for (let i = 0; i < s.length; i += 1) {
+    if (s[i] === "[") {
+      depth += 1;
+    } else if (s[i] === "]") {
+      depth -= 1;
+      if (depth === 0) {
+        endIdx = i;
+        break;
+      }
+    }
+  }
+  if (endIdx < 0) return { quote: "", rest: s };
+  return {
+    quote: s.slice(0, endIdx + 1),
+    rest: s.slice(endIdx + 1).replace(/^\s+/, ""),
+  };
+}
+
+function isLegacyRawQqMarkdown(text) {
+  if (!text) return false;
+  return (
+    text.includes("[](%7B%22version%22") ||
+    text.includes('[]({"version"') ||
+    text.includes("mqqapi://") ||
+    text.includes("qqbot.ugcimg.cn")
+  );
+}
+
+function normalizeCardDedupText(text) {
+  return String(text || "")
+    .replace(/\[卡片图片(?:×\d+)?\]/g, " ")
+    .replace(/\[[^\]\[\n]{1,16}\]/g, " ")
+    .replace(/^[ \t]*#{1,6}(?:[ \t]+|$)/gm, "")
+    .replace(/＠/g, "@")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function foldDuplicateLegacyTail(cleaned) {
+  const text = String(cleaned || "").trim();
+  if (!text) return text;
+  const splitRe = /(?:\n+|\s+)(?=(?:[@＠]\S+\s+)?\S)/g;
+  const positions = [];
+  let m;
+  while ((m = splitRe.exec(text)) !== null) {
+    positions.push(m.index);
+  }
+  for (let i = positions.length - 1; i >= 0; i -= 1) {
+    const pos = positions[i];
+    const head = text.slice(0, pos).trim();
+    const tail = text.slice(pos).trim();
+    if (!head || !tail) continue;
+    const headNorm = normalizeCardDedupText(head);
+    const headNoLeadMention = normalizeCardDedupText(
+      head.replace(/^[@＠]\S+\s*/, "")
+    );
+    const tailNorm = normalizeCardDedupText(tail);
+    const tailNoLeadMention = normalizeCardDedupText(
+      tail.replace(/^[@＠]\S+\s*/, "")
+    );
+    if (
+      tailNorm &&
+      (tailNorm === headNorm ||
+        (headNoLeadMention && tailNorm === headNoLeadMention) ||
+        (tailNoLeadMention &&
+          (tailNoLeadMention === headNorm ||
+            (headNoLeadMention && tailNoLeadMention === headNoLeadMention))))
+    ) {
+      return head;
+    }
+  }
+  return text;
+}
+
+function formatLegacyQqMarkdown(rawText) {
+  const IMG_SENTINEL = "\u0000QQMDIMG\u0000";
+  let text = String(rawText ?? "").replace(/\r\n?/g, "\n");
+  text = text.replace(/\[\]\(([^)\n]*)\)/g, (full, target) => {
+    try {
+      const decoded = decodeURIComponent(target).trim();
+      if (decoded.startsWith("{") && decoded.endsWith("}")) return "";
+    } catch {
+      const trimmed = String(target || "").trim();
+      if (trimmed.startsWith("{") && trimmed.endsWith("}")) return "";
+    }
+    return full;
+  });
+  text = text.replace(/!\[[^\]\n]*\]\([^)\n]+\)/g, IMG_SENTINEL);
+  text = text.replace(
+    /\[([^\]\n]*)\]\((mqqapi:\/\/[^)\n]+)\)/gi,
+    (_full, rawLabel, rawUrl) => {
+      const label = String(rawLabel || "").trim();
+      const urlStr = String(rawUrl || "").trim();
+      const qIdx = urlStr.indexOf("?");
+      const base = (qIdx >= 0 ? urlStr.slice(0, qIdx) : urlStr).toLowerCase();
+      const params = new URLSearchParams(qIdx >= 0 ? urlStr.slice(qIdx + 1) : "");
+      if (base === "mqqapi://markdown/mention") {
+        const atType = String(params.get("at_type") || "").trim().toLowerCase();
+        const tinyid = String(params.get("at_tinyid") || "").trim();
+        const uin = String(params.get("at_uin") || "").trim();
+        const cleanName = label.replace(/^[@＠]+/, "").trim();
+        if (
+          atType === "all" ||
+          tinyid.toLowerCase() === "all" ||
+          uin.toLowerCase() === "all"
+        ) {
+          return "＠全体成员";
+        }
+        if (cleanName) return `＠${cleanName}`;
+        const effId = tinyid && tinyid !== "0" ? tinyid : uin && uin !== "0" ? uin : "";
+        return effId ? `＠${effId}` : "";
+      }
+      if (base === "mqqapi://aio/inlinecmd") {
+        if (!label) return "";
+        return label.startsWith("[") && label.endsWith("]") ? label : `[${label}]`;
+      }
+      return label;
+    }
+  );
+  text = text.replace(/mqqapi:\/\/\S+/gi, "");
+  text = text.replace(
+    /\u0000QQMDIMG\u0000(?:[\s#]*\u0000QQMDIMG\u0000)*/g,
+    (run) => {
+      const count = run.split(IMG_SENTINEL).length - 1;
+      return count > 1 ? `[卡片图片×${count}]` : "[卡片图片]";
+    }
+  );
+  text = text
+    .replace(/^[ \t]*#{1,6}(?:[ \t]+|$)/gm, "")
+    .replace(/[ \t]+$/gm, "")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+  text = foldDuplicateLegacyTail(text);
+  if (text.length > 800) {
+    text = `${text.slice(0, 800)}...`;
+  }
+  return text;
+}
+
+function renderBotCard(parentEl, cardBody) {
+  const card = document.createElement("div");
+  card.className = "chat-bot-card";
+
+  const header = document.createElement("div");
+  header.className = "chat-bot-card-header";
+  const badge = document.createElement("span");
+  badge.className = "chat-bot-card-badge";
+  badge.textContent = "卡片消息";
+  header.appendChild(badge);
+  card.appendChild(header);
+
+  const body = document.createElement("div");
+  body.className = "chat-bot-card-body";
+  const lines = String(cardBody || "").split(/\r?\n/);
+  const tokenRe = /(\[卡片图片(?:×\d+)?\]|\[[^\]\[\n]{1,16}\])/g;
+  const mediaTagRe =
+    /^\[(?:表情包|梗图|图片|擦边\/色图|分享卡片|语音|视频|文件|表情|回复)(?:[:：]|\]$)/;
+
+  for (const line of lines) {
+    const lineEl = document.createElement("div");
+    lineEl.className = "chat-bot-card-line";
+    if (!line.trim()) {
+      lineEl.classList.add("is-blank");
+      body.appendChild(lineEl);
+      continue;
+    }
+    const parts = line.split(tokenRe);
+    for (let i = 0; i < parts.length; i += 1) {
+      const part = parts[i];
+      if (!part) continue;
+      if (i % 2 === 1) {
+        if (/^\[卡片图片(?:×\d+)?\]$/.test(part)) {
+          const mediaChip = document.createElement("span");
+          mediaChip.className = "chat-media-tag chat-card-media";
+          mediaChip.textContent = part;
+          lineEl.appendChild(mediaChip);
+        } else if (mediaTagRe.test(part)) {
+          const mediaChip = document.createElement("span");
+          mediaChip.className = "chat-media-tag";
+          mediaChip.textContent = part;
+          lineEl.appendChild(mediaChip);
+        } else {
+          const cmdChip = document.createElement("span");
+          cmdChip.className = "chat-card-cmd";
+          cmdChip.setAttribute("aria-disabled", "true");
+          cmdChip.textContent = part.slice(1, -1);
+          lineEl.appendChild(cmdChip);
+        }
+      } else {
+        lineEl.appendChild(document.createTextNode(part));
+      }
+    }
+    body.appendChild(lineEl);
+  }
+  card.appendChild(body);
+  parentEl.appendChild(card);
+}
+
 function renderBubbleContent(bubbleEl, rawText) {
   bubbleEl.textContent = "";
-  let rest = String(rawText ?? "");
-  const quoteMatch = rest.match(/^(\[回复[^\]]*\])\s*/);
-  if (quoteMatch) {
+  const { quote, rest: afterQuote } = extractLeadingReplyQuote(rawText);
+  if (quote) {
     const quoteDiv = document.createElement("div");
     quoteDiv.className = "chat-quote-strip";
-    quoteDiv.textContent = quoteMatch[1];
+    quoteDiv.textContent = quote;
     bubbleEl.appendChild(quoteDiv);
-    rest = rest.slice(quoteMatch[0].length);
   }
+  const rest = afterQuote;
+
+  const cardPrefixMatch = rest.match(/^\[卡片消息\](?:\r?\n|[ \t]+)?([\s\S]*)$/);
+  if (cardPrefixMatch && cardPrefixMatch[1].trim()) {
+    renderBotCard(bubbleEl, cardPrefixMatch[1].trim());
+    return;
+  }
+  if (isLegacyRawQqMarkdown(rest)) {
+    const cleanedLegacy = formatLegacyQqMarkdown(rest);
+    if (cleanedLegacy) {
+      renderBotCard(bubbleEl, cleanedLegacy);
+      return;
+    }
+  }
+
   const mediaRe =
     /(\[(?:表情包|梗图|图片|擦边\/色图|分享卡片|语音|视频|文件)(?::|：)[^\]]*\])/g;
   const parts = rest.split(mediaRe);
