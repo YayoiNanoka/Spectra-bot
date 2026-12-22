@@ -2406,6 +2406,7 @@ class SessionStore:
             Callable[[], Awaitable[Sequence[str]]] | None
         ) = None,
         pending_idle_reset_reason: str | None = None,
+        sleep_wakeup_ts: int | None = None,
         now: int | None = None,
         include_dry_run: bool = False,
     ) -> DirectorGroupContextState:
@@ -2433,11 +2434,17 @@ class SessionStore:
             reason: str,
             compacted_flag: bool,
             reset_flag: bool,
+            *,
+            advance_extracted: bool = True,
         ) -> DirectorGroupContextState:
             snap, inj = await self._load_initial_profile_and_speakers(
                 profile_loader, initial_injected_speakers_loader
             )
-            next_ext = max(session.last_extracted_id, max(0, win_id - 1))
+            next_ext = (
+                session.last_extracted_id
+                if not advance_extracted
+                else max(session.last_extracted_id, max(0, win_id - 1))
+            )
             await self._db.execute(
                 "UPDATE sessions SET episode_start_id=0, window_start_id=?, "
                 "last_message_at=?, last_extracted_id=?, profile_snapshot=?, "
@@ -2497,7 +2504,56 @@ class SessionStore:
             if include_dry_run
             else " AND is_dry_run = 0 AND recalled = 0"
         )
+        wake_ts: int | None = (
+            int(sleep_wakeup_ts)
+            if sleep_wakeup_ts is not None
+            and int(sleep_wakeup_ts) > 0
+            and batch_ts >= int(sleep_wakeup_ts)
+            else None
+        )
+        wake_floor_id: int | None = None
+        if wake_ts is not None:
+            wake_row = await self._db.fetchone(
+                "SELECT MIN(id) AS min_id FROM messages "
+                f"WHERE group_id = ? AND created_at >= ? AND id <= ?{dry_clause}",
+                (gid, wake_ts, int(batch_max_id)),
+            )
+            if wake_row is not None and wake_row["min_id"] is not None:
+                wake_floor_id = int(wake_row["min_id"])
+            else:
+                wake_floor_id = first_new_msg_id
+
+        if (
+            wake_ts is not None
+            and wake_floor_id is not None
+            and session.last_message_at > 0
+            and (
+                session.last_message_at < wake_ts
+                or (0 < session.window_start_id < wake_floor_id)
+            )
+        ):
+            return await _reset_and_persist(
+                wake_floor_id,
+                "",
+                "sleep_wakeup",
+                False,
+                True,
+                advance_extracted=False,
+            )
+
         if pending_idle_reset_reason in ("idle_hard", "idle_no_active"):
+            if (
+                wake_floor_id is not None
+                and 0 < session.window_start_id < wake_floor_id
+            ):
+                return await _reset_and_persist(
+                    wake_floor_id,
+                    "",
+                    "sleep_wakeup",
+                    False,
+                    True,
+                    advance_extracted=False,
+                )
             win_id = (
                 session.window_start_id
                 if 0 < session.window_start_id <= first_new_msg_id
@@ -2542,11 +2598,25 @@ class SessionStore:
         if session.last_message_at == 0:
             compacted_summary = ""
             compacted_flag = False
+            reset_reason = "initial"
+            advance_extracted = True
             if 0 < session.window_start_id <= first_new_msg_id:
+                effective_start = session.window_start_id
+                if wake_floor_id is not None and wake_floor_id > effective_start:
+                    skipped_row = await self._db.fetchone(
+                        "SELECT 1 FROM messages "
+                        f"WHERE group_id = ? AND id >= ? AND id < ?{dry_clause} "
+                        "LIMIT 1",
+                        (gid, int(effective_start), int(wake_floor_id)),
+                    )
+                    effective_start = wake_floor_id
+                    if skipped_row is not None:
+                        reset_reason = "sleep_wakeup"
+                        advance_extracted = False
                 cnt_row = await self._db.fetchone(
                     "SELECT COUNT(*) AS cnt FROM messages "
                     f"WHERE group_id = ? AND id >= ? AND id <= ?{dry_clause}",
-                    (gid, int(session.window_start_id), int(batch_max_id)),
+                    (gid, int(effective_start), int(batch_max_id)),
                 )
                 over_max = (
                     int(cnt_row["cnt"]) if cnt_row else 0
@@ -2554,17 +2624,22 @@ class SessionStore:
                 rows = await self._fetch_range_messages(
                     group_id=gid,
                     user_id="",
-                    start_id=session.window_start_id,
+                    start_id=effective_start,
                     up_to_id=batch_max_id,
                     include_dry_run=include_dry_run,
                 )
                 win_id = _pick_keep_start(rows, trim_keep=over_max)
+                if wake_floor_id is not None:
+                    win_id = max(win_id, wake_floor_id)
                 if over_max:
                     compacted_summary = format_compacted_prefix_summary(
                         active_topics, list(recent_archived_topics)[:2]
                     )
                     compacted_flag = True
             else:
+                min_created_at = int(batch_ts - hard_sec)
+                if wake_ts is not None:
+                    min_created_at = max(min_created_at, wake_ts)
                 raw_rows = await self._db.fetchall(
                     f"SELECT {_MESSAGE_COLUMNS} FROM messages WHERE group_id = ? "
                     f"AND id <= ? AND created_at >= ?{dry_clause} "
@@ -2572,7 +2647,7 @@ class SessionStore:
                     (
                         gid,
                         int(batch_max_id),
-                        int(batch_ts - hard_sec),
+                        min_created_at,
                         self._config.group_context_keep_messages,
                     ),
                 )
@@ -2580,8 +2655,15 @@ class SessionStore:
                 win_id = _pick_keep_start(
                     [_row_to_message(r) for r in raw_rows], trim_keep=False
                 )
+                if wake_floor_id is not None:
+                    win_id = max(win_id, wake_floor_id)
             return await _reset_and_persist(
-                win_id, compacted_summary, "initial", compacted_flag, True
+                win_id,
+                compacted_summary,
+                reset_reason,
+                compacted_flag,
+                True,
+                advance_extracted=advance_extracted,
             )
 
         prev_row = await self._db.fetchone(

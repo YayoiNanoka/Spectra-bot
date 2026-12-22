@@ -30,6 +30,7 @@ from spectra.config import (
     HOT_RELOAD_SLEEP_FIELDS,
     HOT_RELOAD_STICKERS_FIELDS,
     AppConfig,
+    last_completed_sleep_end_ts,
     parse_hhmm,
     render_bot_identity_placeholders,
 )
@@ -1995,6 +1996,13 @@ class SpectraBot:
         ts = self._wall_clock_fn() if now_ts is None else now_ts
         return datetime.fromtimestamp(ts, tz=ZoneInfo(self._config.session.timezone))
 
+    def _last_completed_sleep_end_ts(self, now_ts: int | float) -> int | None:
+        return last_completed_sleep_end_ts(
+            self._config.sleep,
+            now_ts,
+            ZoneInfo(self._config.session.timezone),
+        )
+
     def _mark_goodnight_sent_in_memory(self, sleep_date: str, group_id: str) -> None:
         gid = str(group_id)
         if sleep_date not in self._goodnight_sent_groups:
@@ -3228,6 +3236,11 @@ class SpectraBot:
                     if decision.group_id is not None
                     else None
                 )
+                sleep_wakeup_ts = (
+                    self._last_completed_sleep_end_ts(batch_ts)
+                    if batch_ts > 0
+                    else None
+                )
                 ctx_state = await self._session_store.prepare_director_group_context(
                     session_key=decision.session_key,
                     group_id=decision.group_id,
@@ -3236,6 +3249,7 @@ class SpectraBot:
                     recent_archived_topics=recent_archived,
                     profile_loader=_load_profile,
                     pending_idle_reset_reason=pending_idle_reason,
+                    sleep_wakeup_ts=sleep_wakeup_ts,
                     now=batch_ts,
                     include_dry_run=session_dry_run,
                 )
@@ -5089,6 +5103,7 @@ class SpectraBot:
         batch_ts: int,
         batch_len: int,
         active_topics: Sequence[Any],
+        sleep_wakeup_ts: int | None = None,
     ) -> list[MessageRecord]:
         """Maintain a Prefix-Cache-friendly 60->20 fixed-anchor Stage-2 window."""
         assert self._message_store is not None
@@ -5099,6 +5114,13 @@ class SpectraBot:
         sess_cfg = self._config.session
         hard_sec = sess_cfg.group_idle_reset_hard_hours * 3600.0
         no_active_sec = sess_cfg.group_idle_reset_no_active_hours * 3600.0
+        wake_ts: int | None = (
+            int(sleep_wakeup_ts)
+            if sleep_wakeup_ts is not None
+            and int(sleep_wakeup_ts) > 0
+            and batch_ts >= int(sleep_wakeup_ts)
+            else None
+        )
 
         anchor = self._director_window_start_id.get(group_id)
         if anchor is None:
@@ -5114,6 +5136,7 @@ class SpectraBot:
                 for r in recent
                 if r.id < batch_min_id
                 and (session.window_start_id <= 0 or r.id >= session.window_start_id)
+                and (wake_ts is None or r.created_at >= wake_ts)
             ][-_DIRECTOR_HISTORY_KEEP_MESSAGES:]
             if prior:
                 gap = max(0, batch_ts - prior[-1].created_at)
@@ -5123,6 +5146,8 @@ class SpectraBot:
                 self._director_window_start_id[group_id] = max(
                     session.window_start_id, prior[0].id
                 )
+            elif wake_ts is not None:
+                self._director_window_start_id[group_id] = batch_min_id
             return prior
 
         if anchor >= batch_min_id:
@@ -5134,6 +5159,11 @@ class SpectraBot:
             end_id=batch_min_id - 1,
             include_dry_run=self._is_dry_run(group_id),
         )
+        if wake_ts is not None and any(r.created_at < wake_ts for r in rows):
+            rows = [r for r in rows if r.created_at >= wake_ts]
+            self._director_window_start_id[group_id] = (
+                rows[0].id if rows else batch_min_id
+            )
         if not rows:
             return []
         gap = max(0, batch_ts - rows[-1].created_at)
@@ -5267,6 +5297,9 @@ class SpectraBot:
                 self._dispatch_topic_consolidation(archived)
         active_topics = await self._topic_store.list_active_topics(session_key)
 
+        sleep_wakeup_ts = (
+            self._last_completed_sleep_end_ts(batch_ts) if batch_ts > 0 else None
+        )
         session_rec = await self._session_store.get_or_create(session_key, now=batch_ts)
         prev_rows = await self._message_store.get_group_messages(
             group_id,
@@ -5275,7 +5308,11 @@ class SpectraBot:
             include_dry_run=self._is_dry_run(group_id),
         )
         prev_ts = prev_rows[-1].created_at if prev_rows else session_rec.last_message_at
-        if prev_ts > 0 and session_rec.window_start_id < batch_min_id:
+        if (
+            prev_ts > 0
+            and session_rec.window_start_id < batch_min_id
+            and (sleep_wakeup_ts is None or prev_ts >= sleep_wakeup_ts)
+        ):
             idle_sec = max(0, first_batch_ts - prev_ts)
             hard_sec = sess_cfg.group_idle_reset_hard_hours * 3600.0
             no_active_sec = sess_cfg.group_idle_reset_no_active_hours * 3600.0
@@ -5424,8 +5461,14 @@ class SpectraBot:
             batch_ts=batch_ts,
             batch_len=len(batch),
             active_topics=active_topics,
+            sleep_wakeup_ts=sleep_wakeup_ts,
         )
         history_id_set = {r.id for r in history_rows}
+        unassigned_since_ts: int | None = None
+        if batch_ts > 0:
+            unassigned_since_ts = max(0, batch_ts - _DIRECTOR_UNASSIGNED_MAX_AGE_SEC)
+            if sleep_wakeup_ts is not None:
+                unassigned_since_ts = max(unassigned_since_ts, sleep_wakeup_ts)
         unassigned_rows = await self._topic_store.list_unassigned_messages(
             group_id,
             limit=cfg.unassigned_window_messages,
@@ -5435,11 +5478,7 @@ class SpectraBot:
                 if current_seq > 0
                 else None
             ),
-            since_ts=(
-                max(0, batch_ts - _DIRECTOR_UNASSIGNED_MAX_AGE_SEC)
-                if batch_ts > 0
-                else None
-            ),
+            since_ts=unassigned_since_ts,
         )
         unassigned_prior = [
             r
@@ -5927,11 +5966,7 @@ class SpectraBot:
                 if current_seq > 0
                 else None
             )
-            min_assign_ts = (
-                max(0, batch_ts - _DIRECTOR_UNASSIGNED_MAX_AGE_SEC)
-                if batch_ts > 0
-                else None
-            )
+            min_assign_ts = unassigned_since_ts
             crud_res = await self._topic_store.apply_director_updates(
                 session_key,
                 dir_res.message_updates,

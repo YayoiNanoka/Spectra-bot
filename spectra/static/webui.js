@@ -9117,6 +9117,7 @@ function formatEpisodeReason(reason, prob) {
     jev_new_episode: "语义切段",
     jev_degraded_new_episode: "降级切段",
     migrated: "历史活跃话题",
+    sleep_wakeup: "睡醒切段",
   };
   const base = map[reason] || reason || "";
   if (typeof prob === "number" && Number.isFinite(prob)) {
@@ -12571,7 +12572,13 @@ function renderChatTraceDrawer(summary, payloadRecord, loading = false) {
           ctxKv.push(["target_topic_id", `#${ctx.target_topic_id}`]);
         }
         if (ctx.reset_reason) {
-          ctxKv.push(["reset_reason", ctx.reset_reason]);
+          const resetReasonLabels = {
+            sleep_wakeup: "睡醒切段 (sleep_wakeup)",
+          };
+          ctxKv.push([
+            "reset_reason",
+            resetReasonLabels[ctx.reset_reason] || ctx.reset_reason,
+          ]);
         }
         if (ctx.compacted !== undefined && ctx.compacted !== null) {
           ctxKv.push(["compacted", ctx.compacted ? "是" : "否"]);
