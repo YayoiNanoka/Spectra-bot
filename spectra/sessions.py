@@ -2523,37 +2523,67 @@ class SessionStore:
             else:
                 wake_floor_id = first_new_msg_id
 
+        has_pre_wake_in_window = False
         if (
             wake_ts is not None
             and wake_floor_id is not None
-            and session.last_message_at > 0
-            and (
-                session.last_message_at < wake_ts
-                or (0 < session.window_start_id < wake_floor_id)
-            )
+            and 0 < session.window_start_id < wake_floor_id
         ):
+            pre_wake_row = await self._db.fetchone(
+                "SELECT 1 FROM messages "
+                f"WHERE group_id = ? AND id >= ? AND id < ? "
+                f"AND created_at < ?{dry_clause} LIMIT 1",
+                (gid, int(session.window_start_id), int(wake_floor_id), wake_ts),
+            )
+            has_pre_wake_in_window = pre_wake_row is not None
+
+        async def _sleep_wakeup_reset() -> DirectorGroupContextState:
+            assert wake_floor_id is not None
+            cnt_row = await self._db.fetchone(
+                "SELECT COUNT(*) AS cnt FROM messages "
+                f"WHERE group_id = ? AND id >= ? AND id <= ?{dry_clause}",
+                (gid, int(wake_floor_id), int(batch_max_id)),
+            )
+            over_max = (
+                int(cnt_row["cnt"]) if cnt_row else 0
+            ) > self._config.group_context_max_messages
+            if over_max:
+                rows = await self._fetch_range_messages(
+                    group_id=gid,
+                    user_id="",
+                    start_id=wake_floor_id,
+                    up_to_id=batch_max_id,
+                    include_dry_run=include_dry_run,
+                )
+                win_id = max(_pick_keep_start(rows, trim_keep=True), wake_floor_id)
+                compacted = format_compacted_prefix_summary(
+                    active_topics, list(recent_archived_topics)[:2]
+                )
+                compacted_flag = True
+            else:
+                win_id = wake_floor_id
+                compacted = ""
+                compacted_flag = False
             return await _reset_and_persist(
-                wake_floor_id,
-                "",
+                win_id,
+                compacted,
                 "sleep_wakeup",
-                False,
+                compacted_flag,
                 True,
                 advance_extracted=False,
             )
 
+        if (
+            wake_ts is not None
+            and wake_floor_id is not None
+            and session.last_message_at > 0
+            and (session.last_message_at < wake_ts or has_pre_wake_in_window)
+        ):
+            return await _sleep_wakeup_reset()
+
         if pending_idle_reset_reason in ("idle_hard", "idle_no_active"):
-            if (
-                wake_floor_id is not None
-                and 0 < session.window_start_id < wake_floor_id
-            ):
-                return await _reset_and_persist(
-                    wake_floor_id,
-                    "",
-                    "sleep_wakeup",
-                    False,
-                    True,
-                    advance_extracted=False,
-                )
+            if has_pre_wake_in_window:
+                return await _sleep_wakeup_reset()
             win_id = (
                 session.window_start_id
                 if 0 < session.window_start_id <= first_new_msg_id
@@ -2603,14 +2633,8 @@ class SessionStore:
             if 0 < session.window_start_id <= first_new_msg_id:
                 effective_start = session.window_start_id
                 if wake_floor_id is not None and wake_floor_id > effective_start:
-                    skipped_row = await self._db.fetchone(
-                        "SELECT 1 FROM messages "
-                        f"WHERE group_id = ? AND id >= ? AND id < ?{dry_clause} "
-                        "LIMIT 1",
-                        (gid, int(effective_start), int(wake_floor_id)),
-                    )
                     effective_start = wake_floor_id
-                    if skipped_row is not None:
+                    if has_pre_wake_in_window:
                         reset_reason = "sleep_wakeup"
                         advance_extracted = False
                 cnt_row = await self._db.fetchone(

@@ -418,6 +418,7 @@ class TopicStore:
         summary: str,
         current_seq: int,
         min_messages: int = 1,
+        min_created_at: int | None = None,
         now: int | None = None,
         _tx: Transaction | None = None,
     ) -> TopicRecord | None:
@@ -445,7 +446,15 @@ class TopicStore:
             )
             if any(str(r["group_id"] or "") != gid for r in all_rows):
                 return None
-            rows = [r for r in all_rows if r["topic_id"] is None]
+            rows = [
+                r
+                for r in all_rows
+                if r["topic_id"] is None
+                and (
+                    min_created_at is None
+                    or int(r["created_at"]) >= int(min_created_at)
+                )
+            ]
             if len(rows) < min_req:
                 return None
             valid_ids = [int(r["id"]) for r in rows]
@@ -641,6 +650,7 @@ class TopicStore:
                         summary=str(_field(upd, "summary") or "").strip(),
                         current_seq=current_seq,
                         min_messages=promote_min_messages,
+                        min_created_at=min_assign_ts,
                         now=ts,
                         _tx=tx,
                     )

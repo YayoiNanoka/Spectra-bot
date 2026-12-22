@@ -220,6 +220,19 @@ def test_last_completed_sleep_end_ts_same_day_overnight_and_disabled() -> None:
     equal = SleepConfig(enabled=True, start_time="08:00", end_time="08:00")
     assert last_completed_sleep_end_ts(equal, _ts(2026, 5, 2, 10, 0), TZ) is None
 
+    # DST boundary check (America/New_York spring-forward & fall-back):
+    # result must always be <= now_ts and use UTC timestamp comparison.
+    ny = ZoneInfo("America/New_York")
+    dst_cfg = SleepConfig(enabled=True, start_time="01:00", end_time="02:30")
+    spring_0315 = int(datetime(2026, 3, 8, 3, 15, tzinfo=ny).timestamp())
+    res_spring = last_completed_sleep_end_ts(dst_cfg, spring_0315, ny)
+    assert res_spring is not None and res_spring <= spring_0315
+
+    fall_cfg = SleepConfig(enabled=True, start_time="00:00", end_time="01:30")
+    fall_0115_fold1 = int(datetime(2026, 11, 1, 1, 15, fold=1, tzinfo=ny).timestamp())
+    fall_0130_fold0 = int(datetime(2026, 11, 1, 1, 30, fold=0, tzinfo=ny).timestamp())
+    assert last_completed_sleep_end_ts(fall_cfg, fall_0115_fold1, ny) == fall_0130_fold0
+
 
 # ---------------------------------------------------------------------------
 # 2. Full production incident simulation across all 3 context entry points
@@ -622,3 +635,204 @@ async def test_daytime_idle_reset_and_block_compaction_zero_regression(
         )
         assert st_idle3.reset_reason == "idle_no_active"
         assert st_idle3.session.window_start_id == m_idle3
+
+
+# ---------------------------------------------------------------------------
+# 6. promote_new min_created_at enforcement (3+1 succeeds without sleep msg;
+#    2+1 rejected when below promote_min_messages after filtering)
+# ---------------------------------------------------------------------------
+
+
+async def test_promote_new_enforces_min_assign_ts_across_both_cases(
+    tmp_path: Path,
+) -> None:
+    cfg = _make_cfg(tmp_path)
+    bot = SpectraBot(
+        cfg,
+        llm_client=_FakeLLM(),
+        director_client=FakeDirectorClient(),
+        adapter=_FakeAdapter(),
+    )
+    async with bot:
+        assert bot.topic_store is not None and bot.message_store is not None
+        gid = "g_promo"
+        skey = f"group:{gid}"
+        wake_ts = _ts(2026, 5, 2, 8, 0)
+
+        m_sleep = await _insert_user_msg(
+            bot, gid, "u1", "甲", "[图片]", _ts(2026, 5, 2, 7, 58), "ps1"
+        )
+        m_w1 = await _insert_user_msg(
+            bot, gid, "u1", "甲", "早安1", _ts(2026, 5, 2, 8, 5), "pw1"
+        )
+        m_w2 = await _insert_user_msg(
+            bot, gid, "u2", "乙", "早安2", _ts(2026, 5, 2, 8, 6), "pw2"
+        )
+        m_w3 = await _insert_user_msg(
+            bot, gid, "u3", "丙", "早安3", _ts(2026, 5, 2, 8, 7), "pw3"
+        )
+
+        # Case A: 2 post-wake + 1 sleep (total 3, promote_min_messages=3) -> rejected
+        res_reject = await bot.topic_store.apply_director_updates(
+            skey,
+            [
+                DirectorMessageUpdate(
+                    msg_id=m_w2,
+                    topic_op="promote_new",
+                    seed_msg_ids=(m_sleep, m_w1),
+                    title="凑数话题",
+                    summary="睡眠消息凑数不应通过",
+                )
+            ],
+            current_seq=4,
+            min_assign_ts=wake_ts,
+            promote_min_messages=3,
+            now=_ts(2026, 5, 2, 8, 8),
+        )
+        assert res_reject.promoted_topics == []
+        assert res_reject.ignored_updates == 1
+        for mid in (m_sleep, m_w1, m_w2):
+            rec = await bot.message_store.get_message(mid)
+            assert rec is not None and rec.topic_id is None
+
+        # Case B: 3 post-wake + 1 sleep -> topic promoted with ONLY the 3 post-wake msgs
+        res_ok = await bot.topic_store.apply_director_updates(
+            skey,
+            [
+                DirectorMessageUpdate(
+                    msg_id=m_w3,
+                    topic_op="promote_new",
+                    seed_msg_ids=(m_sleep, m_w1, m_w2),
+                    title="早间闲聊",
+                    summary="正常早间三条消息",
+                )
+            ],
+            current_seq=4,
+            min_assign_ts=wake_ts,
+            promote_min_messages=3,
+            now=_ts(2026, 5, 2, 8, 8),
+        )
+        assert len(res_ok.promoted_topics) == 1
+        tid = res_ok.promoted_topics[0].id
+        sleep_rec = await bot.message_store.get_message(m_sleep)
+        assert sleep_rec is not None and sleep_rec.topic_id is None
+        for mid in (m_w1, m_w2, m_w3):
+            rec = await bot.message_store.get_message(mid)
+            assert rec is not None and rec.topic_id == tid
+
+
+# ---------------------------------------------------------------------------
+# 7. Recalled first morning msg must not trigger false daytime sleep_wakeup;
+#    Branch B compacts when post-wake backlog exceeds group_context_max_messages
+# ---------------------------------------------------------------------------
+
+
+async def test_recalled_first_morning_msg_no_false_sleep_wakeup(
+    tmp_path: Path,
+) -> None:
+    cfg = _make_cfg(tmp_path)
+    bot = SpectraBot(
+        cfg,
+        llm_client=_FakeLLM(),
+        director_client=FakeDirectorClient(),
+        adapter=_FakeAdapter(),
+    )
+    async with bot:
+        assert bot.session_store is not None and bot.db is not None
+        gid = "g_recall"
+        skey = f"group:{gid}"
+        wake_ts = _ts(2026, 5, 2, 8, 0)
+
+        m_w1 = await _insert_user_msg(
+            bot, gid, "u1", "甲", "早安第一条", _ts(2026, 5, 2, 8, 5), "r1"
+        )
+        m_w2 = await _insert_user_msg(
+            bot, gid, "u2", "乙", "早安第二条", _ts(2026, 5, 2, 8, 10), "r2"
+        )
+        st0 = await bot.session_store.prepare_director_group_context(
+            session_key=skey,
+            group_id=gid,
+            batch_messages=[_StubMsg(m_w1, _ts(2026, 5, 2, 8, 5))],
+            sleep_wakeup_ts=wake_ts,
+            now=_ts(2026, 5, 2, 8, 5),
+        )
+        assert st0.session.window_start_id == m_w1
+
+        # Seed daytime compacted summary and keep chat active before recall
+        await bot.db.execute(
+            "UPDATE sessions SET compacted_prefix_summary = ?, last_message_at = ? "
+            "WHERE session_key = ?",
+            ("上午话题压缩摘要", _ts(2026, 5, 2, 13, 50), skey),
+        )
+        # First morning message gets recalled at 14:00
+        await bot.db.execute("UPDATE messages SET recalled = 1 WHERE id = ?", (m_w1,))
+
+        m_aft = await _insert_user_msg(
+            bot, gid, "u1", "甲", "下午继续聊", _ts(2026, 5, 2, 14, 2), "r3"
+        )
+        st_aft = await bot.session_store.prepare_director_group_context(
+            session_key=skey,
+            group_id=gid,
+            batch_messages=[_StubMsg(m_aft, _ts(2026, 5, 2, 14, 2))],
+            sleep_wakeup_ts=wake_ts,
+            now=_ts(2026, 5, 2, 14, 2),
+        )
+        assert st_aft.reset_reason == "continue"
+        assert st_aft.session.compacted_prefix_summary == "上午话题压缩摘要"
+        assert m_w2 > m_w1
+
+
+async def test_branch_b_sleep_wakeup_compacts_over_max_post_wake_backlog(
+    tmp_path: Path,
+) -> None:
+    cfg = _make_cfg(tmp_path, max_msgs=6, keep_msgs=2)
+    bot = SpectraBot(
+        cfg,
+        llm_client=_FakeLLM(),
+        director_client=FakeDirectorClient(),
+        adapter=_FakeAdapter(),
+    )
+    async with bot:
+        assert bot.session_store is not None
+        gid = "g_branch_b_compact"
+        skey = f"group:{gid}"
+        pre_ts = _ts(2026, 5, 2, 2, 0)
+        pre_id = await _insert_user_msg(bot, gid, "u1", "甲", "睡前", pre_ts, "b0")
+        st_init = await bot.session_store.prepare_director_group_context(
+            session_key=skey,
+            group_id=gid,
+            batch_messages=[_StubMsg(pre_id, pre_ts)],
+            now=pre_ts,
+        )
+        extracted_before = st_init.session.last_extracted_id
+
+        # Sleep message + 10 post-wake messages (> max_msgs=6)
+        await _insert_user_msg(
+            bot, gid, "u2", "乙", "[图片]", _ts(2026, 5, 2, 6, 0), "bs1"
+        )
+        wake_ids = [
+            await _insert_user_msg(
+                bot,
+                gid,
+                "u1",
+                "甲",
+                f"醒后消息{i}",
+                _ts(2026, 5, 2, 8, 5) + i * 10,
+                f"bw{i}",
+            )
+            for i in range(10)
+        ]
+
+        wake_ts = _ts(2026, 5, 2, 8, 0)
+        last_ts = _ts(2026, 5, 2, 8, 5) + 90
+        st_wake = await bot.session_store.prepare_director_group_context(
+            session_key=skey,
+            group_id=gid,
+            batch_messages=[_StubMsg(wake_ids[-1], last_ts)],
+            sleep_wakeup_ts=wake_ts,
+            now=last_ts,
+        )
+        assert st_wake.reset_reason == "sleep_wakeup"
+        assert st_wake.compacted is True
+        assert st_wake.session.window_start_id == wake_ids[-2]
+        assert st_wake.session.last_extracted_id == extracted_before

@@ -3851,7 +3851,7 @@ def last_completed_sleep_end_ts(
     tz_obj = ZoneInfo(tz) if isinstance(tz, str) else tz
     now_dt = datetime.fromtimestamp(float(now_ts), tz=tz_obj)
     end_dt = datetime(now_dt.year, now_dt.month, now_dt.day, eh, em, tzinfo=tz_obj)
-    if now_dt < end_dt:
+    if float(now_ts) < end_dt.timestamp():
         prev_day = now_dt.date() - timedelta(days=1)
         end_dt = datetime(
             prev_day.year, prev_day.month, prev_day.day, eh, em, tzinfo=tz_obj
