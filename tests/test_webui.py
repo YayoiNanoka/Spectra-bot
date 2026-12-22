@@ -6,6 +6,7 @@ import asyncio
 import io
 import json
 import logging
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -2752,3 +2753,100 @@ assert.equal(formatUsageSceneLabel("custom_scene"), "custom_scene");
         check=False,
     )
     assert res.returncode == 0, f"Node test failed:\n{res.stderr}\n{res.stdout}"
+
+
+def test_webui_layout_zindex_tokens_and_interaction_regressions() -> None:
+    """PR #96 regression suite for layout, CSS tokens, z-index ladder, and JS guards."""
+    static_dir = Path(__file__).resolve().parent.parent / "spectra" / "static"
+    html_text = (static_dir / "webui.html").read_text(encoding="utf-8")
+    css_text = (static_dir / "webui.css").read_text(encoding="utf-8")
+    js_text = (static_dir / "webui.js").read_text(encoding="utf-8")
+
+    # 1. Strict DOM-only safety: no innerHTML / outerHTML / insertAdjacentHTML
+    assert "innerHTML" not in js_text
+    assert "outerHTML" not in js_text
+    assert "insertAdjacentHTML" not in js_text
+
+    # 2. --bg-panel defined in both dark and light themes
+    assert css_text.count("--bg-panel:") >= 2
+
+    # 3. Chat stream pane prevents horizontal bleed & actions bar shrinks/wraps cleanly
+    stream_pane = re.search(r"\.chat-stream-pane\s*\{([^}]+)\}", css_text)
+    assert stream_pane is not None
+    assert "overflow: hidden" in stream_pane.group(1)
+
+    stream_actions = re.search(r"\.chat-stream-actions\s*\{([^}]+)\}", css_text)
+    assert stream_actions is not None
+    actions_body = stream_actions.group(1)
+    assert "flex: 1 1 auto" in actions_body
+    assert "min-width: 0" in actions_body
+    assert "max-width: 100%" in actions_body
+    assert "justify-content: flex-end" in actions_body
+    assert "flex-wrap: wrap" in actions_body
+
+    btn_rule = re.search(r"\.btn\s*\{([^}]+)\}", css_text)
+    assert btn_rule is not None and "white-space: nowrap" in btn_rule.group(1)
+    toggle_rule = re.search(r"\.toggle-btn\s*\{([^}]+)\}", css_text)
+    assert toggle_rule is not None and "white-space: nowrap" in toggle_rule.group(1)
+
+    # 4. Unified z-index ladder: popover < lightbox < modal < mc-modal < auth < toast
+    def _extract_z(selector_pattern: str) -> int:
+        m = re.search(selector_pattern + r"\s*\{[^}]*z-index:\s*(\d+)", css_text)
+        assert m is not None, f"z-index not found for {selector_pattern}"
+        return int(m.group(1))
+
+    z_popover = _extract_z(r"\.chat-member-popover")
+    z_lightbox = _extract_z(r"\.chat-lightbox")
+    z_modal = _extract_z(r"\.modal-backdrop")
+    z_mc_modal = _extract_z(r"\.mc-modal-backdrop")
+    z_auth = _extract_z(r"#auth-modal")
+    z_toast = _extract_z(r"\.toast-container")
+    assert z_popover < z_lightbox < z_modal < z_mc_modal < z_auth < z_toast
+
+    # 5. Model calls table horizontal scroll & drawer/header wrapping
+    mc_table_panel = re.search(r"\.mc-table-panel\s*\{([^}]+)\}", css_text)
+    assert mc_table_panel is not None
+    assert "overflow-x: auto" in mc_table_panel.group(1)
+    assert "max-width: 100%" in mc_table_panel.group(1)
+
+    drawer_row = re.search(r"\.chat-drawer-title-row\s*\{([^}]+)\}", css_text)
+    assert drawer_row is not None and "flex-wrap: wrap" in drawer_row.group(1)
+    drawer_title = re.search(r"\.chat-drawer-title\s*\{([^}]+)\}", css_text)
+    assert drawer_title is not None
+    assert "text-overflow: ellipsis" in drawer_title.group(1)
+
+    persona_actions = re.search(r"\.persona-header-actions\s*\{([^}]+)\}", css_text)
+    assert persona_actions is not None
+    assert "flex-wrap: wrap" in persona_actions.group(1)
+    assert "max-width: 100%" in persona_actions.group(1)
+
+    sticker_header = re.search(r"\.sticker-header\s*\{([^}]+)\}", css_text)
+    assert sticker_header is not None
+    assert "display: flex" in sticker_header.group(1)
+    assert "justify-content: space-between" in sticker_header.group(1)
+
+    logs_console = re.search(r"\.logs-console\s*\{([^}]+)\}", css_text)
+    assert logs_console is not None and "overflow-x: auto" in logs_console.group(1)
+
+    # 6. Dead selector .chat-sessions-list cleaned up
+    assert ".chat-sessions-list" not in css_text
+
+    # 7. KB page classes, toast variants, 401 handling, and mode-switch reset
+    assert 'id="kb-entities-list" class="memories-list"' in html_text
+    assert 'id="kb-vetoes-list" class="memories-list"' in html_text
+    assert 'id="kb-search-input" class="text-input logs-filter-input"' in html_text
+    assert re.search(r'showToast\([^)]*,\s*"error"', js_text) is None
+    assert 'state.activePage === "kb"' in js_text
+    assert 'state.activePage === "eval-replay"' in js_text
+    assert 'switchChatSubview("stream")' in js_text
+    assert "stopLogsPolling();" in js_text and "stopNapcatPolling();" in js_text
+
+    # 8. Node syntax check on webui.js
+    if shutil.which("node") is not None:
+        check = subprocess.run(
+            ["node", "--check", str(static_dir / "webui.js")],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert check.returncode == 0, f"node --check failed:\n{check.stderr}"
