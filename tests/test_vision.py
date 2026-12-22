@@ -21,7 +21,12 @@ from tenacity import wait_none
 from spectra import vision
 from spectra.config import (
     DEFAULT_MONTAGE_PROMPT_NOTE,
+    DEFAULT_VISION_CLASSIFY_PROMPT,
+    DEFAULT_VISION_MEME_PROMPT,
+    DEFAULT_VISION_NSFW_PROMPT,
+    DEFAULT_VISION_OTHER_PROMPT,
     DEFAULT_VISION_PROMPT,
+    DEFAULT_VISION_STICKER_PROMPT,
     VisionConfig,
 )
 from spectra.db import Database
@@ -932,3 +937,143 @@ async def test_analyze_inbound_image_prompt_hash_invalidation_and_fallback(
     await cap2.close()
     await cap2b.close()
     await cap_disabled.close()
+
+
+async def test_default_typed_vision_prompts_invariants(db: Database) -> None:
+    """Verify PR #95 refined 4-category vision prompts and assembled typed prompt."""
+    # 1. Classify prompt: content intent > screenshot shell, joke-free info -> other.
+    assert "内容核心意图" in DEFAULT_VISION_CLASSIFY_PROMPT
+    assert "画面外壳形态" in DEFAULT_VISION_CLASSIFY_PROMPT
+    assert "无明显笑点包袱" in DEFAULT_VISION_CLASSIFY_PROMPT
+    for token in (
+        '"sticker"',
+        '"meme"',
+        '"nsfw"',
+        '"other"',
+        "category",
+        "summary",
+        "ocr_text",
+    ):
+        assert token in DEFAULT_VISION_CLASSIFY_PROMPT
+
+    # 2. Meme prompt: plain language, no critique jargon, no 1st-person/commentary,
+    #    no UI noise, summary/ocr_text division of labor.
+    assert "白话" in DEFAULT_VISION_MEME_PROMPT
+    assert "解析腔" in DEFAULT_VISION_MEME_PROMPT
+    assert "第一人称" in DEFAULT_VISION_MEME_PROMPT
+    assert "主观评价" in DEFAULT_VISION_MEME_PROMPT
+    for ui_token in ("手机状态栏", "点赞", "评论数", "固定界面按钮"):
+        assert ui_token in DEFAULT_VISION_MEME_PROMPT
+    assert "ocr_text" in DEFAULT_VISION_MEME_PROMPT
+    assert "summary" in DEFAULT_VISION_MEME_PROMPT
+    assert "重复抄写" in DEFAULT_VISION_MEME_PROMPT
+
+    # 3. Other prompt: no status bar, counts, fixed menu buttons, or watermark;
+    #    explicit summary/ocr_text division of labor.
+    for ui_token in ("手机状态栏", "固定菜单按钮", "点赞", "评论数", "水印"):
+        assert ui_token in DEFAULT_VISION_OTHER_PROMPT
+    assert "ocr_text" in DEFAULT_VISION_OTHER_PROMPT
+    assert "summary" in DEFAULT_VISION_OTHER_PROMPT
+    assert "重复抄写" in DEFAULT_VISION_OTHER_PROMPT
+
+    # 4. Sticker prompt: keeps 20~35 char guidance and ocr_text/summary split.
+    assert "20~35" in DEFAULT_VISION_STICKER_PROMPT
+    assert "ocr_text" in DEFAULT_VISION_STICKER_PROMPT
+    assert "summary" in DEFAULT_VISION_STICKER_PROMPT
+
+    # 5. _build_typed_prompt integrates all refined defaults cleanly.
+    cap = ImageCaptioner(db, VisionConfig(enabled=True, api_key="sk-test"))
+    static_prompt = cap._build_typed_prompt(is_montage=False)
+    for part in (
+        DEFAULT_VISION_CLASSIFY_PROMPT,
+        DEFAULT_VISION_STICKER_PROMPT,
+        DEFAULT_VISION_MEME_PROMPT,
+        DEFAULT_VISION_NSFW_PROMPT,
+        DEFAULT_VISION_OTHER_PROMPT,
+    ):
+        assert part in static_prompt
+    montage_prompt = cap._build_typed_prompt(is_montage=True)
+    assert montage_prompt == f"{static_prompt}\n{DEFAULT_MONTAGE_PROMPT_NOTE}"
+    await cap.close()
+
+
+async def test_typed_prompt_hash_invalidates_pre_pr95_cache(db: Database) -> None:
+    """Refined defaults deterministically change prompt_hash so old cache misses."""
+    old_cfg = VisionConfig(
+        enabled=True,
+        api_key="sk-test",
+        classify_prompt=(
+            "请先判断这张图片的类别，仅可归类为以下四类之一：\n"
+            '- "sticker"（聊天斗图/情绪回应表情包）；\n'
+            '- "meme"（搞笑梗图）；\n'
+            '- "nsfw"（色图、擦边图）；\n'
+            '- "other"（其他图片）。'
+        ),
+        sticker_prompt=(
+            "用 20~35 字简短描述表情包的主体形象、神态或动作、"
+            "传递的情绪态度与图中配字。"
+        ),
+        meme_prompt=(
+            "重点提炼笑点、梗文化或反转点、情绪态度与图内关键配字（约 30~60 字）。"
+        ),
+        other_prompt=(
+            "若为游戏界面、聊天记录、公告新闻或报错等信息截图，"
+            "优先完整准确提取关键文字。"
+        ),
+    )
+    new_cfg = VisionConfig(enabled=True, api_key="sk-test")
+
+    old_cap = ImageCaptioner(db, old_cfg, retry_wait=wait_none())
+    new_cap_a = ImageCaptioner(db, new_cfg, retry_wait=wait_none())
+    fake_openai = _make_fake_openai(
+        lambda _kwargs: _chat_response(
+            '{"category": "meme", "summary": "新版白话梗图描述", '
+            '"ocr_text": "关键原句"}'
+        )
+    )
+    new_cap_b = ImageCaptioner(
+        db,
+        new_cfg,
+        openai_client=fake_openai,
+        retry_wait=wait_none(),
+    )
+    await new_cap_b.init()
+
+    old_hash = old_cap._typed_prompt_hash()
+    new_hash_a = new_cap_a._typed_prompt_hash()
+    new_hash_b = new_cap_b._typed_prompt_hash()
+    assert len(new_hash_a) == 16
+    assert new_hash_a == new_hash_b
+    assert new_hash_a != old_hash
+
+    # Seed image_cache with a row written under old_hash; new_cap_b must refresh it.
+    img_bytes = _make_static_jpeg(color=(55, 66, 77))
+    digest = vision.hashlib.sha256(img_bytes).hexdigest()
+    await db.execute(
+        "INSERT INTO image_cache "
+        "(sha256, caption, category, ocr_text, prompt_hash, updated_at) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        (digest, "旧解析腔缓存", "other", "", old_hash, 1700000000),
+    )
+
+    source = "base64://" + base64.b64encode(img_bytes).decode("ascii")
+    result = await new_cap_b.analyze_inbound_image(source)
+    assert result == ImageCaptionResult(
+        category="meme", summary="新版白话梗图描述", ocr_text="关键原句"
+    )
+    assert len(fake_openai.chat.completions.calls) == 1
+
+    row = await db.fetchone(
+        "SELECT caption, category, ocr_text, prompt_hash "
+        "FROM image_cache WHERE sha256 = ?",
+        (digest,),
+    )
+    assert row is not None
+    assert row["caption"] == "新版白话梗图描述"
+    assert row["category"] == "meme"
+    assert row["ocr_text"] == "关键原句"
+    assert row["prompt_hash"] == new_hash_b
+
+    await old_cap.close()
+    await new_cap_a.close()
+    await new_cap_b.close()
