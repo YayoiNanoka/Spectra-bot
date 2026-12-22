@@ -3701,8 +3701,6 @@ class SpectraBot:
                         include_dry_run=session_dry_run,
                     )
                 )
-                if active_session.compacted_prefix_summary.strip():
-                    prefix_len += 2
 
             llm_model = self._config.llm.model
             llm_input_messages = list(context_messages)
@@ -4302,7 +4300,7 @@ class SpectraBot:
                             ),
                             replied_at=batch_ts,
                         )
-                    if pending_injected_ids:
+                    if pending_injected_ids and not is_director:
                         await self._session_store.record_injected_speakers(
                             decision.session_key,
                             pending_injected_ids,
@@ -4430,7 +4428,7 @@ class SpectraBot:
                     ),
                     replied_at=batch_ts,
                 )
-            if pending_injected_ids:
+            if pending_injected_ids and not is_director:
                 await self._session_store.record_injected_speakers(
                     decision.session_key,
                     pending_injected_ids,

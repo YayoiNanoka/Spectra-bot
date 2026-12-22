@@ -306,14 +306,11 @@ async def test_director_full_pipeline_batch_quote_trace_archive(tmp_path: Path) 
         tids = {r.id for r in await bot.topic_store.get_topic_messages("g1", topic.id)}
         assert {m1.db_id, m2.db_id, m3.db_id} <= tids
         t1 = llm.calls[0]
-        assert (
-            t1[0]["role"] == "system"
-            and "当前活跃话题：丝之歌讨论" in t1[-1]["content"]
-        )
+        assert t1[0]["role"] == "system" and "（聊着：丝之歌讨论）" in t1[-1]["content"]
         assert "空洞骑士好玩" in t1[1]["content"] and "也在等续作" in t1[1]["content"]
         # PR #80: legacy reply_aspects fallback is removed; target & topic title remain.
         assert "顺着聊丝之歌" not in t1[-1]["content"]
-        assert "【回复对象】小明" in t1[-1]["content"]
+        assert "这句在接 小明" in t1[-1]["content"]
 
         await _push(bot, "g1", "u2", "小红", "等等我刚想说", 1_700_000_004, "m4")
         await bot.wait_director_idle("g1")
@@ -426,7 +423,8 @@ async def test_block_compaction_and_two_tier_idle_reset(tmp_path: Path) -> None:
         built = await bot.session_store.build_director_group_messages(
             session=st1.session, group_id="g3", system_prompt="人设", up_to_id=ids[-1]
         )
-        assert built[0]["role"] == "system" and "咖啡推荐" in built[1]["content"]
+        assert built[0]["role"] == "system" and "咖啡推荐" in built[0]["content"]
+        assert not any("已了解前情提要" in str(m.get("content", "")) for m in built)
 
         # Bot silent >6h, but recent human chatter 60s ago -> must NOT idle_hard
         ts_recent = t0 + 10 + 7 * 3600

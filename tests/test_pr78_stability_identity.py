@@ -671,15 +671,15 @@ def test_gate_hydrate_backfills_last_proactive_at_and_p2_10_reminder() -> None:
         director_degraded=True,
         mentioned_other_names=["Starry"],
     )
-    assert "1 条气泡为主" not in rem_deg
-    assert "Starry" in rem_deg and "严禁认领其身份" in rem_deg
+    assert "1 条短气泡为主" not in rem_deg
+    assert "Starry" in rem_deg and "绝不认领或替其辩解" in rem_deg
 
     # Non-degraded without help intent still injects 1-bubble line.
     rem_ok = format_director_dynamic_reminder(
         reply_kind="mentioned",
         director_degraded=False,
     )
-    assert "1 条气泡为主" in rem_ok
+    assert "1 条短气泡为主" in rem_ok
 
 
 # ---------------------------------------------------------------------------
