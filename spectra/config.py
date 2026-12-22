@@ -13,7 +13,7 @@ import os
 import re
 import tempfile
 from collections.abc import Sequence
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, tzinfo
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlsplit
@@ -3825,6 +3825,38 @@ class SleepConfig(BaseModel):
                 return False
             return True
         return True
+
+
+def last_completed_sleep_end_ts(
+    sleep_cfg: SleepConfig,
+    now_ts: int | float,
+    tz: tzinfo | str,
+) -> int | None:
+    """Return Unix timestamp of the most recently completed sleep window end.
+
+    Pure deterministic function of ``(sleep_cfg, now_ts, tz)`` — never calls
+    ``time.time()`` so virtual-clock replay and unit tests are 100% reproducible.
+    Returns ``None`` when sleep is disabled or ``start_time == end_time``.
+    Works identically for same-day windows (e.g. ``03:45``–``08:00``) and
+    overnight windows (e.g. ``23:30``–``07:30``): if ``now_ts`` is at or after
+    today's ``end_time`` in ``tz``, returns today's ``end_time``; otherwise
+    returns yesterday's ``end_time``.
+    """
+    if not sleep_cfg.enabled:
+        return None
+    sh, sm = parse_hhmm(sleep_cfg.start_time)
+    eh, em = parse_hhmm(sleep_cfg.end_time)
+    if (sh, sm) == (eh, em):
+        return None
+    tz_obj = ZoneInfo(tz) if isinstance(tz, str) else tz
+    now_dt = datetime.fromtimestamp(float(now_ts), tz=tz_obj)
+    end_dt = datetime(now_dt.year, now_dt.month, now_dt.day, eh, em, tzinfo=tz_obj)
+    if float(now_ts) < end_dt.timestamp():
+        prev_day = now_dt.date() - timedelta(days=1)
+        end_dt = datetime(
+            prev_day.year, prev_day.month, prev_day.day, eh, em, tzinfo=tz_obj
+        )
+    return int(end_dt.timestamp())
 
 
 class DirectorConfig(BaseModel):
