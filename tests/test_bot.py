@@ -388,12 +388,13 @@ async def test_bot_fullstack_e2e_group_mention_tool_loop_and_trace(
             assert first_req["messages"][1] == {
                 "role": "user",
                 "content": (
-                    "[小明(10001) 10:30]: @Bot 帮我查下上海天气 "
+                    "[10:30] 小明: @Bot 帮我查下上海天气 "
                     "[图片: 晴朗蓝天白云]\n\n"
                     "<system-reminder>\n"
-                    "Current datetime: 2026-01-01 10:30 (CST), Weekday: Thursday\n\n"
-                    "【回复对象】小明 (10:30)\n\n"
-                    "篇幅：1 条气泡为主，最多 2 条；说完就停，不提问、不以问句收尾。\n"
+                    "现在是 2026-01-01 周四 10:30\n\n"
+                    "这句在接 小明 (10:30) 的话。\n\n"
+                    "1 条短气泡为主（≤12字优先），最多 2 条；"
+                    "说完就停，不提问、不以问句收尾。\n"
                     "</system-reminder>"
                 ),
             }
@@ -982,11 +983,12 @@ async def test_bot_fallback_user_turn_when_db_rows_missing(tmp_path: Path) -> No
             assert len(seen_messages) == 1
             assert [m["role"] for m in seen_messages[0]] == ["system", "user"]
             assert seen_messages[0][1]["content"] == (
-                "[小明(10001) 10:30]: @Bot 测试兜底\n\n"
+                "[10:30] 小明: @Bot 测试兜底\n\n"
                 "<system-reminder>\n"
-                "Current datetime: 2026-01-01 10:30 (CST), Weekday: Thursday\n\n"
-                "【回复对象】小明 (10:30)\n\n"
-                "篇幅：1 条气泡为主，最多 2 条；说完就停，不提问、不以问句收尾。\n"
+                "现在是 2026-01-01 周四 10:30\n\n"
+                "这句在接 小明 (10:30) 的话。\n\n"
+                "1 条短气泡为主（≤12字优先），最多 2 条；"
+                "说完就停，不提问、不以问句收尾。\n"
                 "</system-reminder>"
             )
             send_calls = [c for c in rpc_calls if c[0] == "send_group_msg"]

@@ -98,18 +98,19 @@ def test_dynamic_reminder_decoupling_and_no_ghostwriting() -> None:
     )
     assert "【本轮回复交接单】" not in rem
     assert "切入方向" not in rem
-    assert "【回复对象】Alice" in rem
+    assert "这句在接 Alice 的话" in rem
     assert "#17" not in rem
-    assert "玩梗吐槽 (humor)" in rem
+    assert "玩梗吐槽" in rem
+    assert "(humor)" not in rem
     assert "注意避开" not in rem
     # PR #81: only the matched target topic title is shown, never unrelated topics.
-    assert "当前活跃话题：新版本讨论" in rem
+    assert "当前聊着：新版本讨论" in rem
     assert "午饭吃啥" not in rem
     assert "绝对不能泄漏的摘要" not in rem
     assert "另一个摘要" not in rem
-    # Rhetorical question allowed for humor (PR #81: ≤14 chars, 是不是 allowed).
-    assert "简短情绪反问" in rem
-    assert "≤14 字" in rem
+    # Rhetorical question allowed for humor (PR #81 / #98: ≤14字情绪反问).
+    assert "情绪反问" in rem
+    assert "≤14字" in rem
     assert "[NO_REPLY]" in rem
 
     # 2. Legacy direction & reply_aspects are NEVER injected into Speaker reminder.
@@ -118,8 +119,9 @@ def test_dynamic_reminder_decoupling_and_no_ghostwriting() -> None:
         reply_aspects=("不要输出的方面A", "不要输出的方面B"),
         target_sender="Bob",
     )
-    assert "【回复对象】Bob" in rem_legacy
-    assert "随口接一句 (react)" in rem_legacy
+    assert "这句在接 Bob 的话" in rem_legacy
+    assert "随口接一句" in rem_legacy
+    assert "(react)" not in rem_legacy
     assert "不要输出的代写指令" not in rem_legacy
     assert "不要输出的方面A" not in rem_legacy
     assert "场控回复方向指导" not in rem_legacy
@@ -130,7 +132,7 @@ def test_dynamic_reminder_decoupling_and_no_ghostwriting() -> None:
         reply_aspects=("旧回退",),
         target_seq=9,
     )
-    assert "【回复对象】" not in rem_none
+    assert "这句在接" not in rem_none
     assert "#9" not in rem_none
     assert "旧回退" not in rem_none
 
@@ -151,7 +153,7 @@ def test_dynamic_reminder_decoupling_and_no_ghostwriting() -> None:
         reply_brief=ReplyBrief(intent="help"),
         reply_kind="mentioned",
     )
-    assert "最多允许 1 个必要澄清问句" in rem_help_sol
+    assert "最多 1 个必要澄清问句" in rem_help_sol
 
 
 def test_filter_recalled_memories_for_window() -> None:

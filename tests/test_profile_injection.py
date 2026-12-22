@@ -444,13 +444,16 @@ async def test_bot_two_tier_group_injection_and_episode_reset(tmp_path: Path) ->
         assert "DM_SECRET_U3_NEVER_LEAK" not in ctx2[-1]["content"]
         assert "PRIVATE_NOTE_U3_NEVER_LEAK" not in ctx2[-1]["content"]
 
-        # Turn 3 (Ep 1 continued): u3 speaks again -> NOT repeated; sys still frozen!
+        # Turn 3 (Ep 1 continued, Director mode): u3 is non-Top-N and reminders are
+        # ephemeral (not persisted in chat history), so u3 stays injected per-turn
+        # without mutating system prefix or polluting injected_speaker_ids!
         ctx3 = await _trigger_group_msg("u3", "新同学", "再补一句", base_ts + 120)
         assert ctx3[0]["content"] == sys1
-        assert "【新加入对话成员印象】" not in ctx3[-1]["content"]
+        assert "【新加入对话成员印象】" in ctx3[-1]["content"]
+        assert "- 新同学(u3)：低调潜水但懂摄影" in ctx3[-1]["content"]
 
         sess_ep1 = await bot.session_store.get_or_create("group:g1")
-        assert sess_ep1.injected_speaker_ids == ("u1", "u2", "u3")
+        assert sess_ep1.injected_speaker_ids == ("u1", "u2")
 
         # Turn 4 (idle reset > 3h no active topics): resets injected_speaker_ids
         ep2_ts = base_ts + 4 * 3600
@@ -576,13 +579,14 @@ async def test_bot_failed_llm_turn_does_not_mark_newcomer_injected(
         sess_after_fail = await bot.session_store.get_or_create("group:g1")
         assert sess_after_fail.injected_speaker_ids == ("u1",)
 
-        # Turn 3: u2 speaks again, LLM succeeds -> reminder IS injected and recorded
+        # Turn 3: u2 speaks again, LLM succeeds -> reminder IS injected; in Director
+        # mode injected_speaker_ids stays scoped to frozen Top-N snapshot members.
         assert await _send("u2", "小陈", "刚刚网络断了重发", base_ts + 60) is True
         assert "【新加入对话成员印象】" in llm.captured_contexts[-1][-1]["content"]
         assert (
             "- 小陈(u2)：偶尔冒泡的摄影师" in llm.captured_contexts[-1][-1]["content"]
         )
         sess_after_ok = await bot.session_store.get_or_create("group:g1")
-        assert sess_after_ok.injected_speaker_ids == ("u1", "u2")
+        assert sess_after_ok.injected_speaker_ids == ("u1",)
     finally:
         await bot.close()

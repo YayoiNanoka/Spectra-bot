@@ -657,12 +657,11 @@ def test_director_payload_speaker_reminder_and_history_prefix_intact() -> None:
         tz=tz,
         active_other_bots=["ExtBotA", "ExtBotB"],
     )
-    assert "外部机器人隔离" in rem
+    assert "外部机器人（仅背景参考，绝不认领或模仿其口癖）" in rem
     assert "ExtBotA, ExtBotB" in rem
-    assert "绝不模仿其句尾口癖" in rem
 
     rem_empty = format_director_dynamic_reminder(timestamp=ts, tz=tz)
-    assert "外部机器人隔离" not in rem_empty
+    assert "外部机器人" not in rem_empty
 
     # Speaker system prompt includes generic anti-habit-contagion rule.
     assert "专属句尾口癖" in _GROUP_SPEAKER_NO_EMPTY_TALK_PROMPT

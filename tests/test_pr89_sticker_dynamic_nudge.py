@@ -513,8 +513,8 @@ def test_format_director_dynamic_reminder_sticker_nudge() -> None:
     tz = ZoneInfo("Asia/Shanghai")
     ts = 1_700_000_100
     nudge_text = (
-        "配图可选：这句情绪到位的话，可在末尾另起一行加 &&通用表情动作&&"
-        "（或只发一个 &&描述&& 不附文字），不合适就不配。"
+        "情绪到位时可在末尾另起一行配一个 &&通用表情动作&&"
+        "（或只发一个 &&描述&&），不合适就不配。"
     )
 
     rem_off = format_director_dynamic_reminder(
@@ -524,7 +524,7 @@ def test_format_director_dynamic_reminder_sticker_nudge() -> None:
         reply_kind="initiation",
         sticker_nudge=False,
     )
-    assert "配图可选" not in rem_off
+    assert "情绪到位时可在末尾另起一行配一个" not in rem_off
     assert "&&" not in rem_off
 
     rem_on = format_director_dynamic_reminder(
@@ -548,7 +548,7 @@ def test_format_director_dynamic_reminder_sticker_nudge() -> None:
 async def test_bot_sticker_nudge_intent_cooldown_probability_and_trace(
     tmp_path: Path,
 ) -> None:
-    nudge_marker = "配图可选：这句情绪到位的话"
+    nudge_marker = "情绪到位时可在末尾另起一行配一个"
 
     # Case A: help intent NEVER nudges even with prob=1.0, cooldown=0
     bot, llm, adapter, fake_store = await _make_bot(
@@ -728,7 +728,7 @@ async def test_bot_sticker_nudge_intent_cooldown_probability_and_trace(
 async def test_bot_sticker_nudge_disabled_or_no_stickers_and_hot_reload(
     tmp_path: Path,
 ) -> None:
-    nudge_marker = "配图可选：这句情绪到位的话"
+    nudge_marker = "情绪到位时可在末尾另起一行配一个"
 
     # Disabled via prompt_nudge_enabled=False -> never nudges; hot-reload turns it on
     bot, llm, adapter, fake_store = await _make_bot(

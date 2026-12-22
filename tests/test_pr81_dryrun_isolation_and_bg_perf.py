@@ -825,11 +825,11 @@ def test_dynamic_reminder_single_topic_and_sender_hhmm() -> None:
         reply_brief=ReplyBrief(intent="react"),
         reply_kind="initiation",
     )
-    assert "当前活跃话题：新版本讨论" in rem
+    assert "现在是 2026-12-19 周六 14:35（聊着：新版本讨论）" in rem
     assert "无关话题" not in rem
-    assert "【回复对象】Alice (14:35)" in rem
+    assert "这句在接 Alice (14:35) 的话" in rem
     assert "#42" not in rem
-    assert "≤14 字、不含「你」及「吗/要不要/准备/打算」" in rem
+    assert "≤14字情绪反问，不带「你/吗/要不要/准备/打算」" in rem
 
     # Unmatched / None target_topic_id omits active topics section entirely
     rem_no_topic = format_director_dynamic_reminder(
@@ -839,8 +839,8 @@ def test_dynamic_reminder_single_topic_and_sender_hhmm() -> None:
         target_seq=7,
         target_timestamp=0,
     )
-    assert "当前活跃话题" not in rem_no_topic
-    assert "【回复对象】Bob" in rem_no_topic
+    assert "聊着：" not in rem_no_topic
+    assert "这句在接 Bob 的话" in rem_no_topic
     assert "(08:00)" not in rem_no_topic
     assert "#7" not in rem_no_topic
 

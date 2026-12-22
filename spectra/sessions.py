@@ -355,20 +355,98 @@ def format_compacted_prefix_summary(
 ) -> str:
     """Build a deterministic, zero-LLM-cost Stage B prefix card from topics."""
     lines: list[str] = []
-    for tag, items in (
-        ("活跃", active_topics),
-        ("近期已结束", list(recent_archived_topics)[:2]),
+    for is_archived, items in (
+        (False, active_topics),
+        (True, list(recent_archived_topics)[:2]),
     ):
         for t in items:
-            title, summary = (
-                str(getattr(t, "title", "") or "").strip(),
-                str(getattr(t, "summary", "") or "").strip(),
-            )
-            if title or summary:
-                lines.append(
-                    f"- [{tag}·{title}] {summary}" if summary else f"- [{tag}·{title}]"
-                )
-    return ("【前情提要（冻结摘要）】\n" + "\n".join(lines)) if lines else ""
+            title = str(getattr(t, "title", "") or "").strip()
+            summary = str(getattr(t, "summary", "") or "").strip()
+            if not title and not summary:
+                continue
+            if is_archived:
+                if title and summary:
+                    lines.append(f"- {title}（已告一段落）：{summary}")
+                elif title:
+                    lines.append(f"- {title}（已告一段落）")
+                else:
+                    lines.append(f"- {summary}")
+            else:
+                if title and summary:
+                    lines.append(f"- {title}：{summary}")
+                elif title:
+                    lines.append(f"- {title}")
+                else:
+                    lines.append(f"- {summary}")
+    return ("【之前聊到的前情】\n" + "\n".join(lines)) if lines else ""
+
+
+_WEEKDAY_ZH: tuple[str, ...] = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
+
+_PROFILE_SNAPSHOT_MEMBER_RE = re.compile(
+    r"^\s*-\s+(.+?)\(([^()\n]+)\)\s*[：:]", re.MULTILINE
+)
+
+
+def _build_group_speaker_name_map(
+    rows: Sequence[MessageRecord],
+    *,
+    profile_snapshot: str = "",
+    fallback_batch: Sequence[Any] = (),
+) -> dict[tuple[str, str], str]:
+    """Build collision-aware display labels for group Speaker messages.
+
+    Non-colliding members render as ``昵称``. When two or more distinct
+    ``user_id`` values share the same case-folded nickname (across the current
+    window, ``fallback_batch``, or ``profile_snapshot``), only those colliding
+    members receive the shortest deterministic suffix (``#last2``, ``#last4``,
+    or full ``#user_id``).
+    """
+    name_to_uids: dict[str, set[str]] = {}
+
+    def _register(raw_name: Any, raw_uid: Any) -> None:
+        name = str(raw_name or "").strip()
+        uid = str(raw_uid or "").strip()
+        if name and uid:
+            name_to_uids.setdefault(name.casefold(), set()).add(uid)
+
+    if profile_snapshot:
+        for match in _PROFILE_SNAPSHOT_MEMBER_RE.finditer(profile_snapshot):
+            _register(match.group(1), match.group(2))
+
+    for rec in rows:
+        if rec.role == "user":
+            _register(rec.sender_name, rec.user_id)
+
+    for msg in fallback_batch:
+        _register(getattr(msg, "sender_name", ""), getattr(msg, "user_id", ""))
+
+    labels: dict[tuple[str, str], str] = {}
+    for norm_name, uids in name_to_uids.items():
+        if len(uids) <= 1:
+            continue
+        if len({u[-2:] for u in uids}) == len(uids):
+            for u in uids:
+                labels[(norm_name, u)] = f"#{u[-2:]}"
+        elif len({u[-4:] for u in uids}) == len(uids):
+            for u in uids:
+                labels[(norm_name, u)] = f"#{u[-4:]}"
+        else:
+            for u in uids:
+                labels[(norm_name, u)] = f"#{u}"
+    return labels
+
+
+def _resolve_group_speaker_label(
+    sender_name: Any,
+    user_id: Any,
+    collision_suffixes: Mapping[tuple[str, str], str],
+) -> str:
+    """Resolve a Speaker line's sender label using ``collision_suffixes``."""
+    clean_uid = str(user_id or "").strip()
+    clean_name = str(sender_name or "").strip() or clean_uid or "群友"
+    suffix = collision_suffixes.get((clean_name.casefold(), clean_uid), "")
+    return f"{clean_name}{suffix}"
 
 
 _REPLY_INTENT_LABELS: dict[str, str] = {
@@ -508,18 +586,7 @@ def format_director_dynamic_reminder(
     del target_seq  # Legacy parameter kept for call-site compatibility; never rendered.
 
     sections: list[str] = []
-    if include_datetime and timestamp is not None and tz is not None:
-        dt = datetime.fromtimestamp(int(timestamp), tz=tz)
-        tz_s = dt.strftime("%Z") or tz_name
-        sections.append(
-            f"Current datetime: {dt.strftime('%Y-%m-%d %H:%M')} ({tz_s}), "
-            f"Weekday: {WEEKDAY_NAMES[dt.weekday()]}"
-        )
-    sections.extend(
-        s
-        for t in (newcomer_profiles_text, jargon_text, unmute_text)
-        if (s := _strip_outer_reminder_tag(t))
-    )
+    matched_topic_title = ""
     if active_topics and target_topic_id is not None:
         matched_topic = next(
             (t for t in active_topics if int(getattr(t, "id", 0)) == target_topic_id),
@@ -527,22 +594,39 @@ def format_director_dynamic_reminder(
         )
         if matched_topic is not None:
             tid = int(getattr(matched_topic, "id", 0))
-            title = (
+            matched_topic_title = (
                 str(getattr(matched_topic, "title", "") or "").strip() or f"话题#{tid}"
             )
-            sections.append(f"当前活跃话题：{title}")
+    if include_datetime and timestamp is not None and tz is not None:
+        dt = datetime.fromtimestamp(int(timestamp), tz=tz)
+        dt_line = (
+            f"现在是 {dt.strftime('%Y-%m-%d')} "
+            f"{_WEEKDAY_ZH[dt.weekday()]} {dt.strftime('%H:%M')}"
+        )
+        if matched_topic_title:
+            dt_line = f"{dt_line}（聊着：{matched_topic_title}）"
+        sections.append(dt_line)
+    elif matched_topic_title:
+        sections.append(f"当前聊着：{matched_topic_title}")
+    sections.extend(
+        s
+        for t in (newcomer_profiles_text, jargon_text, unmute_text)
+        if (s := _strip_outer_reminder_tag(t))
+    )
     brief_lines: list[str] = []
     t_sender = str(target_sender or "").strip()
+    target_clause = ""
     if t_sender:
         if target_timestamp is not None and int(target_timestamp) > 0:
             resolved_tz = tz if tz is not None else ZoneInfo(tz_name)
             hh_mm = datetime.fromtimestamp(
                 int(target_timestamp), tz=resolved_tz
             ).strftime("%H:%M")
-            brief_lines.append(f"【回复对象】{t_sender} ({hh_mm})")
+            target_clause = f"这句在接 {t_sender} ({hh_mm}) 的话"
         else:
-            brief_lines.append(f"【回复对象】{t_sender}")
+            target_clause = f"这句在接 {t_sender} 的话"
     b_intent = ""
+    b_avoid = ""
     if reply_brief is not None:
         if isinstance(reply_brief, Mapping):
             b_intent = str(reply_brief.get("intent") or "").strip().lower()
@@ -552,17 +636,21 @@ def format_director_dynamic_reminder(
             b_avoid = str(getattr(reply_brief, "avoid", "") or "").strip()
         if b_intent == "engage":
             b_intent = "react"
-        if b_intent:
-            zh = _REPLY_INTENT_LABELS.get(b_intent, b_intent)
-            brief_lines.append(f"- 意图：{zh} ({b_intent})")
-        if b_avoid:
-            brief_lines.append(f"- 注意避开：{b_avoid}")
+    zh_intent = _REPLY_INTENT_LABELS.get(b_intent, b_intent) if b_intent else ""
+    if target_clause and zh_intent:
+        brief_lines.append(f"{target_clause}，{zh_intent}。")
+    elif target_clause:
+        brief_lines.append(f"{target_clause}。")
+    elif zh_intent:
+        brief_lines.append(f"回复方向：{zh_intent}。")
+    if b_avoid:
+        brief_lines.append(f"- 注意避开：{b_avoid}")
     other_names = [s for raw in mentioned_other_names if (s := str(raw or "").strip())]
     if other_names:
         names_label = ", ".join(other_names)
         brief_lines.append(
-            f"- 身份边界警告：本条提到了其他群成员 [{names_label}]，"
-            "绝不是在说你，严禁认领其身份或替其辩解。"
+            f"- 身份提醒：本条提到其他群友 [{names_label}]，"
+            "不是说你，绝不认领或替其辩解。"
         )
     other_bots = list(
         dict.fromkeys(s for raw in active_other_bots if (s := str(raw or "").strip()))
@@ -570,8 +658,7 @@ def format_director_dynamic_reminder(
     if other_bots:
         bots_label = ", ".join(other_bots)
         brief_lines.append(
-            f"- 外部机器人隔离：群内 [{bots_label}] 是其他独立机器人，绝不是你；"
-            "严禁认领其设定、外号、口癖或被群友互动的经历，也绝不模仿其句尾口癖。"
+            f"- 外部机器人（仅背景参考，绝不认领或模仿其口癖）：{bots_label}"
         )
     if brief_lines:
         sections.append("\n".join(brief_lines))
@@ -584,7 +671,7 @@ def format_director_dynamic_reminder(
     )
     if mems:
         sections.append(
-            "相关记忆（仅供背景参考，其他群友的特点或能力绝不套用到自己头上）：\n"
+            "相关记忆（仅背景参考，勿把他人特点套到自己头上）：\n"
             + "\n".join(f"- {m}" for m in mems)
         )
     budget_lines: list[str] = []
@@ -595,25 +682,26 @@ def format_director_dynamic_reminder(
         if not (director_degraded and reply_kind == "mentioned"):
             if question_allowed:
                 budget_lines.append(
-                    "篇幅与收尾：对方在直接向你求助，可按需展开说明，"
-                    "保持口语自然、不列清单；最多允许 1 个必要澄清问句。"
+                    "对方在直接向你求助，可按需展开说明，口语自然不列清单，"
+                    "最多 1 个必要澄清问句。"
                 )
             elif rhetorical_allowed:
                 budget_lines.append(
-                    "篇幅：1 条气泡为主，最多 2 条；说完就停，不主动追问。"
-                    "仅允许 1 句简短情绪反问（≤14 字、不含「你」及"
-                    "「吗/要不要/准备/打算」）。"
+                    "1 条短气泡为主（≤12字优先），最多 2 条；说完就停，"
+                    "不主动追问（仅允许 1 句≤14字情绪反问，"
+                    "不带「你/吗/要不要/准备/打算」）。"
                 )
             else:
                 budget_lines.append(
-                    "篇幅：1 条气泡为主，最多 2 条；说完就停，不提问、不以问句收尾。"
+                    "1 条短气泡为主（≤12字优先），最多 2 条；说完就停，"
+                    "不提问、不以问句收尾。"
                 )
         if reply_kind == "initiation":
-            budget_lines.append("如果觉得没什么特别想说的，直接只输出 `[NO_REPLY]`。")
+            budget_lines.append("没什么特别想说的就直接只输出 [NO_REPLY]。")
     if sticker_nudge:
         budget_lines.append(
-            "配图可选：这句情绪到位的话，可在末尾另起一行加 &&通用表情动作&&"
-            "（或只发一个 &&描述&& 不附文字），不合适就不配。"
+            "情绪到位时可在末尾另起一行配一个 &&通用表情动作&&"
+            "（或只发一个 &&描述&&），不合适就不配。"
         )
     if budget_lines:
         sections.append("\n".join(budget_lines))
@@ -2790,6 +2878,54 @@ class SessionStore:
         )
         return [r.content for r in rows if r.content.strip()]
 
+    def _format_group_speaker_message(
+        self,
+        rec: MessageRecord,
+        *,
+        collision_suffixes: Mapping[tuple[str, str], str],
+        seen_image_hashes: dict[str, str] | None = None,
+    ) -> str:
+        """Format a group Speaker user message as ``[HH:MM] 昵称: 内容``."""
+        content = rec.content
+        if "[图片识别中]" in content:
+            content = content.replace("[图片识别中]", "[图片]")
+        if "[表情包识别中]" in content:
+            content = content.replace("[表情包识别中]", "[表情包]")
+        content = format_content_with_duplicate_image_tags(
+            content,
+            rec.media,
+            sender_name=rec.sender_name,
+            seen_image_hashes=seen_image_hashes,
+        )
+        hh_mm = datetime.fromtimestamp(rec.created_at, tz=self._tz).strftime("%H:%M")
+        label = _resolve_group_speaker_label(
+            rec.sender_name, rec.user_id, collision_suffixes
+        )
+        return f"[{hh_mm}] {label}: {content}"
+
+    def _format_group_speaker_fallback_batch(
+        self,
+        messages: Sequence[Any],
+        *,
+        collision_suffixes: Mapping[tuple[str, str], str],
+    ) -> str:
+        """Format an inbound group fallback batch in Speaker style."""
+        lines: list[str] = []
+        for msg in messages:
+            content = str(msg.content)
+            if not content.strip():
+                continue
+            hh_mm = datetime.fromtimestamp(int(msg.timestamp), tz=self._tz).strftime(
+                "%H:%M"
+            )
+            label = _resolve_group_speaker_label(
+                getattr(msg, "sender_name", ""),
+                getattr(msg, "user_id", ""),
+                collision_suffixes,
+            )
+            lines.append(f"[{hh_mm}] {label}: {content}")
+        return "\n".join(lines)
+
     async def build_director_group_messages(
         self,
         *,
@@ -2809,6 +2945,8 @@ class SessionStore:
             sys_parts.append(base_prompt)
         if snapshot := session.profile_snapshot.strip():
             sys_parts.append(snapshot)
+        if compacted := session.compacted_prefix_summary.strip():
+            sys_parts.append(compacted)
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": "\n\n".join(sys_parts)}
         ]
@@ -2817,23 +2955,22 @@ class SessionStore:
             messages.append(
                 {"role": "assistant", "content": validated_dialogs[idx + 1]}
             )
-        if compacted := session.compacted_prefix_summary.strip():
-            messages.extend(
-                [
-                    {"role": "user", "content": compacted},
-                    {"role": "assistant", "content": "（已了解前情提要）"},
-                ]
-            )
         prefix_len = len(messages)
-        seen_image_hashes: dict[str, str] = {}
-        for rec in await self._fetch_range_messages(
+        rows = await self._fetch_range_messages(
             group_id=str(group_id).strip(),
             user_id="",
             start_id=session.window_start_id,
             up_to_id=up_to_id,
             include_later_assistant=True,
             include_dry_run=include_dry_run,
-        ):
+        )
+        collision_suffixes = _build_group_speaker_name_map(
+            rows,
+            profile_snapshot=session.profile_snapshot,
+            fallback_batch=fallback_batch,
+        )
+        seen_image_hashes: dict[str, str] = {}
+        for rec in rows:
             if rec.role == "assistant":
                 formatted = clean_assistant_text(rec.content)
                 if not formatted or len(messages) == prefix_len:
@@ -2841,9 +2978,9 @@ class SessionStore:
             else:
                 if not rec.content.strip():
                     continue
-                formatted = self._format_message(
+                formatted = self._format_group_speaker_message(
                     rec,
-                    is_group=True,
+                    collision_suffixes=collision_suffixes,
                     seen_image_hashes=seen_image_hashes,
                 )
             if len(messages) > prefix_len and messages[-1]["role"] == rec.role:
@@ -2852,8 +2989,9 @@ class SessionStore:
                 messages.append({"role": rec.role, "content": formatted})
 
         if len(messages) == prefix_len and fallback_batch:
-            if fb := self.format_inbound_batch(
-                fallback_batch, is_group=True, include_datetime_reminder=False
+            if fb := self._format_group_speaker_fallback_batch(
+                fallback_batch,
+                collision_suffixes=collision_suffixes,
             ):
                 messages.append({"role": "user", "content": fb})
         reminder = dynamic_reminder.strip()

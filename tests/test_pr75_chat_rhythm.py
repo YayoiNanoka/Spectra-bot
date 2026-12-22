@@ -918,7 +918,7 @@ def test_director_react_rename_prompts_and_speaker_budget() -> None:
             reply_brief=ReplyBrief(intent="help", direction="排查超时"),
             reply_kind=kind,
         )
-        assert "最多允许 1 个必要澄清问句" in r_help
+        assert "最多 1 个必要澄清问句" in r_help
         assert "[NO_REPLY]" not in r_help
 
     # Unsolicited open_to_group + help is tightened and gets [NO_REPLY] exit!
@@ -929,7 +929,8 @@ def test_director_react_rename_prompts_and_speaker_budget() -> None:
         reply_kind="initiation",
     )
     assert (
-        "篇幅：1 条气泡为主，最多 2 条；说完就停，不提问、不以问句收尾。" in r_init_help
+        "1 条短气泡为主（≤12字优先），最多 2 条；说完就停，不提问、不以问句收尾。"
+        in r_init_help
     )
     assert "[NO_REPLY]" in r_init_help
 
@@ -940,8 +941,9 @@ def test_director_react_rename_prompts_and_speaker_budget() -> None:
         reply_brief={"intent": "engage", "direction": "吐槽"},
         reply_kind="mentioned",
     )
-    assert "随口接一句 (react)" in r_men_react
-    assert "篇幅：1 条气泡为主，最多 2 条" in r_men_react
+    assert "随口接一句" in r_men_react
+    assert "(react)" not in r_men_react
+    assert "1 条短气泡为主（≤12字优先），最多 2 条" in r_men_react
     assert "[NO_REPLY]" not in r_men_react
 
 

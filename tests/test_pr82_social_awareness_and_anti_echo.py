@@ -851,9 +851,7 @@ def test_director_schema_reason_before_action_and_compat_parsing() -> None:
 
 def test_speaker_reminder_memory_boundary_and_prompt_anti_echo() -> None:
     reminder = format_director_dynamic_reminder(recalled_memories=["群友A 擅长画画"])
-    assert (
-        "相关记忆（仅供背景参考，其他群友的特点或能力绝不套用到自己头上）：" in reminder
-    )
+    assert "相关记忆（仅背景参考，勿把他人特点套到自己头上）：" in reminder
     assert "- 群友A 擅长画画" in reminder
 
     assert _GROUP_SPEAKER_NO_EMPTY_TALK_PROMPT.count("❌") >= 3
