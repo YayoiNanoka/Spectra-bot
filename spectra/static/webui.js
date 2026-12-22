@@ -1364,6 +1364,7 @@ function stopAllPolling() {
 }
 
 function openAuthModal(errorMessage = "") {
+  closeChatMemberPopover();
   els.authInput.value = getAuthToken();
   els.authInput.type = "password";
   els.authToggle.textContent = "显示";
@@ -4471,7 +4472,11 @@ async function loadMeta() {
   const isUnauthenticated = res.data.authenticated === false;
   els.metaVersion.textContent = res.data.version ? `v${res.data.version}` : "v--";
   const cfgPath = typeof res.data.config_path === "string" ? res.data.config_path : "";
-  els.metaConfigPath.textContent = cfgPath || (isUnauthenticated ? "需登录查看" : "config.json");
+  const cfgBasename = cfgPath
+    ? cfgPath.split(/[\\/]/).filter(Boolean).pop() || cfgPath
+    : "";
+  els.metaConfigPath.textContent =
+    cfgBasename || (isUnauthenticated ? "需登录查看" : "config.json");
   els.metaConfigPath.title = cfgPath || "配置文件路径";
 
   els.metaStatus.classList.remove("running", "standalone");
@@ -14248,24 +14253,45 @@ function bindEvents() {
     });
   }
   if (els.chatStreamScroll) {
-    els.chatStreamScroll.addEventListener("scroll", () => {
-      if (state.chatUnreadNewCount <= 0) return;
-      const distToBottom =
-        els.chatStreamScroll.scrollHeight -
-        els.chatStreamScroll.scrollTop -
-        els.chatStreamScroll.clientHeight;
-      if (distToBottom < 40) {
-        clearChatUnreadNewPill();
-      }
-    });
+    els.chatStreamScroll.addEventListener(
+      "scroll",
+      () => {
+        if (state.profilePopoverOpen) {
+          closeChatMemberPopover();
+        }
+        if (state.chatUnreadNewCount <= 0) return;
+        const distToBottom =
+          els.chatStreamScroll.scrollHeight -
+          els.chatStreamScroll.scrollTop -
+          els.chatStreamScroll.clientHeight;
+        if (distToBottom < 40) {
+          clearChatUnreadNewPill();
+        }
+      },
+      { passive: true }
+    );
   }
+  window.addEventListener("resize", () => {
+    if (state.profilePopoverOpen) {
+      closeChatMemberPopover();
+    }
+  });
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") {
       if (state.activePage === "chats" && state.chatAutoRefresh) {
         startChatPolling({ immediate: true });
       }
+      if (state.activePage === "logs" && state.logsAutoRefresh) {
+        startLogsPolling();
+        void refreshActiveLogsView();
+      }
+      if (state.activePage === "overview") {
+        syncNapcatPolling();
+      }
     } else {
       stopChatPolling();
+      stopLogsPolling();
+      stopNapcatPolling();
     }
   });
   if (els.btnChatMsgsRefresh) {
@@ -14717,6 +14743,10 @@ function bindEvents() {
         await loadModelCallsPage({ reset: true });
       } else if (state.activePage === "character-kb") {
         await loadCharacterKb();
+      } else if (state.activePage === "kb") {
+        await loadKbPage();
+      } else if (state.activePage === "eval-replay") {
+        await loadEvalReplayPage();
       }
       closeAuthModal();
       showToast("身份验证成功。", "success");
@@ -15000,21 +15030,37 @@ function closeKbEditor() {
 
 async function saveKbEditor() {
   const idStr = (_kbEl("kb-edit-id")?.value || "").trim();
+  const nameInput = _kbEl("kb-edit-name");
+  const cardInput = _kbEl("kb-edit-card");
   const payload = {
-    name: (_kbEl("kb-edit-name")?.value || "").trim(),
+    name: (nameInput?.value || "").trim(),
     scope: (_kbEl("kb-edit-scope")?.value || "global").trim(),
     aliases: (_kbEl("kb-edit-aliases")?.value || "").trim(),
-    card: (_kbEl("kb-edit-card")?.value || "").trim(),
+    card: (cardInput?.value || "").trim(),
   };
-  if (!payload.name || !payload.card) return;
+  if (!payload.name) {
+    showToast("请填写词条名称。", "warning");
+    if (nameInput) nameInput.focus();
+    return;
+  }
+  if (!payload.card) {
+    showToast("请填写释义正文。", "warning");
+    if (cardInput) cardInput.focus();
+    return;
+  }
   const path = idStr ? `/api/kb/entities/${encodeURIComponent(idStr)}` : "/api/kb/entities";
   const method = idStr ? "PUT" : "POST";
   const res = await apiFetch(path, { method, body: JSON.stringify(payload) });
+  if (res && res.status === 401) {
+    stopAllPolling();
+    openAuthModal("访问令牌无效或已过期，请重新验证。");
+    return;
+  }
   if (res && res.ok) {
     closeKbEditor();
     await loadKbEntities();
   } else {
-    showToast((res && res.data && res.data.detail) || "保存知识卡片失败。", "error");
+    showToast((res && res.data && res.data.detail) || "保存知识卡片失败。", "danger");
   }
 }
 
@@ -15039,6 +15085,11 @@ async function loadKbEntities() {
   if (basis) params.set("basis", basis);
   if (verified) params.set("verified", verified);
   const res = await apiFetch(`/api/kb/entities?${params.toString()}`);
+  if (res && res.status === 401) {
+    stopAllPolling();
+    openAuthModal("访问令牌无效或已过期，请重新验证。");
+    return;
+  }
   if (!res || !res.ok || !res.data) {
     root.textContent = "加载知识库失败。";
     return;
@@ -15064,7 +15115,7 @@ async function loadKbEntities() {
   const items = Array.isArray(data.entities) ? data.entities : [];
   if (items.length === 0) {
     const empty = document.createElement("div");
-    empty.className = "empty-state";
+    empty.className = "empty-search";
     empty.textContent = "暂无知识卡片。";
     root.appendChild(empty);
     return;
@@ -15098,10 +15149,15 @@ async function loadKbEntities() {
       btnVer.textContent = "核实";
       btnVer.addEventListener("click", async () => {
         const r = await apiFetch(`/api/kb/entities/${ent.id}/verify`, { method: "POST" });
+        if (r && r.status === 401) {
+          stopAllPolling();
+          openAuthModal("访问令牌无效或已过期，请重新验证。");
+          return;
+        }
         if (r && r.ok) {
           await loadKbEntities();
         } else {
-          showToast((r && r.data && r.data.detail) || "核实知识卡片失败。", "error");
+          showToast((r && r.data && r.data.detail) || "核实知识卡片失败。", "danger");
         }
       });
       actions.appendChild(btnVer);
@@ -15112,10 +15168,15 @@ async function loadKbEntities() {
     btnDel.textContent = "删除(Veto)";
     btnDel.addEventListener("click", async () => {
       const r = await apiFetch(`/api/kb/entities/${ent.id}`, { method: "DELETE" });
+      if (r && r.status === 401) {
+        stopAllPolling();
+        openAuthModal("访问令牌无效或已过期，请重新验证。");
+        return;
+      }
       if (r && r.ok) {
         await loadKbEntities();
       } else {
-        showToast((r && r.data && r.data.detail) || "删除知识卡片失败。", "error");
+        showToast((r && r.data && r.data.detail) || "删除知识卡片失败。", "danger");
       }
     });
     actions.appendChild(btnDel);
@@ -15141,6 +15202,11 @@ async function loadKbVetoes() {
   const params = new URLSearchParams();
   if (q) params.set("q", q);
   const res = await apiFetch(`/api/kb/vetoes?${params.toString()}`);
+  if (res && res.status === 401) {
+    stopAllPolling();
+    openAuthModal("访问令牌无效或已过期，请重新验证。");
+    return;
+  }
   if (!res || !res.ok || !res.data) {
     root.textContent = "加载屏蔽列表失败。";
     return;
@@ -15150,7 +15216,7 @@ async function loadKbVetoes() {
   const vetoes = Array.isArray(data.vetoes) ? data.vetoes : [];
   if (vetoes.length === 0) {
     const empty = document.createElement("div");
-    empty.className = "empty-state";
+    empty.className = "empty-search";
     empty.textContent = "暂无已屏蔽词条。";
     root.appendChild(empty);
     return;
@@ -15167,10 +15233,15 @@ async function loadKbVetoes() {
     btnUndo.textContent = "取消屏蔽";
     btnUndo.addEventListener("click", async () => {
       const r = await apiFetch(`/api/kb/vetoes/${v.id}`, { method: "DELETE" });
+      if (r && r.status === 401) {
+        stopAllPolling();
+        openAuthModal("访问令牌无效或已过期，请重新验证。");
+        return;
+      }
       if (r && r.ok) {
         await loadKbVetoes();
       } else {
-        showToast((r && r.data && r.data.detail) || "取消屏蔽失败。", "error");
+        showToast((r && r.data && r.data.detail) || "取消屏蔽失败。", "danger");
       }
     });
     row.appendChild(label);
@@ -15259,6 +15330,14 @@ function syncChatReplayBannerDom() {
 
 function resetChatroomStateForModeSwitch() {
   stopChatPolling();
+  if (state.chatMsgSearchTimer) {
+    window.clearTimeout(state.chatMsgSearchTimer);
+    state.chatMsgSearchTimer = null;
+  }
+  if (state.chatSessionSearchTimer) {
+    window.clearTimeout(state.chatSessionSearchTimer);
+    state.chatSessionSearchTimer = null;
+  }
   state.chatSessionsReqSeq += 1;
   state.chatMsgsReqSeq += 1;
   state.chatBgReqSeq += 1;
@@ -15286,6 +15365,21 @@ function resetChatroomStateForModeSwitch() {
   state.chatSelectedTraceId = "";
   state.chatBgCalls = [];
   state.chatBgLoading = false;
+  state.chatMsgQuery = "";
+  state.chatSessionQuery = "";
+  state.chatCallFilter = "all";
+  state.chatFilterBotOnly = false;
+  if (els.chatMsgSearch) {
+    els.chatMsgSearch.value = "";
+  }
+  if (els.chatSessionSearch) {
+    els.chatSessionSearch.value = "";
+  }
+  if (els.chatFilterBotOnly) {
+    els.chatFilterBotOnly.checked = false;
+  }
+  syncChatCallFilterChipsDom();
+  switchChatSubview("stream");
   closeChatMemberPopover();
   clearChatUnreadNewPill();
   closeChatTraceDrawer();
