@@ -30,6 +30,7 @@ from spectra.config import (
     HOT_RELOAD_SLEEP_FIELDS,
     HOT_RELOAD_STICKERS_FIELDS,
     AppConfig,
+    call_adapter_is_dry_run,
     last_completed_sleep_end_ts,
     parse_hhmm,
     render_bot_identity_placeholders,
@@ -1373,6 +1374,8 @@ class SpectraBot:
         old_dry_run_groups = {
             str(g).strip() for g in self._config.napcat.dry_run_groups if str(g).strip()
         }
+        old_dry_run_overrides = dict(self._config.napcat.dry_run_overrides)
+        old_napcat_snapshot = self._config.napcat.model_copy(deep=True)
         old_nightly_enabled = self._config.sleep.nightly_context_reset_enabled
         old_nightly_time = self._config.sleep.nightly_context_reset_time
         old_sleep_enabled = self._config.sleep.enabled
@@ -1385,6 +1388,8 @@ class SpectraBot:
             val = getattr(new_config.napcat, field_name)
             if isinstance(val, list):
                 val = list(val)
+            elif isinstance(val, dict):
+                val = dict(val)
             setattr(self._config.napcat, field_name, val)
         if self._gate is not None:
             new_dry_run = bool(self._config.napcat.dry_run)
@@ -1393,13 +1398,44 @@ class SpectraBot:
                 for g in self._config.napcat.dry_run_groups
                 if str(g).strip()
             }
+            new_dry_run_overrides = dict(self._config.napcat.dry_run_overrides)
             if old_dry_run and not new_dry_run:
+                still_dry_in_new = {
+                    g
+                    for g in new_dry_run_groups
+                    if new_dry_run_overrides.get(f"group:{g}") is not False
+                } | {
+                    k.split(":", 1)[1]
+                    for k, v in new_dry_run_overrides.items()
+                    if k.startswith("group:") and v is True
+                }
+                already_live_in_old = {
+                    k.split(":", 1)[1]
+                    for k, v in old_dry_run_overrides.items()
+                    if k.startswith("group:") and v is False
+                }
                 self._gate.clear_group_runtime_state(
-                    None, exclude_groups=new_dry_run_groups
+                    None, exclude_groups=still_dry_in_new | already_live_in_old
                 )
-            elif not old_dry_run and not new_dry_run:
-                for exited_gid in old_dry_run_groups - new_dry_run_groups:
-                    self._gate.clear_group_runtime_state(exited_gid)
+            else:
+                candidate_gids = (
+                    old_dry_run_groups
+                    | {
+                        k.split(":", 1)[1]
+                        for k in old_dry_run_overrides
+                        if k.startswith("group:")
+                    }
+                    | {
+                        k.split(":", 1)[1]
+                        for k, v in new_dry_run_overrides.items()
+                        if k.startswith("group:") and v is False
+                    }
+                )
+                for gid in candidate_gids:
+                    if old_napcat_snapshot.is_dry_run(
+                        gid
+                    ) and not self._config.napcat.is_dry_run(gid):
+                        self._gate.clear_group_runtime_state(gid)
         if self._poke_manager is not None:
             self._poke_manager._bot_name = self._config.napcat.bot_name
         self._config.access.owner_qq = new_config.access.owner_qq
@@ -1478,9 +1514,10 @@ class SpectraBot:
                 self._adapter._quick_login_attempted_in_outage = False
         logger.info(
             "Hot-reloaded runtime config (dry_run=%s, dry_run_groups=%d, "
-            "owner_qq=%s, napcat_webui_changed=%s)",
+            "dry_run_overrides=%d, owner_qq=%s, napcat_webui_changed=%s)",
             self._config.napcat.dry_run,
             len(self._config.napcat.dry_run_groups),
+            len(self._config.napcat.dry_run_overrides),
             bool(self._config.access.owner_qq.strip()),
             client_changed,
         )
@@ -2044,7 +2081,10 @@ class SpectraBot:
             self._config.trace.capture_payloads
             and self._trace_payload_store is not None
         )
-        dry_run = self._is_dry_run(msg.group_id)
+        dry_run = self._is_dry_run(
+            msg.group_id,
+            user_id=None if msg.group_id is not None else msg.user_id,
+        )
         tid = new_trace_id()
         self._attach_batch_vision_calls((msg,), tid, session_key)
         entry = TraceEntry(
@@ -2344,7 +2384,7 @@ class SpectraBot:
                 system_prompt=effective_system_prompt,
                 begin_dialogs=persona.begin_dialogs,
                 now=now_ts,
-                include_dry_run=self._is_dry_run(None),
+                include_dry_run=self._is_dry_run(None, user_id=owner_qq),
             )
 
             facts_text = (
@@ -2452,7 +2492,7 @@ class SpectraBot:
                         await self._message_store.get_private_messages(
                             owner_qq,
                             limit=4,
-                            include_dry_run=self._is_dry_run(None),
+                            include_dry_run=self._is_dry_run(None, user_id=owner_qq),
                         )
                         if self._message_store is not None
                         else []
@@ -2838,7 +2878,10 @@ class SpectraBot:
             self._config.trace.capture_payloads
             and self._trace_payload_store is not None
         )
-        dry_run = self._is_dry_run(event.group_id)
+        dry_run = self._is_dry_run(
+            event.group_id,
+            user_id=None if event.group_id is not None else event.user_id,
+        )
         entry = TraceEntry(
             timestamp=datetime.fromtimestamp(
                 int(event.timestamp), tz=ZoneInfo("UTC")
@@ -2918,12 +2961,21 @@ class SpectraBot:
         self._bg_tasks.add(task)
         task.add_done_callback(self._bg_tasks.discard)
 
-    def _is_dry_run(self, group_id: str | None = None) -> bool:
-        """Return whether outbound QQ actions are suppressed for ``group_id``."""
-        adapter_fn = getattr(self._adapter, "is_dry_run", None)
-        if callable(adapter_fn):
-            return bool(adapter_fn(group_id))
-        return self._config.napcat.is_dry_run(group_id)
+    def _is_dry_run(
+        self,
+        group_id: str | None = None,
+        *,
+        user_id: str | None = None,
+        session_key: str | None = None,
+    ) -> bool:
+        """Return whether outbound QQ actions are suppressed for a session."""
+        return call_adapter_is_dry_run(
+            self._adapter,
+            self._config,
+            group_id,
+            user_id=user_id,
+            session_key=session_key,
+        )
 
     def _is_group_muted(self, group_id: str | None) -> bool:
         """Return whether ``group_id`` is muted and not bypassed by dry-run."""
@@ -2993,7 +3045,10 @@ class SpectraBot:
         entry = TraceEntry.from_decision(
             decision,
             total_latency_ms=decision.decision_latency_ms,
-            dry_run=self._is_dry_run(decision.group_id),
+            dry_run=self._is_dry_run(
+                decision.group_id,
+                user_id=None if decision.group_id is not None else decision.user_id,
+            ),
             trace_id=tid,
             has_payload=capture,
             source="gate",
@@ -3147,7 +3202,10 @@ class SpectraBot:
             min_keep_id = min(m.db_id for m in decision.messages)
             up_to_id = max(m.db_id for m in decision.messages)
             batch_ts = max(int(m.timestamp) for m in decision.messages)
-            session_dry_run = self._is_dry_run(decision.group_id)
+            session_dry_run = self._is_dry_run(
+                decision.group_id,
+                user_id=None if decision.group_id is not None else decision.user_id,
+            )
             dir_target_sender: str | None = None
             dir_target_seq: int | None = None
             dir_target_db_id: int | None = None
@@ -4489,7 +4547,10 @@ class SpectraBot:
                     0.0,
                     (self._clock_fn() - trigger_started) * 1000.0,
                 )
-                dry_run = self._is_dry_run(decision.group_id)
+                dry_run = self._is_dry_run(
+                    decision.group_id,
+                    user_id=None if decision.group_id is not None else decision.user_id,
+                )
                 capture = bool(
                     self._config.trace.capture_payloads
                     and self._trace_payload_store is not None
@@ -4726,7 +4787,10 @@ class SpectraBot:
         entry = TraceEntry.from_decision(
             decision,
             total_latency_ms=decision.decision_latency_ms,
-            dry_run=self._is_dry_run(decision.group_id),
+            dry_run=self._is_dry_run(
+                decision.group_id,
+                user_id=None if decision.group_id is not None else decision.user_id,
+            ),
             trace_id=tid,
             persona_id=persona_id,
             has_payload=cap,

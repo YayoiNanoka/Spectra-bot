@@ -2682,9 +2682,19 @@ class NapCatAdapter:
             },
         }
 
-    def is_dry_run(self, group_id: str | None = None) -> bool:
-        """Return whether outbound QQ actions are suppressed for ``group_id``."""
-        return self._config.napcat.is_dry_run(group_id)
+    def is_dry_run(
+        self,
+        group_id: str | None = None,
+        *,
+        user_id: str | None = None,
+        session_key: str | None = None,
+    ) -> bool:
+        """Return whether outbound QQ actions are suppressed for a session."""
+        return self._config.napcat.is_dry_run(
+            group_id,
+            user_id=user_id,
+            session_key=session_key,
+        )
 
     async def send_sticker(
         self,
@@ -2696,7 +2706,7 @@ class NapCatAdapter:
         self_id: str | None = None,
     ) -> str | None:
         """Send a single sticker segment and return its platform message ID."""
-        if self.is_dry_run(group_id):
+        if self.is_dry_run(group_id, user_id=None if group_id is not None else user_id):
             logger.info(
                 "[DRY-RUN] Suppressed send_sticker (group=%s, user=%s, summary=%s)",
                 group_id,
@@ -2721,7 +2731,7 @@ class NapCatAdapter:
         self_id: str | None = None,
     ) -> bool:
         """Send a OneBot v11 poke (group or friend)."""
-        if self.is_dry_run(group_id):
+        if self.is_dry_run(group_id, user_id=None if group_id is not None else user_id):
             logger.info(
                 "[DRY-RUN] Suppressed send_poke (group=%s, user=%s)",
                 group_id,
@@ -2944,10 +2954,12 @@ class NapCatAdapter:
                 platform_message_id=collected_ids[0] if collected_ids else None,
                 extra_platform_ids=collected_ids,
                 media=outbound_media or None,
-                is_dry_run=self.is_dry_run(group_id),
+                is_dry_run=self.is_dry_run(
+                    group_id, user_id=None if group_id is not None else user_id
+                ),
             )
 
-        if self.is_dry_run(group_id):
+        if self.is_dry_run(group_id, user_id=None if group_id is not None else user_id):
             preview = cleaned.replace("\n", "\\n")
             if len(preview) > 80:
                 preview = f"{preview[:80]}..."

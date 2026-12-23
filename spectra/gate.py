@@ -390,7 +390,7 @@ class EntryGate:
             rows = await self._message_store.get_private_messages(
                 user_id,
                 limit=fetch_limit,
-                include_dry_run=self._config.napcat.is_dry_run(None),
+                include_dry_run=self._config.napcat.is_dry_run(None, user_id=user_id),
             )
 
             prior_rows = [rec for rec in rows if rec.id < min_batch_db_id]

@@ -55,6 +55,7 @@ async def test_api_napcat_dry_run_per_group_atomic_and_global(tmp_path: Path) ->
             "ok": True,
             "dry_run": False,
             "dry_run_groups": ["20002", "10001"],
+            "dry_run_overrides": {},
             "hot_reloaded": True,
             "restart_required": False,
         }

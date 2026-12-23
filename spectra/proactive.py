@@ -24,6 +24,7 @@ from spectra.config import (
     DEFAULT_PROACTIVE_TURN_PROMPT,
     DEFAULT_STICKER_USAGE_PROMPT,
     AppConfig,
+    call_adapter_is_dry_run,
     render_bot_identity_placeholders,
 )
 from spectra.db import Database
@@ -633,10 +634,11 @@ class ProactiveChatScheduler:
                     else impression
                 )
 
-        dry_run = bool(
-            getattr(self._adapter, "is_dry_run", lambda _g=None: False)(None)
-            if self._adapter is not None
-            else self._config.napcat.dry_run
+        dry_run = call_adapter_is_dry_run(
+            self._adapter,
+            self._config,
+            None,
+            user_id=uid,
         )
         context_messages = await self._session_store.build_context(
             session_key=session_key,

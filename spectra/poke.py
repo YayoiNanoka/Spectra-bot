@@ -13,7 +13,7 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 from spectra.affinity import AffinitySnapshot
-from spectra.config import AffinityConfig, PokeConfig
+from spectra.config import AffinityConfig, PokeConfig, call_adapter_is_dry_run
 from spectra.gate import EntryGate
 from spectra.llm import ToolSpec
 from spectra.messages import MessageStore
@@ -187,11 +187,11 @@ class PokeManager:
             assistant_uid = (
                 event.self_id if event.group_id is not None else event.user_id
             )
-            adapter_dry_run_fn = getattr(adapter, "is_dry_run", None)
-            is_dry_run = (
-                bool(adapter_dry_run_fn(event.group_id))
-                if callable(adapter_dry_run_fn)
-                else False
+            is_dry_run = call_adapter_is_dry_run(
+                adapter,
+                None,
+                event.group_id,
+                user_id=None if event.group_id is not None else event.user_id,
             )
             reply_db_id = await message_store.append_message(
                 group_id=event.group_id,
