@@ -46,6 +46,7 @@ from spectra.config import (
     WebUIConfig,
     config_change_requires_restart,
     load_config,
+    normalize_dry_run_session_key,
     save_config,
 )
 from spectra.db import Database, build_readonly_sqlite_uri
@@ -747,6 +748,8 @@ def _apply_hot_fields_to_baseline(baseline: AppConfig, updated: AppConfig) -> Ap
             val = getattr(upd_sec, field_name)
             if isinstance(val, list):
                 val = list(val)
+            elif isinstance(val, dict):
+                val = dict(val)
             setattr(base_sec, field_name, val)
     return next_base
 
@@ -3719,6 +3722,7 @@ def create_webui_app(
                     "napcat_connection": _get_adapter_connection_status(cfg),
                     "dry_run": bool(cfg.napcat.dry_run),
                     "dry_run_groups": list(cfg.napcat.dry_run_groups),
+                    "dry_run_overrides": dict(cfg.napcat.dry_run_overrides),
                     "sleep_enabled": sleep_enabled,
                     "in_sleep_window": in_sleep_window,
                     "sleep_start": cfg.sleep.start_time,
@@ -4137,6 +4141,8 @@ def create_webui_app(
         )
         for sess, display_name in zip(raw_sessions, names, strict=True):
             gid = sess.get("group_id")
+            uid = sess.get("user_id")
+            skey = sess.get("session_key")
             item = {
                 **sess,
                 "display_name": display_name,
@@ -4144,7 +4150,18 @@ def create_webui_app(
                 "is_dry_run": (
                     False
                     if replay_handle is not None
-                    else bool(cfg.napcat.is_dry_run(gid) if gid else cfg.napcat.dry_run)
+                    else bool(
+                        cfg.napcat.is_dry_run(
+                            gid,
+                            user_id=None if gid else uid,
+                            session_key=skey,
+                        )
+                    )
+                ),
+                "dry_run_override": (
+                    None
+                    if replay_handle is not None
+                    else cfg.napcat.dry_run_overrides.get(str(skey or ""))
                 ),
             }
             if needle:
@@ -4802,6 +4819,7 @@ def create_webui_app(
             "connection": _get_adapter_connection_status(cfg),
             "dry_run": bool(cfg.napcat.dry_run),
             "dry_run_groups": list(cfg.napcat.dry_run_groups),
+            "dry_run_overrides": dict(cfg.napcat.dry_run_overrides),
             "webui_configured": configured,
             "webui_reachable": False,
             "webui_error": "",
@@ -5083,6 +5101,24 @@ def create_webui_app(
             return jsonify({"error": "NapCat Error", "detail": str(exc)}), 502
         return jsonify({"ok": True, "result": result}), 200
 
+    @app.get("/api/napcat/dry-run")
+    async def _get_napcat_dry_run() -> Response | tuple[Response, int]:
+        denied = _check_auth()
+        if denied is not None:
+            return denied
+        cfg = await asyncio.to_thread(_load_standalone_app_config, resolved_config_path)
+        return (
+            jsonify(
+                {
+                    "ok": True,
+                    "dry_run": bool(cfg.napcat.dry_run),
+                    "dry_run_groups": list(cfg.napcat.dry_run_groups),
+                    "dry_run_overrides": dict(cfg.napcat.dry_run_overrides),
+                }
+            ),
+            200,
+        )
+
     @app.post("/api/napcat/dry-run")
     async def _napcat_dry_run() -> Response | tuple[Response, int]:
         nonlocal runtime_baseline_cfg
@@ -5108,14 +5144,22 @@ def create_webui_app(
         has_group_id = "group_id" in payload
         has_group_dry_run = "group_dry_run" in payload
         has_group_toggle = has_group_id or has_group_dry_run
+        has_groups = "dry_run_groups" in payload
+        has_session_key = "session_key" in payload
+        has_override = "override" in payload
+        has_session_override = has_session_key or has_override
+        has_overrides_map = "dry_run_overrides" in payload
 
-        if not has_global and not has_group_toggle:
+        if not (
+            has_global or has_group_toggle or has_session_override or has_overrides_map
+        ):
             return (
                 jsonify(
                     {
                         "error": "Invalid Request",
                         "detail": (
-                            "请至少提供 dry_run 或 (group_id, group_dry_run) 参数。"
+                            "请至少提供 dry_run、(session_key, override)、"
+                            "dry_run_overrides 或 (group_id, group_dry_run) 参数。"
                         ),
                     }
                 ),
@@ -5189,7 +5233,6 @@ def create_webui_app(
             target_group_id = cleaned_gid
             raw_group_dry_run = raw_gdry
 
-        has_groups = "dry_run_groups" in payload
         normalized_groups: list[str] | None = None
         if has_groups:
             raw_groups = payload.get("dry_run_groups")
@@ -5206,6 +5249,90 @@ def create_webui_app(
                     400,
                 )
             normalized_groups = _dedupe_groups(raw_groups)
+
+        target_session_key: str | None = None
+        raw_session_override: bool | None = None
+        if has_session_override:
+            if not (has_session_key and has_override):
+                return (
+                    jsonify(
+                        {
+                            "error": "Invalid Request",
+                            "detail": (
+                                "按会话切换静默覆盖需同时提供 session_key 和 override。"
+                            ),
+                        }
+                    ),
+                    400,
+                )
+            try:
+                target_session_key = normalize_dry_run_session_key(
+                    payload.get("session_key")
+                )
+            except ValueError as exc:
+                return (
+                    jsonify(
+                        {
+                            "error": "Invalid Request",
+                            "detail": str(exc),
+                        }
+                    ),
+                    400,
+                )
+            raw_ov = payload.get("override")
+            if raw_ov is not None and not isinstance(raw_ov, bool):
+                return (
+                    jsonify(
+                        {
+                            "error": "Invalid Request",
+                            "detail": "override 必须为 true、false 或 null。",
+                        }
+                    ),
+                    400,
+                )
+            raw_session_override = raw_ov
+
+        normalized_overrides_map: dict[str, bool] | None = None
+        if has_overrides_map:
+            raw_map = payload.get("dry_run_overrides")
+            if not isinstance(raw_map, dict):
+                return (
+                    jsonify(
+                        {
+                            "error": "Invalid Request",
+                            "detail": "dry_run_overrides 必须为对象（字典）。",
+                        }
+                    ),
+                    400,
+                )
+            normalized_overrides_map = {}
+            for raw_k, raw_v in raw_map.items():
+                try:
+                    norm_k = normalize_dry_run_session_key(raw_k)
+                except ValueError as exc:
+                    return (
+                        jsonify(
+                            {
+                                "error": "Invalid Request",
+                                "detail": str(exc),
+                            }
+                        ),
+                        400,
+                    )
+                if not isinstance(raw_v, bool):
+                    return (
+                        jsonify(
+                            {
+                                "error": "Invalid Request",
+                                "detail": (
+                                    f"dry_run_overrides[{norm_k!r}] "
+                                    "必须为布尔值（true 或 false）。"
+                                ),
+                            }
+                        ),
+                        400,
+                    )
+                normalized_overrides_map[norm_k] = raw_v
 
         async with write_lock:
             try:
@@ -5226,6 +5353,24 @@ def create_webui_app(
                             g for g in current_groups if g != target_group_id
                         ]
                     cfg.napcat.dry_run_groups = current_groups
+                if normalized_overrides_map is not None:
+                    cfg.napcat.dry_run_overrides = normalized_overrides_map
+                if target_session_key is not None:
+                    current_overrides = dict(cfg.napcat.dry_run_overrides)
+                    if raw_session_override is None:
+                        current_overrides.pop(target_session_key, None)
+                    else:
+                        current_overrides[target_session_key] = raw_session_override
+                    cfg.napcat.dry_run_overrides = current_overrides
+                    if target_session_key.startswith("group:") and (
+                        raw_session_override is False or raw_session_override is None
+                    ):
+                        target_gid = target_session_key.split(":", 1)[1]
+                        cfg.napcat.dry_run_groups = [
+                            g
+                            for g in _dedupe_groups(cfg.napcat.dry_run_groups)
+                            if g != target_gid
+                        ]
                 await asyncio.to_thread(save_config, cfg, resolved_config_path)
             except (ValidationError, UnicodeDecodeError, json.JSONDecodeError) as exc:
                 return (
@@ -5270,6 +5415,7 @@ def create_webui_app(
                     "ok": True,
                     "dry_run": bool(cfg.napcat.dry_run),
                     "dry_run_groups": list(cfg.napcat.dry_run_groups),
+                    "dry_run_overrides": dict(cfg.napcat.dry_run_overrides),
                     "hot_reloaded": hot_reloaded,
                     "restart_required": False,
                 }

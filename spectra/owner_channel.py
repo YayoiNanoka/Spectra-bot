@@ -19,7 +19,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any, Literal, Protocol, runtime_checkable
 
-from spectra.config import AppConfig
+from spectra.config import AppConfig, call_adapter_is_dry_run
 from spectra.messages import MessageStore
 from spectra.napcat import (
     NapCatAdapter,
@@ -190,10 +190,10 @@ class QQOwnerTransport:
         return bool(self._owner_qq()) and self._adapter is not None
 
     def _is_dry_run(self) -> bool:
-        adapter_fn = getattr(self._adapter, "is_dry_run", None)
-        if callable(adapter_fn):
-            return bool(adapter_fn(None))
-        return self._config.napcat.is_dry_run(None)
+        owner_qq = self._owner_qq() or None
+        return call_adapter_is_dry_run(
+            self._adapter, self._config, None, user_id=owner_qq
+        )
 
     async def send(self, msg: OwnerOutboundMessage) -> OwnerDeliveryResult:
         """Send ``msg`` to the owner's QQ private chat without double-persisting."""
@@ -367,7 +367,8 @@ class OwnerChannel:
     def _is_dry_run(self) -> bool:
         if self._config is None:
             return False
-        return self._config.napcat.is_dry_run(None)
+        owner_qq = self._owner_qq() or None
+        return self._config.napcat.is_dry_run(None, user_id=owner_qq)
 
     def _select_transport(
         self,

@@ -868,9 +868,15 @@ class ReplayNapCatAdapter:
         self.sent_pokes: list[dict[str, Any]] = []
         self.signatures: list[dict[str, Any]] = []
 
-    def is_dry_run(self, group_id: str | None = None) -> bool:
+    def is_dry_run(
+        self,
+        group_id: str | None = None,
+        *,
+        user_id: str | None = None,
+        session_key: str | None = None,
+    ) -> bool:
         """Always False during formal offline replay so replies & cooldowns persist."""
-        del group_id
+        del group_id, user_id, session_key
         return False
 
     def is_group_muted(self, group_id: str) -> bool:
@@ -1873,6 +1879,7 @@ def _prepare_replay_config(
     # Formal replay mode (not dry-run); ReplayNapCatAdapter intercepts all I/O.
     data["napcat"]["dry_run"] = False
     data["napcat"]["dry_run_groups"] = []
+    data["napcat"]["dry_run_overrides"] = {}
     if persona_file is not None:
         p = Path(persona_file).resolve()
         if not p.exists():

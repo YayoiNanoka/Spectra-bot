@@ -7,6 +7,7 @@ panel without duplicating schema definitions.
 
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 import os
@@ -715,6 +716,75 @@ class SegmentedReplyConfig(BaseModel):
     )
 
 
+def normalize_dry_run_session_key(session_key: str) -> str:
+    """Validate and normalize a per-session dry-run override key.
+
+    Accepted format: ``group:<non-empty-id>`` or ``private:<non-empty-id>``.
+    Whitespace around the key, prefix, or target ID is stripped; the prefix is
+    lowercased. Raises ``ValueError`` for invalid keys.
+    """
+    if not isinstance(session_key, str):
+        raise ValueError("dry_run_overrides 的键必须为字符串。")
+    raw = session_key.strip()
+    if ":" not in raw:
+        raise ValueError(
+            f"dry_run_overrides 键格式无效：{session_key!r}，"
+            "仅支持 group:<群号> 或 private:<QQ号>。"
+        )
+    prefix, target = raw.split(":", 1)
+    prefix = prefix.strip().lower()
+    target = target.strip()
+    if (
+        prefix not in {"group", "private"}
+        or not target
+        or len(target) > 64
+        or any(ch.isspace() or ord(ch) < 32 for ch in target)
+    ):
+        raise ValueError(
+            f"dry_run_overrides 键格式无效：{session_key!r}，"
+            "仅支持 group:<非空群号> 或 private:<非空QQ号>。"
+        )
+    return f"{prefix}:{target}"
+
+
+def call_adapter_is_dry_run(
+    adapter: Any,
+    config: AppConfig | None,
+    group_id: str | None = None,
+    *,
+    user_id: str | None = None,
+    session_key: str | None = None,
+) -> bool:
+    """Query dry-run status via ``adapter.is_dry_run`` with legacy mock fallback."""
+    adapter_fn = getattr(adapter, "is_dry_run", None) if adapter is not None else None
+    if callable(adapter_fn):
+        try:
+            params = inspect.signature(adapter_fn).parameters
+            accepts_kwargs = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+            if accepts_kwargs or ("user_id" in params and "session_key" in params):
+                return bool(
+                    adapter_fn(
+                        group_id,
+                        user_id=user_id,
+                        session_key=session_key,
+                    )
+                )
+            if "user_id" in params:
+                return bool(adapter_fn(group_id, user_id=user_id))
+        except (TypeError, ValueError):
+            pass
+        return bool(adapter_fn(group_id))
+    if config is not None:
+        return config.napcat.is_dry_run(
+            group_id,
+            user_id=user_id,
+            session_key=session_key,
+        )
+    return False
+
+
 class NapCatConfig(BaseModel):
     """NapCat (OneBot v11 reverse WebSocket) transport and reply settings."""
 
@@ -782,6 +852,17 @@ class NapCatConfig(BaseModel):
         description=(
             "当全局静默测试关闭时，仅对列表中的群号开启静默测试模式"
             "（不向对应 QQ 群实际发消息，其余流程照常）。"
+        ),
+    )
+    dry_run_overrides: dict[str, bool] = Field(
+        default_factory=dict,
+        title="按会话双向静默覆盖（群聊 / 私聊）",
+        description=(
+            "按标准 session_key（group:<群号> 或 private:<QQ号>）"
+            "双向覆盖全局静默测试开关："
+            "false 表示强制关闭 Dry-Run（即使全局 dry_run=true 也实际发往 QQ）；"
+            "true 表示强制开启 Dry-Run（即使全局 dry_run=false 也静默拦截）；"
+            "未配置的会话跟随全局 dry_run（且全局关闭时向后兼容检查 dry_run_groups）。"
         ),
     )
     mute_fallback_cooldown_sec: int = Field(
@@ -879,16 +960,53 @@ class NapCatConfig(BaseModel):
             raise ValueError(f"napcat.webui_url 端口号无效：{exc}") from exc
         return cleaned
 
-    def is_dry_run(self, group_id: str | None = None) -> bool:
-        """Return whether outbound QQ actions are suppressed for ``group_id``."""
+    @field_validator("dry_run_overrides", mode="before")
+    @classmethod
+    def _validate_dry_run_overrides(cls, value: Any) -> dict[str, bool]:
+        if value is None:
+            return {}
+        if not isinstance(value, dict):
+            raise ValueError("napcat.dry_run_overrides 必须为对象（字典）。")
+        normalized: dict[str, bool] = {}
+        for raw_key, raw_val in value.items():
+            key = normalize_dry_run_session_key(raw_key)
+            if not isinstance(raw_val, bool):
+                raise ValueError(
+                    f"napcat.dry_run_overrides[{key!r}] 必须为布尔值（true 或 false）。"
+                )
+            normalized[key] = raw_val
+        return normalized
+
+    def is_dry_run(
+        self,
+        group_id: str | None = None,
+        *,
+        user_id: str | None = None,
+        session_key: str | None = None,
+    ) -> bool:
+        """Return whether outbound QQ actions are suppressed for a session."""
+        gid = str(group_id).strip() if group_id is not None else ""
+        uid = str(user_id).strip() if user_id is not None else ""
+        sk: str | None = None
+        if session_key is not None and str(session_key).strip():
+            try:
+                sk = normalize_dry_run_session_key(str(session_key))
+            except ValueError:
+                sk = None
+            if sk is not None and sk.startswith("group:") and not gid:
+                gid = sk.split(":", 1)[1]
+        elif gid:
+            sk = f"group:{gid}"
+        elif uid:
+            sk = f"private:{uid}"
+
+        if sk is not None and sk in self.dry_run_overrides:
+            return bool(self.dry_run_overrides[sk])
         if self.dry_run:
             return True
-        if group_id is None:
-            return False
-        gid = str(group_id).strip()
-        if not gid:
-            return False
-        return any(str(item).strip() == gid for item in self.dry_run_groups)
+        if gid:
+            return any(str(item).strip() == gid for item in self.dry_run_groups)
+        return False
 
 
 class VisionConfig(BaseModel):
@@ -4208,6 +4326,7 @@ HOT_RELOAD_NAPCAT_FIELDS: frozenset[str] = frozenset(
         "health_check_interval_sec",
         "dry_run",
         "dry_run_groups",
+        "dry_run_overrides",
         "bot_name",
         "bot_aliases",
     }

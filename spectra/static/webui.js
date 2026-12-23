@@ -869,6 +869,7 @@ const state = {
   napcatClearAutoLoginOnRestart: false,
   dryRun: false,
   dryRunGroups: [],
+  dryRunOverrides: {},
   dryRunPending: false,
   memoriesSubTab: "items", // "items" | "groups" | "jargon" | "users"
   memoriesData: null,
@@ -4557,7 +4558,8 @@ async function loadSchemaAndConfig() {
       Boolean(state.savedConfig?.napcat?.dry_run),
       Array.isArray(state.savedConfig?.napcat?.dry_run_groups)
         ? state.savedConfig.napcat.dry_run_groups
-        : []
+        : [],
+      state.savedConfig?.napcat?.dry_run_overrides
     );
     setValidationErrors([]);
     els.rawEditor.value = JSON.stringify(state.draftConfig, null, 2);
@@ -4687,7 +4689,8 @@ async function handleSave() {
         Boolean(state.savedConfig?.napcat?.dry_run),
         Array.isArray(state.savedConfig?.napcat?.dry_run_groups)
           ? state.savedConfig.napcat.dry_run_groups
-          : []
+          : [],
+        state.savedConfig?.napcat?.dry_run_overrides
       );
       setValidationErrors([]);
       setRawError("");
@@ -6225,7 +6228,10 @@ async function loadNapcatStatus(options = {}) {
     if (typeof data.dry_run === "boolean") {
       syncDryRunState(
         data.dry_run,
-        Array.isArray(data.dry_run_groups) ? data.dry_run_groups : state.dryRunGroups
+        Array.isArray(data.dry_run_groups) ? data.dry_run_groups : state.dryRunGroups,
+        data.dry_run_overrides !== undefined
+          ? data.dry_run_overrides
+          : state.dryRunOverrides
       );
     }
     shouldRender = true;
@@ -6392,6 +6398,73 @@ async function handleNapcatRestart() {
   });
 }
 
+function normalizeDryRunOverrides(raw) {
+  const out = {};
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
+  for (const [k, v] of Object.entries(raw)) {
+    const key = String(k || "").trim();
+    if (key && typeof v === "boolean") {
+      out[key] = v;
+    }
+  }
+  return out;
+}
+
+function getSessionKeyForChat(sess) {
+  if (!sess) return "";
+  const rawSk = String(sess.session_key || "").trim();
+  if (rawSk.startsWith("group:") || rawSk.startsWith("private:")) {
+    return rawSk;
+  }
+  if (sess.chat_type === "group" && String(sess.group_id || "").trim()) {
+    return `group:${String(sess.group_id).trim()}`;
+  }
+  if (String(sess.user_id || "").trim()) {
+    return `private:${String(sess.user_id).trim()}`;
+  }
+  return "";
+}
+
+function getSessionDryRunInfo(sess) {
+  const sk = getSessionKeyForChat(sess);
+  const isGroup = Boolean(
+    sess && (sess.chat_type === "group" || sk.startsWith("group:"))
+  );
+  const gid = isGroup
+    ? String(sess?.group_id || (sk.startsWith("group:") ? sk.slice(6) : "")).trim()
+    : "";
+  const globalActive = Boolean(state.dryRun);
+  const overrides = state.dryRunOverrides || {};
+  const hasOverride =
+    Boolean(sk) &&
+    Object.prototype.hasOwnProperty.call(overrides, sk) &&
+    typeof overrides[sk] === "boolean";
+  const overrideVal = hasOverride ? overrides[sk] : null;
+  const groupSet = new Set(
+    Array.isArray(state.dryRunGroups) ? state.dryRunGroups : []
+  );
+  const legacyGroupDry = Boolean(isGroup && gid && groupSet.has(gid));
+
+  let isDryRun = false;
+  if (overrideVal !== null) {
+    isDryRun = overrideVal;
+  } else if (globalActive) {
+    isDryRun = true;
+  } else if (legacyGroupDry) {
+    isDryRun = true;
+  }
+
+  return {
+    sessionKey: sk,
+    isGroup,
+    gid,
+    globalActive,
+    overrideVal,
+    legacyGroupDry,
+    isDryRun,
+  };
+}
+
 function renderGroupDryRunToggle() {
   const btn = els.chatGroupDryRunToggle;
   const hint = els.chatPrivateDryRunHint;
@@ -6410,63 +6483,97 @@ function renderGroupDryRunToggle() {
     return;
   }
 
-  const isGroup = sess.chat_type === "group" && Boolean(String(sess.group_id || "").trim());
-  if (!isGroup) {
+  const info = getSessionDryRunInfo(sess);
+  if (!info.sessionKey) {
     btn.classList.add("hidden");
-    if (hint) {
-      hint.classList.remove("hidden");
-      hint.textContent = state.dryRun ? "私聊随全局 Dry-Run（静默中）" : "私聊随全局 Dry-Run";
-    }
+    if (hint) hint.classList.add("hidden");
     return;
   }
 
   if (hint) hint.classList.add("hidden");
   btn.classList.remove("hidden");
 
-  const gid = String(sess.group_id).trim();
-  const globalActive = Boolean(state.dryRun);
-  const groupSet = new Set(Array.isArray(state.dryRunGroups) ? state.dryRunGroups : []);
-  const groupActive = groupSet.has(gid);
+  const scopeLabel = info.isGroup ? "本群" : "本私聊";
   const lbl = btn.querySelector(".dry-run-label");
 
-  if (globalActive) {
-    btn.classList.remove("dry-run-group-active");
-    btn.classList.add("dry-run-global-override");
-    btn.setAttribute("aria-pressed", "true");
-    btn.disabled = true;
-    btn.title = "全局 Dry-Run 生效中，请先关闭全局总开关后再单独调整本群";
-    if (lbl) lbl.textContent = "本群 Dry-Run：全局生效中";
+  btn.classList.remove(
+    "dry-run-global-override",
+    "dry-run-group-active",
+    "dry-run-session-live",
+    "dry-run-session-follow-dry"
+  );
+  btn.disabled = Boolean(state.dryRunPending);
+
+  if (info.globalActive) {
+    if (!info.isDryRun) {
+      btn.classList.add("dry-run-session-live");
+      btn.setAttribute("aria-pressed", "false");
+      btn.title = `${scopeLabel}已单独放行实盘真发（覆盖全局静默），点击恢复跟随全局静默`;
+      if (lbl) lbl.textContent = `${scopeLabel}：实盘真发`;
+    } else {
+      btn.classList.add("dry-run-session-follow-dry");
+      btn.setAttribute("aria-pressed", "true");
+      btn.title = `全局 Dry-Run 生效中，点击可为${scopeLabel}单独放行实盘真发`;
+      if (lbl) lbl.textContent = `${scopeLabel}：静默（跟全局）`;
+    }
     return;
   }
 
-  btn.classList.remove("dry-run-global-override");
-  btn.classList.toggle("dry-run-group-active", groupActive);
-  btn.setAttribute("aria-pressed", groupActive ? "true" : "false");
-  btn.disabled = Boolean(state.dryRunPending);
-  btn.title = groupActive
-    ? "点击关闭本群静默测试（恢复本群正常 QQ 发送）"
-    : "点击仅对本群开启静默测试（仅记录落库与调试，不发往 QQ）";
-  if (lbl) lbl.textContent = groupActive ? "本群 Dry-Run：开" : "本群 Dry-Run：关";
+  if (info.isDryRun) {
+    btn.classList.add("dry-run-group-active");
+    btn.setAttribute("aria-pressed", "true");
+    btn.title = `${scopeLabel}已单独开启静默测试（仅记录落库不发往 QQ），点击恢复跟随全局实盘`;
+    if (lbl) lbl.textContent = `${scopeLabel}：静默测试`;
+  } else {
+    btn.setAttribute("aria-pressed", "false");
+    btn.title = `${scopeLabel}跟随全局实盘发送，点击可单独开启静默测试`;
+    if (lbl) lbl.textContent = `${scopeLabel}：实盘（跟全局）`;
+  }
 }
 
 function renderDryRunToggles() {
   const active = Boolean(state.dryRun);
-  const groupCount = Array.isArray(state.dryRunGroups) ? state.dryRunGroups.length : 0;
+  const overrides = state.dryRunOverrides || {};
+  const legacyGroups = Array.isArray(state.dryRunGroups) ? state.dryRunGroups : [];
+
+  let liveOverrideCount = 0;
+  const drySessionKeys = new Set();
+  for (const [k, v] of Object.entries(overrides)) {
+    if (v === false) {
+      liveOverrideCount += 1;
+    } else if (v === true) {
+      drySessionKeys.add(k);
+    }
+  }
+  for (const g of legacyGroups) {
+    const gk = `group:${g}`;
+    if (overrides[gk] !== false) {
+      drySessionKeys.add(gk);
+    }
+  }
+  const drySessionCount = drySessionKeys.size;
+
   const overviewLabel = active
-    ? "全局 Dry-Run：全局静默中（仅记录不发 QQ）"
-    : groupCount > 0
-      ? `全局 Dry-Run：关闭（另有 ${groupCount} 个群单独静默）`
+    ? liveOverrideCount > 0
+      ? `全局 Dry-Run：静默中（${liveOverrideCount}会话实盘）`
+      : "全局 Dry-Run：全局静默中（仅记录不发 QQ）"
+    : drySessionCount > 0
+      ? `全局 Dry-Run：关闭（+${drySessionCount}静默）`
       : "全局 Dry-Run：关闭";
   const chatGlobalLabel = active
-    ? "全局 Dry-Run：静默中"
-    : groupCount > 0
-      ? `全局 Dry-Run：关（+${groupCount}群）`
+    ? liveOverrideCount > 0
+      ? `全局 Dry-Run：静默中（${liveOverrideCount}会话实盘）`
+      : "全局 Dry-Run：静默中"
+    : drySessionCount > 0
+      ? `全局 Dry-Run：关（+${drySessionCount}静默）`
       : "全局 Dry-Run：关";
   const globalTitle = active
-    ? "全局 Dry-Run 静默中：所有群聊与私聊均不发往 QQ，点击恢复正常发送"
-    : groupCount > 0
-      ? `全局 Dry-Run 已关闭（另有 ${groupCount} 个群单独静默），点击开启全局静默`
-      : "切换全局静默测试模式（开启后拦截全部 QQ 发送，仅记录落库与调试）";
+    ? liveOverrideCount > 0
+      ? `全局 Dry-Run 静默中（另有 ${liveOverrideCount} 个会话已单独放行实盘），点击关闭全局静默`
+      : "全局 Dry-Run 静默中：所有未豁免会话均不发往 QQ，点击恢复正常发送"
+    : drySessionCount > 0
+      ? `全局 Dry-Run 已关闭（另有 ${drySessionCount} 个会话单独静默），点击开启全局静默`
+      : "切换全局静默测试模式（开启后拦截未豁免会话的 QQ 发送，仅记录落库与调试）";
 
   const pairs = [
     [els.overviewDryRunToggle, overviewLabel],
@@ -6475,7 +6582,7 @@ function renderDryRunToggles() {
   for (const [btn, labelText] of pairs) {
     if (!btn) continue;
     btn.classList.toggle("dry-run-active", active);
-    btn.classList.toggle("dry-run-group-only", !active && groupCount > 0);
+    btn.classList.toggle("dry-run-group-only", !active && drySessionCount > 0);
     btn.setAttribute("aria-pressed", active ? "true" : "false");
     btn.disabled = Boolean(state.dryRunPending);
     btn.title = globalTitle;
@@ -6486,44 +6593,48 @@ function renderDryRunToggles() {
 }
 
 function syncChatSessionsDryRunFlags() {
-  const globalActive = Boolean(state.dryRun);
-  const groupSet = new Set(Array.isArray(state.dryRunGroups) ? state.dryRunGroups : []);
-  const computeIsDryRun = (sess) => {
-    if (!sess) return false;
-    if (globalActive) return true;
-    if (sess.chat_type === "group" && sess.group_id) {
-      return groupSet.has(String(sess.group_id).trim());
-    }
-    return false;
-  };
   if (Array.isArray(state.chatSessions)) {
     for (const sess of state.chatSessions) {
-      sess.is_dry_run = computeIsDryRun(sess);
+      const info = getSessionDryRunInfo(sess);
+      sess.is_dry_run = info.isDryRun;
+      sess.dry_run_override = info.overrideVal;
     }
     state.chatSessionsSignature = buildChatSessionsSignature(state.chatSessions);
   }
   if (state.chatActiveSession) {
-    state.chatActiveSession.is_dry_run = computeIsDryRun(state.chatActiveSession);
+    const activeInfo = getSessionDryRunInfo(state.chatActiveSession);
+    state.chatActiveSession.is_dry_run = activeInfo.isDryRun;
+    state.chatActiveSession.dry_run_override = activeInfo.overrideVal;
   }
   renderChatSessionList();
   renderActiveChatHeader();
 }
 
-function syncDryRunState(dryRun, dryRunGroups) {
+function syncDryRunState(dryRun, dryRunGroups, dryRunOverrides) {
   state.dryRun = Boolean(dryRun);
   if (Array.isArray(dryRunGroups)) {
     state.dryRunGroups = dryRunGroups.map((x) => String(x).trim()).filter(Boolean);
   }
+  if (dryRunOverrides && typeof dryRunOverrides === "object" && !Array.isArray(dryRunOverrides)) {
+    state.dryRunOverrides = normalizeDryRunOverrides(dryRunOverrides);
+  }
   renderDryRunToggles();
 }
 
-function syncConfigDryRun(dryRun, dryRunGroups) {
+function syncConfigDryRun(dryRun, dryRunGroups, dryRunOverrides) {
+  const normOverrides =
+    dryRunOverrides && typeof dryRunOverrides === "object" && !Array.isArray(dryRunOverrides)
+      ? normalizeDryRunOverrides(dryRunOverrides)
+      : null;
   for (const cfg of [state.savedConfig, state.draftConfig]) {
     if (cfg && typeof cfg === "object") {
       if (!cfg.napcat || typeof cfg.napcat !== "object") cfg.napcat = {};
       cfg.napcat.dry_run = Boolean(dryRun);
       if (Array.isArray(dryRunGroups)) {
         cfg.napcat.dry_run_groups = [...dryRunGroups];
+      }
+      if (normOverrides !== null) {
+        cfg.napcat.dry_run_overrides = { ...normOverrides };
       }
     }
   }
@@ -6540,6 +6651,9 @@ function syncConfigDryRun(dryRun, dryRunGroups) {
           parsedRaw.napcat.dry_run = Boolean(dryRun);
           if (Array.isArray(dryRunGroups)) {
             parsedRaw.napcat.dry_run_groups = [...dryRunGroups];
+          }
+          if (normOverrides !== null) {
+            parsedRaw.napcat.dry_run_overrides = { ...normOverrides };
           }
           els.rawEditor.value = JSON.stringify(parsedRaw, null, 2);
         }
@@ -6570,11 +6684,11 @@ async function handleToggleDryRun() {
     });
     if (res.status === 401) {
       openAuthModal("访问令牌无效，请重新输入。");
-      syncDryRunState(prevDryRun, state.dryRunGroups);
+      syncDryRunState(prevDryRun, state.dryRunGroups, state.dryRunOverrides);
       return;
     }
     if (!res.ok || !res.data?.ok) {
-      syncDryRunState(prevDryRun, state.dryRunGroups);
+      syncDryRunState(prevDryRun, state.dryRunGroups, state.dryRunOverrides);
       showToast(res.data?.detail || "切换静默测试模式失败。", "danger");
       return;
     }
@@ -6582,17 +6696,21 @@ async function handleToggleDryRun() {
     const groups = Array.isArray(res.data.dry_run_groups)
       ? res.data.dry_run_groups
       : state.dryRunGroups;
-    syncDryRunState(confirmed, groups);
-    syncConfigDryRun(confirmed, state.dryRunGroups);
+    const overrides =
+      res.data.dry_run_overrides !== undefined
+        ? res.data.dry_run_overrides
+        : state.dryRunOverrides;
+    syncDryRunState(confirmed, groups, overrides);
+    syncConfigDryRun(confirmed, state.dryRunGroups, state.dryRunOverrides);
     syncChatSessionsDryRunFlags();
     showToast(
       confirmed
-        ? "已开启全局静默测试（Dry-Run）：已拦截全部 QQ 发消息并立即生效。"
-        : "已关闭全局静默测试（Dry-Run）：已恢复正常 QQ 发消息并立即生效。",
+        ? "已开启全局静默测试（Dry-Run）：未豁免会话将拦截 QQ 发消息并立即生效。"
+        : "已关闭全局静默测试（Dry-Run）：未单独静默的会话已恢复正常 QQ 发消息并立即生效。",
       confirmed ? "warning" : "success"
     );
   } catch (err) {
-    syncDryRunState(prevDryRun, state.dryRunGroups);
+    syncDryRunState(prevDryRun, state.dryRunGroups, state.dryRunOverrides);
     showToast(
       `切换静默测试模式失败：${err instanceof Error ? err.message : String(err)}`,
       "danger"
@@ -6603,51 +6721,82 @@ async function handleToggleDryRun() {
   }
 }
 
+// Per-session bidirectional dry-run override toggle (supersedes legacy group_dry_run).
 async function handleToggleGroupDryRun() {
-  if (state.dryRunPending || state.dryRun) return;
+  if (state.dryRunPending) return;
   const sess = state.chatActiveSession;
-  if (!sess || sess.chat_type !== "group") return;
-  const gid = String(sess.group_id || "").trim();
-  if (!gid) return;
+  if (!sess) return;
+  const info = getSessionDryRunInfo(sess);
+  if (!info.sessionKey) return;
 
   const prevDryRun = Boolean(state.dryRun);
-  const prevGroups = [...(Array.isArray(state.dryRunGroups) ? state.dryRunGroups : [])];
-  const nextGroupDryRun = !prevGroups.includes(gid);
+  const prevGroups = [
+    ...(Array.isArray(state.dryRunGroups) ? state.dryRunGroups : []),
+  ];
+  const prevOverrides = { ...(state.dryRunOverrides || {}) };
+
+  let nextOverride;
+  if (info.globalActive) {
+    // Global dry-run ON: toggle between explicit live (false) and follow global (null).
+    nextOverride = info.isDryRun ? false : null;
+  } else {
+    // Global dry-run OFF: toggle between explicit dry-run (true) and follow global (null).
+    nextOverride = info.isDryRun ? null : true;
+  }
+
   state.dryRunPending = true;
   renderDryRunToggles();
   try {
     const res = await apiFetch("/api/napcat/dry-run", {
       method: "POST",
-      body: JSON.stringify({ group_id: gid, group_dry_run: nextGroupDryRun }),
+      body: JSON.stringify({
+        session_key: info.sessionKey,
+        override: nextOverride,
+      }),
     });
     if (res.status === 401) {
       openAuthModal("访问令牌无效，请重新输入。");
-      syncDryRunState(prevDryRun, prevGroups);
+      syncDryRunState(prevDryRun, prevGroups, prevOverrides);
       return;
     }
     if (!res.ok || !res.data?.ok) {
-      syncDryRunState(prevDryRun, prevGroups);
-      showToast(res.data?.detail || "切换本群静默测试模式失败。", "danger");
+      syncDryRunState(prevDryRun, prevGroups, prevOverrides);
+      showToast(res.data?.detail || "切换会话静默覆盖状态失败。", "danger");
       return;
     }
     const confirmed = Boolean(res.data.dry_run);
     const groups = Array.isArray(res.data.dry_run_groups)
       ? res.data.dry_run_groups
       : prevGroups;
-    syncDryRunState(confirmed, groups);
-    syncConfigDryRun(confirmed, state.dryRunGroups);
+    const overrides =
+      res.data.dry_run_overrides !== undefined
+        ? res.data.dry_run_overrides
+        : prevOverrides;
+    syncDryRunState(confirmed, groups, overrides);
+    syncConfigDryRun(confirmed, state.dryRunGroups, state.dryRunOverrides);
     syncChatSessionsDryRunFlags();
-    const isNowDry = state.dryRunGroups.includes(gid);
-    showToast(
-      isNowDry
-        ? `已开启群 ${gid} 的静默测试（Dry-Run）：本群将仅记录落库，不发往 QQ。`
-        : `已关闭群 ${gid} 的静默测试（Dry-Run）：本群已恢复正常 QQ 发送。`,
-      isNowDry ? "warning" : "success"
-    );
+
+    const scopeLabel = info.isGroup ? `群 ${info.gid}` : `私聊 ${info.sessionKey.slice(8)}`;
+    const afterInfo = getSessionDryRunInfo(sess);
+    if (confirmed) {
+      showToast(
+        !afterInfo.isDryRun
+          ? `已为 ${scopeLabel} 单独放行实盘真发（覆盖全局静默）并立即生效。`
+          : `已恢复 ${scopeLabel} 跟随全局静默测试。`,
+        !afterInfo.isDryRun ? "success" : "warning"
+      );
+    } else {
+      showToast(
+        afterInfo.isDryRun
+          ? `已为 ${scopeLabel} 单独开启静默测试（仅记录落库，不发往 QQ）。`
+          : `已恢复 ${scopeLabel} 跟随全局实盘发送。`,
+        afterInfo.isDryRun ? "warning" : "success"
+      );
+    }
   } catch (err) {
-    syncDryRunState(prevDryRun, prevGroups);
+    syncDryRunState(prevDryRun, prevGroups, prevOverrides);
     showToast(
-      `切换本群静默测试模式失败：${err instanceof Error ? err.message : String(err)}`,
+      `切换会话静默覆盖状态失败：${err instanceof Error ? err.message : String(err)}`,
       "danger"
     );
   } finally {
@@ -6672,7 +6821,10 @@ async function loadOverview() {
     if (typeof data.dry_run === "boolean") {
       syncDryRunState(
         data.dry_run,
-        Array.isArray(data.dry_run_groups) ? data.dry_run_groups : state.dryRunGroups
+        Array.isArray(data.dry_run_groups) ? data.dry_run_groups : state.dryRunGroups,
+        data.dry_run_overrides !== undefined
+          ? data.dry_run_overrides
+          : state.dryRunOverrides
       );
     }
     renderOverview();
@@ -9359,7 +9511,13 @@ function renderChatSessionList() {
     }条`;
     sub.appendChild(idSpan);
     if (sess.is_muted) sub.appendChild(makeChatBadge("已禁言", "is-muted"));
-    if (sess.is_dry_run) sub.appendChild(makeChatBadge("DRY-RUN", "is-dryrun"));
+    if (!state.chatReplayRunId) {
+      if (state.dryRun && !sess.is_dry_run) {
+        sub.appendChild(makeChatBadge("实盘", "is-live"));
+      } else if (sess.is_dry_run) {
+        sub.appendChild(makeChatBadge("静默", "is-dryrun"));
+      }
+    }
 
     const preview = document.createElement("div");
     preview.className = "chat-session-preview";
@@ -9420,8 +9578,12 @@ function renderActiveChatHeader() {
     if (sess.is_muted) {
       els.chatActiveBadges.appendChild(makeChatBadge("已禁言", "is-muted"));
     }
-    if (sess.is_dry_run) {
-      els.chatActiveBadges.appendChild(makeChatBadge("DRY-RUN", "is-dryrun"));
+    if (!state.chatReplayRunId) {
+      if (state.dryRun && !sess.is_dry_run) {
+        els.chatActiveBadges.appendChild(makeChatBadge("实盘", "is-live"));
+      } else if (sess.is_dry_run) {
+        els.chatActiveBadges.appendChild(makeChatBadge("静默", "is-dryrun"));
+      }
     }
   }
   renderGroupDryRunToggle();
@@ -9478,6 +9640,7 @@ function buildChatSessionsSignature(sessions) {
         s.last_content || "",
         s.is_muted ? "1" : "0",
         s.is_dry_run ? "1" : "0",
+        state.dryRun ? "1" : "0",
       ].join("|")
     )
     .join("\n");

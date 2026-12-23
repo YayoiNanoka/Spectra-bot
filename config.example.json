@@ -42,6 +42,7 @@
     "forward_threshold": 1500,
     "dry_run": false,
     "dry_run_groups": [],
+    "dry_run_overrides": {},
     "mute_fallback_cooldown_sec": 600,
     "unmute_anchor_ttl_sec": 1800,
     "heartbeat_timeout_sec": 90.0,
