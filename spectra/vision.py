@@ -646,6 +646,16 @@ _CATEGORY_ALIASES: dict[str, ImageCategory] = {
     "general": "other",
 }
 _FENCE_RE = re.compile(r"^\s*```(?:json)?\s*(.*?)\s*```\s*$", re.DOTALL | re.IGNORECASE)
+_LEADING_FENCE_RE = re.compile(r"^\s*```(?:json)?\s*", re.IGNORECASE)
+_SALVAGE_TYPED_JSON_RE = re.compile(
+    r'\A\s*\{\s*"category"\s*:\s*"([^"]+)"\s*,'
+    r'\s*"summary"\s*:\s*"(.*?)"\s*,'
+    r'\s*"ocr_text"\s*:\s*"(.*?)"'
+    r'(\s*(?:,\s*"checklist"\s*:\s*\[.*\])?\s*\})\s*\Z',
+    re.DOTALL,
+)
+_ESCAPE_JSON_STR_RE = re.compile(r'(\\.)|(["\r\n\t])', re.DOTALL)
+_BROKEN_TYPED_JSON_KEY_RE = re.compile(r'"(?:category|summary|ocr_text)"\s*:')
 
 
 @dataclass(slots=True, frozen=True)
@@ -733,6 +743,52 @@ def _strip_json_fences(raw: str) -> str:
     return text
 
 
+def _escape_json_string_value(val: str) -> str:
+    """Escape bare ASCII quotes and control chars while keeping valid escapes."""
+
+    def _repl(match: re.Match[str]) -> str:
+        existing = match.group(1)
+        if existing is not None:
+            return existing
+        ch = match.group(2)
+        if ch == '"':
+            return r"\""
+        if ch == "\n":
+            return r"\n"
+        if ch == "\r":
+            return r"\r"
+        if ch == "\t":
+            return r"\t"
+        return ch
+
+    return _ESCAPE_JSON_STR_RE.sub(_repl, val)
+
+
+def _salvage_typed_json(candidate: str) -> Any:
+    """Salvage typed vision JSON broken by unescaped ASCII quotes in string values."""
+    match = _SALVAGE_TYPED_JSON_RE.match(candidate)
+    if not match:
+        return None
+    category, summary, ocr_text, tail = match.groups()
+    rebuilt = (
+        f'{{"category": "{_escape_json_string_value(category)}", '
+        f'"summary": "{_escape_json_string_value(summary)}", '
+        f'"ocr_text": "{_escape_json_string_value(ocr_text)}"{tail}'
+    )
+    try:
+        return json.loads(rebuilt)
+    except json.JSONDecodeError:
+        return None
+
+
+def _looks_like_broken_typed_json(cleaned: str) -> bool:
+    """Return True when output looks like a malformed/truncated typed JSON object."""
+    stripped = _LEADING_FENCE_RE.sub("", cleaned).lstrip()
+    if not stripped.startswith("{"):
+        return False
+    return _BROKEN_TYPED_JSON_KEY_RE.search(stripped) is not None
+
+
 def _parse_typed_caption_and_checklist(
     raw: str,
 ) -> tuple[ImageCaptionResult | None, list[dict[str, Any]]]:
@@ -741,16 +797,22 @@ def _parse_typed_caption_and_checklist(
     if not cleaned:
         return None, []
     parsed: Any = None
+    sliced: str | None = None
     try:
         parsed = json.loads(cleaned)
     except json.JSONDecodeError:
         start = cleaned.find("{")
         end = cleaned.rfind("}")
         if start != -1 and end > start:
+            sliced = cleaned[start : end + 1]
             try:
-                parsed = json.loads(cleaned[start : end + 1])
+                parsed = json.loads(sliced)
             except json.JSONDecodeError:
                 parsed = None
+        if not isinstance(parsed, dict):
+            parsed = _salvage_typed_json(cleaned)
+            if not isinstance(parsed, dict) and sliced and sliced != cleaned:
+                parsed = _salvage_typed_json(sliced)
     if isinstance(parsed, dict):
         category = _normalize_category(parsed.get("category"))
         summary = _normalize_caption(str(parsed.get("summary") or ""))
@@ -769,6 +831,11 @@ def _parse_typed_caption_and_checklist(
             ),
             checklist,
         )
+    if _looks_like_broken_typed_json(cleaned):
+        logger.warning(
+            "Discarding malformed typed vision JSON output (len=%d)", len(cleaned)
+        )
+        return None, []
     fallback = _normalize_caption(raw)
     if not fallback:
         return None, []

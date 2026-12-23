@@ -35,6 +35,7 @@ from spectra.vision import (
     MODEL_IMAGE_MAX_INPUT_BYTES,
     ImageCaptioner,
     ImageCaptionResult,
+    _parse_typed_caption_and_checklist,
     prepare_image_sync,
 )
 
@@ -940,11 +941,14 @@ async def test_analyze_inbound_image_prompt_hash_invalidation_and_fallback(
 
 
 async def test_default_typed_vision_prompts_invariants(db: Database) -> None:
-    """Verify PR #95 refined 4-category vision prompts and assembled typed prompt."""
-    # 1. Classify prompt: content intent > screenshot shell, joke-free info -> other.
+    """Verify refined 4-category vision prompts and assembled typed prompt."""
+    # 1. Classify prompt: content intent > screenshot shell, joke-free info -> other,
+    #    plus Chinese quote guidance to prevent unescaped ASCII quotes breaking JSON.
     assert "内容核心意图" in DEFAULT_VISION_CLASSIFY_PROMPT
     assert "画面外壳形态" in DEFAULT_VISION_CLASSIFY_PROMPT
     assert "无明显笑点包袱" in DEFAULT_VISION_CLASSIFY_PROMPT
+    assert "「」" in DEFAULT_VISION_CLASSIFY_PROMPT
+    assert "避免使用英文双引号" in DEFAULT_VISION_CLASSIFY_PROMPT
     for token in (
         '"sticker"',
         '"meme"',
@@ -956,17 +960,21 @@ async def test_default_typed_vision_prompts_invariants(db: Database) -> None:
     ):
         assert token in DEFAULT_VISION_CLASSIFY_PROMPT
 
-    # 2. Meme prompt: plain language, no critique jargon, no 1st-person/commentary,
-    #    no UI noise, summary/ocr_text division of labor.
+    # 2. Meme prompt: pure narrative stop-at-punchline style, no analytical tail,
+    #    no 1st-person/commentary, no UI noise, summary/ocr_text split, Chinese quotes.
     assert "白话" in DEFAULT_VISION_MEME_PROMPT
-    assert "解析腔" in DEFAULT_VISION_MEME_PROMPT
+    assert "不要再解释为什么好笑" in DEFAULT_VISION_MEME_PROMPT
+    assert "不要追加分析、总结或评价" in DEFAULT_VISION_MEME_PROMPT
+    assert "示例：" in DEFAULT_VISION_MEME_PROMPT
     assert "第一人称" in DEFAULT_VISION_MEME_PROMPT
-    assert "主观评价" in DEFAULT_VISION_MEME_PROMPT
-    for ui_token in ("手机状态栏", "点赞", "评论数", "固定界面按钮"):
+    for ui_token in ("手机状态栏", "互动计数", "固定界面按钮"):
         assert ui_token in DEFAULT_VISION_MEME_PROMPT
     assert "ocr_text" in DEFAULT_VISION_MEME_PROMPT
     assert "summary" in DEFAULT_VISION_MEME_PROMPT
-    assert "重复抄写" in DEFAULT_VISION_MEME_PROMPT
+    assert "不要大段重复原文" in DEFAULT_VISION_MEME_PROMPT
+    assert "避免使用英文双引号" in DEFAULT_VISION_MEME_PROMPT
+    assert "黑色幽默" not in DEFAULT_VISION_MEME_PROMPT
+    assert "预期落差反转" not in DEFAULT_VISION_MEME_PROMPT
 
     # 3. Other prompt: no status bar, counts, fixed menu buttons, or watermark;
     #    explicit summary/ocr_text division of labor.
@@ -981,7 +989,8 @@ async def test_default_typed_vision_prompts_invariants(db: Database) -> None:
     assert "ocr_text" in DEFAULT_VISION_STICKER_PROMPT
     assert "summary" in DEFAULT_VISION_STICKER_PROMPT
 
-    # 5. _build_typed_prompt integrates all refined defaults cleanly.
+    # 5. _build_typed_prompt integrates all refined defaults cleanly and changes hash
+    #    relative to the previous analytical meme prompt.
     cap = ImageCaptioner(db, VisionConfig(enabled=True, api_key="sk-test"))
     static_prompt = cap._build_typed_prompt(is_montage=False)
     for part in (
@@ -994,6 +1003,19 @@ async def test_default_typed_vision_prompts_invariants(db: Database) -> None:
         assert part in static_prompt
     montage_prompt = cap._build_typed_prompt(is_montage=True)
     assert montage_prompt == f"{static_prompt}\n{DEFAULT_MONTAGE_PROMPT_NOTE}"
+    prev_meme_cap = ImageCaptioner(
+        db,
+        VisionConfig(
+            enabled=True,
+            api_key="sk-test",
+            meme_prompt=(
+                "用自然简洁的白话概括梗图的铺垫与笑点（约 30~60 字），"
+                "严禁使用“制造黑色幽默/以预期落差反转/反讽某某现象”这类影评或论文解析腔。"
+            ),
+        ),
+    )
+    assert cap._typed_prompt_hash() != prev_meme_cap._typed_prompt_hash()
+    await prev_meme_cap.close()
     await cap.close()
 
 
@@ -1077,3 +1099,141 @@ async def test_typed_prompt_hash_invalidates_pre_pr95_cache(db: Database) -> Non
     await old_cap.close()
     await new_cap_a.close()
     await new_cap_b.close()
+
+
+def test_parse_typed_caption_valid_and_plain_text() -> None:
+    """Normal JSON parses cleanly; true plain text still degrades to other."""
+    valid_raw = (
+        '{"category": "meme", '
+        '"summary": "主人在门口贴了小心恶犬的牌子，门后小狗却躲在猫身后发抖。", '
+        '"ocr_text": "小心恶犬"}'
+    )
+    res, checklist = _parse_typed_caption_and_checklist(valid_raw)
+    assert res == ImageCaptionResult(
+        category="meme",
+        summary="主人在门口贴了小心恶犬的牌子，门后小狗却躲在猫身后发抖。",
+        ocr_text="小心恶犬",
+    )
+    assert checklist == []
+
+    plain_res, plain_checklist = _parse_typed_caption_and_checklist(
+        "一只橘猫趴在窗台晒太阳"
+    )
+    assert plain_res == ImageCaptionResult(
+        category="other",
+        summary="一只橘猫趴在窗台晒太阳",
+        ocr_text="",
+    )
+    assert plain_checklist == []
+
+
+def test_parse_typed_caption_salvages_unescaped_quotes_in_summary_and_ocr() -> None:
+    """Unescaped ASCII quotes in summary/ocr_text are salvaged without losing meme."""
+    # Case 1: Production-like unescaped ASCII quotes inside summary.
+    raw_summary_quotes = (
+        '{"category": "meme", '
+        '"summary": "帖主问"狗遇上未知生物"会怎样，'
+        '楼下晒出自家小狗躲在猫后面的照片。", '
+        '"ocr_text": "狗遇上未知生物"}'
+    )
+    res1, cl1 = _parse_typed_caption_and_checklist(raw_summary_quotes)
+    assert res1 == ImageCaptionResult(
+        category="meme",
+        summary='帖主问"狗遇上未知生物"会怎样，楼下晒出自家小狗躲在猫后面的照片。',
+        ocr_text="狗遇上未知生物",
+    )
+    assert cl1 == []
+
+    # Case 2: Unescaped quotes in ocr_text, plus mixed escaped \" and bare " in both.
+    raw_both_quotes = (
+        "```json\n"
+        '{"category": "meme", '
+        '"summary": "老板说\\"公司就是家\\"，员工回复"那我先睡了"并躺平。", '
+        '"ocr_text": "老板：\\"公司就是家\\"\\n员工："那我先睡了""}\n'
+        "```"
+    )
+    res2, cl2 = _parse_typed_caption_and_checklist(raw_both_quotes)
+    assert res2 == ImageCaptionResult(
+        category="meme",
+        summary='老板说"公司就是家"，员工回复"那我先睡了"并躺平。',
+        ocr_text='老板："公司就是家" 员工："那我先睡了"',
+    )
+    assert cl2 == []
+
+    # Case 3: Bare newline inside summary alongside unescaped quotes.
+    raw_newline = (
+        '{"category": "meme", '
+        '"summary": "第一句说"小心恶犬"\n第二句小狗躲猫身后。", '
+        '"ocr_text": "小心恶犬"}'
+    )
+    res3, cl3 = _parse_typed_caption_and_checklist(raw_newline)
+    assert res3 == ImageCaptionResult(
+        category="meme",
+        summary='第一句说"小心恶犬" 第二句小狗躲猫身后。',
+        ocr_text="小心恶犬",
+    )
+    assert cl3 == []
+
+
+def test_parse_typed_caption_salvages_quotes_while_preserving_checklist() -> None:
+    """Salvage keeps a valid trailing checklist intact."""
+    raw_with_checklist = (
+        '{"category": "meme", '
+        '"summary": "角色举着写有"必胜"的牌子却一脸慌张。", '
+        '"ocr_text": "必胜", '
+        '"checklist": [{"candidate_id": 7, "check": "红色蝴蝶结", "passed": true}]}'
+    )
+    res, checklist = _parse_typed_caption_and_checklist(raw_with_checklist)
+    assert res == ImageCaptionResult(
+        category="meme",
+        summary='角色举着写有"必胜"的牌子却一脸慌张。',
+        ocr_text="必胜",
+    )
+    assert checklist == [{"candidate_id": 7, "check": "红色蝴蝶结", "passed": True}]
+
+
+@pytest.mark.parametrize(
+    "malformed_raw",
+    [
+        '{"category": "meme", "summary": "截断',
+        '```json\n{"category": "meme", "summary": "围栏内截断',
+        (
+            '{"category": "meme", "summary": "ok", "ocr_text": "", '
+            '"checklist": [{"candidate_id": 1, broken'
+        ),
+        '{"category": "meme", "summary": "a", "ocr_text": "b", "extra": [}',
+    ],
+)
+def test_parse_typed_caption_rejects_broken_json_objects(malformed_raw: str) -> None:
+    """Malformed JSON objects must return (None, []) instead of degrading to other."""
+    res, checklist = _parse_typed_caption_and_checklist(malformed_raw)
+    assert res is None
+    assert checklist == []
+
+
+async def test_analyze_inbound_image_does_not_cache_broken_json(db: Database) -> None:
+    """End-to-end typed captioning must not pollute image_cache on broken JSON."""
+    broken_payload = '{"category": "meme", "summary": "截断了一半没有闭合'
+    fake_openai = _make_fake_openai(lambda _kwargs: _chat_response(broken_payload))
+    cap = ImageCaptioner(
+        db,
+        VisionConfig(enabled=True, api_key="sk-test"),
+        openai_client=fake_openai,
+        retry_wait=wait_none(),
+    )
+    await cap.init()
+
+    img_bytes = _make_static_jpeg(color=(88, 99, 111))
+    digest = vision.hashlib.sha256(img_bytes).hexdigest()
+    source = "base64://" + base64.b64encode(img_bytes).decode("ascii")
+
+    result = await cap.analyze_inbound_image(source)
+    assert result is None
+    assert len(fake_openai.chat.completions.calls) == 1
+
+    cached = await db.fetchone(
+        "SELECT sha256, caption, category FROM image_cache WHERE sha256 = ?",
+        (digest,),
+    )
+    assert cached is None
+    await cap.close()
