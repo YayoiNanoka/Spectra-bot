@@ -2839,8 +2839,11 @@ def test_webui_layout_zindex_tokens_and_interaction_regressions() -> None:
     assert 'id="kb-vetoes-list" class="memories-list"' in html_text
     assert 'id="kb-search-input" class="text-input logs-filter-input"' in html_text
     assert re.search(r'showToast\([^)]*,\s*"error"', js_text) is None
-    assert 'state.activePage === "kb"' in js_text
-    assert 'state.activePage === "eval-replay"' in js_text
+    assert 'page === "kb"' in js_text or 'state.activePage === "kb"' in js_text
+    assert (
+        'page === "eval-replay"' in js_text
+        or 'state.activePage === "eval-replay"' in js_text
+    )
     assert 'switchChatSubview("stream")' in js_text
     assert "stopLogsPolling();" in js_text and "stopNapcatPolling();" in js_text
 

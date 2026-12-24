@@ -7,6 +7,107 @@
 
 const TOKEN_STORAGE_KEY = "spectra_webui_token";
 const THEME_STORAGE_KEY = "spectra_webui_theme";
+export const CHAT_ACTIVE_SESSION_STORAGE_KEY = "spectra_webui_chat_active_session";
+
+export const VALID_WEBUI_PAGES = Object.freeze([
+  "overview",
+  "chats",
+  "eval-replay",
+  "personas",
+  "stickers",
+  "diaries",
+  "memories",
+  "character-kb",
+  "kb",
+  "logs",
+  "usage",
+  "model-calls",
+  "settings",
+]);
+const VALID_WEBUI_PAGE_SET = new Set(VALID_WEBUI_PAGES);
+
+function normalizeHashPageToken(hash) {
+  const raw = String(hash ?? "").trim();
+  if (!raw) return "";
+  return raw
+    .replace(/^#/, "")
+    .trim()
+    .replace(/^\/+/, "")
+    .replace(/\/+$/, "")
+    .trim()
+    .toLowerCase();
+}
+
+export function parsePageFromHash(hash) {
+  const token = normalizeHashPageToken(hash);
+  if (token && VALID_WEBUI_PAGE_SET.has(token)) {
+    return token;
+  }
+  return "overview";
+}
+
+export function isExplicitInvalidPageHash(hash) {
+  const raw = String(hash ?? "").trim();
+  if (!raw || raw === "#" || raw === "#/") {
+    return false;
+  }
+  const token = normalizeHashPageToken(raw);
+  return !VALID_WEBUI_PAGE_SET.has(token);
+}
+
+export function syncPageHash(page, { replace = false } = {}) {
+  if (typeof window === "undefined" || !window.location) return false;
+  const safePage = VALID_WEBUI_PAGE_SET.has(page) ? page : "overview";
+  const targetHash = `#${safePage}`;
+  if (window.location.hash === targetHash) {
+    return false;
+  }
+  try {
+    if (window.history) {
+      if (replace && typeof window.history.replaceState === "function") {
+        window.history.replaceState(null, "", targetHash);
+        return true;
+      }
+      if (!replace && typeof window.history.pushState === "function") {
+        window.history.pushState(null, "", targetHash);
+        return true;
+      }
+    }
+    if (replace && typeof window.location.replace === "function") {
+      window.location.replace(targetHash);
+      return true;
+    }
+    window.location.hash = targetHash;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function getStoredChatSessionKey() {
+  try {
+    if (typeof sessionStorage === "undefined") return "";
+    return String(
+      sessionStorage.getItem(CHAT_ACTIVE_SESSION_STORAGE_KEY) || ""
+    ).trim();
+  } catch {
+    return "";
+  }
+}
+
+export function setStoredChatSessionKey(sessionKey) {
+  try {
+    if (typeof sessionStorage === "undefined") return;
+    const next = String(sessionKey || "").trim();
+    if (next) {
+      sessionStorage.setItem(CHAT_ACTIVE_SESSION_STORAGE_KEY, next);
+    } else {
+      sessionStorage.removeItem(CHAT_ACTIVE_SESSION_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage errors (private mode / disabled sessionStorage)
+  }
+}
 
 const SECRET_SCALAR_RE =
   /^(api_key|auth_token|access_token|secret|password)$|(_key|_token|_secret|_password)$/i;
@@ -1387,6 +1488,10 @@ function openAuthModal(errorMessage = "") {
 
 function closeAuthModal() {
   els.authModal.classList.add("hidden");
+}
+
+function isAuthModalOpen() {
+  return Boolean(els.authModal && !els.authModal.classList.contains("hidden"));
 }
 
 /* ---------- API Client ---------- */
@@ -3234,15 +3339,129 @@ function switchSettingsSubMode(targetSubMode) {
   return true;
 }
 
-function switchPage(targetPage) {
+async function loadPageData(
+  page,
+  {
+    afterAuth = false,
+    forceConfig = false,
+    prefetchedChatsRes = null,
+    prefetchedDryRunRes = null,
+  } = {}
+) {
+  if (page === "overview") {
+    return loadOverview();
+  }
+  if (page === "settings") {
+    if (forceConfig || !state.schemaConfigLoaded || !state.schema) {
+      return ensureSchemaAndConfigLoaded({ force: Boolean(forceConfig) });
+    }
+    if (state.settingsSubMode === "visual") {
+      renderSidebar();
+      renderForm();
+    } else if (state.draftConfig && !state.corruptedRecovery) {
+      els.rawEditor.value = JSON.stringify(state.draftConfig, null, 2);
+      setRawError("");
+    }
+    return true;
+  }
+  if (page === "chats") {
+    reclampChatColumns();
+    syncChatReplayBannerDom();
+    if (afterAuth) {
+      const hadActiveSession = Boolean(state.chatActiveSessionKey);
+      const prevSelectedTrace = state.chatSelectedTraceId;
+      state.chatTracePayloadCache.clear();
+      const [sessionsOk] = await Promise.all([
+        loadChatSessions({ keepSelection: true }),
+        state.dryRunLoaded ? Promise.resolve(true) : loadDryRunStatus(),
+      ]);
+      if (sessionsOk && hadActiveSession && state.chatActiveSessionKey) {
+        await loadChatMessages({ reset: true });
+        if (prevSelectedTrace && state.chatTracesById.has(prevSelectedTrace)) {
+          void selectChatTrace(prevSelectedTrace);
+        }
+      }
+      if (sessionsOk && state.activePage === "chats" && !state.chatReplayRunId) {
+        closeAuthModal();
+        startChatPolling();
+      } else {
+        stopChatPolling();
+      }
+      return sessionsOk;
+    }
+    if (prefetchedDryRunRes) {
+      await loadDryRunStatus({ silent: true, prefetchedRes: prefetchedDryRunRes });
+    } else if (!state.dryRunLoaded) {
+      void loadDryRunStatus();
+    }
+    const sessionsOk = await loadChatSessions({
+      keepSelection: true,
+      prefetchedRes: prefetchedChatsRes,
+    });
+    if (sessionsOk && state.activePage === "chats" && !state.chatReplayRunId) {
+      startChatPolling();
+    } else {
+      stopChatPolling();
+    }
+    return sessionsOk;
+  }
+  if (page === "eval-replay") {
+    return loadEvalReplayPage();
+  }
+  if (page === "personas") {
+    return loadPersonas();
+  }
+  if (page === "stickers") {
+    return loadStickers();
+  }
+  if (page === "diaries") {
+    return loadDiaries();
+  }
+  if (page === "memories") {
+    return loadMemories();
+  }
+  if (page === "logs") {
+    const res = await refreshActiveLogsView();
+    if (state.activePage === "logs" && state.logsAutoRefresh) {
+      startLogsPolling();
+    }
+    return res;
+  }
+  if (page === "usage") {
+    return loadUsage();
+  }
+  if (page === "model-calls") {
+    return loadModelCallsPage({ reset: true });
+  }
+  if (page === "character-kb") {
+    return loadCharacterKb();
+  }
+  if (page === "kb") {
+    return loadKbPage();
+  }
+  return undefined;
+}
+
+function handleHashChange() {
+  if (typeof window === "undefined" || !window.location) return;
+  const rawHash = window.location.hash || "";
+  const targetPage = parsePageFromHash(rawHash);
+  if (isExplicitInvalidPageHash(rawHash)) {
+    syncPageHash(targetPage, { replace: true });
+  }
+  switchPage(targetPage, { updateHash: false });
+}
+
+function switchPage(targetPage, { updateHash = true, replaceHash = false } = {}) {
   closeMobileRail();
-  if (targetPage === state.activePage) return;
+  const nextPage = VALID_WEBUI_PAGE_SET.has(targetPage) ? targetPage : "overview";
+  if (nextPage === state.activePage) return;
 
   const prevPage = state.activePage;
-  if (prevPage === "overview" && targetPage !== "overview") {
+  if (prevPage === "overview" && nextPage !== "overview") {
     stopNapcatPolling();
   }
-  if (prevPage === "chats" && targetPage !== "chats") {
+  if (prevPage === "chats" && nextPage !== "chats") {
     stopChatPolling();
     closeChatMemberPopover();
     if (state.chatReplayRunId) {
@@ -3252,10 +3471,10 @@ function switchPage(targetPage) {
       syncChatReplayBannerDom();
     }
   }
-  if (prevPage === "stickers" && targetPage !== "stickers") {
+  if (prevPage === "stickers" && nextPage !== "stickers") {
     stopStickerPolling();
   }
-  if (prevPage === "logs" && targetPage !== "logs") {
+  if (prevPage === "logs" && nextPage !== "logs") {
     stopLogsPolling();
   }
   if (prevPage === "settings" && state.settingsSubMode === "raw") {
@@ -3268,59 +3487,17 @@ function switchPage(targetPage) {
     }
   }
 
-  state.activePage = targetPage;
-  if (targetPage === "settings") {
-    if (!state.schemaConfigLoaded || !state.schema) {
-      void ensureSchemaAndConfigLoaded();
-    } else if (state.settingsSubMode === "visual") {
-      renderSidebar();
-      renderForm();
-    } else if (state.draftConfig && !state.corruptedRecovery) {
-      els.rawEditor.value = JSON.stringify(state.draftConfig, null, 2);
-      setRawError("");
-    }
+  state.activePage = nextPage;
+  if (updateHash) {
+    syncPageHash(nextPage, { replace: replaceHash });
   }
-
   applyPageDom();
 
-  if (targetPage === "overview") {
-    void loadOverview();
-  } else if (targetPage === "chats") {
-    reclampChatColumns();
-    syncChatReplayBannerDom();
-    if (!state.dryRunLoaded) {
-      void loadDryRunStatus();
-    }
-    void loadChatSessions();
-    if (!state.chatReplayRunId) {
-      startChatPolling();
-    } else {
-      stopChatPolling();
-    }
-  } else if (targetPage === "eval-replay") {
-    void loadEvalReplayPage();
-  } else if (targetPage === "personas") {
-    void loadPersonas();
-  } else if (targetPage === "stickers") {
-    void loadStickers();
-  } else if (targetPage === "diaries") {
-    void loadDiaries();
-  } else if (targetPage === "memories") {
-    void loadMemories();
-  } else if (targetPage === "logs") {
-    void refreshActiveLogsView();
-    if (state.logsAutoRefresh) {
-      startLogsPolling();
-    }
-  } else if (targetPage === "usage") {
-    void loadUsage();
-  } else if (targetPage === "model-calls") {
-    void loadModelCallsPage({ reset: true });
-  } else if (targetPage === "character-kb") {
-    void loadCharacterKb();
-  } else if (targetPage === "kb") {
-    void loadKbPage();
+  if (isAuthModalOpen()) {
+    return;
   }
+
+  void loadPageData(nextPage);
 }
 
 function focusSettingsField(focusField) {
@@ -4579,6 +4756,7 @@ async function loadSchemaAndConfig() {
         : JSON.stringify(state.draftConfig, null, 2);
     state.settingsSubMode = "raw";
     state.activePage = "settings";
+    syncPageHash("settings", { replace: true });
     applyPageDom();
     const errSummary = formatRawErrorsSummary(configRes.data.errors || []);
     setRawError(errSummary || state.corruptedRecovery.detail);
@@ -6726,29 +6904,36 @@ function syncDryRunState(dryRun, dryRunGroups, dryRunOverrides) {
   renderDryRunToggles();
 }
 
-async function loadDryRunStatus({ silent = true } = {}) {
-  try {
-    const res = await apiFetch("/api/napcat/dry-run");
-    if (res.status === 401) {
-      if (!silent) openAuthModal("访问令牌无效，请重新输入。");
-      return false;
-    }
-    if (!res.ok || !res.data) return false;
-    if (typeof res.data.dry_run === "boolean") {
-      syncDryRunState(
-        res.data.dry_run,
-        Array.isArray(res.data.dry_run_groups)
-          ? res.data.dry_run_groups
-          : state.dryRunGroups,
-        res.data.dry_run_overrides !== undefined
-          ? res.data.dry_run_overrides
-          : state.dryRunOverrides
-      );
-      if (state.activePage === "chats" && !state.chatReplayRunId) {
-        syncChatSessionsDryRunFlags();
-      }
-    }
+function applyDryRunResponse(res, { silent = true } = {}) {
+  if (!res || res.__error) return false;
+  if (res.status === 401) {
+    if (!silent) openAuthModal("访问令牌无效，请重新输入。");
+    return false;
+  }
+  if (!res.ok || !res.data) return false;
+  if (typeof res.data.dry_run === "boolean") {
+    syncDryRunState(
+      res.data.dry_run,
+      Array.isArray(res.data.dry_run_groups)
+        ? res.data.dry_run_groups
+        : state.dryRunGroups,
+      res.data.dry_run_overrides !== undefined
+        ? res.data.dry_run_overrides
+        : state.dryRunOverrides
+    );
     return true;
+  }
+  return false;
+}
+
+async function loadDryRunStatus({ silent = true, prefetchedRes = null } = {}) {
+  try {
+    const res = prefetchedRes || (await apiFetch("/api/napcat/dry-run"));
+    const applied = applyDryRunResponse(res, { silent });
+    if (applied && state.activePage === "chats" && !state.chatReplayRunId) {
+      syncChatSessionsDryRunFlags();
+    }
+    return applied;
   } catch {
     return false;
   }
@@ -10281,6 +10466,9 @@ function selectChatSession(sessionKey) {
     state.chatSessions.find((s) => s.session_key === sessionKey) || null;
   state.chatActiveSessionKey = sessionKey;
   state.chatActiveSession = found;
+  if (!state.chatReplayRunId) {
+    setStoredChatSessionKey(sessionKey);
+  }
   state.chatSelectedTraceId = "";
   state.chatMessages = [];
   state.chatEpisodes = [];
@@ -10310,25 +10498,34 @@ function selectChatSession(sessionKey) {
   }
 }
 
-async function loadChatSessions({ keepSelection = true } = {}) {
-  const reqSeq = ++state.chatSessionsReqSeq;
-  syncChatTypeTabsDom();
+function buildChatSessionsParams() {
   const params = new URLSearchParams();
   params.set("chat_type", state.chatTypeFilter || "all");
   if (state.chatSessionQuery) params.set("q", state.chatSessionQuery);
   params.set("limit", "100");
   appendReplayRunIdParam(params);
+  return params;
+}
+
+async function loadChatSessions({ keepSelection = true, prefetchedRes = null } = {}) {
+  const reqSeq = ++state.chatSessionsReqSeq;
+  syncChatTypeTabsDom();
+  const params = buildChatSessionsParams();
   try {
-    const res = await apiFetch(`/api/chats?${params.toString()}`);
-    if (reqSeq !== state.chatSessionsReqSeq) return;
+    const res =
+      prefetchedRes || (await apiFetch(`/api/chats?${params.toString()}`));
+    if (reqSeq !== state.chatSessionsReqSeq) return false;
+    if (res && res.__error) {
+      throw res.__error;
+    }
     if (res.status === 401) {
       stopAllPolling();
       openAuthModal("访问令牌无效或已过期，请重新验证。");
-      return;
+      return false;
     }
     if (!res.ok) {
       showToast(res.data?.detail || "加载聊天会话列表失败。", "danger");
-      return;
+      return false;
     }
     const data = res.data || {};
     state.chatSessions = Array.isArray(data.sessions) ? data.sessions : [];
@@ -10347,16 +10544,26 @@ async function loadChatSessions({ keepSelection = true } = {}) {
       renderChatSessionList();
       renderActiveChatHeader();
     } else if (state.chatSessions.length > 0 && !state.chatActiveSessionKey) {
-      selectChatSession(state.chatSessions[0].session_key);
+      const storedKey = !state.chatReplayRunId ? getStoredChatSessionKey() : "";
+      const preferredSession = storedKey
+        ? state.chatSessions.find((s) => s.session_key === storedKey)
+        : null;
+      selectChatSession(
+        preferredSession
+          ? preferredSession.session_key
+          : state.chatSessions[0].session_key
+      );
     } else {
       renderChatSessionList();
       renderActiveChatHeader();
     }
+    return true;
   } catch (err) {
     showToast(
       `加载聊天会话失败：${err instanceof Error ? err.message : String(err)}`,
       "danger"
     );
+    return false;
   }
 }
 
@@ -15028,6 +15235,9 @@ function bindEvents() {
       return;
     }
     if (state.meta?.config_corrupted) {
+      state.activePage = "settings";
+      syncPageHash("settings", { replace: true });
+      applyPageDom();
       const ok = await ensureSchemaAndConfigLoaded({ force: true });
       if (!ok) return;
       closeAuthModal();
@@ -15035,49 +15245,15 @@ function bindEvents() {
       return;
     }
     if (state.meta) {
-      if (state.activePage === "overview") {
-        await loadOverview();
-      } else if (state.activePage === "settings") {
-        const ok = await ensureSchemaAndConfigLoaded({ force: true });
+      if (state.activePage === "settings") {
+        const ok = await loadPageData("settings", { forceConfig: true });
         if (!ok) return;
-      } else if (state.activePage === "chats") {
-        const hadActiveSession = Boolean(state.chatActiveSessionKey);
-        const prevSelectedTrace = state.chatSelectedTraceId;
-        state.chatTracePayloadCache.clear();
-        await Promise.all([
-          loadChatSessions({ keepSelection: true }),
-          state.dryRunLoaded ? Promise.resolve() : loadDryRunStatus(),
-        ]);
-        if (hadActiveSession && state.chatActiveSessionKey) {
-          await loadChatMessages({ reset: true });
-          if (prevSelectedTrace && state.chatTracesById.has(prevSelectedTrace)) {
-            void selectChatTrace(prevSelectedTrace);
-          }
-        }
         closeAuthModal();
-        startChatPolling();
-      } else if (state.activePage === "personas") {
-        await loadPersonas();
-      } else if (state.activePage === "stickers") {
-        await loadStickers();
-      } else if (state.activePage === "diaries") {
-        await loadDiaries();
-      } else if (state.activePage === "memories") {
-        await loadMemories();
-      } else if (state.activePage === "logs") {
-        await refreshActiveLogsView();
-      } else if (state.activePage === "usage") {
-        await loadUsage();
-      } else if (state.activePage === "model-calls") {
-        await loadModelCallsPage({ reset: true });
-      } else if (state.activePage === "character-kb") {
-        await loadCharacterKb();
-      } else if (state.activePage === "kb") {
-        await loadKbPage();
-      } else if (state.activePage === "eval-replay") {
-        await loadEvalReplayPage();
+      } else {
+        closeAuthModal();
+        await loadPageData(state.activePage, { afterAuth: true });
+        if (isAuthModalOpen()) return;
       }
-      closeAuthModal();
       showToast("身份验证成功。", "success");
     }
   });
@@ -15213,6 +15389,9 @@ function bindEvents() {
     }
   });
 
+  window.addEventListener("hashchange", handleHashChange);
+  window.addEventListener("popstate", handleHashChange);
+
   window.addEventListener("beforeunload", (ev) => {
     if (state.dirty) {
       ev.preventDefault();
@@ -15249,14 +15428,41 @@ async function bootstrap() {
   initElements();
   state.chatAutoRefresh = loadChatAutoRefreshPref();
   syncChatAutoRefreshButton();
+  if (
+    typeof window !== "undefined" &&
+    window.location &&
+    typeof parsePageFromHash === "function"
+  ) {
+    const rawHash = window.location.hash || "";
+    const initialPage = parsePageFromHash(rawHash);
+    state.activePage = initialPage;
+    if (
+      typeof isExplicitInvalidPageHash === "function" &&
+      isExplicitInvalidPageHash(rawHash) &&
+      typeof syncPageHash === "function"
+    ) {
+      syncPageHash(initialPage, { replace: true });
+    }
+  }
   applyPageDom();
   observeSettingsTopbarHeight();
   initTheme();
   bindEvents();
   try {
+    const bootPageAtStart = state.activePage;
     const overviewPromise =
       state.activePage === "overview"
         ? apiFetch("/api/overview").catch((err) => ({ __error: err }))
+        : null;
+    const chatsPrefetchPromise =
+      state.activePage === "chats" && typeof buildChatSessionsParams === "function"
+        ? apiFetch(`/api/chats?${buildChatSessionsParams().toString()}`).catch(
+            (err) => ({ __error: err })
+          )
+        : null;
+    const dryRunPrefetchPromise =
+      state.activePage === "chats" && !state.dryRunLoaded
+        ? apiFetch("/api/napcat/dry-run").catch((err) => ({ __error: err }))
         : null;
     await loadMeta();
     if (
@@ -15267,7 +15473,15 @@ async function bootstrap() {
       return;
     }
     if (state.meta.config_corrupted) {
+      state.activePage = "settings";
+      if (typeof syncPageHash === "function") {
+        syncPageHash("settings", { replace: true });
+      }
+      applyPageDom();
       await ensureSchemaAndConfigLoaded({ force: true });
+      return;
+    }
+    if (state.activePage !== bootPageAtStart) {
       return;
     }
     if (state.activePage === "overview") {
@@ -15286,6 +15500,17 @@ async function bootstrap() {
       } else {
         applyOverviewResponse(overviewRes, { silentAuth: false });
       }
+    } else if (state.activePage === "chats" && typeof loadPageData === "function") {
+      const [prefetchedDryRunRes, prefetchedChatsRes] = await Promise.all([
+        dryRunPrefetchPromise || Promise.resolve(null),
+        chatsPrefetchPromise || Promise.resolve(null),
+      ]);
+      await loadPageData("chats", {
+        prefetchedChatsRes,
+        prefetchedDryRunRes,
+      });
+    } else if (typeof loadPageData === "function") {
+      await loadPageData(state.activePage);
     } else if (state.activePage === "settings") {
       await ensureSchemaAndConfigLoaded();
     }
