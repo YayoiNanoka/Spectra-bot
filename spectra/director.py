@@ -560,7 +560,7 @@ class DirectorClient:
         await emit_usage(
             self._usage_callback,
             UsageRecord(
-                kind="jev",
+                kind="director",
                 scene="director",
                 model=kw.get("model") or self._model or "director",
                 ok=False,
@@ -707,7 +707,7 @@ class DirectorClient:
         await emit_usage(
             self._usage_callback,
             UsageRecord(
-                "jev",
+                "director",
                 "director",
                 model,
                 True,

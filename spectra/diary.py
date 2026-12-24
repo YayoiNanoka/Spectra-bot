@@ -767,15 +767,16 @@ class DiaryManager:
                 user_parts.append(f"【记忆画像】\n{profile}")
             user_parts.append(f"【今日对话摘要】\n{cand['digest']}")
 
-            resp = await self._llm_client.complete(
-                [
-                    {"role": "system", "content": "\n\n".join(sys_parts)},
-                    {"role": "user", "content": "\n\n".join(user_parts)},
-                ],
-                effort="default",
-                session_key=f"diary-sub:{diary_date}:{skey}",
-                scene="diary_session",
-            )
+            with model_call_scope(persona_id=persona.persona_id):
+                resp = await self._llm_client.complete(
+                    [
+                        {"role": "system", "content": "\n\n".join(sys_parts)},
+                        {"role": "user", "content": "\n\n".join(user_parts)},
+                    ],
+                    effort="default",
+                    session_key=f"diary-sub:{diary_date}:{skey}",
+                    scene="diary_session",
+                )
             parsed = _parse_json_object(resp.content)
             if parsed is None:
                 parsed = _extract_loose_subagent_json(resp.content)
@@ -855,15 +856,16 @@ class DiaryManager:
             blocks.append("\n".join(lines))
         sections.append("【今日各会话笔记（按权重降序）】\n" + "\n\n".join(blocks))
 
-        resp = await self._llm_client.complete(
-            [
-                {"role": "system", "content": "\n\n".join(sys_parts)},
-                {"role": "user", "content": "\n\n".join(sections)},
-            ],
-            effort="default",
-            session_key=f"diary-sup:{diary_date}",
-            scene="diary_summary",
-        )
+        with model_call_scope(persona_id=persona.persona_id):
+            resp = await self._llm_client.complete(
+                [
+                    {"role": "system", "content": "\n\n".join(sys_parts)},
+                    {"role": "user", "content": "\n\n".join(sections)},
+                ],
+                effort="default",
+                session_key=f"diary-sup:{diary_date}",
+                scene="diary_summary",
+            )
         parsed = _parse_json_object(resp.content)
         public_notes = [
             n for n in session_notes if n.group_id is not None and n.summary.strip()

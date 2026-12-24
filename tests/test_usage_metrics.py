@@ -515,11 +515,11 @@ async def test_bot_uptime_and_usage_store_wiring(tmp_path: Path) -> None:
         assert bot.get_uptime_seconds() == 0.0
         assert bot.usage_store is not None
         assert bot.llm_client is not None
-        assert bot.llm_client._usage_callback == bot.usage_store.record_safe
+        assert bot.llm_client._usage_callback == bot._record_usage_with_context
         assert bot.jev_client is not None
-        assert bot.jev_client._usage_callback == bot.usage_store.record_safe
+        assert bot.jev_client._usage_callback == bot._record_usage_with_context
         assert bot.embedding_client is not None
-        assert bot.embedding_client._usage_callback == bot.usage_store.record_safe
+        assert bot.embedding_client._usage_callback == bot._record_usage_with_context
         clock[0] += 123.5
         assert bot.get_uptime_seconds() == 123.5
     finally:

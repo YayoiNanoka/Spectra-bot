@@ -81,6 +81,7 @@ from spectra.stickers import StickerRecord, StickerStore
 from spectra.topics import TopicStore
 from spectra.trace import TracePayloadStore, read_recent_traces
 from spectra.usage import (
+    VALID_USAGE_AGENTS,
     VALID_USAGE_KINDS,
     VALID_USAGE_WINDOWS,
     UsageStore,
@@ -3910,6 +3911,8 @@ def create_webui_app(
             return denied
         window = (request.args.get("window") or "today").strip().lower()
         kind = (request.args.get("kind") or "all").strip().lower()
+        agent = (request.args.get("agent") or "all").strip().lower()
+        persona = (request.args.get("persona") or "all").strip() or "all"
         if window not in VALID_USAGE_WINDOWS:
             return (
                 jsonify(
@@ -3936,6 +3939,19 @@ def create_webui_app(
                 ),
                 400,
             )
+        if agent != "all" and agent not in VALID_USAGE_AGENTS:
+            return (
+                jsonify(
+                    {
+                        "error": "BadRequest",
+                        "detail": (
+                            f"Invalid agent {agent!r}; expected 'all' or one of "
+                            f"{sorted(VALID_USAGE_AGENTS)}."
+                        ),
+                    }
+                ),
+                400,
+            )
         cfg = await asyncio.to_thread(
             _load_standalone_app_config,
             resolved_config_path,
@@ -3944,8 +3960,76 @@ def create_webui_app(
         summary = await u_store.query_summary(
             window=window,
             kind=kind,
+            agent=agent,
+            persona=persona,
             tz_name=cfg.session.timezone,
         )
+        p_store = await _get_persona_store()
+        personas = await p_store.list_personas()
+        name_map = {
+            p.persona_id: (str(getattr(p, "name", "") or "").strip() or p.persona_id)
+            for p in personas
+        }
+        global_label = "全局后台 / 历史未归属"
+
+        def _persona_label(pid: str) -> str:
+            return name_map.get(pid, pid) if pid else global_label
+
+        for row in summary.get("by_persona", ()):
+            pid = str(row.get("persona_id") or "")
+            row["persona_name"] = _persona_label(pid)
+
+        usage_by_pid: dict[str, dict[str, Any]] = {
+            str(item.get("persona_id") or ""): item
+            for item in summary.get("available_personas", ())
+        }
+        enriched_available: list[dict[str, Any]] = []
+        seen_pids: set[str] = set()
+        for p in personas:
+            pid = p.persona_id
+            seen_pids.add(pid)
+            u_item = usage_by_pid.get(pid)
+            enriched_available.append(
+                {
+                    "persona_id": pid,
+                    "persona_name": name_map[pid],
+                    "has_usage": u_item is not None,
+                    "request_count": int(u_item["request_count"])
+                    if u_item is not None
+                    else 0,
+                    "total_tokens": int(u_item["total_tokens"])
+                    if u_item is not None
+                    else 0,
+                }
+            )
+        for pid, u_item in usage_by_pid.items():
+            if not pid or pid in seen_pids:
+                continue
+            seen_pids.add(pid)
+            enriched_available.append(
+                {
+                    "persona_id": pid,
+                    "persona_name": pid,
+                    "has_usage": True,
+                    "request_count": int(u_item["request_count"]),
+                    "total_tokens": int(u_item["total_tokens"]),
+                }
+            )
+        g_item = usage_by_pid.get("")
+        enriched_available.append(
+            {
+                "persona_id": "",
+                "persona_name": global_label,
+                "has_usage": g_item is not None,
+                "request_count": int(g_item["request_count"])
+                if g_item is not None
+                else 0,
+                "total_tokens": int(g_item["total_tokens"])
+                if g_item is not None
+                else 0,
+            }
+        )
+        summary["available_personas"] = enriched_available
         return jsonify(summary), 200
 
     @app.get("/api/overview")

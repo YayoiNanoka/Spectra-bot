@@ -448,8 +448,8 @@ async def test_director_client_prefix_cache_batch_usage_and_400_fallback() -> No
         assert not r2.degraded and r2.decision.action == "wait"
 
         assert len(recorded) == 2
-        assert all(r.kind == "jev" and r.scene == "director" for r in recorded)
-        summary = await usage_store.query_summary(window="today", kind="jev")
+        assert all(r.kind == "director" and r.scene == "director" for r in recorded)
+        summary = await usage_store.query_summary(window="today", kind="director")
         assert summary["totals"]["request_count"] == 2
         assert summary["totals"]["cached_tokens"] == 2304
 

@@ -192,7 +192,9 @@ class SignatureManager:
         )
         try:
             with model_call_scope(
-                trace_id=None, session_key=f"signature:{diary.diary_date}"
+                trace_id=None,
+                session_key=f"signature:{diary.diary_date}",
+                persona_id=persona.persona_id,
             ):
                 resp = await self._llm_client.complete(
                     [

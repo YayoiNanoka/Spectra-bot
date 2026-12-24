@@ -10,6 +10,7 @@ import random
 import re
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextlib import ExitStack
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta
 from typing import Any, Self
@@ -65,6 +66,8 @@ from spectra.memory import (
 from spectra.messages import MessageRecord, MessageStore
 from spectra.model_calls import ModelCallStore
 from spectra.model_transport import (
+    get_current_persona_id,
+    get_current_session_key,
     get_global_model_call_observer,
     model_call_scope,
     sanitize_error_body,
@@ -131,7 +134,7 @@ from spectra.trace import (
     extract_tool_steps,
     new_trace_id,
 )
-from spectra.usage import UsageStore
+from spectra.usage import UsageRecord, UsageStore, is_global_usage_scene
 from spectra.vision import ImageCaptioner
 from spectra.wd_tagger import WdTaggerEngine
 from spectra.web_search import (
@@ -1181,6 +1184,64 @@ class SpectraBot:
         """Return the active :class:`UsageStore`, if initialized."""
         return self._usage_store
 
+    async def _resolve_persona_id_for_session_key(self, session_key: str) -> str:
+        """Best-effort resolve ``persona_id`` from an active ``session_key``."""
+        skey = (session_key or "").strip()
+        if not skey:
+            return ""
+        default_pid = (self._config.session.default_persona_id or "").strip()
+        try:
+            if skey.startswith("group:"):
+                gid = skey[len("group:") :].strip()
+                if gid and self._persona_store is not None:
+                    eff = await self._persona_store.resolve_effective_persona(
+                        group_id=gid,
+                        user_id="",
+                        default_persona_id=default_pid,
+                    )
+                    return (eff.persona_id or "").strip()
+                return default_pid
+            if skey.startswith("private:"):
+                uid = skey[len("private:") :].strip()
+                if uid and self._persona_store is not None:
+                    eff = await self._persona_store.resolve_effective_persona(
+                        group_id=None,
+                        user_id=uid,
+                        default_persona_id=default_pid,
+                    )
+                    return (eff.persona_id or "").strip()
+                return default_pid
+            if skey.startswith(("diary:", "diary-sub:", "diary-sup:", "signature:")):
+                return default_pid
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.debug(
+                "Failed to resolve persona_id for usage session_key=%r.",
+                skey,
+                exc_info=True,
+            )
+        return ""
+
+    async def _record_usage_with_context(self, rec: UsageRecord) -> None:
+        """Persist ``rec`` after enriching ``persona_id`` from call scope if needed."""
+        if self._usage_store is None:
+            return
+        if (rec.persona_id or "").strip():
+            await self._usage_store.record_safe(rec)
+            return
+        if is_global_usage_scene(rec.scene):
+            await self._usage_store.record_safe(rec)
+            return
+        pid = (get_current_persona_id() or "").strip()
+        if not pid:
+            skey = (get_current_session_key() or "").strip()
+            if skey:
+                pid = await self._resolve_persona_id_for_session_key(skey)
+        if pid:
+            rec = replace(rec, persona_id=pid)
+        await self._usage_store.record_safe(rec)
+
     @property
     def started_at(self) -> float | None:
         """Return the wall-clock timestamp when the bot finished starting."""
@@ -1551,7 +1612,7 @@ class SpectraBot:
 
             self._usage_store = UsageStore(self._db)
             await self._usage_store.init()
-            usage_cb = self._usage_store.record_safe
+            usage_cb = self._record_usage_with_context
 
             self._message_store = MessageStore(self._db)
             await self._message_store.init()
@@ -2512,81 +2573,88 @@ class SpectraBot:
 
             context_snapshot = list(context_messages)
             llm_started = self._clock_fn()
-            result = await self._llm_client.run_tool_loop(
-                context_messages,
-                tools=turn_tools,
-                effort="default",
+            with model_call_scope(
+                trace_id=None,
                 session_key=session_key,
-                scene="owner_notify",
-            )
-            llm_latency_ms = max(0.0, (self._clock_fn() - llm_started) * 1000.0)
-            tool_calls = _extract_tool_call_names(
-                result.messages,
-                start_index=len(context_messages),
-            )
-            tool_steps = extract_tool_steps(
-                result.messages,
-                start_index=len(context_messages),
-            )
-
-            raw_reply = clean_assistant_text(result.content)
-            sticker_queries: list[str] = []
-            if self._config.stickers.enabled and raw_reply:
-                reply_text, sticker_queries = extract_sticker_queries(
-                    raw_reply,
-                    max_queries=self._config.stickers.max_stickers_per_turn,
-                )
-            else:
-                reply_text = raw_reply
-            reply_text = sanitize_outbound_reply_text(reply_text)
-
-            resolved_stickers: list[StickerRecord] = []
-            outbound_stickers: list[OutboundSticker] = []
-            sticker_debug: list[dict[str, Any]] = []
-            if (
-                sticker_queries
-                and self._config.stickers.enabled
-                and self._sticker_store is not None
+                persona_id=persona.persona_id,
             ):
-                prob_hit = (not reply_text) or (
-                    self._rand_fn() < self._config.stickers.send_probability
+                result = await self._llm_client.run_tool_loop(
+                    context_messages,
+                    tools=turn_tools,
+                    effort="default",
+                    session_key=session_key,
+                    scene="owner_notify",
                 )
-                if prob_hit:
-                    recent_rows = (
-                        await self._message_store.get_private_messages(
-                            owner_qq,
-                            limit=4,
-                            include_dry_run=self._is_dry_run(None, user_id=owner_qq),
-                        )
-                        if self._message_store is not None
-                        else []
+                llm_latency_ms = max(0.0, (self._clock_fn() - llm_started) * 1000.0)
+                tool_calls = _extract_tool_call_names(
+                    result.messages,
+                    start_index=len(context_messages),
+                )
+                tool_steps = extract_tool_steps(
+                    result.messages,
+                    start_index=len(context_messages),
+                )
+
+                raw_reply = clean_assistant_text(result.content)
+                sticker_queries: list[str] = []
+                if self._config.stickers.enabled and raw_reply:
+                    reply_text, sticker_queries = extract_sticker_queries(
+                        raw_reply,
+                        max_queries=self._config.stickers.max_stickers_per_turn,
                     )
-                    resolved_stickers = (
-                        await self._sticker_store.resolve_stickers_for_queries(
-                            sticker_queries,
-                            group_id=None,
-                            user_id=owner_qq,
-                            jev_client=self._jev_client,
-                            reply_text=reply_text,
-                            recent_messages=[r.content for r in recent_rows],
-                            debug_out=sticker_debug
-                            if self._config.trace.capture_payloads
-                            else None,
-                        )
+                else:
+                    reply_text = raw_reply
+                reply_text = sanitize_outbound_reply_text(reply_text)
+
+                resolved_stickers: list[StickerRecord] = []
+                outbound_stickers: list[OutboundSticker] = []
+                sticker_debug: list[dict[str, Any]] = []
+                if (
+                    sticker_queries
+                    and self._config.stickers.enabled
+                    and self._sticker_store is not None
+                ):
+                    prob_hit = (not reply_text) or (
+                        self._rand_fn() < self._config.stickers.send_probability
                     )
-                    for rec in resolved_stickers:
-                        uri = load_sticker_base64_uri(
-                            rec,
-                            storage_dir=self._config.stickers.storage_dir,
-                        )
-                        if uri is not None:
-                            outbound_stickers.append(
-                                OutboundSticker(
-                                    file_uri=uri,
-                                    description=rec.description,
-                                    sticker_id=rec.id,
-                                )
+                    if prob_hit:
+                        recent_rows = (
+                            await self._message_store.get_private_messages(
+                                owner_qq,
+                                limit=4,
+                                include_dry_run=self._is_dry_run(
+                                    None, user_id=owner_qq
+                                ),
                             )
+                            if self._message_store is not None
+                            else []
+                        )
+                        resolved_stickers = (
+                            await self._sticker_store.resolve_stickers_for_queries(
+                                sticker_queries,
+                                group_id=None,
+                                user_id=owner_qq,
+                                jev_client=self._jev_client,
+                                reply_text=reply_text,
+                                recent_messages=[r.content for r in recent_rows],
+                                debug_out=sticker_debug
+                                if self._config.trace.capture_payloads
+                                else None,
+                            )
+                        )
+                        for rec in resolved_stickers:
+                            uri = load_sticker_base64_uri(
+                                rec,
+                                storage_dir=self._config.stickers.storage_dir,
+                            )
+                            if uri is not None:
+                                outbound_stickers.append(
+                                    OutboundSticker(
+                                        file_uri=uri,
+                                        description=rec.description,
+                                        sticker_id=rec.id,
+                                    )
+                                )
 
             if not reply_text and not outbound_stickers:
                 return OwnerDeliveryResult(
@@ -3221,6 +3289,7 @@ class SpectraBot:
         dir_reset_reason: str | None = None
         dir_compacted = False
         cancelled = False
+        persona_scope = ExitStack()
 
         try:
 
@@ -3437,6 +3506,7 @@ class SpectraBot:
                 user_id=decision.user_id,
                 default_persona_id=self._config.session.default_persona_id,
             )
+            persona_scope.enter_context(model_call_scope(persona_id=persona.persona_id))
             effective_system_prompt = self._render_identity_text(persona.system_prompt)
             if is_director:
                 effective_system_prompt = (
@@ -4644,6 +4714,7 @@ class SpectraBot:
                     )
             return reply_sent
         finally:
+            persona_scope.close()
             if not cancelled:
                 exec_latency_ms = max(
                     0.0,
@@ -5869,54 +5940,55 @@ class SpectraBot:
 
         if stage_flags_out is not None:
             stage_flags_out["director"] = True
-        dir_res = await self._director_client.evaluate(
-            persona_card=persona_card,
-            group_profile=group_profile,
-            history_messages=director_history_payload,
-            active_topics=[
-                {
-                    "id": t.id,
-                    "title": t.title,
-                    "summary": t.summary,
-                    "participants": list(t.participants),
-                    "msg_count": t.msg_count,
-                    "last_msg_seq": t.last_msg_seq,
-                    "self_participated": t.bot_reply_count > 0,
-                    "msgs_since_self_reply": (
-                        max(0, current_seq - t.last_bot_seq)
-                        if t.last_bot_seq is not None
-                        else None
-                    ),
-                }
-                for t in active_topics
-            ],
-            unassigned_msg_ids=unassigned_msg_ids,
-            unassigned_messages=[
-                {
-                    "id": r.id,
-                    "group_seq": r.group_seq,
-                    "sender_name": r.sender_name,
-                    "content": r.content.replace(
-                        VISION_PENDING_IMAGE_TAG, "[图片]"
-                    ).replace(VISION_PENDING_STICKER_TAG, "[表情包]")[:120],
-                }
-                for r in unassigned_older
-            ],
-            matched_jargon=matched_jargon,
-            recalled_memories=recalled_memories,
-            group_rhythm=self._gate.get_group_rhythm(
-                group_id, dry_run=self._is_dry_run(group_id)
-            ),
-            pending_messages=pending_payload,
-            just_sent_self_replies=just_sent_self_replies,
-            active_other_members=active_other_members,
-            active_other_bots=active_other_bots,
-            extra_context=extra_context,
-            session_key=f"spectra:director:{session_key}",
-            tz=ZoneInfo(self._config.session.timezone),
-            bot_name=self._config.napcat.bot_name,
-            bot_aliases=self._config.napcat.bot_aliases,
-        )
+        with model_call_scope(persona_id=persona.persona_id):
+            dir_res = await self._director_client.evaluate(
+                persona_card=persona_card,
+                group_profile=group_profile,
+                history_messages=director_history_payload,
+                active_topics=[
+                    {
+                        "id": t.id,
+                        "title": t.title,
+                        "summary": t.summary,
+                        "participants": list(t.participants),
+                        "msg_count": t.msg_count,
+                        "last_msg_seq": t.last_msg_seq,
+                        "self_participated": t.bot_reply_count > 0,
+                        "msgs_since_self_reply": (
+                            max(0, current_seq - t.last_bot_seq)
+                            if t.last_bot_seq is not None
+                            else None
+                        ),
+                    }
+                    for t in active_topics
+                ],
+                unassigned_msg_ids=unassigned_msg_ids,
+                unassigned_messages=[
+                    {
+                        "id": r.id,
+                        "group_seq": r.group_seq,
+                        "sender_name": r.sender_name,
+                        "content": r.content.replace(
+                            VISION_PENDING_IMAGE_TAG, "[图片]"
+                        ).replace(VISION_PENDING_STICKER_TAG, "[表情包]")[:120],
+                    }
+                    for r in unassigned_older
+                ],
+                matched_jargon=matched_jargon,
+                recalled_memories=recalled_memories,
+                group_rhythm=self._gate.get_group_rhythm(
+                    group_id, dry_run=self._is_dry_run(group_id)
+                ),
+                pending_messages=pending_payload,
+                just_sent_self_replies=just_sent_self_replies,
+                active_other_members=active_other_members,
+                active_other_bots=active_other_bots,
+                extra_context=extra_context,
+                session_key=f"spectra:director:{session_key}",
+                tz=ZoneInfo(self._config.session.timezone),
+                bot_name=self._config.napcat.bot_name,
+                bot_aliases=self._config.napcat.bot_aliases,
+            )
 
         batch_by_id = {m.db_id: m for m in batch}
         explicit_target = (
@@ -6467,7 +6539,11 @@ class SpectraBot:
             outbound_stickers: list[OutboundSticker] = []
             sticker_queries: list[str] = []
             sticker_debug: list[dict[str, Any]] = []
-            with model_call_scope(trace_id=trace_id, session_key=session_key):
+            with model_call_scope(
+                trace_id=trace_id,
+                session_key=session_key,
+                persona_id=persona.persona_id if persona is not None else None,
+            ):
                 llm_resp = await self._llm_client.complete(
                     llm_messages,
                     effort="default",

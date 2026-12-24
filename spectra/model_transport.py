@@ -294,10 +294,23 @@ _TRACE_ID_VAR: ContextVar[str | None] = ContextVar(
 _SESSION_KEY_VAR: ContextVar[str | None] = ContextVar(
     "spectra_model_session_key", default=None
 )
+_PERSONA_ID_VAR: ContextVar[str | None] = ContextVar(
+    "spectra_model_persona_id", default=None
+)
 _EVENT_SINKS_VAR: ContextVar[tuple[ModelCallSink, ...]] = ContextVar(
     "spectra_model_event_sinks", default=()
 )
 _GLOBAL_OBSERVER: ModelCallObserver | None = None
+
+
+def get_current_persona_id() -> str | None:
+    """Return the active ``persona_id`` bound in :func:`model_call_scope`, if any."""
+    return _PERSONA_ID_VAR.get()
+
+
+def get_current_session_key() -> str | None:
+    """Return the active ``session_key`` bound in :func:`model_call_scope`, if any."""
+    return _SESSION_KEY_VAR.get()
 
 
 def set_global_model_call_observer(
@@ -317,6 +330,7 @@ def model_call_scope(
     *,
     trace_id: Any = _UNSET,
     session_key: Any = _UNSET,
+    persona_id: Any = _UNSET,
     sink: ModelCallSink | None = None,
 ) -> Iterator[None]:
     """Attach trace context and an optional event sink across async boundaries.
@@ -326,6 +340,7 @@ def model_call_scope(
     """
     t_tok = _TRACE_ID_VAR.set(trace_id) if trace_id is not _UNSET else None
     s_tok = _SESSION_KEY_VAR.set(session_key) if session_key is not _UNSET else None
+    p_tok = _PERSONA_ID_VAR.set(persona_id) if persona_id is not _UNSET else None
     k_tok = (
         _EVENT_SINKS_VAR.set((*_EVENT_SINKS_VAR.get(), sink))
         if sink is not None
@@ -336,6 +351,8 @@ def model_call_scope(
     finally:
         if k_tok is not None:
             _EVENT_SINKS_VAR.reset(k_tok)
+        if p_tok is not None:
+            _PERSONA_ID_VAR.reset(p_tok)
         if s_tok is not None:
             _SESSION_KEY_VAR.reset(s_tok)
         if t_tok is not None:

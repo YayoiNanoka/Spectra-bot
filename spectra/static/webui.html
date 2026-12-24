@@ -684,7 +684,7 @@
             <div>
               <h2 class="section-heading">多模型用量统计</h2>
               <p class="section-desc">
-                按时间窗与模型类型统计主对话 LLM、视觉识图、向量 Embedding 与 Jev 决策的请求量、Token 与缓存命中率。
+                按时间窗、角色与 8 大 Agent 细化统计请求量、Token 构成、Prompt 缓存命中率与子场景明细。
               </p>
             </div>
             <div class="persona-header-actions">
@@ -694,32 +694,81 @@
           </div>
 
           <div class="usage-filters-bar">
-            <div id="usage-window-tabs" class="view-toggle" role="tablist" aria-label="时间窗筛选">
-              <button class="toggle-btn active" type="button" role="tab" aria-selected="true" data-usage-window="today">今日</button>
-              <button class="toggle-btn" type="button" role="tab" aria-selected="false" data-usage-window="7d">近 7 天</button>
-              <button class="toggle-btn" type="button" role="tab" aria-selected="false" data-usage-window="30d">近 30 天</button>
-              <button class="toggle-btn" type="button" role="tab" aria-selected="false" data-usage-window="all">全部</button>
+            <div class="usage-filters-top-row">
+              <div id="usage-window-tabs" class="view-toggle" role="tablist" aria-label="时间窗筛选">
+                <button class="toggle-btn active" type="button" role="tab" aria-selected="true" data-usage-window="today">今日</button>
+                <button class="toggle-btn" type="button" role="tab" aria-selected="false" data-usage-window="7d">近 7 天</button>
+                <button class="toggle-btn" type="button" role="tab" aria-selected="false" data-usage-window="30d">近 30 天</button>
+                <button class="toggle-btn" type="button" role="tab" aria-selected="false" data-usage-window="all">全部</button>
+              </div>
+              <label class="usage-persona-filter" for="usage-persona-select">
+                <span class="usage-filter-label">角色筛选</span>
+                <select id="usage-persona-select" class="input usage-persona-select" aria-label="按角色筛选">
+                  <option value="all">全部角色</option>
+                </select>
+              </label>
             </div>
-            <div id="usage-kind-tabs" class="view-toggle usage-kind-tabs" role="tablist" aria-label="模型类型筛选">
-              <button class="toggle-btn active" type="button" role="tab" aria-selected="true" data-usage-kind="all">全部</button>
-              <button class="toggle-btn" type="button" role="tab" aria-selected="false" data-usage-kind="llm">主对话 LLM</button>
-              <button class="toggle-btn" type="button" role="tab" aria-selected="false" data-usage-kind="vision">视觉识图</button>
-              <button class="toggle-btn" type="button" role="tab" aria-selected="false" data-usage-kind="embedding">向量 Embedding</button>
-              <button class="toggle-btn" type="button" role="tab" aria-selected="false" data-usage-kind="jev">Jev 决策</button>
+            <div id="usage-agent-tabs" class="view-toggle usage-agent-tabs" role="tablist" aria-label="Agent 筛选">
+              <button class="toggle-btn active" type="button" role="tab" aria-selected="true" data-usage-agent="all">全部</button>
+              <button class="toggle-btn" type="button" role="tab" aria-selected="false" data-usage-agent="speaker">Speaker 主回复</button>
+              <button class="toggle-btn" type="button" role="tab" aria-selected="false" data-usage-agent="director">Director 场控</button>
+              <button class="toggle-btn" type="button" role="tab" aria-selected="false" data-usage-agent="vision">Vision 识图</button>
+              <button class="toggle-btn" type="button" role="tab" aria-selected="false" data-usage-agent="memory">Memory 记忆</button>
+              <button class="toggle-btn" type="button" role="tab" aria-selected="false" data-usage-agent="profile">Profile 画像</button>
+              <button class="toggle-btn" type="button" role="tab" aria-selected="false" data-usage-agent="diary">Diary 日记</button>
+              <button class="toggle-btn" type="button" role="tab" aria-selected="false" data-usage-agent="jev">Jev 门控</button>
+              <button class="toggle-btn" type="button" role="tab" aria-selected="false" data-usage-agent="embedding_kb">Embedding &amp; KB</button>
             </div>
           </div>
+
+          <article id="usage-agent-dist-panel" class="overview-panel usage-panel usage-dist-panel">
+            <div class="overview-panel-head">
+              <h3 class="overview-panel-title">Agent Token 占比色带</h3>
+              <span id="usage-agent-dist-hint" class="pill mono">点击色段联动筛选</span>
+            </div>
+            <div id="usage-agent-dist-bar" class="usage-dist-bar" role="group" aria-label="Agent Token 占比分布"></div>
+            <div id="usage-agent-dist-legend" class="usage-dist-legend"></div>
+          </article>
 
           <div id="usage-kpi-grid" class="usage-kpi-grid">
             <div class="loading-state">正在加载用量统计数据...</div>
           </div>
 
           <article id="usage-chart-panel" class="overview-panel usage-panel">
-            <div class="overview-panel-head">
-              <h3 class="overview-panel-title">用量趋势</h3>
-              <span id="usage-chart-metric-pill" class="pill mono">按总 Token</span>
+            <div class="overview-panel-head usage-chart-head">
+              <div class="usage-chart-title-wrap">
+                <h3 class="overview-panel-title">用量趋势</h3>
+                <span id="usage-chart-metric-pill" class="pill mono">Token 构成</span>
+              </div>
+              <div id="usage-chart-mode-tabs" class="view-toggle usage-chart-mode-tabs" role="tablist" aria-label="趋势图模式">
+                <button class="toggle-btn active" type="button" role="tab" aria-selected="true" data-usage-chart-mode="tokens">Token 构成</button>
+                <button class="toggle-btn" type="button" role="tab" aria-selected="false" data-usage-chart-mode="cache">缓存命中率</button>
+                <button class="toggle-btn" type="button" role="tab" aria-selected="false" data-usage-chart-mode="requests">请求数</button>
+              </div>
             </div>
+            <div id="usage-chart-legend" class="usage-chart-legend"></div>
             <div id="usage-trend-chart" class="usage-trend-chart">
               <div class="loading-state">正在加载趋势图...</div>
+            </div>
+          </article>
+
+          <article id="usage-persona-panel" class="overview-panel usage-panel">
+            <div class="overview-panel-head">
+              <h3 class="overview-panel-title">按角色汇总</h3>
+              <span id="usage-persona-count" class="pill mono">0 项</span>
+            </div>
+            <div id="usage-persona-table" class="usage-table-wrap">
+              <div class="loading-state">正在加载按角色汇总...</div>
+            </div>
+          </article>
+
+          <article id="usage-agent-panel" class="overview-panel usage-panel">
+            <div class="overview-panel-head">
+              <h3 class="overview-panel-title">按 Agent 拆分</h3>
+              <span id="usage-agent-count" class="pill mono">0 项</span>
+            </div>
+            <div id="usage-agent-table" class="usage-table-wrap">
+              <div class="loading-state">正在加载按 Agent 拆分...</div>
             </div>
           </article>
 
@@ -730,16 +779,6 @@
             </div>
             <div id="usage-model-table" class="usage-table-wrap">
               <div class="loading-state">正在加载按模型汇总...</div>
-            </div>
-          </article>
-
-          <article id="usage-scene-panel" class="overview-panel usage-panel">
-            <div class="overview-panel-head">
-              <h3 class="overview-panel-title">按场景拆分</h3>
-              <span id="usage-scene-count" class="pill mono">0 项</span>
-            </div>
-            <div id="usage-scene-table" class="usage-table-wrap">
-              <div class="loading-state">正在加载按场景拆分...</div>
             </div>
           </article>
         </section>

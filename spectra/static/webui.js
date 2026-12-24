@@ -956,7 +956,11 @@ const state = {
   diaryGenerating: false,
   overviewData: null,
   usageWindow: "today", // "today" | "7d" | "30d" | "all"
-  usageKind: "all", // "all" | "llm" | "vision" | "embedding" | "jev"
+  usageKind: "all", // "all" | "llm" | "vision" | "embedding" | "jev" | "director"
+  usageAgent: "all", // "all" | 8 standard agents
+  usagePersona: "all", // "all" | "__global__" | <persona_id>
+  usageChartMode: "tokens", // "tokens" | "cache" | "requests"
+  usageExpandedAgents: new Set(),
   usageData: null,
   usageLoading: false,
   usageReqSeq: 0,
@@ -1156,9 +1160,21 @@ function initElements() {
     btnUsageRefresh: document.getElementById("btn-usage-refresh"),
     usageWindowTabs: document.getElementById("usage-window-tabs"),
     usageKindTabs: document.getElementById("usage-kind-tabs"),
+    usagePersonaSelect: document.getElementById("usage-persona-select"),
+    usageAgentTabs: document.getElementById("usage-agent-tabs"),
+    usageAgentDistPanel: document.getElementById("usage-agent-dist-panel"),
+    usageAgentDistHint: document.getElementById("usage-agent-dist-hint"),
+    usageAgentDistBar: document.getElementById("usage-agent-dist-bar"),
+    usageAgentDistLegend: document.getElementById("usage-agent-dist-legend"),
     usageKpiGrid: document.getElementById("usage-kpi-grid"),
     usageChartMetricPill: document.getElementById("usage-chart-metric-pill"),
+    usageChartModeTabs: document.getElementById("usage-chart-mode-tabs"),
+    usageChartLegend: document.getElementById("usage-chart-legend"),
     usageTrendChart: document.getElementById("usage-trend-chart"),
+    usagePersonaCount: document.getElementById("usage-persona-count"),
+    usagePersonaTable: document.getElementById("usage-persona-table"),
+    usageAgentCount: document.getElementById("usage-agent-count"),
+    usageAgentTable: document.getElementById("usage-agent-table"),
     usageModelCount: document.getElementById("usage-model-count"),
     usageModelTable: document.getElementById("usage-model-table"),
     usageSceneCount: document.getElementById("usage-scene-count"),
@@ -5667,6 +5683,7 @@ export const USAGE_SCENE_LABELS = {
   memory_extract: "记忆提取",
   profile_observe: "画像观察",
   profile_synthesis: "凌晨画像合成",
+  profile_compress: "画像压缩",
   diary_session: "日记片段",
   diary_summary: "日记汇总",
   signature: "个性签名",
@@ -5674,6 +5691,15 @@ export const USAGE_SCENE_LABELS = {
   vision_sticker: "表情包打标",
   embedding_memory: "记忆向量",
   embedding_sticker: "表情包向量",
+  embedding_reembed: "记忆重嵌入",
+  embedding_sticker_reembed: "表情包重嵌入",
+  embedding_kb: "知识库向量",
+  character_detective: "角色侦探",
+  detective_extract: "角色侦探提取",
+  detective_verify: "角色侦探核验",
+  kb_web_distill: "知识库联网提炼",
+  kb_public_ref_fallback: "知识库公开指代兜底",
+  kb_same_referent: "知识库同指代判定",
   jev_gate: "Jev 群聊门控",
   jev_continuity: "Jev 话题连续性",
   jev_rerank: "Jev 记忆重排",
@@ -5691,10 +5717,37 @@ export const USAGE_SCENE_LABELS = {
 
 const USAGE_KIND_META = {
   llm: { label: "LLM", cls: "usage-kind-badge is-llm" },
+  director: { label: "Director", cls: "usage-kind-badge is-director" },
   vision: { label: "Vision", cls: "usage-kind-badge is-vision" },
   embedding: { label: "Embedding", cls: "usage-kind-badge is-embedding" },
   jev: { label: "Jev", cls: "usage-kind-badge is-jev" },
 };
+
+export const USAGE_AGENT_META = {
+  speaker: { label: "Speaker 主回复", shortLabel: "Speaker", color: "#3b82f6" },
+  director: { label: "Director 场控", shortLabel: "Director", color: "#8b5cf6" },
+  vision: { label: "Vision 识图", shortLabel: "Vision", color: "#10b981" },
+  memory: { label: "Memory 记忆", shortLabel: "Memory", color: "#06b6d4" },
+  profile: { label: "Profile 画像", shortLabel: "Profile", color: "#f59e0b" },
+  diary: { label: "Diary 日记", shortLabel: "Diary", color: "#ec4899" },
+  jev: { label: "Jev 门控", shortLabel: "Jev", color: "#ef4444" },
+  embedding_kb: { label: "Embedding & KB", shortLabel: "Emb/KB", color: "#64748b" },
+};
+
+export function formatUsageAgentLabel(agent) {
+  const key = String(agent || "").trim().toLowerCase();
+  return USAGE_AGENT_META[key]?.label || key || "未知 Agent";
+}
+
+export function classifyCacheHitTier(rate) {
+  if (rate === null || rate === undefined || !Number.isFinite(Number(rate))) {
+    return "none";
+  }
+  const n = Number(rate);
+  if (n >= 0.7) return "high";
+  if (n >= 0.4) return "mid";
+  return "low";
+}
 
 export function formatUsageSceneLabel(scene) {
   const key = String(scene || "").trim();
@@ -7179,6 +7232,23 @@ function syncUsageFilterTabsDom() {
       btn.setAttribute("aria-selected", String(active));
     }
   }
+  if (els.usageAgentTabs) {
+    for (const btn of els.usageAgentTabs.querySelectorAll("[data-usage-agent]")) {
+      const active = btn.getAttribute("data-usage-agent") === state.usageAgent;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-selected", String(active));
+    }
+  }
+  if (els.usageChartModeTabs) {
+    for (const btn of els.usageChartModeTabs.querySelectorAll("[data-usage-chart-mode]")) {
+      const active = btn.getAttribute("data-usage-chart-mode") === state.usageChartMode;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-selected", String(active));
+    }
+  }
+  if (els.usagePersonaSelect) {
+    els.usagePersonaSelect.value = state.usagePersona || "all";
+  }
 }
 
 function makeUsageKindBadge(kind) {
@@ -7193,7 +7263,14 @@ function makeUsageKindBadge(kind) {
   return span;
 }
 
-function buildUsageShareCell(numerator, denominator) {
+function applyCacheHitTierClass(el, rate) {
+  const tier = classifyCacheHitTier(rate);
+  if (tier === "high") el.classList.add("usage-cache-tier-high");
+  else if (tier === "mid") el.classList.add("usage-cache-tier-mid");
+  else if (tier === "low") el.classList.add("usage-cache-tier-low");
+}
+
+function buildUsageShareCell(numerator, denominator, color = "") {
   const td = document.createElement("td");
   td.className = "usage-share-cell";
   const ratio = denominator > 0 ? Math.min(1, Math.max(0, numerator / denominator)) : 0;
@@ -7206,6 +7283,7 @@ function buildUsageShareCell(numerator, denominator) {
   const fill = document.createElement("div");
   fill.className = "usage-share-fill";
   fill.style.width = `${pct}%`;
+  if (color) fill.style.background = color;
   track.appendChild(fill);
 
   const pctEl = document.createElement("span");
@@ -7216,22 +7294,619 @@ function buildUsageShareCell(numerator, denominator) {
   return td;
 }
 
+function getUsagePersonaFilterValue(personaId) {
+  const pid = String(personaId || "").trim();
+  return pid ? pid : "__global__";
+}
+
+function getUsagePersonaScopeLabel(data) {
+  const cur = state.usagePersona || "all";
+  if (cur === "all") return "全部角色";
+  if (cur === "__global__") return "全局后台 / 历史未归属";
+  const avail = Array.isArray(data?.available_personas) ? data.available_personas : [];
+  const hit = avail.find((p) => String(p?.persona_id || "") === cur);
+  return hit?.persona_name || cur;
+}
+
+function syncUsagePersonaSelectOptions(data) {
+  if (!els.usagePersonaSelect) return;
+  const avail = Array.isArray(data?.available_personas) ? data.available_personas : [];
+  els.usagePersonaSelect.textContent = "";
+
+  const allOpt = document.createElement("option");
+  allOpt.value = "all";
+  allOpt.textContent = "全部角色";
+  els.usagePersonaSelect.appendChild(allOpt);
+
+  for (const item of avail) {
+    const pid = String(item?.persona_id || "");
+    const val = getUsagePersonaFilterValue(pid);
+    const label = String(item?.persona_name || (pid || "全局后台 / 历史未归属"));
+    const opt = document.createElement("option");
+    opt.value = val;
+    opt.textContent = item?.has_usage ? label : `${label}（本期无消耗）`;
+    els.usagePersonaSelect.appendChild(opt);
+  }
+  const desired = state.usagePersona || "all";
+  const hasDesired = Array.from(els.usagePersonaSelect.options).some(
+    (o) => o.value === desired
+  );
+  if (!hasDesired && desired !== "all") {
+    const extraOpt = document.createElement("option");
+    extraOpt.value = desired;
+    extraOpt.textContent = desired === "__global__" ? "全局后台 / 历史未归属" : desired;
+    els.usagePersonaSelect.appendChild(extraOpt);
+  }
+  els.usagePersonaSelect.value = desired;
+}
+
+function renderUsageAgentDistribution(data) {
+  if (!els.usageAgentDistBar || !els.usageAgentDistLegend) return;
+  els.usageAgentDistBar.textContent = "";
+  els.usageAgentDistLegend.textContent = "";
+
+  const dist = Array.isArray(data?.agent_distribution) ? data.agent_distribution : [];
+  const totalTok = dist.reduce((s, r) => s + Number(r?.total_tokens || 0), 0);
+  const totalReq = dist.reduce((s, r) => s + Number(r?.request_count || 0), 0);
+  const useTokens = totalTok > 0;
+  const denom = useTokens ? totalTok : totalReq;
+
+  if (els.usageAgentDistHint) {
+    els.usageAgentDistHint.textContent =
+      state.usageAgent && state.usageAgent !== "all"
+        ? `当前筛选：${formatUsageAgentLabel(state.usageAgent)}（再点恢复全部）`
+        : "点击色段或标签联动筛选";
+  }
+
+  if (dist.length === 0 || denom <= 0) {
+    const empty = document.createElement("div");
+    empty.className = "usage-empty";
+    empty.textContent = "当前条件下暂无 Agent 用量分布数据。";
+    els.usageAgentDistLegend.appendChild(empty);
+    return;
+  }
+
+  for (const item of dist) {
+    const ag = String(item.agent || "");
+    const meta = USAGE_AGENT_META[ag] || { label: ag || "未知", shortLabel: ag, color: "var(--accent)" };
+    const val = useTokens ? Number(item.total_tokens || 0) : Number(item.request_count || 0);
+    if (val <= 0) continue;
+    const pct = (val / denom) * 100;
+    const isSelected = state.usageAgent === ag;
+    const isDimmed = state.usageAgent !== "all" && !isSelected;
+
+    const seg = document.createElement("button");
+    seg.type = "button";
+    seg.className = "usage-dist-seg";
+    if (isSelected) seg.classList.add("is-selected");
+    if (isDimmed) seg.classList.add("is-dimmed");
+    seg.setAttribute("data-usage-agent-toggle", ag);
+    seg.style.width = `${Math.max(1.2, pct)}%`;
+    seg.style.background = meta.color;
+    seg.title = `${meta.label}：${pct.toFixed(1)}%（${formatCompactNumber(val)} ${
+      useTokens ? "Tokens" : "次请求"
+    }）`;
+    els.usageAgentDistBar.appendChild(seg);
+
+    const chip = document.createElement("button");
+    chip.type = "button";
+    chip.className = "usage-dist-chip";
+    if (isSelected) chip.classList.add("is-selected");
+    if (isDimmed) chip.classList.add("is-dimmed");
+    chip.setAttribute("data-usage-agent-toggle", ag);
+
+    const dot = document.createElement("span");
+    dot.className = "usage-agent-dot";
+    dot.style.background = meta.color;
+    const txt = document.createElement("span");
+    txt.textContent = `${meta.shortLabel} ${pct.toFixed(1)}%`;
+    chip.append(dot, txt);
+    chip.title = seg.title;
+    els.usageAgentDistLegend.appendChild(chip);
+  }
+}
+
+function renderUsageTrendChart(data) {
+  if (!els.usageTrendChart) return;
+  els.usageTrendChart.textContent = "";
+  if (els.usageChartLegend) els.usageChartLegend.textContent = "";
+
+  const mode = state.usageChartMode || "tokens";
+  const series = Array.isArray(data?.series) ? data.series : [];
+
+  if (els.usageChartMetricPill) {
+    els.usageChartMetricPill.textContent =
+      mode === "cache" ? "Prompt 缓存命中率" : mode === "requests" ? "请求数" : "Token 构成";
+  }
+
+  if (els.usageChartLegend && mode === "tokens") {
+    for (const [cls, label] of [
+      ["is-cached", "缓存命中输入"],
+      ["is-uncached", "未命中新输入"],
+      ["is-output", "输出 Token"],
+    ]) {
+      const item = document.createElement("span");
+      item.className = "usage-legend-item";
+      const sw = document.createElement("span");
+      sw.className = `usage-legend-swatch ${cls}`;
+      const lb = document.createElement("span");
+      lb.textContent = label;
+      item.append(sw, lb);
+      els.usageChartLegend.appendChild(item);
+    }
+  } else if (els.usageChartLegend && mode === "cache") {
+    for (const [cls, label] of [
+      ["is-cached", "≥70% 优秀"],
+      ["is-uncached", "40–69% 一般"],
+      ["is-output", "<40% 偏低"],
+    ]) {
+      const item = document.createElement("span");
+      item.className = "usage-legend-item";
+      const sw = document.createElement("span");
+      sw.className = `usage-legend-swatch ${cls}`;
+      const lb = document.createElement("span");
+      lb.textContent = label;
+      item.append(sw, lb);
+      els.usageChartLegend.appendChild(item);
+    }
+  }
+
+  const maxTokens = series.reduce((m, pt) => Math.max(m, Number(pt?.total_tokens || 0)), 0);
+  const maxReqs = series.reduce((m, pt) => Math.max(m, Number(pt?.request_count || 0)), 0);
+  const hasAnyCache = series.some(
+    (pt) => pt?.cache_hit_rate !== null && pt?.cache_hit_rate !== undefined
+  );
+  const hasData =
+    mode === "tokens"
+      ? maxTokens > 0
+      : mode === "cache"
+        ? hasAnyCache
+        : maxReqs > 0;
+
+  if (series.length === 0 || !hasData) {
+    const empty = document.createElement("div");
+    empty.className = "usage-empty";
+    empty.textContent = "当前时间窗与筛选条件下暂无用量趋势数据。";
+    els.usageTrendChart.appendChild(empty);
+    return;
+  }
+
+  const barsWrap = document.createElement("div");
+  barsWrap.className = "usage-chart-bars";
+  const step = series.length > 20 ? 3 : series.length > 12 ? 2 : 1;
+
+  for (let i = 0; i < series.length; i += 1) {
+    const pt = series[i] || {};
+    const ptTokens = Number(pt.total_tokens || 0);
+    const ptReqs = Number(pt.request_count || 0);
+    const ptErrs = Number(pt.error_count || 0);
+    const ptHits = Number(pt.local_cache_hits || 0);
+    const ptIn = Number(pt.input_tokens || 0);
+    const ptCached = Number(pt.cached_tokens || 0);
+    const ptUncached = Number(
+      pt.uncached_input_tokens ?? Math.max(0, ptIn - ptCached)
+    );
+    const ptOut = Number(pt.output_tokens || 0);
+    const ptRate =
+      pt.cache_hit_rate !== undefined
+        ? pt.cache_hit_rate
+        : ptIn > 0
+          ? ptCached / ptIn
+          : null;
+
+    const col = document.createElement("div");
+    col.className = "usage-bar-col";
+    const tipLines = [
+      `时段：${pt.label || "--"}`,
+      `请求：${formatFullNumber(ptReqs)}（失败 ${formatFullNumber(ptErrs)}${
+        ptHits > 0 ? `，省调 ${formatFullNumber(ptHits)}` : ""
+      }）`,
+      `缓存命中：${formatFullNumber(ptCached)} · 新输入：${formatFullNumber(ptUncached)}`,
+      `命中率：${formatCacheHitRate(ptRate)}`,
+      `输出：${formatFullNumber(ptOut)} · 总计：${formatFullNumber(ptTokens)} Tokens`,
+    ];
+    col.title = tipLines.join("\n");
+
+    const track = document.createElement("div");
+    track.className = "usage-bar-track";
+
+    if (mode === "tokens") {
+      if (ptTokens <= 0) {
+        const zero = document.createElement("div");
+        zero.className = "usage-bar-fill is-zero";
+        zero.style.height = "2px";
+        track.appendChild(zero);
+      } else {
+        const pct = Math.max(4, Math.round((ptTokens / maxTokens) * 100));
+        const stack = document.createElement("div");
+        stack.className = "usage-bar-stack";
+        stack.style.height = `${pct}%`;
+
+        const segSpecs = [
+          ["is-cached", ptCached],
+          ["is-uncached", ptUncached],
+          ["is-output", ptOut],
+        ];
+        for (const [cls, segVal] of segSpecs) {
+          if (segVal <= 0) continue;
+          const seg = document.createElement("div");
+          seg.className = `usage-bar-seg ${cls}`;
+          seg.style.height = `${(segVal / ptTokens) * 100}%`;
+          stack.appendChild(seg);
+        }
+        track.appendChild(stack);
+      }
+    } else if (mode === "cache") {
+      const fill = document.createElement("div");
+      if (ptRate === null || ptRate === undefined) {
+        fill.className = "usage-bar-fill is-zero";
+        fill.style.height = "2px";
+      } else {
+        const tier = classifyCacheHitTier(ptRate);
+        fill.className = `usage-bar-fill is-tier-${tier}`;
+        fill.style.height = `${Math.max(4, Math.round(Number(ptRate) * 100))}%`;
+      }
+      track.appendChild(fill);
+    } else {
+      const fill = document.createElement("div");
+      const pct = maxReqs > 0 ? Math.round((ptReqs / maxReqs) * 100) : 0;
+      fill.className = ptReqs > 0 ? "usage-bar-fill" : "usage-bar-fill is-zero";
+      fill.style.height = ptReqs > 0 ? `${Math.max(4, pct)}%` : "2px";
+      track.appendChild(fill);
+    }
+
+    const lbl = document.createElement("span");
+    lbl.className = "usage-bar-label mono";
+    const showLabel = i === 0 || i === series.length - 1 || i % step === 0;
+    lbl.textContent = showLabel ? String(pt.label || "") : "";
+
+    col.append(track, lbl);
+    barsWrap.appendChild(col);
+  }
+  els.usageTrendChart.appendChild(barsWrap);
+}
+
+function renderUsagePersonaTable(data) {
+  const byPersona = Array.isArray(data?.by_persona) ? data.by_persona : [];
+  if (els.usagePersonaCount) {
+    els.usagePersonaCount.textContent = `${byPersona.length} 项`;
+  }
+  if (!els.usagePersonaTable) return;
+  els.usagePersonaTable.textContent = "";
+  if (byPersona.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "usage-empty";
+    empty.textContent = "暂无按角色汇总记录。";
+    els.usagePersonaTable.appendChild(empty);
+    return;
+  }
+
+  const totalTok = byPersona.reduce((s, r) => s + Number(r?.total_tokens || 0), 0);
+  const totalReq = byPersona.reduce((s, r) => s + Number(r?.request_count || 0), 0);
+  const shareByTokens = totalTok > 0;
+  const shareDenom = shareByTokens ? totalTok : totalReq;
+
+  const table = document.createElement("table");
+  table.className = "usage-table";
+  const thead = document.createElement("thead");
+  const headRow = document.createElement("tr");
+  for (const [label, num] of [
+    ["角色", false],
+    ["请求 / 失败", true],
+    ["输入 Token", true],
+    ["缓存命中率", true],
+    ["输出 Token", true],
+    ["单次均值 (入/出)", true],
+    [shareByTokens ? "Token 占比" : "请求占比", false],
+  ]) {
+    const th = document.createElement("th");
+    th.textContent = label;
+    if (num) th.className = "usage-num-col";
+    headRow.appendChild(th);
+  }
+  thead.appendChild(headRow);
+  table.appendChild(thead);
+
+  const tbody = document.createElement("tbody");
+  for (const row of byPersona) {
+    const pid = String(row.persona_id || "");
+    const filterVal = getUsagePersonaFilterValue(pid);
+    const tr = document.createElement("tr");
+    tr.className = "usage-persona-row";
+    if (state.usagePersona === filterVal) tr.classList.add("is-active");
+    tr.setAttribute("data-usage-persona-row", filterVal);
+    tr.title = "点击联动筛选该角色（再点一次恢复全部）";
+
+    const tdName = document.createElement("td");
+    const nameMain = document.createElement("span");
+    nameMain.textContent = String(
+      row.persona_name || (pid || "全局后台 / 历史未归属")
+    );
+    tdName.appendChild(nameMain);
+    if (pid && row.persona_name && row.persona_name !== pid) {
+      const subId = document.createElement("span");
+      subId.className = "usage-sub-note mono";
+      subId.textContent = pid;
+      tdName.appendChild(subId);
+    }
+
+    const tdReq = document.createElement("td");
+    tdReq.className = "usage-num-col mono";
+    tdReq.textContent = `${formatFullNumber(row.request_count || 0)} / ${formatFullNumber(
+      row.error_count || 0
+    )}`;
+
+    const tdIn = document.createElement("td");
+    tdIn.className = "usage-num-col mono";
+    tdIn.textContent = formatCompactNumber(row.input_tokens || 0);
+    tdIn.title = `${formatFullNumber(row.input_tokens || 0)} Input Tokens`;
+
+    const tdCache = document.createElement("td");
+    tdCache.className = "usage-num-col mono";
+    tdCache.textContent = formatCacheHitRate(row.cache_hit_rate);
+    applyCacheHitTierClass(tdCache, row.cache_hit_rate);
+    if (Number(row.cached_tokens || 0) > 0) {
+      tdCache.title = `缓存命中 ${formatFullNumber(row.cached_tokens)} Tokens`;
+    }
+
+    const tdOut = document.createElement("td");
+    tdOut.className = "usage-num-col mono";
+    tdOut.textContent = formatCompactNumber(row.output_tokens || 0);
+    if (Number(row.reasoning_tokens || 0) > 0) {
+      const note = document.createElement("span");
+      note.className = "usage-sub-note";
+      note.textContent = `思考 ${formatCompactNumber(row.reasoning_tokens)}`;
+      tdOut.appendChild(note);
+    }
+
+    const tdAvg = document.createElement("td");
+    tdAvg.className = "usage-num-col mono";
+    tdAvg.textContent = `${formatCompactNumber(row.avg_input_tokens || 0)} / ${formatCompactNumber(
+      row.avg_output_tokens || 0
+    )}`;
+
+    const tdShare = buildUsageShareCell(
+      shareByTokens ? Number(row.total_tokens || 0) : Number(row.request_count || 0),
+      shareDenom
+    );
+
+    tr.append(tdName, tdReq, tdIn, tdCache, tdOut, tdAvg, tdShare);
+    tbody.appendChild(tr);
+  }
+  table.appendChild(tbody);
+  els.usagePersonaTable.appendChild(table);
+}
+
+function renderUsageAgentTable(data, shareByTokens, shareDenom) {
+  const byAgent = Array.isArray(data?.by_agent) ? data.by_agent : [];
+  if (els.usageAgentCount) {
+    els.usageAgentCount.textContent = `${byAgent.length} 项`;
+  }
+  if (!els.usageAgentTable) return;
+  els.usageAgentTable.textContent = "";
+  if (byAgent.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "usage-empty";
+    empty.textContent = "暂无按 Agent 拆分记录。";
+    els.usageAgentTable.appendChild(empty);
+    return;
+  }
+
+  const table = document.createElement("table");
+  table.className = "usage-table";
+  const thead = document.createElement("thead");
+  const headRow = document.createElement("tr");
+  for (const [label, num] of [
+    ["Agent / 子场景", false],
+    ["请求 / 失败 / 省调", true],
+    ["输入 Token", true],
+    ["缓存命中率", true],
+    ["输出 Token", true],
+    ["平均耗时", true],
+    [shareByTokens ? "Token 占比" : "请求占比", false],
+  ]) {
+    const th = document.createElement("th");
+    th.textContent = label;
+    if (num) th.className = "usage-num-col";
+    headRow.appendChild(th);
+  }
+  thead.appendChild(headRow);
+  table.appendChild(thead);
+
+  const tbody = document.createElement("tbody");
+  for (const row of byAgent) {
+    const ag = String(row.agent || "");
+    const meta = USAGE_AGENT_META[ag] || { label: ag || "未知 Agent", color: "var(--accent)" };
+    const scenes = Array.isArray(row.scenes) ? row.scenes : [];
+    const expanded = state.usageExpandedAgents.has(ag);
+
+    const tr = document.createElement("tr");
+    tr.className = "usage-agent-row";
+    if (state.usageAgent === ag) tr.classList.add("is-active");
+    tr.setAttribute("data-usage-agent-expand", ag);
+
+    const tdName = document.createElement("td");
+    const nameWrap = document.createElement("div");
+    nameWrap.className = "usage-agent-name-cell";
+
+    const expBtn = document.createElement("button");
+    expBtn.type = "button";
+    expBtn.className = "usage-expand-btn";
+    expBtn.setAttribute("data-usage-agent-expand", ag);
+    expBtn.setAttribute("aria-expanded", String(expanded));
+    expBtn.textContent = expanded ? "▾" : "▸";
+    expBtn.title = expanded ? "收起子场景" : "展开子场景";
+
+    const dot = document.createElement("span");
+    dot.className = "usage-agent-dot";
+    dot.style.background = meta.color;
+
+    const lblSpan = document.createElement("span");
+    lblSpan.textContent = meta.label;
+
+    const filterBtn = document.createElement("button");
+    filterBtn.type = "button";
+    filterBtn.className = "usage-agent-filter-btn";
+    if (state.usageAgent === ag) filterBtn.classList.add("is-active");
+    filterBtn.setAttribute("data-usage-agent-filter", ag);
+    filterBtn.textContent = state.usageAgent === ag ? "已选" : "仅看";
+
+    nameWrap.append(expBtn, dot, lblSpan, filterBtn);
+    tdName.appendChild(nameWrap);
+    if (scenes.length > 0) {
+      const sub = document.createElement("span");
+      sub.className = "usage-sub-note";
+      sub.textContent = `${scenes.length} 个子场景 · 均值入 ${formatCompactNumber(
+        row.avg_input_tokens || 0
+      )} / 出 ${formatCompactNumber(row.avg_output_tokens || 0)}`;
+      tdName.appendChild(sub);
+    }
+
+    const tdReq = document.createElement("td");
+    tdReq.className = "usage-num-col mono";
+    tdReq.textContent = `${formatFullNumber(row.request_count || 0)} / ${formatFullNumber(
+      row.error_count || 0
+    )} / ${formatFullNumber(row.local_cache_hits || 0)}`;
+
+    const tdIn = document.createElement("td");
+    tdIn.className = "usage-num-col mono";
+    tdIn.textContent = formatCompactNumber(row.input_tokens || 0);
+    tdIn.title = `${formatFullNumber(row.input_tokens || 0)} Input Tokens`;
+
+    const tdCache = document.createElement("td");
+    tdCache.className = "usage-num-col mono";
+    tdCache.textContent = formatCacheHitRate(row.cache_hit_rate);
+    applyCacheHitTierClass(tdCache, row.cache_hit_rate);
+    if (Number(row.cached_tokens || 0) > 0) {
+      tdCache.title = `缓存命中 ${formatFullNumber(row.cached_tokens)} Tokens`;
+    }
+
+    const tdOut = document.createElement("td");
+    tdOut.className = "usage-num-col mono";
+    tdOut.textContent = formatCompactNumber(row.output_tokens || 0);
+    if (Number(row.reasoning_tokens || 0) > 0) {
+      const note = document.createElement("span");
+      note.className = "usage-sub-note";
+      note.textContent = `思考 ${formatCompactNumber(row.reasoning_tokens)}`;
+      tdOut.appendChild(note);
+    }
+
+    const tdLat = document.createElement("td");
+    tdLat.className = "usage-num-col mono";
+    tdLat.textContent = formatLatencyMs(row.avg_latency_ms);
+
+    const tdShare = buildUsageShareCell(
+      shareByTokens ? Number(row.total_tokens || 0) : Number(row.request_count || 0),
+      shareDenom,
+      meta.color
+    );
+
+    tr.append(tdName, tdReq, tdIn, tdCache, tdOut, tdLat, tdShare);
+    tbody.appendChild(tr);
+
+    if (expanded) {
+      for (const sc of scenes) {
+        const subTr = document.createElement("tr");
+        subTr.className = "usage-scene-subrow";
+
+        const sTdName = document.createElement("td");
+        const rawScene = String(sc.scene || "");
+        const sceneLbl = document.createElement("span");
+        sceneLbl.textContent = formatUsageSceneLabel(rawScene);
+        sceneLbl.title = rawScene;
+        sTdName.appendChild(sceneLbl);
+        sTdName.append(" ");
+        sTdName.appendChild(makeUsageKindBadge(sc.kind));
+
+        const models = Array.isArray(sc.models) ? sc.models : [];
+        if (models.length > 0 || rawScene) {
+          const metaLine = document.createElement("div");
+          metaLine.className = "usage-scene-models";
+          if (rawScene) {
+            const codeChip = document.createElement("span");
+            codeChip.className = "usage-model-chip mono";
+            codeChip.textContent = rawScene;
+            metaLine.appendChild(codeChip);
+          }
+          for (const m of models) {
+            const mChip = document.createElement("span");
+            mChip.className = "usage-model-chip mono";
+            mChip.textContent = String(m);
+            metaLine.appendChild(mChip);
+          }
+          sTdName.appendChild(metaLine);
+        }
+
+        const sTdReq = document.createElement("td");
+        sTdReq.className = "usage-num-col mono";
+        sTdReq.textContent = `${formatFullNumber(sc.request_count || 0)} / ${formatFullNumber(
+          sc.error_count || 0
+        )} / ${formatFullNumber(sc.local_cache_hits || 0)}`;
+
+        const sTdIn = document.createElement("td");
+        sTdIn.className = "usage-num-col mono";
+        sTdIn.textContent = formatCompactNumber(sc.input_tokens || 0);
+
+        const sTdCache = document.createElement("td");
+        sTdCache.className = "usage-num-col mono";
+        sTdCache.textContent = formatCacheHitRate(sc.cache_hit_rate);
+        applyCacheHitTierClass(sTdCache, sc.cache_hit_rate);
+
+        const sTdOut = document.createElement("td");
+        sTdOut.className = "usage-num-col mono";
+        sTdOut.textContent = formatCompactNumber(sc.output_tokens || 0);
+        if (Number(sc.reasoning_tokens || 0) > 0) {
+          const note = document.createElement("span");
+          note.className = "usage-sub-note";
+          note.textContent = `思考 ${formatCompactNumber(sc.reasoning_tokens)}`;
+          sTdOut.appendChild(note);
+        }
+
+        const sTdLat = document.createElement("td");
+        sTdLat.className = "usage-num-col mono";
+        sTdLat.textContent = formatLatencyMs(sc.avg_latency_ms);
+
+        const sTdShare = buildUsageShareCell(
+          shareByTokens ? Number(sc.total_tokens || 0) : Number(sc.request_count || 0),
+          shareDenom,
+          meta.color
+        );
+
+        subTr.append(sTdName, sTdReq, sTdIn, sTdCache, sTdOut, sTdLat, sTdShare);
+        tbody.appendChild(subTr);
+      }
+    }
+  }
+  table.appendChild(tbody);
+  els.usageAgentTable.appendChild(table);
+}
+
 function renderUsage() {
-  syncUsageFilterTabsDom();
   const data = state.usageData;
-  if (!data) return;
+  if (!data) {
+    syncUsageFilterTabsDom();
+    return;
+  }
+
+  syncUsagePersonaSelectOptions(data);
+  syncUsageFilterTabsDom();
 
   if (els.usageTimezonePill) {
     els.usageTimezonePill.textContent = `时区：${data.timezone || "Asia/Shanghai"}`;
   }
 
+  renderUsageAgentDistribution(data);
+
   const totals = data.totals || {};
   const reqCount = Number(totals.request_count || 0);
-  const successCount = Number(totals.success_count ?? Math.max(0, reqCount - Number(totals.error_count || 0)));
+  const successCount = Number(
+    totals.success_count ?? Math.max(0, reqCount - Number(totals.error_count || 0))
+  );
   const errCount = Number(totals.error_count || 0);
   const localHits = Number(totals.local_cache_hits || 0);
   const inputTokens = Number(totals.input_tokens || 0);
   const cachedTokens = Number(totals.cached_tokens || 0);
+  const uncachedTokens = Math.max(0, inputTokens - cachedTokens);
   const outputTokens = Number(totals.output_tokens || 0);
   const reasoningTokens = Number(totals.reasoning_tokens || 0);
   const totalTokens = Number(totals.total_tokens || 0);
@@ -7255,6 +7930,19 @@ function renderUsage() {
     }
     outSubParts.push(`平均耗时 ${formatLatencyMs(avgLatency)}`);
 
+    const cacheTier = classifyCacheHitTier(totals.cache_hit_rate);
+    const cacheBadgeCls =
+      cacheTier === "high"
+        ? "persona-badge badge-success"
+        : cacheTier === "mid"
+          ? "persona-badge persona-badge-accent"
+          : cacheTier === "low"
+            ? "persona-badge persona-badge-warning"
+            : "persona-badge";
+    const scopeHint = `${getUsagePersonaScopeLabel(data)} · ${
+      state.usageAgent === "all" ? "全部 Agent" : formatUsageAgentLabel(state.usageAgent)
+    }`;
+
     const cards = [
       {
         title: "总请求数",
@@ -7272,18 +7960,33 @@ function renderUsage() {
         badge: `总计 ${formatCompactNumber(totalTokens)}`,
         badgeCls: "persona-badge persona-badge-accent",
         value: formatCompactNumber(inputTokens),
-        valueTitle: `${formatFullNumber(inputTokens)} Input Tokens`,
-        sub: `完整计数 ${formatFullNumber(inputTokens)} · 占总 Token ${
-          totalTokens > 0 ? `${((inputTokens / totalTokens) * 100).toFixed(1)}%` : "—"
-        }`,
+        valueTitle: `缓存命中 ${formatFullNumber(cachedTokens)} + 新输入 ${formatFullNumber(uncachedTokens)}`,
+        sub: `缓存命中 ${formatCompactNumber(cachedTokens)} + 新输入 ${formatCompactNumber(
+          uncachedTokens
+        )}`,
       },
       {
         title: "Prompt 缓存命中率",
-        badge: "Cache Hit",
-        badgeCls: "persona-badge badge-success",
+        badge:
+          cacheTier === "high"
+            ? "高命中"
+            : cacheTier === "mid"
+              ? "中等"
+              : cacheTier === "low"
+                ? "偏低"
+                : "Cache Hit",
+        badgeCls: cacheBadgeCls,
         value: formatCacheHitRate(totals.cache_hit_rate),
+        valueCls:
+          cacheTier === "high"
+            ? "usage-cache-tier-high"
+            : cacheTier === "mid"
+              ? "usage-cache-tier-mid"
+              : cacheTier === "low"
+                ? "usage-cache-tier-low"
+                : "",
         valueTitle: `已命中缓存 ${formatFullNumber(cachedTokens)} / 输入 ${formatFullNumber(inputTokens)} Tokens`,
-        sub: `命中缓存 ${formatCompactNumber(cachedTokens)} Tokens（${formatFullNumber(cachedTokens)}）`,
+        sub: `范围：${scopeHint}`,
       },
       {
         title: "总输出 Token",
@@ -7309,7 +8012,7 @@ function renderUsage() {
       head.append(titleEl, makeDiaryBadge(c.badge, c.badgeCls));
 
       const valEl = document.createElement("div");
-      valEl.className = "kpi-value mono";
+      valEl.className = `kpi-value mono${c.valueCls ? ` ${c.valueCls}` : ""}`;
       valEl.textContent = c.value;
       if (c.valueTitle) valEl.title = c.valueTitle;
 
@@ -7323,82 +8026,15 @@ function renderUsage() {
     els.usageKpiGrid.appendChild(frag);
   }
 
-  if (els.usageTrendChart) {
-    els.usageTrendChart.textContent = "";
-    const series = Array.isArray(data.series) ? data.series : [];
-    const maxTokens = series.reduce((m, pt) => Math.max(m, Number(pt?.total_tokens || 0)), 0);
-    const maxReqs = series.reduce((m, pt) => Math.max(m, Number(pt?.request_count || 0)), 0);
-    const maxHits = series.reduce((m, pt) => Math.max(m, Number(pt?.local_cache_hits || 0)), 0);
-    const useTokens = maxTokens > 0;
-    const useReqs = !useTokens && maxReqs > 0;
-    const maxVal = useTokens ? maxTokens : useReqs ? maxReqs : maxHits;
+  renderUsageTrendChart(data);
 
-    if (els.usageChartMetricPill) {
-      els.usageChartMetricPill.textContent = useTokens
-        ? "按总 Token"
-        : useReqs
-          ? "按请求数"
-          : "按本地缓存省调";
-    }
-
-    if (series.length === 0 || maxVal <= 0) {
-      const empty = document.createElement("div");
-      empty.className = "usage-empty";
-      empty.textContent = "当前时间窗与筛选条件下暂无用量趋势数据。";
-      els.usageTrendChart.appendChild(empty);
-    } else {
-      const barsWrap = document.createElement("div");
-      barsWrap.className = "usage-chart-bars";
-      const step = series.length > 20 ? 3 : series.length > 12 ? 2 : 1;
-
-      for (let i = 0; i < series.length; i += 1) {
-        const pt = series[i] || {};
-        const ptTokens = Number(pt.total_tokens || 0);
-        const ptReqs = Number(pt.request_count || 0);
-        const ptErrs = Number(pt.error_count || 0);
-        const ptHits = Number(pt.local_cache_hits || 0);
-        const ptIn = Number(pt.input_tokens || 0);
-        const ptCached = Number(pt.cached_tokens || 0);
-        const ptOut = Number(pt.output_tokens || 0);
-        const metricVal = useTokens ? ptTokens : useReqs ? ptReqs : ptHits;
-        const pct = maxVal > 0 ? Math.round((metricVal / maxVal) * 100) : 0;
-
-        const col = document.createElement("div");
-        col.className = "usage-bar-col";
-        const tipLines = [
-          `时段：${pt.label || "--"}`,
-          `请求：${formatFullNumber(ptReqs)}（失败 ${formatFullNumber(ptErrs)}${
-            ptHits > 0 ? `，省调 ${formatFullNumber(ptHits)}` : ""
-          }）`,
-          `输入：${formatFullNumber(ptIn)}（缓存命中 ${formatFullNumber(ptCached)}）`,
-          `输出：${formatFullNumber(ptOut)}`,
-          `总计：${formatFullNumber(ptTokens)} Tokens`,
-        ];
-        col.title = tipLines.join("\n");
-
-        const track = document.createElement("div");
-        track.className = "usage-bar-track";
-        const fill = document.createElement("div");
-        fill.className = metricVal > 0 ? "usage-bar-fill" : "usage-bar-fill is-zero";
-        fill.style.height = metricVal > 0 ? `${Math.max(4, pct)}%` : "2px";
-        track.appendChild(fill);
-
-        const lbl = document.createElement("span");
-        lbl.className = "usage-bar-label mono";
-        const showLabel = i === 0 || i === series.length - 1 || i % step === 0;
-        lbl.textContent = showLabel ? String(pt.label || "") : "";
-
-        col.append(track, lbl);
-        barsWrap.appendChild(col);
-      }
-      els.usageTrendChart.appendChild(barsWrap);
-    }
-  }
-
-  const byModel = Array.isArray(data.by_model) ? data.by_model : [];
   const shareByTokens = totalTokens > 0;
   const shareDenom = shareByTokens ? totalTokens : reqCount;
 
+  renderUsagePersonaTable(data);
+  renderUsageAgentTable(data, shareByTokens, shareDenom);
+
+  const byModel = Array.isArray(data.by_model) ? data.by_model : [];
   if (els.usageModelCount) {
     els.usageModelCount.textContent = `${byModel.length} 项`;
   }
@@ -7460,6 +8096,7 @@ function renderUsage() {
         const tdCache = document.createElement("td");
         tdCache.className = "usage-num-col mono";
         tdCache.textContent = formatCacheHitRate(row.cache_hit_rate);
+        applyCacheHitTierClass(tdCache, row.cache_hit_rate);
         if (Number(row.cached_tokens || 0) > 0) {
           tdCache.title = `缓存命中 ${formatFullNumber(row.cached_tokens)} Tokens`;
         }
@@ -7491,107 +8128,6 @@ function renderUsage() {
       els.usageModelTable.appendChild(table);
     }
   }
-
-  const byScene = Array.isArray(data.by_scene) ? data.by_scene : [];
-  if (els.usageSceneCount) {
-    els.usageSceneCount.textContent = `${byScene.length} 项`;
-  }
-  if (els.usageSceneTable) {
-    els.usageSceneTable.textContent = "";
-    if (byScene.length === 0) {
-      const empty = document.createElement("div");
-      empty.className = "usage-empty";
-      empty.textContent = "暂无按场景拆分记录。";
-      els.usageSceneTable.appendChild(empty);
-    } else {
-      const table = document.createElement("table");
-      table.className = "usage-table";
-      const thead = document.createElement("thead");
-      const headRow = document.createElement("tr");
-      for (const [label, num] of [
-        ["场景", false],
-        ["类型", false],
-        ["请求 / 失败 / 省调", true],
-        ["输入 Token", true],
-        ["缓存命中率", true],
-        ["输出 Token", true],
-        ["平均耗时", true],
-        [shareByTokens ? "Token 占比" : "请求占比", false],
-      ]) {
-        const th = document.createElement("th");
-        th.textContent = label;
-        if (num) th.className = "usage-num-col";
-        headRow.appendChild(th);
-      }
-      thead.appendChild(headRow);
-      table.appendChild(thead);
-
-      const tbody = document.createElement("tbody");
-      for (const row of byScene) {
-        const tr = document.createElement("tr");
-
-        const tdScene = document.createElement("td");
-        const rawScene = String(row.scene || "");
-        const sceneLabel = formatUsageSceneLabel(rawScene);
-        const sceneMain = document.createElement("span");
-        sceneMain.textContent = sceneLabel;
-        sceneMain.title = rawScene;
-        tdScene.appendChild(sceneMain);
-        if (sceneLabel !== rawScene && rawScene) {
-          const codeSub = document.createElement("span");
-          codeSub.className = "usage-sub-note mono";
-          codeSub.textContent = rawScene;
-          tdScene.appendChild(codeSub);
-        }
-
-        const tdKind = document.createElement("td");
-        tdKind.appendChild(makeUsageKindBadge(row.kind));
-
-        const tdReq = document.createElement("td");
-        tdReq.className = "usage-num-col mono";
-        tdReq.textContent = `${formatFullNumber(row.request_count || 0)} / ${formatFullNumber(
-          row.error_count || 0
-        )} / ${formatFullNumber(row.local_cache_hits || 0)}`;
-
-        const tdIn = document.createElement("td");
-        tdIn.className = "usage-num-col mono";
-        tdIn.textContent = formatCompactNumber(row.input_tokens || 0);
-        tdIn.title = `${formatFullNumber(row.input_tokens || 0)} Input Tokens`;
-
-        const tdCache = document.createElement("td");
-        tdCache.className = "usage-num-col mono";
-        tdCache.textContent = formatCacheHitRate(row.cache_hit_rate);
-        if (Number(row.cached_tokens || 0) > 0) {
-          tdCache.title = `缓存命中 ${formatFullNumber(row.cached_tokens)} Tokens`;
-        }
-
-        const tdOut = document.createElement("td");
-        tdOut.className = "usage-num-col mono";
-        tdOut.textContent = formatCompactNumber(row.output_tokens || 0);
-        tdOut.title = `${formatFullNumber(row.output_tokens || 0)} Output Tokens`;
-        if (Number(row.reasoning_tokens || 0) > 0) {
-          const note = document.createElement("span");
-          note.className = "usage-sub-note";
-          note.textContent = `思考 ${formatCompactNumber(row.reasoning_tokens)}`;
-          tdOut.appendChild(note);
-        }
-
-        const tdLat = document.createElement("td");
-        tdLat.className = "usage-num-col mono";
-        tdLat.textContent = formatLatencyMs(row.avg_latency_ms);
-
-        const tdShare = buildUsageShareCell(
-          shareByTokens ? Number(row.total_tokens || 0) : Number(row.request_count || 0),
-          shareDenom
-        );
-
-        tr.append(tdScene, tdKind, tdReq, tdIn, tdCache, tdOut, tdLat, tdShare);
-        tbody.appendChild(tr);
-      }
-      table.appendChild(tbody);
-      els.usageSceneTable.appendChild(table);
-    }
-  }
 }
 
 async function loadUsage() {
@@ -7605,6 +8141,8 @@ async function loadUsage() {
   const params = new URLSearchParams();
   params.set("window", state.usageWindow || "today");
   params.set("kind", state.usageKind || "all");
+  params.set("agent", state.usageAgent || "all");
+  params.set("persona", state.usagePersona || "all");
   try {
     const res = await apiFetch(`/api/usage?${params.toString()}`);
     if (reqSeq !== state.usageReqSeq) return;
@@ -14713,6 +15251,95 @@ function bindEvents() {
       if (!nextKind || nextKind === state.usageKind) return;
       state.usageKind = nextKind;
       void loadUsage();
+    });
+  }
+  if (els.usageAgentTabs) {
+    els.usageAgentTabs.addEventListener("click", (ev) => {
+      const target = ev.target instanceof Element ? ev.target : null;
+      const btn = target ? target.closest("[data-usage-agent]") : null;
+      if (!btn) return;
+      const nextAgent = btn.getAttribute("data-usage-agent");
+      if (!nextAgent || nextAgent === state.usageAgent) return;
+      state.usageAgent = nextAgent;
+      void loadUsage();
+    });
+  }
+  if (els.usagePersonaSelect) {
+    els.usagePersonaSelect.addEventListener("change", () => {
+      const nextPersona = els.usagePersonaSelect.value || "all";
+      if (nextPersona === state.usagePersona) return;
+      state.usagePersona = nextPersona;
+      void loadUsage();
+    });
+  }
+  if (els.usageChartModeTabs) {
+    els.usageChartModeTabs.addEventListener("click", (ev) => {
+      const target = ev.target instanceof Element ? ev.target : null;
+      const btn = target ? target.closest("[data-usage-chart-mode]") : null;
+      if (!btn) return;
+      const nextMode = btn.getAttribute("data-usage-chart-mode");
+      if (!nextMode || nextMode === state.usageChartMode) return;
+      state.usageChartMode = nextMode;
+      syncUsageFilterTabsDom();
+      if (state.usageData) renderUsageTrendChart(state.usageData);
+    });
+  }
+  const onUsageAgentToggleClick = (ev) => {
+    const target = ev.target instanceof Element ? ev.target : null;
+    const btn = target ? target.closest("[data-usage-agent-toggle]") : null;
+    if (!btn) return;
+    const ag = btn.getAttribute("data-usage-agent-toggle");
+    if (!ag) return;
+    state.usageAgent = state.usageAgent === ag ? "all" : ag;
+    void loadUsage();
+  };
+  if (els.usageAgentDistBar) {
+    els.usageAgentDistBar.addEventListener("click", onUsageAgentToggleClick);
+  }
+  if (els.usageAgentDistLegend) {
+    els.usageAgentDistLegend.addEventListener("click", onUsageAgentToggleClick);
+  }
+  if (els.usagePersonaTable) {
+    els.usagePersonaTable.addEventListener("click", (ev) => {
+      const target = ev.target instanceof Element ? ev.target : null;
+      const row = target ? target.closest("[data-usage-persona-row]") : null;
+      if (!row) return;
+      const val = row.getAttribute("data-usage-persona-row");
+      if (!val) return;
+      state.usagePersona = state.usagePersona === val ? "all" : val;
+      void loadUsage();
+    });
+  }
+  if (els.usageAgentTable) {
+    els.usageAgentTable.addEventListener("click", (ev) => {
+      const target = ev.target instanceof Element ? ev.target : null;
+      const filterBtn = target ? target.closest("[data-usage-agent-filter]") : null;
+      if (filterBtn) {
+        const ag = filterBtn.getAttribute("data-usage-agent-filter");
+        if (!ag) return;
+        state.usageAgent = state.usageAgent === ag ? "all" : ag;
+        void loadUsage();
+        return;
+      }
+      const expandEl = target ? target.closest("[data-usage-agent-expand]") : null;
+      if (!expandEl) return;
+      const ag = expandEl.getAttribute("data-usage-agent-expand");
+      if (!ag) return;
+      if (state.usageExpandedAgents.has(ag)) {
+        state.usageExpandedAgents.delete(ag);
+      } else {
+        state.usageExpandedAgents.add(ag);
+      }
+      if (state.usageData) {
+        const totals = state.usageData.totals || {};
+        const totalTokens = Number(totals.total_tokens || 0);
+        const reqCount = Number(totals.request_count || 0);
+        renderUsageAgentTable(
+          state.usageData,
+          totalTokens > 0,
+          totalTokens > 0 ? totalTokens : reqCount
+        );
+      }
     });
   }
   if (els.btnChatsRefresh) {
