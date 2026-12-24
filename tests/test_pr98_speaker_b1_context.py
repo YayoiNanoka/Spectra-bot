@@ -205,6 +205,14 @@ async def test_group_speaker_name_format_and_collision_disambiguation(
         )
         await msg_store.append_message(
             group_id="g_col",
+            user_id="200011",
+            sender_name="小明",
+            role="user",
+            content="我是11号小明再说一句",
+            created_at=ts,
+        )
+        await msg_store.append_message(
+            group_id="g_col",
             user_id="301299",
             sender_name="阿强",
             role="user",
@@ -217,6 +225,14 @@ async def test_group_speaker_name_format_and_collision_disambiguation(
             sender_name="阿强",
             role="user",
             content="后两位都是99之B",
+            created_at=ts,
+        )
+        await msg_store.append_message(
+            group_id="g_col",
+            user_id="301299",
+            sender_name="阿强",
+            role="user",
+            content="后两位都是99之A再说一句",
             created_at=ts,
         )
         m_last = await msg_store.append_message(
@@ -253,10 +269,12 @@ async def test_group_speaker_name_format_and_collision_disambiguation(
         lines = built[1]["content"].splitlines()
         assert lines == [
             "[14:22] 独行侠: 大家好",
-            "[14:22] 小明#11: 我是11号小明",
+            "[14:22] 小明: 我是11号小明",
             "[14:22] 小明#22: 我是22号小明",
-            "[14:22] 阿强#1299: 后两位都是99之A",
+            "[14:22] 小明#11: 我是11号小明再说一句",
+            "[14:22] 阿强: 后两位都是99之A",
             "[14:22] 阿强#3499: 后两位都是99之B",
+            "[14:22] 阿强#1299: 后两位都是99之A再说一句",
             "[14:22] 小陈#77: 群里还有另一个小陈在画像里",
         ]
 

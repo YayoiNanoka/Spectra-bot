@@ -3207,6 +3207,7 @@ class SpectraBot:
                 user_id=None if decision.group_id is not None else decision.user_id,
             )
             dir_target_sender: str | None = None
+            dir_target_user_id: str | None = None
             dir_target_seq: int | None = None
             dir_target_db_id: int | None = None
             dir_target_timestamp: int | None = None
@@ -3232,6 +3233,11 @@ class SpectraBot:
                     str(trec.sender_name).strip()
                     if trec is not None and str(trec.sender_name or "").strip()
                     else str(t_msg.sender_name or "").strip() or None
+                )
+                dir_target_user_id = (
+                    str(trec.user_id).strip()
+                    if trec is not None and str(trec.user_id or "").strip()
+                    else str(t_msg.user_id or "").strip() or None
                 )
                 dir_target_seq = (
                     trec.group_seq
@@ -3716,37 +3722,47 @@ class SpectraBot:
                             prob = self._config.stickers.prompt_nudge_probability
                             if prob >= 1.0 or (prob > 0.0 and self._rand_fn() < prob):
                                 sticker_nudge = True
-                dynamic_reminder = format_director_dynamic_reminder(
-                    timestamp=batch_ts,
-                    tz=ZoneInfo(self._config.session.timezone),
-                    tz_name=self._config.session.timezone,
-                    include_datetime=self._config.session.datetime_system_prompt,
-                    newcomer_profiles_text=dir_newcomer_text,
-                    jargon_text=dir_jargon_text,
-                    unmute_text=dir_unmute_text,
-                    active_topics=dir_active_topics,
-                    target_topic_id=dir_target_topic_id,
-                    target_sender=dir_target_sender,
-                    target_seq=dir_target_seq,
-                    target_timestamp=dir_target_timestamp,
-                    reply_brief=dir_reply_brief,
-                    recalled_memories=filtered_recalled_memories,
-                    reply_kind=reply_kind,
-                    mentioned_other_names=(
-                        director_ctx.get("mentioned_other_names", ())
-                        if director_ctx is not None
-                        else ()
-                    ),
-                    active_other_bots=(
-                        director_ctx.get("active_other_bots", ())
-                        if director_ctx is not None
-                        else ()
-                    ),
-                    director_degraded=(
-                        bool(dir_res.degraded) if dir_res is not None else False
-                    ),
-                    sticker_nudge=sticker_nudge,
-                )
+
+                def _build_dynamic_reminder(
+                    resolve_speaker: Callable[[Any, Any], str],
+                ) -> str:
+                    resolved_target = (
+                        resolve_speaker(dir_target_sender, dir_target_user_id)
+                        if dir_target_sender
+                        else None
+                    )
+                    return format_director_dynamic_reminder(
+                        timestamp=batch_ts,
+                        tz=ZoneInfo(self._config.session.timezone),
+                        tz_name=self._config.session.timezone,
+                        include_datetime=self._config.session.datetime_system_prompt,
+                        newcomer_profiles_text=dir_newcomer_text,
+                        jargon_text=dir_jargon_text,
+                        unmute_text=dir_unmute_text,
+                        active_topics=dir_active_topics,
+                        target_topic_id=dir_target_topic_id,
+                        target_sender=resolved_target,
+                        target_seq=dir_target_seq,
+                        target_timestamp=dir_target_timestamp,
+                        reply_brief=dir_reply_brief,
+                        recalled_memories=filtered_recalled_memories,
+                        reply_kind=reply_kind,
+                        mentioned_other_names=(
+                            director_ctx.get("mentioned_other_names", ())
+                            if director_ctx is not None
+                            else ()
+                        ),
+                        active_other_bots=(
+                            director_ctx.get("active_other_bots", ())
+                            if director_ctx is not None
+                            else ()
+                        ),
+                        director_degraded=(
+                            bool(dir_res.degraded) if dir_res is not None else False
+                        ),
+                        sticker_nudge=sticker_nudge,
+                    )
+
                 context_messages = (
                     await self._session_store.build_director_group_messages(
                         session=active_session,
@@ -3754,7 +3770,7 @@ class SpectraBot:
                         system_prompt=effective_system_prompt,
                         begin_dialogs=persona.begin_dialogs,
                         up_to_id=up_to_id,
-                        dynamic_reminder=dynamic_reminder,
+                        dynamic_reminder=_build_dynamic_reminder,
                         fallback_batch=decision.messages,
                         include_dry_run=session_dry_run,
                     )

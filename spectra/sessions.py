@@ -388,65 +388,48 @@ _PROFILE_SNAPSHOT_MEMBER_RE = re.compile(
 )
 
 
-def _build_group_speaker_name_map(
-    rows: Sequence[MessageRecord],
-    *,
-    profile_snapshot: str = "",
-    fallback_batch: Sequence[Any] = (),
-) -> dict[tuple[str, str], str]:
-    """Build collision-aware display labels for group Speaker messages.
+class _GroupSpeakerNameTracker:
+    """Causally tracks seen ``(casefold_name -> user_ids)`` in chronological order.
 
-    Non-colliding members render as ``昵称``. When two or more distinct
-    ``user_id`` values share the same case-folded nickname (across the current
-    window, ``fallback_batch``, or ``profile_snapshot``), only those colliding
-    members receive the shortest deterministic suffix (``#last2``, ``#last4``,
-    or full ``#user_id``).
+    Prefix-cache invariant: a message's rendered speaker label depends ONLY on
+    the frozen ``profile_snapshot`` and messages at or before its own position,
+    so a later colliding speaker never retroactively rewrites earlier turns.
     """
-    name_to_uids: dict[str, set[str]] = {}
 
-    def _register(raw_name: Any, raw_uid: Any) -> None:
+    def __init__(self, profile_snapshot: str = "") -> None:
+        self._seen: dict[str, set[str]] = {}
+        if profile_snapshot:
+            for match in _PROFILE_SNAPSHOT_MEMBER_RE.finditer(profile_snapshot):
+                self._register(match.group(1), match.group(2))
+
+    def _register(self, raw_name: Any, raw_uid: Any) -> None:
         name = str(raw_name or "").strip()
         uid = str(raw_uid or "").strip()
         if name and uid:
-            name_to_uids.setdefault(name.casefold(), set()).add(uid)
+            self._seen.setdefault(name.casefold(), set()).add(uid)
 
-    if profile_snapshot:
-        for match in _PROFILE_SNAPSHOT_MEMBER_RE.finditer(profile_snapshot):
-            _register(match.group(1), match.group(2))
-
-    for rec in rows:
-        if rec.role == "user":
-            _register(rec.sender_name, rec.user_id)
-
-    for msg in fallback_batch:
-        _register(getattr(msg, "sender_name", ""), getattr(msg, "user_id", ""))
-
-    labels: dict[tuple[str, str], str] = {}
-    for norm_name, uids in name_to_uids.items():
-        if len(uids) <= 1:
-            continue
+    def _suffix_for(self, clean_name: str, clean_uid: str) -> str:
+        if not clean_name or not clean_uid:
+            return ""
+        uids = self._seen.get(clean_name.casefold())
+        if not uids or len(uids) <= 1 or clean_uid not in uids:
+            return ""
         if len({u[-2:] for u in uids}) == len(uids):
-            for u in uids:
-                labels[(norm_name, u)] = f"#{u[-2:]}"
-        elif len({u[-4:] for u in uids}) == len(uids):
-            for u in uids:
-                labels[(norm_name, u)] = f"#{u[-4:]}"
-        else:
-            for u in uids:
-                labels[(norm_name, u)] = f"#{u}"
-    return labels
+            return f"#{clean_uid[-2:]}"
+        if len({u[-4:] for u in uids}) == len(uids):
+            return f"#{clean_uid[-4:]}"
+        return f"#{clean_uid}"
 
-
-def _resolve_group_speaker_label(
-    sender_name: Any,
-    user_id: Any,
-    collision_suffixes: Mapping[tuple[str, str], str],
-) -> str:
-    """Resolve a Speaker line's sender label using ``collision_suffixes``."""
-    clean_uid = str(user_id or "").strip()
-    clean_name = str(sender_name or "").strip() or clean_uid or "群友"
-    suffix = collision_suffixes.get((clean_name.casefold(), clean_uid), "")
-    return f"{clean_name}{suffix}"
+    def resolve(self, sender_name: Any, user_id: Any) -> str:
+        """Register ``(sender_name, user_id)`` and return its display label."""
+        raw_name = str(sender_name or "").strip()
+        clean_uid = str(user_id or "").strip()
+        if not raw_name:
+            return clean_uid or "群友"
+        if clean_uid:
+            self._register(raw_name, clean_uid)
+        suffix = self._suffix_for(raw_name, clean_uid)
+        return f"{raw_name}{suffix}"
 
 
 _REPLY_INTENT_LABELS: dict[str, str] = {
@@ -2882,7 +2865,7 @@ class SessionStore:
         self,
         rec: MessageRecord,
         *,
-        collision_suffixes: Mapping[tuple[str, str], str],
+        speaker_tracker: _GroupSpeakerNameTracker,
         seen_image_hashes: dict[str, str] | None = None,
     ) -> str:
         """Format a group Speaker user message as ``[HH:MM] 昵称: 内容``."""
@@ -2898,16 +2881,14 @@ class SessionStore:
             seen_image_hashes=seen_image_hashes,
         )
         hh_mm = datetime.fromtimestamp(rec.created_at, tz=self._tz).strftime("%H:%M")
-        label = _resolve_group_speaker_label(
-            rec.sender_name, rec.user_id, collision_suffixes
-        )
+        label = speaker_tracker.resolve(rec.sender_name, rec.user_id)
         return f"[{hh_mm}] {label}: {content}"
 
     def _format_group_speaker_fallback_batch(
         self,
         messages: Sequence[Any],
         *,
-        collision_suffixes: Mapping[tuple[str, str], str],
+        speaker_tracker: _GroupSpeakerNameTracker,
     ) -> str:
         """Format an inbound group fallback batch in Speaker style."""
         lines: list[str] = []
@@ -2918,10 +2899,9 @@ class SessionStore:
             hh_mm = datetime.fromtimestamp(int(msg.timestamp), tz=self._tz).strftime(
                 "%H:%M"
             )
-            label = _resolve_group_speaker_label(
+            label = speaker_tracker.resolve(
                 getattr(msg, "sender_name", ""),
                 getattr(msg, "user_id", ""),
-                collision_suffixes,
             )
             lines.append(f"[{hh_mm}] {label}: {content}")
         return "\n".join(lines)
@@ -2934,7 +2914,7 @@ class SessionStore:
         system_prompt: str,
         begin_dialogs: Sequence[str] = (),
         up_to_id: int | None = None,
-        dynamic_reminder: str = "",
+        dynamic_reminder: str | Callable[[Callable[[Any, Any], str]], str] = "",
         fallback_batch: Sequence[Any] = (),
         include_dry_run: bool = False,
     ) -> list[dict[str, Any]]:
@@ -2964,10 +2944,8 @@ class SessionStore:
             include_later_assistant=True,
             include_dry_run=include_dry_run,
         )
-        collision_suffixes = _build_group_speaker_name_map(
-            rows,
-            profile_snapshot=session.profile_snapshot,
-            fallback_batch=fallback_batch,
+        speaker_tracker = _GroupSpeakerNameTracker(
+            profile_snapshot=session.profile_snapshot
         )
         seen_image_hashes: dict[str, str] = {}
         for rec in rows:
@@ -2980,7 +2958,7 @@ class SessionStore:
                     continue
                 formatted = self._format_group_speaker_message(
                     rec,
-                    collision_suffixes=collision_suffixes,
+                    speaker_tracker=speaker_tracker,
                     seen_image_hashes=seen_image_hashes,
                 )
             if len(messages) > prefix_len and messages[-1]["role"] == rec.role:
@@ -2991,10 +2969,15 @@ class SessionStore:
         if len(messages) == prefix_len and fallback_batch:
             if fb := self._format_group_speaker_fallback_batch(
                 fallback_batch,
-                collision_suffixes=collision_suffixes,
+                speaker_tracker=speaker_tracker,
             ):
                 messages.append({"role": "user", "content": fb})
-        reminder = dynamic_reminder.strip()
+        raw_reminder = (
+            dynamic_reminder(speaker_tracker.resolve)
+            if callable(dynamic_reminder)
+            else dynamic_reminder
+        )
+        reminder = raw_reminder.strip()
         if len(messages) > prefix_len and messages[-1].get("role") == "assistant":
             trailing = reminder or (
                 "<system-reminder>\n"
