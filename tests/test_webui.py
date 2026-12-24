@@ -142,6 +142,7 @@ async def test_meta_is_public_and_never_leaks_secrets(tmp_path: Path) -> None:
         "auth_required": True,
         "authenticated": True,
         "bot_running": True,
+        "config_corrupted": False,
     }
     assert isinstance(authed_data["version"], str) and authed_data["version"]
 
@@ -202,7 +203,8 @@ async def test_schema_defaults_and_missing_config_behavior(tmp_path: Path) -> No
 
     schema_resp = await client.get("/api/config/schema")
     assert schema_resp.status_code == 200
-    assert schema_resp.headers["Cache-Control"] == "no-store"
+    assert schema_resp.headers["Cache-Control"] == "private, no-cache"
+    assert schema_resp.headers.get("ETag")
     schema = await schema_resp.get_json()
     assert schema == AppConfig.model_json_schema()
     assert "webui" in schema["properties"]
@@ -223,7 +225,8 @@ async def test_schema_defaults_and_missing_config_behavior(tmp_path: Path) -> No
 
     defaults_resp = await client.get("/api/config/defaults")
     assert defaults_resp.status_code == 200
-    assert defaults_resp.headers["Cache-Control"] == "no-store"
+    assert defaults_resp.headers["Cache-Control"] == "private, no-cache"
+    assert defaults_resp.headers.get("ETag")
     assert await defaults_resp.get_json() == AppConfig().model_dump(mode="json")
 
     cfg_resp = await client.get("/api/config")

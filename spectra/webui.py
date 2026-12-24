@@ -26,6 +26,7 @@ from urllib.parse import urljoin, urlsplit
 from zoneinfo import ZoneInfo
 
 import httpx
+from brotli_asgi import BrotliMiddleware
 from hypercorn.asyncio import serve as hypercorn_serve
 from hypercorn.config import Config as HypercornConfig
 from hypercorn.config import Sockets
@@ -142,6 +143,159 @@ _STATIC_ASSETS: dict[str, tuple[str, str]] = {
     "webui.css": ("webui.css", "text/css; charset=utf-8"),
     "webui.js": ("webui.js", "text/javascript; charset=utf-8"),
 }
+_COMPRESSION_EXCLUDED_HANDLERS: list[str] = [
+    r"^/api/stickers/\d+/image$",
+    r"^/api/media/",
+    r"^/api/avatar/",
+    r"^/api/napcat/qrcode/image$",
+]
+_ETAG_TOKEN_RE = re.compile(r'\*|(?:W/)?"[^"]*"')
+_STATIC_IMMUTABLE_CACHE_CONTROL = "public, max-age=31536000, immutable"
+_STATIC_REVALIDATE_CACHE_CONTROL = "public, max-age=0, must-revalidate"
+
+
+@dataclass(frozen=True, slots=True)
+class _StaticAssetEntry:
+    data: bytes
+    content_type: str
+    version_hash: str
+    etag: str
+
+
+class _DedupeVaryASGI:
+    """Deduplicate comma-separated ``Vary`` tokens added by downstream middleware."""
+
+    def __init__(self, app: Callable[..., Awaitable[None]]) -> None:
+        self.app = app
+
+    async def __call__(
+        self,
+        scope: dict[str, Any],
+        receive: Callable[[], Awaitable[dict[str, Any]]],
+        send: Callable[[dict[str, Any]], Awaitable[None]],
+    ) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        async def _wrapped_send(message: dict[str, Any]) -> None:
+            if message.get("type") == "http.response.start":
+                raw_headers = message.get("headers")
+                if raw_headers:
+                    vary_tokens: list[str] = []
+                    seen_lower: set[str] = set()
+                    other_headers: list[tuple[bytes, bytes]] = []
+                    has_vary = False
+                    for k, v in raw_headers:
+                        if k.lower() == b"vary":
+                            has_vary = True
+                            for part in v.decode("latin-1").split(","):
+                                token = part.strip()
+                                low = token.lower()
+                                if token and low not in seen_lower:
+                                    seen_lower.add(low)
+                                    vary_tokens.append(token)
+                        else:
+                            other_headers.append((k, v))
+                    if has_vary:
+                        other_headers.append(
+                            (b"vary", ", ".join(vary_tokens).encode("latin-1"))
+                        )
+                        message = {**message, "headers": other_headers}
+            await send(message)
+
+        await self.app(scope, receive, _wrapped_send)
+
+
+class _CoalesceBodyASGI:
+    """Coalesce Quart's trailing empty body chunk so ASGI compression sees full bodies.
+
+    Quart emits ``(body, more_body=True)`` followed by ``(b"", more_body=False)``
+    even for small, empty, and ``304 Not Modified`` responses. Coalescing that
+    two-frame pair into a single ``more_body=False`` frame lets ``BrotliMiddleware``
+    honor ``minimum_size``, skip ``304``/small responses, and emit exact
+    ``Content-Length`` headers without buffering genuine multi-chunk streams.
+    """
+
+    def __init__(self, app: Callable[..., Awaitable[None]]) -> None:
+        self.app = app
+
+    async def __call__(
+        self,
+        scope: dict[str, Any],
+        receive: Callable[[], Awaitable[dict[str, Any]]],
+        send: Callable[[dict[str, Any]], Awaitable[None]],
+    ) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        start_msg: dict[str, Any] | None = None
+        pending_body: bytes | None = None
+        passthrough = False
+
+        async def _wrapped_send(message: dict[str, Any]) -> None:
+            nonlocal start_msg, pending_body, passthrough
+            if passthrough:
+                await send(message)
+                return
+            msg_type = message.get("type")
+            if msg_type == "http.response.start":
+                start_msg = message
+                return
+            if msg_type == "http.response.body":
+                body = message.get("body", b"")
+                more_body = bool(message.get("more_body", False))
+                if pending_body is None:
+                    if not more_body:
+                        passthrough = True
+                        if start_msg is not None:
+                            await send(start_msg)
+                        await send(message)
+                    else:
+                        pending_body = body
+                elif not more_body and not body:
+                    passthrough = True
+                    if start_msg is not None:
+                        await send(start_msg)
+                    await send(
+                        {
+                            "type": "http.response.body",
+                            "body": pending_body,
+                            "more_body": False,
+                        }
+                    )
+                else:
+                    passthrough = True
+                    if start_msg is not None:
+                        await send(start_msg)
+                    await send(
+                        {
+                            "type": "http.response.body",
+                            "body": pending_body,
+                            "more_body": True,
+                        }
+                    )
+                    await send(message)
+                return
+            await send(message)
+
+        await self.app(scope, receive, _wrapped_send)
+        if not passthrough and start_msg is not None:
+            await send(start_msg)
+            if pending_body is not None:
+                await send(
+                    {
+                        "type": "http.response.body",
+                        "body": pending_body,
+                        "more_body": False,
+                    }
+                )
+
+
+_STATIC_ASSET_CACHE: dict[str, _StaticAssetEntry] = {}
+_CACHED_SCHEMA_PAYLOAD: tuple[bytes, str] | None = None
+_CACHED_DEFAULTS_PAYLOAD: tuple[bytes, str] | None = None
 _AVATAR_CACHE_MAX_SIZE = 256
 _CHAR_KB_VALID_STATUSES: frozenset[str] = frozenset(
     {"active", "pending_review", "disabled"}
@@ -507,14 +661,125 @@ def _format_http_url(host: str, port: int) -> str:
     return f"http://{_format_bind_address(host, port)}"
 
 
-def _load_static_asset(filename: str) -> tuple[bytes, str] | None:
-    """Load an allowlisted static asset from ``spectra.static`` resources."""
+def _compute_short_hash(data: bytes) -> str:
+    """Return a 12-char lowercase SHA-256 hex digest for cache fingerprinting."""
+    return hashlib.sha256(data).hexdigest()[:12]
+
+
+def _if_none_match_matches(header_value: str | None, etag: str) -> bool:
+    """Return True when an RFC 9110 ``If-None-Match`` header matches ``etag``.
+
+    Uses weak comparison per RFC 9110 §13.1.2: supports ``*``, comma-separated
+    entity-tag lists, and ``W/`` weak ETag prefixes.
+    """
+    if not header_value:
+        return False
+    target = etag.strip()
+    if target.startswith("W/"):
+        target = target[2:].strip()
+    if not target:
+        return False
+    for token in _ETAG_TOKEN_RE.findall(header_value):
+        cleaned = token.strip()
+        if cleaned == "*":
+            return True
+        if cleaned.startswith("W/"):
+            cleaned = cleaned[2:].strip()
+        if cleaned == target:
+            return True
+    return False
+
+
+def _get_static_asset_entry(filename: str) -> _StaticAssetEntry | None:
+    """Load and cache an allowlisted static asset with its SHA-256 fingerprint."""
+    cached = _STATIC_ASSET_CACHE.get(filename)
+    if cached is not None:
+        return cached
     asset = _STATIC_ASSETS.get(filename)
     if asset is None:
         return None
     resource_name, content_type = asset
     resource = importlib.resources.files("spectra.static").joinpath(resource_name)
-    return resource.read_bytes(), content_type
+    data = resource.read_bytes()
+    if filename == "webui.html":
+        css_entry = _get_static_asset_entry("webui.css")
+        js_entry = _get_static_asset_entry("webui.js")
+        html_text = data.decode("utf-8")
+        if css_entry is not None:
+            html_text = html_text.replace(
+                'href="/static/webui.css"',
+                f'href="/static/webui.css?v={css_entry.version_hash}"',
+                1,
+            )
+        if js_entry is not None:
+            html_text = html_text.replace(
+                'src="/static/webui.js"',
+                f'src="/static/webui.js?v={js_entry.version_hash}"',
+                1,
+            )
+        data = html_text.encode("utf-8")
+    version_hash = _compute_short_hash(data)
+    entry = _StaticAssetEntry(
+        data=data,
+        content_type=content_type,
+        version_hash=version_hash,
+        etag=f'"{version_hash}"',
+    )
+    _STATIC_ASSET_CACHE[filename] = entry
+    return entry
+
+
+def _load_static_asset(filename: str) -> tuple[bytes, str] | None:
+    """Load an allowlisted static asset from ``spectra.static`` resources."""
+    entry = _get_static_asset_entry(filename)
+    if entry is None:
+        return None
+    return entry.data, entry.content_type
+
+
+def _get_cached_schema_payload() -> tuple[bytes, str]:
+    """Return process-cached JSON bytes and strong ETag for ``/api/config/schema``."""
+    global _CACHED_SCHEMA_PAYLOAD
+    if _CACHED_SCHEMA_PAYLOAD is None:
+        payload = json.dumps(
+            AppConfig.model_json_schema(),
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        _CACHED_SCHEMA_PAYLOAD = (payload, f'"{_compute_short_hash(payload)}"')
+    return _CACHED_SCHEMA_PAYLOAD
+
+
+def _get_cached_defaults_payload() -> tuple[bytes, str]:
+    """Return process-cached JSON bytes and strong ETag for ``/api/config/defaults``."""
+    global _CACHED_DEFAULTS_PAYLOAD
+    if _CACHED_DEFAULTS_PAYLOAD is None:
+        payload = json.dumps(
+            AppConfig().model_dump(mode="json"),
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        _CACHED_DEFAULTS_PAYLOAD = (payload, f'"{_compute_short_hash(payload)}"')
+    return _CACHED_DEFAULTS_PAYLOAD
+
+
+def _is_config_file_corrupted(config_path: Path) -> bool:
+    """Return True when an existing config file on disk fails parsing or validation."""
+    try:
+        if not config_path.exists():
+            return False
+        if not config_path.is_file():
+            return True
+        if config_path.stat().st_size > MAX_CONFIG_BODY_BYTES:
+            return True
+        raw_text = config_path.read_text(encoding="utf-8")
+        parsed = json.loads(raw_text, parse_constant=_reject_json_constant)
+        AppConfig.model_validate(parsed)
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, ValidationError):
+        return True
+    except OSError:
+        return False
+    return False
 
 
 def _extract_request_token() -> str:
@@ -1693,6 +1958,15 @@ def create_webui_app(
     app.config["MAX_CONTENT_LENGTH"] = max_body_bytes
     app.config["JSON_SORT_KEYS"] = False
     app.config["replay_registry"] = replay_registry
+    app.asgi_app = _DedupeVaryASGI(
+        BrotliMiddleware(
+            _CoalesceBodyASGI(app.asgi_app),
+            quality=4,
+            minimum_size=512,
+            gzip_fallback=True,
+            excluded_handlers=_COMPRESSION_EXCLUDED_HANDLERS,
+        )
+    )
 
     async def _resolve_eval_dir() -> Path:
         if explicit_eval_dir is not None:
@@ -2474,7 +2748,7 @@ def create_webui_app(
         if request.path.startswith("/api/"):
             response.headers.setdefault("Cache-Control", "no-store")
         elif request.path == "/":
-            response.headers.setdefault("Cache-Control", "no-store")
+            response.headers.setdefault("Cache-Control", "no-cache")
         else:
             response.headers.setdefault("Cache-Control", "no-cache")
         return response
@@ -2493,23 +2767,47 @@ def create_webui_app(
 
     @app.get("/")
     async def _serve_index() -> Response:
-        loaded = _load_static_asset("webui.html")
-        assert loaded is not None
-        data, content_type = loaded
+        entry = _get_static_asset_entry("webui.html")
+        assert entry is not None
+        headers = {
+            "Content-Security-Policy": _INDEX_HTML_CSP,
+            "Cache-Control": "no-cache",
+            "ETag": entry.etag,
+            "Vary": "Accept-Encoding",
+        }
+        if _if_none_match_matches(request.headers.get("If-None-Match"), entry.etag):
+            return Response(b"", status=304, headers=headers)
         return Response(
-            data,
+            entry.data,
             status=200,
-            mimetype=content_type,
-            headers={"Content-Security-Policy": _INDEX_HTML_CSP},
+            mimetype=entry.content_type,
+            headers=headers,
         )
 
     @app.get("/static/<path:filename>")
     async def _serve_static(filename: str) -> Response | tuple[Response, int]:
-        loaded = _load_static_asset(filename)
-        if loaded is None:
+        entry = _get_static_asset_entry(filename)
+        if entry is None:
             return jsonify({"error": "Not Found"}), 404
-        data, content_type = loaded
-        return Response(data, status=200, mimetype=content_type)
+        version_param = request.args.get("v", "")
+        cache_control = (
+            _STATIC_IMMUTABLE_CACHE_CONTROL
+            if version_param == entry.version_hash
+            else _STATIC_REVALIDATE_CACHE_CONTROL
+        )
+        headers = {
+            "Cache-Control": cache_control,
+            "ETag": entry.etag,
+            "Vary": "Accept-Encoding",
+        }
+        if _if_none_match_matches(request.headers.get("If-None-Match"), entry.etag):
+            return Response(b"", status=304, headers=headers)
+        return Response(
+            entry.data,
+            status=200,
+            mimetype=entry.content_type,
+            headers=headers,
+        )
 
     @app.get("/api/meta")
     async def _get_meta() -> Response:
@@ -2520,6 +2818,10 @@ def create_webui_app(
                     "authenticated": False,
                 }
             )
+        config_corrupted = await asyncio.to_thread(
+            _is_config_file_corrupted,
+            resolved_config_path,
+        )
         return jsonify(
             {
                 "version": version,
@@ -2527,6 +2829,7 @@ def create_webui_app(
                 "auth_required": auth_required,
                 "authenticated": True,
                 "bot_running": bot_running,
+                "config_corrupted": config_corrupted,
             }
         )
 
@@ -2535,14 +2838,40 @@ def create_webui_app(
         denied = _check_auth()
         if denied is not None:
             return denied
-        return jsonify(AppConfig.model_json_schema())
+        payload, etag = _get_cached_schema_payload()
+        headers = {
+            "Cache-Control": "private, no-cache",
+            "ETag": etag,
+            "Vary": "Accept-Encoding",
+        }
+        if _if_none_match_matches(request.headers.get("If-None-Match"), etag):
+            return Response(b"", status=304, headers=headers)
+        return Response(
+            payload,
+            status=200,
+            mimetype="application/json",
+            headers=headers,
+        )
 
     @app.get("/api/config/defaults")
     async def _get_defaults() -> Response | tuple[Response, int]:
         denied = _check_auth()
         if denied is not None:
             return denied
-        return jsonify(AppConfig().model_dump(mode="json"))
+        payload, etag = _get_cached_defaults_payload()
+        headers = {
+            "Cache-Control": "private, no-cache",
+            "ETag": etag,
+            "Vary": "Accept-Encoding",
+        }
+        if _if_none_match_matches(request.headers.get("If-None-Match"), etag):
+            return Response(b"", status=304, headers=headers)
+        return Response(
+            payload,
+            status=200,
+            mimetype="application/json",
+            headers=headers,
+        )
 
     @app.get("/api/config")
     async def _get_config() -> Response | tuple[Response, int]:

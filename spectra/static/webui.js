@@ -815,6 +815,9 @@ const state = {
   defaultsConfig: null,
   savedConfig: null,
   draftConfig: null,
+  schemaConfigLoaded: false,
+  schemaConfigPromise: null,
+  dryRunLoaded: false,
   configExists: true,
   corruptedRecovery: null, // { detail, errors } when disk config is invalid
   activeSection: null,
@@ -1400,7 +1403,7 @@ async function apiFetch(path, options = {}) {
   const response = await fetch(path, {
     ...options,
     headers,
-    cache: "no-store",
+    cache: options.cache ?? "no-store",
   });
   let data = null;
   const contentType = response.headers.get("content-type") || "";
@@ -3267,7 +3270,9 @@ function switchPage(targetPage) {
 
   state.activePage = targetPage;
   if (targetPage === "settings") {
-    if (state.settingsSubMode === "visual") {
+    if (!state.schemaConfigLoaded || !state.schema) {
+      void ensureSchemaAndConfigLoaded();
+    } else if (state.settingsSubMode === "visual") {
       renderSidebar();
       renderForm();
     } else if (state.draftConfig && !state.corruptedRecovery) {
@@ -3283,6 +3288,9 @@ function switchPage(targetPage) {
   } else if (targetPage === "chats") {
     reclampChatColumns();
     syncChatReplayBannerDom();
+    if (!state.dryRunLoaded) {
+      void loadDryRunStatus();
+    }
     void loadChatSessions();
     if (!state.chatReplayRunId) {
       startChatPolling();
@@ -3315,27 +3323,7 @@ function switchPage(targetPage) {
   }
 }
 
-function openSettingsSection(sectionKey, focusField = "") {
-  if (sectionKey) {
-    state.activeSection = sectionKey;
-  }
-  if (state.searchQuery) {
-    state.searchQuery = "";
-    if (els.searchInput) els.searchInput.value = "";
-    if (els.searchClear) els.searchClear.classList.add("hidden");
-  }
-  if (state.settingsSubMode !== "visual") {
-    if (!switchSettingsSubMode("visual")) {
-      switchPage("settings");
-      return;
-    }
-  }
-  if (state.activePage !== "settings") {
-    switchPage("settings");
-  } else {
-    renderSidebar();
-    renderForm();
-  }
+function focusSettingsField(focusField) {
   if (focusField && typeof document !== "undefined") {
     const inputId = `field-${String(focusField).replace(/[^a-zA-Z0-9_-]/g, "_")}`;
     const inputEl = document.getElementById(inputId);
@@ -3354,6 +3342,48 @@ function openSettingsSection(sectionKey, focusField = "") {
   if (typeof window !== "undefined") {
     window.scrollTo({ top: 0, behavior: "smooth" });
   }
+}
+
+function openSettingsSection(sectionKey, focusField = "") {
+  if (sectionKey) {
+    state.activeSection = sectionKey;
+  }
+  if (state.searchQuery) {
+    state.searchQuery = "";
+    if (els.searchInput) els.searchInput.value = "";
+    if (els.searchClear) els.searchClear.classList.add("hidden");
+  }
+  if (state.settingsSubMode !== "visual") {
+    if (!switchSettingsSubMode("visual")) {
+      switchPage("settings");
+      return;
+    }
+  }
+  const needsLoad = !state.schemaConfigLoaded || !state.schema;
+  if (state.activePage !== "settings") {
+    switchPage("settings");
+  } else if (needsLoad) {
+    void ensureSchemaAndConfigLoaded();
+  } else {
+    renderSidebar();
+    renderForm();
+  }
+  if (needsLoad) {
+    void ensureSchemaAndConfigLoaded().then((ok) => {
+      if (!ok || state.activePage !== "settings") return;
+      if (sectionKey) {
+        const props = state.schema?.properties || {};
+        if (props[sectionKey]) {
+          state.activeSection = sectionKey;
+          renderSidebar();
+          renderForm();
+        }
+      }
+      focusSettingsField(focusField);
+    });
+    return;
+  }
+  focusSettingsField(focusField);
 }
 
 /* ---------- Persona Manager ---------- */
@@ -3585,6 +3615,10 @@ async function handleDeletePersona(personaId) {
 }
 
 async function handleSetDefaultPersona(personaId) {
+  if (!state.savedConfig && !state.draftConfig && !state.defaultsConfig) {
+    const loaded = await ensureSchemaAndConfigLoaded();
+    if (!loaded) return;
+  }
   if (state.corruptedRecovery) {
     showToast(
       "当前配置文件存在语法或校验错误，请先在「原始 JSON」中修复后再修改默认人格。",
@@ -4497,8 +4531,8 @@ async function loadMeta() {
 
 async function loadSchemaAndConfig() {
   const [schemaRes, defaultsRes, configRes] = await Promise.all([
-    apiFetch("/api/config/schema"),
-    apiFetch("/api/config/defaults"),
+    apiFetch("/api/config/schema", { cache: "no-cache" }),
+    apiFetch("/api/config/defaults", { cache: "no-cache" }),
     apiFetch("/api/config"),
   ]);
 
@@ -4569,6 +4603,7 @@ async function loadSchemaAndConfig() {
     return false;
   }
 
+  state.schemaConfigLoaded = true;
   recomputeDirty();
   renderBanners();
   renderSidebar();
@@ -4576,8 +4611,77 @@ async function loadSchemaAndConfig() {
   return true;
 }
 
+function renderSettingsLoadError(message) {
+  if (!els.formRoot) return;
+  els.formRoot.textContent = "";
+  const box = document.createElement("div");
+  box.className = "banner banner-danger";
+  const text = document.createElement("span");
+  text.textContent = message;
+  box.appendChild(text);
+  const retryBtn = document.createElement("button");
+  retryBtn.type = "button";
+  retryBtn.className = "btn btn-secondary btn-sm";
+  retryBtn.textContent = "重试加载";
+  retryBtn.addEventListener("click", () => {
+    void ensureSchemaAndConfigLoaded({ force: true });
+  });
+  box.appendChild(retryBtn);
+  els.formRoot.appendChild(box);
+}
+
+async function ensureSchemaAndConfigLoaded({ force = false } = {}) {
+  if (
+    !force &&
+    state.schemaConfigLoaded &&
+    state.schema &&
+    (state.draftConfig || state.corruptedRecovery)
+  ) {
+    return true;
+  }
+  if (!force && state.schemaConfigPromise) {
+    return state.schemaConfigPromise;
+  }
+  if (els.formRoot && (!state.schema || !state.draftConfig)) {
+    els.formRoot.textContent = "";
+    const loading = document.createElement("div");
+    loading.className = "loading-state";
+    loading.textContent = "正在加载配置结构与配置文件...";
+    els.formRoot.appendChild(loading);
+  }
+  const promise = (async () => {
+    let errDetail = "";
+    let ok = false;
+    try {
+      ok = Boolean(await loadSchemaAndConfig());
+    } catch (err) {
+      errDetail = err instanceof Error ? err.message : String(err);
+      showToast(`加载配置失败：${errDetail}`, "danger");
+      ok = false;
+    }
+    if (!ok && !state.schema) {
+      renderSettingsLoadError(
+        errDetail
+          ? `加载配置失败：${errDetail}`
+          : "加载配置结构或配置文件失败，请检查登录状态或点击重试。"
+      );
+    }
+    return ok;
+  })().finally(() => {
+    if (state.schemaConfigPromise === promise) {
+      state.schemaConfigPromise = null;
+    }
+  });
+  state.schemaConfigPromise = promise;
+  return promise;
+}
+
 async function handleLoadDefaults() {
-  const res = await apiFetch("/api/config/defaults");
+  if (!state.schema) {
+    const loaded = await ensureSchemaAndConfigLoaded();
+    if (!loaded) return;
+  }
+  const res = await apiFetch("/api/config/defaults", { cache: "no-cache" });
   if (res.status === 401) {
     openAuthModal("需要身份验证。");
     return;
@@ -6611,6 +6715,7 @@ function syncChatSessionsDryRunFlags() {
 }
 
 function syncDryRunState(dryRun, dryRunGroups, dryRunOverrides) {
+  state.dryRunLoaded = true;
   state.dryRun = Boolean(dryRun);
   if (Array.isArray(dryRunGroups)) {
     state.dryRunGroups = dryRunGroups.map((x) => String(x).trim()).filter(Boolean);
@@ -6619,6 +6724,34 @@ function syncDryRunState(dryRun, dryRunGroups, dryRunOverrides) {
     state.dryRunOverrides = normalizeDryRunOverrides(dryRunOverrides);
   }
   renderDryRunToggles();
+}
+
+async function loadDryRunStatus({ silent = true } = {}) {
+  try {
+    const res = await apiFetch("/api/napcat/dry-run");
+    if (res.status === 401) {
+      if (!silent) openAuthModal("访问令牌无效，请重新输入。");
+      return false;
+    }
+    if (!res.ok || !res.data) return false;
+    if (typeof res.data.dry_run === "boolean") {
+      syncDryRunState(
+        res.data.dry_run,
+        Array.isArray(res.data.dry_run_groups)
+          ? res.data.dry_run_groups
+          : state.dryRunGroups,
+        res.data.dry_run_overrides !== undefined
+          ? res.data.dry_run_overrides
+          : state.dryRunOverrides
+      );
+      if (state.activePage === "chats" && !state.chatReplayRunId) {
+        syncChatSessionsDryRunFlags();
+      }
+    }
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function syncConfigDryRun(dryRun, dryRunGroups, dryRunOverrides) {
@@ -6805,30 +6938,37 @@ async function handleToggleGroupDryRun() {
   }
 }
 
+function applyOverviewResponse(res, { silentAuth = false } = {}) {
+  const data = res?.data || {};
+  if (res?.status === 401) {
+    if (!silentAuth) {
+      openAuthModal("请输入访问令牌以查看系统概览。");
+    }
+    return false;
+  }
+  if (!res?.ok) {
+    showToast(data.detail || "加载系统概览失败。", "danger");
+    return false;
+  }
+  state.overviewData = data;
+  if (typeof data.dry_run === "boolean") {
+    syncDryRunState(
+      data.dry_run,
+      Array.isArray(data.dry_run_groups) ? data.dry_run_groups : state.dryRunGroups,
+      data.dry_run_overrides !== undefined
+        ? data.dry_run_overrides
+        : state.dryRunOverrides
+    );
+  }
+  renderOverview();
+  void loadNapcatStatus();
+  return true;
+}
+
 async function loadOverview() {
   try {
     const res = await apiFetch("/api/overview");
-    const data = res.data || {};
-    if (res.status === 401) {
-      openAuthModal("请输入访问令牌以查看系统概览。");
-      return;
-    }
-    if (!res.ok) {
-      showToast(data.detail || "加载系统概览失败。", "danger");
-      return;
-    }
-    state.overviewData = data;
-    if (typeof data.dry_run === "boolean") {
-      syncDryRunState(
-        data.dry_run,
-        Array.isArray(data.dry_run_groups) ? data.dry_run_groups : state.dryRunGroups,
-        data.dry_run_overrides !== undefined
-          ? data.dry_run_overrides
-          : state.dryRunOverrides
-      );
-    }
-    renderOverview();
-    void loadNapcatStatus();
+    applyOverviewResponse(res);
   } catch (err) {
     showToast(
       `加载系统概览失败：${err instanceof Error ? err.message : String(err)}`,
@@ -14815,7 +14955,7 @@ function bindEvents() {
   });
 
   els.btnReload.addEventListener("click", async () => {
-    const ok = await loadSchemaAndConfig();
+    const ok = await ensureSchemaAndConfigLoaded({ force: true });
     if (ok) {
       showToast("已从磁盘重新加载配置。", "info");
     }
@@ -14875,20 +15015,39 @@ function bindEvents() {
     if (!token) return;
     setAuthToken(token);
     els.authError.classList.add("hidden");
-    const ok = await loadSchemaAndConfig();
-    if (ok) {
-      try {
-        await loadMeta();
-      } catch (_) {
-        // Keep previously loaded meta if refresh fails transiently.
-      }
+    try {
+      await loadMeta();
+    } catch (err) {
+      openAuthModal(
+        `验证失败：${err instanceof Error ? err.message : String(err)}`
+      );
+      return;
+    }
+    if (state.meta?.auth_required && state.meta?.authenticated === false) {
+      openAuthModal("令牌无效或已过期，请重试。");
+      return;
+    }
+    if (state.meta?.config_corrupted) {
+      const ok = await ensureSchemaAndConfigLoaded({ force: true });
+      if (!ok) return;
+      closeAuthModal();
+      showToast("身份验证成功。", "success");
+      return;
+    }
+    if (state.meta) {
       if (state.activePage === "overview") {
         await loadOverview();
+      } else if (state.activePage === "settings") {
+        const ok = await ensureSchemaAndConfigLoaded({ force: true });
+        if (!ok) return;
       } else if (state.activePage === "chats") {
         const hadActiveSession = Boolean(state.chatActiveSessionKey);
         const prevSelectedTrace = state.chatSelectedTraceId;
         state.chatTracePayloadCache.clear();
-        await loadChatSessions({ keepSelection: true });
+        await Promise.all([
+          loadChatSessions({ keepSelection: true }),
+          state.dryRunLoaded ? Promise.resolve() : loadDryRunStatus(),
+        ]);
         if (hadActiveSession && state.chatActiveSessionKey) {
           await loadChatMessages({ reset: true });
           if (prevSelectedTrace && state.chatTracesById.has(prevSelectedTrace)) {
@@ -15095,6 +15254,10 @@ async function bootstrap() {
   initTheme();
   bindEvents();
   try {
+    const overviewPromise =
+      state.activePage === "overview"
+        ? apiFetch("/api/overview").catch((err) => ({ __error: err }))
+        : null;
     await loadMeta();
     if (
       state.meta.auth_required &&
@@ -15103,9 +15266,28 @@ async function bootstrap() {
       openAuthModal(getAuthToken() ? "令牌无效或已过期，请重试。" : "");
       return;
     }
-    const loaded = await loadSchemaAndConfig();
-    if (loaded && state.activePage === "overview") {
-      await loadOverview();
+    if (state.meta.config_corrupted) {
+      await ensureSchemaAndConfigLoaded({ force: true });
+      return;
+    }
+    if (state.activePage === "overview") {
+      const overviewRes = overviewPromise
+        ? await overviewPromise
+        : await apiFetch("/api/overview");
+      if (overviewRes && overviewRes.__error) {
+        showToast(
+          `加载系统概览失败：${
+            overviewRes.__error instanceof Error
+              ? overviewRes.__error.message
+              : String(overviewRes.__error)
+          }`,
+          "danger"
+        );
+      } else {
+        applyOverviewResponse(overviewRes, { silentAuth: false });
+      }
+    } else if (state.activePage === "settings") {
+      await ensureSchemaAndConfigLoaded();
     }
   } catch (err) {
     els.formRoot.textContent = "";
