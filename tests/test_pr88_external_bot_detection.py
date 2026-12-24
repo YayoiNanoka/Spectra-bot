@@ -657,14 +657,18 @@ def test_director_payload_speaker_reminder_and_history_prefix_intact() -> None:
         tz=tz,
         active_other_bots=["ExtBotA", "ExtBotB"],
     )
-    assert "外部机器人（仅背景参考，绝不认领或模仿其口癖）" in rem
+    assert "外部机器人（仅背景参考，绝不认领其身份）" in rem
     assert "ExtBotA, ExtBotB" in rem
 
     rem_empty = format_director_dynamic_reminder(timestamp=ts, tz=tz)
     assert "外部机器人" not in rem_empty
 
-    # Speaker system prompt includes generic anti-habit-contagion rule.
-    assert "专属句尾口癖" in _GROUP_SPEAKER_NO_EMPTY_TALK_PROMPT
+    # Speaker system prompt preserves identity isolation without banning verbal habits.
+    assert (
+        "严禁认领其他群友或外部 AI 的身份、外号或经历"
+        in _GROUP_SPEAKER_NO_EMPTY_TALK_PROMPT
+    )
+    assert "专属句尾口癖" not in _GROUP_SPEAKER_NO_EMPTY_TALK_PROMPT
     assert "external_bot_reply_cooldown_sec" in HOT_RELOAD_GATE_FIELDS
     assert "external_bot_anti_loop_window_sec" in HOT_RELOAD_GATE_FIELDS
     assert GateConfig().external_bot_reply_cooldown_sec == 1800.0

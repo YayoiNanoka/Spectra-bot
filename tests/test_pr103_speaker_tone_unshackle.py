@@ -1,0 +1,107 @@
+"""Tests for PR #103: unshackle Speaker tone/verbal-habits and add logic baselines."""
+
+from __future__ import annotations
+
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+from spectra.bot import _GROUP_SPEAKER_NO_EMPTY_TALK_PROMPT
+from spectra.director import ReplyBrief
+from spectra.sessions import format_director_dynamic_reminder
+
+
+def test_speaker_prompt_unshackled_and_has_logic_baselines() -> None:
+    prompt = _GROUP_SPEAKER_NO_EMPTY_TALK_PROMPT
+
+    # Old length cap, neutral straight-guy examples, and verbal-habit ban removed.
+    for removed in (
+        "≤12字",
+        "2–12 字",
+        "酸完了",
+        "超模了吧",
+        "听着就好困",
+        "专属句尾口癖",
+        "「喵」「捏」「的说」",
+        "❌",
+        "✅",
+    ):
+        assert removed not in prompt, f"Unexpected legacy phrase in prompt: {removed}"
+
+    # Identity isolation and natural length guidance preserved/added.
+    assert "只有 `assistant` 轮次是你自己的发言" in prompt
+    assert "严禁认领其他群友或外部 AI 的身份、外号或经历" in prompt
+    assert "像在群里随手发消息一样，通常一句话就够" in prompt
+    assert "长度服从表达，绝不为凑短把语气、人设和笑点砍没了" in prompt
+    assert "[NO_REPLY]" in prompt
+    assert "&&动作描述&&" in prompt
+
+    # 4 content & logic anti-stupidity baselines present.
+    assert "只接原话或图片之外的新一层意思" in prompt
+    assert "严禁把图描述、卡牌说明或对方原话换词复述" in prompt
+    assert "万能空评价敷衍" in prompt
+    assert "涉及数字、人物和因果关系时先核对清楚再开口，不看反、不胡说" in prompt
+    assert "不熟悉的游戏或领域不装懂、不凭截图念面板说明书" in prompt
+    assert "别人已经分析过的内容不再重复讲解" in prompt
+    assert "回复前先在心里想清（不要输出思考）" in prompt
+    assert "我这句比原话多出了什么新意" in prompt
+
+    # Capability & tone boundaries preserved.
+    assert "只在群里文字聊天" in prompt
+    assert "看不到视频画面与未抓取链接正文" in prompt
+    assert "web_search_anysearch" in prompt
+    assert "对群友认真分享的穿搭、照片或作品保持温和" in prompt
+
+
+def test_system_reminder_unshackled_tone_anchor_and_external_bot_isolation() -> None:
+    tz = ZoneInfo("Asia/Shanghai")
+    ts = int(datetime(2026, 12, 24, 15, 0, tzinfo=tz).timestamp())
+
+    # Rhetorical-allowed branch (humor / react)
+    rem_humor = format_director_dynamic_reminder(
+        timestamp=ts,
+        tz=tz,
+        target_sender="阿哲",
+        target_timestamp=ts,
+        reply_brief=ReplyBrief(intent="humor"),
+        reply_kind="initiation",
+        active_other_bots=["外部AI小甲"],
+        sticker_nudge=True,
+    )
+    assert "≤12字" not in rem_humor
+    assert "模仿其口癖" not in rem_humor
+    assert "- 外部机器人（仅背景参考，绝不认领其身份）：外部AI小甲" in rem_humor
+    assert (
+        "保持你当前人设的自然口吻，通常 1 条气泡为主，最多 2 条，长度服从表达；"
+        "说完就停，不主动追问（仅允许 1 句≤14字情绪反问，"
+        "不带「你/吗/要不要/准备/打算」）。" in rem_humor
+    )
+    assert "没什么特别想说的就直接只输出 [NO_REPLY]。" in rem_humor
+    assert "情绪到位时可在末尾另起一行配一个 &&通用表情动作&&" in rem_humor
+
+    # Else branch (e.g. care or initiation + help)
+    rem_care = format_director_dynamic_reminder(
+        timestamp=ts,
+        tz=tz,
+        target_sender="小周",
+        target_timestamp=ts,
+        reply_brief=ReplyBrief(intent="care"),
+        reply_kind="mentioned",
+    )
+    assert "≤12字" not in rem_care
+    assert (
+        "保持你当前人设的自然口吻，通常 1 条气泡为主，最多 2 条，长度服从表达；"
+        "说完就停，不提问、不以问句收尾。" in rem_care
+    )
+    assert "[NO_REPLY]" not in rem_care
+
+    # Question-allowed branch (solicited + help) unchanged
+    rem_help = format_director_dynamic_reminder(
+        timestamp=ts,
+        tz=tz,
+        target_sender="小周",
+        target_timestamp=ts,
+        reply_brief=ReplyBrief(intent="help"),
+        reply_kind="mentioned",
+    )
+    assert "对方在直接向你求助，可按需展开说明，口语自然不列清单" in rem_help
+    assert "≤12字" not in rem_help

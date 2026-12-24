@@ -640,9 +640,7 @@ def format_director_dynamic_reminder(
     )
     if other_bots:
         bots_label = ", ".join(other_bots)
-        brief_lines.append(
-            f"- 外部机器人（仅背景参考，绝不认领或模仿其口癖）：{bots_label}"
-        )
+        brief_lines.append(f"- 外部机器人（仅背景参考，绝不认领其身份）：{bots_label}")
     if brief_lines:
         sections.append("\n".join(brief_lines))
     mems = (
@@ -670,14 +668,14 @@ def format_director_dynamic_reminder(
                 )
             elif rhetorical_allowed:
                 budget_lines.append(
-                    "1 条短气泡为主（≤12字优先），最多 2 条；说完就停，"
-                    "不主动追问（仅允许 1 句≤14字情绪反问，"
+                    "保持你当前人设的自然口吻，通常 1 条气泡为主，最多 2 条，"
+                    "长度服从表达；说完就停，不主动追问（仅允许 1 句≤14字情绪反问，"
                     "不带「你/吗/要不要/准备/打算」）。"
                 )
             else:
                 budget_lines.append(
-                    "1 条短气泡为主（≤12字优先），最多 2 条；说完就停，"
-                    "不提问、不以问句收尾。"
+                    "保持你当前人设的自然口吻，通常 1 条气泡为主，最多 2 条，"
+                    "长度服从表达；说完就停，不提问、不以问句收尾。"
                 )
         if reply_kind == "initiation":
             budget_lines.append("没什么特别想说的就直接只输出 [NO_REPLY]。")

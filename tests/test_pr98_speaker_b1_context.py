@@ -346,14 +346,15 @@ def test_dynamic_reminder_chinese_datetime_full_year_and_no_english_tags() -> No
         "- 身份提醒：本条提到其他群友 [小周]，不是说你，绝不认领或替其辩解。"
         in rem_plain
     )
-    assert "- 外部机器人（仅背景参考，绝不认领或模仿其口癖）：外部机器人A" in rem_plain
+    assert "- 外部机器人（仅背景参考，绝不认领其身份）：外部机器人A" in rem_plain
     assert (
         "相关记忆（仅背景参考，勿把他人特点套到自己头上）：\n- 阿哲喜欢浅烘"
         in rem_plain
     )
     assert (
-        "1 条短气泡为主（≤12字优先），最多 2 条；说完就停，不主动追问"
-        "（仅允许 1 句≤14字情绪反问，不带「你/吗/要不要/准备/打算」）。" in rem_plain
+        "保持你当前人设的自然口吻，通常 1 条气泡为主，最多 2 条，长度服从表达；"
+        "说完就停，不主动追问（仅允许 1 句≤14字情绪反问，"
+        "不带「你/吗/要不要/准备/打算」）。" in rem_plain
     )
     assert "没什么特别想说的就直接只输出 [NO_REPLY]。" in rem_plain
     assert (

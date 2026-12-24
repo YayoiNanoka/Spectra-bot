@@ -929,8 +929,8 @@ def test_director_react_rename_prompts_and_speaker_budget() -> None:
         reply_kind="initiation",
     )
     assert (
-        "1 条短气泡为主（≤12字优先），最多 2 条；说完就停，不提问、不以问句收尾。"
-        in r_init_help
+        "保持你当前人设的自然口吻，通常 1 条气泡为主，最多 2 条，长度服从表达；"
+        "说完就停，不提问、不以问句收尾。" in r_init_help
     )
     assert "[NO_REPLY]" in r_init_help
 
@@ -943,7 +943,7 @@ def test_director_react_rename_prompts_and_speaker_budget() -> None:
     )
     assert "随口接一句" in r_men_react
     assert "(react)" not in r_men_react
-    assert "1 条短气泡为主（≤12字优先），最多 2 条" in r_men_react
+    assert "保持你当前人设的自然口吻，通常 1 条气泡为主，最多 2 条" in r_men_react
     assert "[NO_REPLY]" not in r_men_react
 
 
