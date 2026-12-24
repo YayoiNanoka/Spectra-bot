@@ -97,6 +97,7 @@ from spectra.owner_channel import (
 )
 from spectra.personas import EffectivePersona, PersonaStore
 from spectra.poke import (
+    POKE_INBOUND_ACTION_TEXT,
     POKE_OUTBOUND_ACTION_TEXT,
     PokeManager,
     build_send_poke_tool,
@@ -111,6 +112,7 @@ from spectra.sessions import (
     filter_recalled_memories_for_window,
     format_content_with_duplicate_image_tags,
     format_director_dynamic_reminder,
+    format_private_identity_reminder,
 )
 from spectra.signature import SignatureManager, build_set_signature_tool
 from spectra.stickers import (
@@ -1112,6 +1114,7 @@ class SpectraBot:
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._robot_probe_inflight: set[tuple[str, str]] = set()
         self._robot_probe_persisted: set[str] = set()
+        self._group_member_roles: dict[tuple[str, str], str] = {}
 
         self._message_store: MessageStore | None = None
         self._session_store: SessionStore | None = None
@@ -2135,8 +2138,68 @@ class SpectraBot:
             except Exception:
                 logger.warning("Failed to save sleep trace payload.", exc_info=True)
 
+    @staticmethod
+    def _is_synthetic_poke(msg: InboundMessage) -> bool:
+        return (
+            not str(msg.message_id or "").strip()
+            and msg.content == POKE_INBOUND_ACTION_TEXT
+        )
+
+    def _record_inbound_sender_role(self, msg: InboundMessage) -> None:
+        """Update in-memory ``(group_id, user_id) -> role`` cache."""
+        if self._is_synthetic_poke(msg):
+            return
+        gid = str(msg.group_id or "").strip()
+        uid = str(msg.user_id or "").strip()
+        if not gid or not uid:
+            return
+        role = str(getattr(msg, "sender_role", "") or "").strip().lower()
+        key = (gid, uid)
+        if role in ("owner", "admin"):
+            self._group_member_roles[key] = role
+        else:
+            self._group_member_roles.pop(key, None)
+
+    def _resolve_target_identity_role(
+        self,
+        *,
+        group_id: str | None,
+        target_user_id: str | None,
+        batch: Sequence[InboundMessage] = (),
+    ) -> str:
+        """Resolve platform identity: owner > group_owner > group_admin > ''."""
+        uid = str(target_user_id or "").strip()
+        if not uid:
+            return ""
+        if self._config.access.is_owner(uid):
+            return "owner"
+        gid = str(group_id or "").strip()
+        if not gid:
+            return ""
+        for msg in reversed(batch):
+            if self._is_synthetic_poke(msg):
+                continue
+            if (
+                str(msg.group_id or "").strip() == gid
+                and str(msg.user_id or "").strip() == uid
+            ):
+                role = str(getattr(msg, "sender_role", "") or "").strip().lower()
+                if role == "owner":
+                    return "group_owner"
+                if role == "admin":
+                    return "group_admin"
+                return ""
+        cached_role = self._group_member_roles.get((gid, uid), "")
+        if cached_role == "owner":
+            return "group_owner"
+        if cached_role == "admin":
+            return "group_admin"
+        return ""
+
     async def _handle_inbound_message(self, msg: InboundMessage) -> None:
         """Record private user activity for proactive scheduling then submit to gate."""
+        if msg.group_id is not None:
+            self._record_inbound_sender_role(msg)
         if self._is_sleep_blocked(msg.group_id, msg.user_id):
             logger.debug(
                 "Sleep window blocked inbound message (group=%s, user=%s, db_id=%d)",
@@ -3430,6 +3493,11 @@ class SpectraBot:
             context_messages: list[dict[str, Any]] = []
             prefix_len = 1 + len(persona.begin_dialogs)
             if not is_director:
+                private_identity_role = self._resolve_target_identity_role(
+                    group_id=decision.group_id,
+                    target_user_id=decision.user_id,
+                    batch=decision.messages,
+                )
                 context_messages = await self._session_store.build_context(
                     session_key=decision.session_key,
                     group_id=decision.group_id,
@@ -3440,6 +3508,7 @@ class SpectraBot:
                     min_keep_id=min_keep_id,
                     now=batch_ts,
                     include_dry_run=session_dry_run,
+                    target_identity_role=private_identity_role,
                 )
                 if len(context_messages) == prefix_len:
                     fallback_content = self._session_store.format_inbound_batch(
@@ -3447,6 +3516,13 @@ class SpectraBot:
                         is_group=False,
                     )
                     if fallback_content:
+                        private_identity_reminder = format_private_identity_reminder(
+                            private_identity_role
+                        )
+                        if private_identity_reminder:
+                            fallback_content = (
+                                f"{fallback_content}\n\n{private_identity_reminder}"
+                            )
                         context_messages.append(
                             {"role": "user", "content": fallback_content}
                         )
@@ -3724,6 +3800,14 @@ class SpectraBot:
                             if prob >= 1.0 or (prob > 0.0 and self._rand_fn() < prob):
                                 sticker_nudge = True
 
+                for batch_msg in decision.messages:
+                    self._record_inbound_sender_role(batch_msg)
+                target_identity_role = self._resolve_target_identity_role(
+                    group_id=decision.group_id,
+                    target_user_id=dir_target_user_id,
+                    batch=decision.messages,
+                )
+
                 def _build_dynamic_reminder(
                     resolve_speaker: Callable[[Any, Any], str],
                 ) -> str:
@@ -3745,6 +3829,7 @@ class SpectraBot:
                         target_sender=resolved_target,
                         target_seq=dir_target_seq,
                         target_timestamp=dir_target_timestamp,
+                        target_identity_role=target_identity_role,
                         reply_brief=dir_reply_brief,
                         recalled_memories=filtered_recalled_memories,
                         reply_kind=reply_kind,

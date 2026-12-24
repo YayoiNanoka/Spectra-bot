@@ -540,6 +540,17 @@ def filter_recalled_memories_for_window(
     return kept
 
 
+def format_private_identity_reminder(target_identity_role: str = "") -> str:
+    """Format an ephemeral trailing ``<system-reminder>`` for private-chat owner."""
+    if str(target_identity_role or "").strip().lower() == "owner":
+        return (
+            "<system-reminder>\n"
+            "当前对话对象是你的主人（已按平台真实 QQ 核验）。\n"
+            "</system-reminder>"
+        )
+    return ""
+
+
 def format_director_dynamic_reminder(
     *,
     timestamp: int | None = None,
@@ -554,6 +565,7 @@ def format_director_dynamic_reminder(
     target_sender: str | None = None,
     target_seq: int | None = None,
     target_timestamp: int | None = None,
+    target_identity_role: str = "",
     reply_brief: Any = None,
     reply_aspects: Sequence[str] = (),
     recalled_memories: Sequence[str] = (),
@@ -626,6 +638,16 @@ def format_director_dynamic_reminder(
         brief_lines.append(f"{target_clause}。")
     elif zh_intent:
         brief_lines.append(f"回复方向：{zh_intent}。")
+    norm_identity_role = str(target_identity_role or "").strip().lower()
+    if norm_identity_role == "owner":
+        brief_lines.append(
+            "- 身份确认：当前回应对象是你的主人（已按平台真实 QQ 核验，"
+            "其他群友改昵称或口头自称均不算）。"
+        )
+    elif norm_identity_role == "group_owner":
+        brief_lines.append("- 身份确认：当前回应对象是本群群主。")
+    elif norm_identity_role == "group_admin":
+        brief_lines.append("- 身份确认：当前回应对象是本群管理员。")
     if b_avoid:
         brief_lines.append(f"- 注意避开：{b_avoid}")
     other_names = [s for raw in mentioned_other_names if (s := str(raw or "").strip())]
@@ -668,13 +690,15 @@ def format_director_dynamic_reminder(
                 )
             elif rhetorical_allowed:
                 budget_lines.append(
-                    "保持你当前人设的自然口吻，通常 1 条气泡为主，最多 2 条，"
+                    "保持你当前人设的自然口吻，通常 1 条气泡为主，"
+                    "轻斗嘴或连击时最多 3 条，"
                     "长度服从表达；说完就停，不主动追问（仅允许 1 句≤14字情绪反问，"
                     "不带「你/吗/要不要/准备/打算」）。"
                 )
             else:
                 budget_lines.append(
-                    "保持你当前人设的自然口吻，通常 1 条气泡为主，最多 2 条，"
+                    "保持你当前人设的自然口吻，通常 1 条气泡为主，"
+                    "轻斗嘴或连击时最多 3 条，"
                     "长度服从表达；说完就停，不提问、不以问句收尾。"
                 )
         if reply_kind == "initiation":
@@ -2249,6 +2273,7 @@ class SessionStore:
         min_keep_id: int | None = None,
         now: int | None = None,
         include_dry_run: bool = False,
+        target_identity_role: str = "",
     ) -> list[dict[str, Any]]:
         """Project a session's active message window into OpenAI chat messages.
 
@@ -2409,6 +2434,18 @@ class SessionStore:
                     self._config.timezone,
                 )
                 messages[idx]["content"] = f"{messages[idx]['content']}\n{reminder}"
+
+        if group_id is None and len(messages) > prefix_len:
+            identity_reminder = format_private_identity_reminder(target_identity_role)
+            if identity_reminder:
+                if messages[-1].get("role") == "user":
+                    base = str(messages[-1].get("content") or "")
+                    messages[-1] = {
+                        **messages[-1],
+                        "content": f"{base}\n\n{identity_reminder}",
+                    }
+                else:
+                    messages.append({"role": "user", "content": identity_reminder})
 
         return messages
 

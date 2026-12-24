@@ -352,7 +352,8 @@ def test_dynamic_reminder_chinese_datetime_full_year_and_no_english_tags() -> No
         in rem_plain
     )
     assert (
-        "保持你当前人设的自然口吻，通常 1 条气泡为主，最多 2 条，长度服从表达；"
+        "保持你当前人设的自然口吻，通常 1 条气泡为主，轻斗嘴或连击时最多 3 条，"
+        "长度服从表达；"
         "说完就停，不主动追问（仅允许 1 句≤14字情绪反问，"
         "不带「你/吗/要不要/准备/打算」）。" in rem_plain
     )

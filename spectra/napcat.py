@@ -226,6 +226,9 @@ class InboundMessage:
         is_pure_sticker: ``True`` if the message contains no human text or
             non-sticker segments, and every media segment is either a native
             sticker or an inbound image classified as ``category="sticker"``.
+        sender_role: Normalized OneBot v11 group member role (``"owner"`` or
+            ``"admin"`` for group messages; ``""`` for regular members,
+            private chats, or missing/unknown roles).
     """
 
     db_id: int
@@ -241,6 +244,17 @@ class InboundMessage:
     reply_to_message_id: str | None = None
     is_pure_sticker: bool = False
     vision_call_ids: tuple[int, ...] = ()
+    sender_role: str = ""
+
+
+def _normalize_sender_role(raw: Any) -> str:
+    """Normalize OneBot v11 ``sender.role`` to ``'owner'``, ``'admin'``, or ``''``."""
+    if not isinstance(raw, str):
+        return ""
+    norm = raw.strip().lower()
+    if norm in ("owner", "admin"):
+        return norm
+    return ""
 
 
 def _parse_is_robot_flag(info: Mapping[str, Any] | None) -> bool | None:
@@ -1561,6 +1575,11 @@ class NapCatAdapter:
             str(sender_map.get("card") or sender_map.get("nickname") or user_id).strip()
             or user_id
         )
+        sender_role = (
+            _normalize_sender_role(sender_map.get("role"))
+            if group_id is not None
+            else ""
+        )
         message_id = str(event.get("message_id") or "")
         raw_time = event.get("time")
         try:
@@ -2037,6 +2056,7 @@ class NapCatAdapter:
             reply_to_message_id=reply_to_message_id,
             is_pure_sticker=is_pure_sticker,
             vision_call_ids=tuple(vision_call_ids),
+            sender_role=sender_role,
         )
 
         if deferred_slots and group_id is not None:

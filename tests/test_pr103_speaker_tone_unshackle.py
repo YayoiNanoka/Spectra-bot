@@ -71,7 +71,8 @@ def test_system_reminder_unshackled_tone_anchor_and_external_bot_isolation() -> 
     assert "模仿其口癖" not in rem_humor
     assert "- 外部机器人（仅背景参考，绝不认领其身份）：外部AI小甲" in rem_humor
     assert (
-        "保持你当前人设的自然口吻，通常 1 条气泡为主，最多 2 条，长度服从表达；"
+        "保持你当前人设的自然口吻，通常 1 条气泡为主，轻斗嘴或连击时最多 3 条，"
+        "长度服从表达；"
         "说完就停，不主动追问（仅允许 1 句≤14字情绪反问，"
         "不带「你/吗/要不要/准备/打算」）。" in rem_humor
     )
@@ -89,7 +90,8 @@ def test_system_reminder_unshackled_tone_anchor_and_external_bot_isolation() -> 
     )
     assert "≤12字" not in rem_care
     assert (
-        "保持你当前人设的自然口吻，通常 1 条气泡为主，最多 2 条，长度服从表达；"
+        "保持你当前人设的自然口吻，通常 1 条气泡为主，轻斗嘴或连击时最多 3 条，"
+        "长度服从表达；"
         "说完就停，不提问、不以问句收尾。" in rem_care
     )
     assert "[NO_REPLY]" not in rem_care
