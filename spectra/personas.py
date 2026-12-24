@@ -19,7 +19,7 @@ import json
 import os
 import sqlite3
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -206,6 +206,49 @@ def validate_begin_dialogs(raw_dialogs: Sequence[Any] | None) -> tuple[str, ...]
             "预设示范对话必须成对出现（长度必须为偶数，按用户/助手交替）。"
         )
     return tuple(items)
+
+
+def detect_begin_dialogs_prefix_count(
+    messages: Sequence[Mapping[str, Any]],
+    known_dialogs_list: Sequence[Sequence[str]],
+) -> int:
+    """Detect leading few-shot ``begin_dialogs`` messages after ``messages[0]``.
+
+    Returns the longest exact matching even-length ``begin_dialogs`` sequence
+    immediately following a leading ``system`` message when ``len(messages) >= 3``,
+    or ``0`` if no known ``begin_dialogs`` matches verbatim.
+    """
+    if len(messages) < 3:
+        return 0
+    first = messages[0]
+    if not isinstance(first, Mapping) or first.get("role") != "system":
+        return 0
+
+    best = 0
+    msg_len = len(messages)
+    for bd in known_dialogs_list:
+        bd_len = len(bd)
+        if bd_len < 2 or bd_len % 2 != 0 or bd_len <= best:
+            continue
+        if msg_len < 1 + bd_len:
+            continue
+        matched = True
+        for idx, expected_text in enumerate(bd):
+            expected_role = "user" if idx % 2 == 0 else "assistant"
+            msg = messages[1 + idx]
+            if not isinstance(msg, Mapping):
+                matched = False
+                break
+            if msg.get("role") != expected_role:
+                matched = False
+                break
+            content = msg.get("content")
+            if not isinstance(content, str) or content != expected_text:
+                matched = False
+                break
+        if matched:
+            best = bd_len
+    return best
 
 
 def validate_custom_error_message(raw_message: Any) -> str:

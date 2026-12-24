@@ -2757,6 +2757,7 @@ class SpectraBot:
                         },
                         "context": {
                             "persona_id": persona.persona_id,
+                            "begin_dialogs_count": len(persona.begin_dialogs),
                             "llm_input_messages": context_snapshot,
                         },
                         "llm": {
@@ -4770,6 +4771,11 @@ class SpectraBot:
                             "persona_id": (
                                 persona.persona_id if persona is not None else None
                             ),
+                            "begin_dialogs_count": (
+                                len(persona.begin_dialogs)
+                                if persona is not None and llm_input_messages
+                                else 0
+                            ),
                             "episode_id": episode_id,
                             "new_episode": new_episode,
                             "continuity_reason": continuity_reason,
@@ -6717,6 +6723,7 @@ class SpectraBot:
                             "persona_id": (
                                 persona.persona_id if persona is not None else None
                             ),
+                            "begin_dialogs_count": 0,
                             "llm_input_messages": llm_messages,
                         },
                         "llm": {

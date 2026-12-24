@@ -1224,6 +1224,7 @@ function initElements() {
     chatResizerRight: document.getElementById("chat-resizer-right"),
     chatTraceDrawer: document.getElementById("chat-trace-drawer"),
     chatDrawerTitle: document.getElementById("chat-drawer-title"),
+    btnChatCopyTraceId: document.getElementById("btn-chat-copy-trace-id"),
     btnChatTraceExpand: document.getElementById("btn-chat-trace-expand"),
     btnChatCopyLlmMsgs: document.getElementById("btn-chat-copy-llm-msgs"),
     btnChatDrawerClose: document.getElementById("btn-chat-drawer-close"),
@@ -9476,8 +9477,10 @@ async function copyTextToClipboard(text, label = "内容") {
       ta.remove();
     }
     showToast(`已复制${label}`, "success");
+    return true;
   } catch {
     showToast(`复制${label}失败，请手动选中复制。`, "danger");
+    return false;
   }
 }
 
@@ -11441,6 +11444,31 @@ function renderChatStream() {
       meta.appendChild(makeChatSenderBotBadge());
     }
     meta.appendChild(time);
+    const msgUuid = String(msg.msg_uuid || "").trim();
+    if (msgUuid) {
+      const uuidBtn = document.createElement("button");
+      uuidBtn.type = "button";
+      uuidBtn.className = "chat-msg-uuid-btn mono";
+      uuidBtn.dataset.msgUuid = msgUuid;
+      const shortUuidLabel = msgUuid.length > 10 ? `${msgUuid.slice(0, 10)}…` : msgUuid;
+      uuidBtn.textContent = shortUuidLabel;
+      uuidBtn.title = `消息 ID：${msgUuid}（点击复制）`;
+      uuidBtn.setAttribute("aria-label", `复制消息 ID ${msgUuid}`);
+      uuidBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        void copyTextToClipboard(msgUuid, "消息 ID").then((ok) => {
+          if (!ok) return;
+          uuidBtn.classList.add("is-copied");
+          uuidBtn.textContent = "已复制";
+          if (uuidBtn._copyTimer) clearTimeout(uuidBtn._copyTimer);
+          uuidBtn._copyTimer = setTimeout(() => {
+            uuidBtn.classList.remove("is-copied");
+            uuidBtn.textContent = shortUuidLabel;
+          }, 1200);
+        });
+      });
+      meta.appendChild(uuidBtn);
+    }
     if (isRecalled) {
       meta.appendChild(makeChatBadge("已撤回", "is-recalled"));
     }
@@ -11657,6 +11685,7 @@ function closeChatTraceDrawer() {
   state.chatProfileReqSeq += 1;
   if (els.chatTraceDrawer) els.chatTraceDrawer.classList.add("collapsed");
   if (els.chatResizerRight) els.chatResizerRight.classList.add("hidden");
+  if (els.btnChatCopyTraceId) els.btnChatCopyTraceId.classList.add("hidden");
   if (els.btnChatCopyLlmMsgs) els.btnChatCopyLlmMsgs.classList.add("hidden");
   if (els.btnChatTraceExpand) els.btnChatTraceExpand.classList.add("hidden");
   if (els.chatDrawerTabs) els.chatDrawerTabs.classList.remove("hidden");
@@ -11674,6 +11703,7 @@ function setChatDrawerHeaderMode(mode, titleText) {
     els.chatDrawerTabs.classList.toggle("hidden", isProfile);
   }
   if (isProfile) {
+    if (els.btnChatCopyTraceId) els.btnChatCopyTraceId.classList.add("hidden");
     if (els.btnChatCopyLlmMsgs) els.btnChatCopyLlmMsgs.classList.add("hidden");
     if (els.btnChatTraceExpand) els.btnChatTraceExpand.classList.add("hidden");
   }
@@ -12927,7 +12957,12 @@ function renderModelCallInspector(call, { wide = false } = {}) {
 
   if (reqObj && Array.isArray(reqObj.messages)) {
     const list = mkMcEl("div", "mc-msg-list");
-    reqObj.messages.forEach((m, idx) => {
+    const rawBdc = Number(call.begin_dialogs_count || 0);
+    const bdCount =
+      Number.isInteger(rawBdc) && rawBdc > 0 && reqObj.messages.length > rawBdc
+        ? rawBdc
+        : 0;
+    const buildMcMsgCard = (m, idx, { isBeginDialog = false } = {}) => {
       const role = String(m?.role || "unknown");
       const text = formatMessageContentText(m?.content);
       const hasReminder = text.includes("<system-reminder>");
@@ -12941,11 +12976,44 @@ function renderModelCallInspector(call, { wide = false } = {}) {
         mkMcEl("span", `trace-role-badge role-${role}`, role),
         mkMcEl("span", "mono", `#${idx + 1} · ${text.length} 字`)
       );
+      if (isBeginDialog) {
+        head.appendChild(mkMcEl("span", "mc-begin-dialog-badge", "人设示范"));
+      }
       if (hasReminder) head.appendChild(makeChatBadge("<system-reminder>", "is-dryrun"));
       if (collapseDefault) head.appendChild(mkMcEl("span", "mc-msg-preview", preview));
       card.append(head, mkMcEl("pre", "mc-msg-body mono", text || "(empty)"));
-      list.appendChild(card);
-    });
+      return card;
+    };
+
+    if (bdCount > 0) {
+      list.appendChild(buildMcMsgCard(reqObj.messages[0], 0));
+      const group = mkMcEl("details", "mc-begin-dialogs-group");
+      const summary = mkMcEl("summary", "mc-begin-dialogs-head");
+      const pairs = Math.floor(bdCount / 2);
+      summary.append(
+        mkMcEl(
+          "span",
+          "mc-begin-dialogs-title",
+          `人设开场示范 (begin_dialogs · ${pairs} 组 / ${bdCount} 条)`
+        ),
+        mkMcEl("span", "mc-begin-dialogs-sub", "点击展开查看 few-shot 示范对话")
+      );
+      const groupBody = mkMcEl("div", "mc-begin-dialogs-body");
+      for (let i = 1; i <= bdCount; i += 1) {
+        groupBody.appendChild(
+          buildMcMsgCard(reqObj.messages[i], i, { isBeginDialog: true })
+        );
+      }
+      group.append(summary, groupBody);
+      list.appendChild(group);
+      for (let i = bdCount + 1; i < reqObj.messages.length; i += 1) {
+        list.appendChild(buildMcMsgCard(reqObj.messages[i], i));
+      }
+    } else {
+      reqObj.messages.forEach((m, idx) => {
+        list.appendChild(buildMcMsgCard(m, idx));
+      });
+    }
     inPane.appendChild(list);
     if (Array.isArray(reqObj.tools) && reqObj.tools.length > 0) {
       inPane.appendChild(mkMcEl("div", "trace-sub-label", `声明工具（${reqObj.tools.length}）`));
@@ -13466,6 +13534,16 @@ function renderChatTraceDrawer(summary, payloadRecord, loading = false) {
   const totalLat = formatLatencyShort(sum.total_latency_ms ?? sum.decision_latency_ms);
   if (totalLat) els.chatDrawerMeta.appendChild(makeChatBadge(`总耗时 ${totalLat}`));
 
+  const activeTraceId = String(
+    sum.trace_id || payloadRecord?.trace_id || state.chatSelectedTraceId || ""
+  ).trim();
+  if (els.btnChatCopyTraceId) {
+    els.btnChatCopyTraceId.classList.toggle("hidden", !activeTraceId);
+    els.btnChatCopyTraceId.dataset.traceId = activeTraceId;
+    els.btnChatCopyTraceId.title = activeTraceId
+      ? `复制 Trace ID：${activeTraceId}`
+      : "复制当前 Trace ID";
+  }
   if (els.btnChatTraceExpand) {
     els.btnChatTraceExpand.classList.toggle("hidden", loading || modelCalls.length === 0);
   }
@@ -13708,7 +13786,12 @@ function renderChatTraceDrawer(summary, payloadRecord, loading = false) {
           sub.textContent = `完整 llm_input_messages（${llmMsgs.length} 条）`;
           const list = document.createElement("div");
           list.className = "trace-llm-msg-list";
-          llmMsgs.forEach((m, idx) => {
+          const rawBdc = Number(ctx.begin_dialogs_count || 0);
+          const bdCount =
+            Number.isInteger(rawBdc) && rawBdc > 0 && llmMsgs.length > rawBdc
+              ? rawBdc
+              : 0;
+          const buildTraceLlmCard = (m, idx, { isBeginDialog = false } = {}) => {
             const role = String(m?.role || "unknown");
             const text = formatMessageContentText(m?.content);
             const card = document.createElement("details");
@@ -13733,14 +13816,53 @@ function renderChatTraceDrawer(summary, payloadRecord, loading = false) {
               ev.stopPropagation();
               void copyTextToClipboard(text, `消息 #${idx + 1} (${role})`);
             });
-            head.append(roleBadge, idxSpan, charSpan, copyBtn);
+            head.append(roleBadge, idxSpan);
+            if (isBeginDialog) {
+              const bdBadge = document.createElement("span");
+              bdBadge.className = "mc-begin-dialog-badge";
+              bdBadge.textContent = "人设示范";
+              head.appendChild(bdBadge);
+            }
+            head.append(charSpan, copyBtn);
 
             const pre = document.createElement("pre");
             pre.className = "trace-pre mono";
             pre.textContent = text || "(empty)";
             card.append(head, pre);
-            list.appendChild(card);
-          });
+            return card;
+          };
+
+          if (bdCount > 0) {
+            list.appendChild(buildTraceLlmCard(llmMsgs[0], 0));
+            const group = document.createElement("details");
+            group.className = "mc-begin-dialogs-group";
+            const summary = document.createElement("summary");
+            summary.className = "mc-begin-dialogs-head";
+            const pairs = Math.floor(bdCount / 2);
+            const titleEl = document.createElement("span");
+            titleEl.className = "mc-begin-dialogs-title";
+            titleEl.textContent = `人设开场示范 (begin_dialogs · ${pairs} 组 / ${bdCount} 条)`;
+            const subEl = document.createElement("span");
+            subEl.className = "mc-begin-dialogs-sub";
+            subEl.textContent = "点击展开查看 few-shot 示范对话";
+            summary.append(titleEl, subEl);
+            const groupBody = document.createElement("div");
+            groupBody.className = "mc-begin-dialogs-body";
+            for (let i = 1; i <= bdCount; i += 1) {
+              groupBody.appendChild(
+                buildTraceLlmCard(llmMsgs[i], i, { isBeginDialog: true })
+              );
+            }
+            group.append(summary, groupBody);
+            list.appendChild(group);
+            for (let i = bdCount + 1; i < llmMsgs.length; i += 1) {
+              list.appendChild(buildTraceLlmCard(llmMsgs[i], i));
+            }
+          } else {
+            llmMsgs.forEach((m, idx) => {
+              list.appendChild(buildTraceLlmCard(m, idx));
+            });
+          }
           body.append(sub, list);
         }
       }
@@ -15569,6 +15691,29 @@ function bindEvents() {
     }
     closeChatMemberPopover();
   });
+  if (els.btnChatCopyTraceId) {
+    els.btnChatCopyTraceId.addEventListener("click", () => {
+      const tid = String(
+        els.btnChatCopyTraceId.dataset.traceId || state.chatSelectedTraceId || ""
+      ).trim();
+      if (!tid) {
+        showToast("当前没有可复制的 Trace ID。", "info");
+        return;
+      }
+      void copyTextToClipboard(tid, "Trace ID").then((ok) => {
+        if (!ok) return;
+        els.btnChatCopyTraceId.classList.add("is-copied");
+        els.btnChatCopyTraceId.textContent = "已复制 Trace ID";
+        if (els.btnChatCopyTraceId._copyTimer) {
+          clearTimeout(els.btnChatCopyTraceId._copyTimer);
+        }
+        els.btnChatCopyTraceId._copyTimer = setTimeout(() => {
+          els.btnChatCopyTraceId.classList.remove("is-copied");
+          els.btnChatCopyTraceId.textContent = "复制 Trace ID";
+        }, 1200);
+      });
+    });
+  }
   if (els.btnChatCopyLlmMsgs) {
     els.btnChatCopyLlmMsgs.addEventListener("click", () => {
       const cached = state.chatTracePayloadCache.get(state.chatSelectedTraceId);

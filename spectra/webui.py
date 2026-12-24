@@ -15,7 +15,7 @@ import shutil
 import socket
 import sqlite3
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime
@@ -74,6 +74,7 @@ from spectra.personas import (
     PersonaExistsError,
     PersonaNotFoundError,
     PersonaStore,
+    detect_begin_dialogs_prefix_count,
 )
 from spectra.qrcode_gen import render_qr_png
 from spectra.sessions import SessionStore
@@ -4656,6 +4657,7 @@ def create_webui_app(
             inc_messages = [
                 {
                     "id": rec.id,
+                    "msg_uuid": rec.msg_uuid,
                     "group_id": rec.group_id,
                     "user_id": rec.user_id,
                     "sender_name": rec.sender_name,
@@ -4946,6 +4948,152 @@ def create_webui_app(
             },
         )
 
+    @app.get("/api/chats/messages/by-uuid/<msg_uuid>")
+    async def _get_chat_message_by_uuid(
+        msg_uuid: str,
+    ) -> Response | tuple[Response, int]:
+        if (denied := _check_auth()) is not None:
+            return denied
+        cleaned_uuid = msg_uuid.strip()
+        if not cleaned_uuid:
+            return _json_err(404, "Not Found", "未找到对应的消息记录。")
+        cfg = await asyncio.to_thread(_load_standalone_app_config, resolved_config_path)
+        replay_handle, replay_err = await _resolve_replay_handle(cfg=cfg)
+        if replay_err is not None:
+            return replay_err
+        msg_store = (
+            replay_handle.message_store
+            if replay_handle is not None
+            else await _get_message_store()
+        )
+        rec = await msg_store.get_message_by_uuid(cleaned_uuid)
+        if rec is None:
+            return _json_err(404, "Not Found", "未找到对应的消息记录。")
+        session_key = (
+            f"group:{rec.group_id}"
+            if rec.group_id is not None
+            else f"private:{rec.user_id}"
+        )
+        resp_body: dict[str, Any] = {
+            "msg_uuid": rec.msg_uuid,
+            "session_key": session_key,
+            "message": {
+                "id": rec.id,
+                "msg_uuid": rec.msg_uuid,
+                "group_id": rec.group_id,
+                "user_id": rec.user_id,
+                "sender_name": rec.sender_name,
+                "role": rec.role,
+                "content": rec.content,
+                "created_at": rec.created_at,
+                "platform_message_id": rec.platform_message_id,
+                "reply_to_message_id": rec.reply_to_message_id,
+                "media": list(rec.media),
+                "group_seq": rec.group_seq,
+                "topic_id": rec.topic_id,
+                "is_dry_run": rec.is_dry_run,
+                "recalled": rec.recalled,
+            },
+        }
+        if replay_handle is not None:
+            resp_body["read_only"] = True
+            resp_body["run_id"] = replay_handle.run_id
+        return jsonify(resp_body), 200
+
+    def _read_begin_dialogs_from_sqlite_file(db_path: Path) -> list[tuple[str, ...]]:
+        if not db_path.exists() or not db_path.is_file():
+            return []
+        uri = build_readonly_sqlite_uri(db_path, immutable=False)
+        conn = sqlite3.connect(uri, uri=True)
+        try:
+            rows = conn.execute("SELECT begin_dialogs FROM personas").fetchall()
+            out: list[tuple[str, ...]] = []
+            for (raw,) in rows:
+                if not isinstance(raw, str):
+                    continue
+                try:
+                    parsed = json.loads(raw)
+                except ValueError:
+                    continue
+                if (
+                    isinstance(parsed, list)
+                    and len(parsed) >= 2
+                    and len(parsed) % 2 == 0
+                    and all(isinstance(x, str) and x.strip() for x in parsed)
+                ):
+                    out.append(tuple(x.strip() for x in parsed))
+            return out
+        except sqlite3.Error:
+            return []
+        finally:
+            conn.close()
+
+    async def _get_known_begin_dialogs(
+        replay_handle: ReplayRunHandle | None = None,
+    ) -> list[tuple[str, ...]]:
+        dialogs: list[tuple[str, ...]] = []
+        seen: set[tuple[str, ...]] = set()
+        if replay_handle is not None:
+            try:
+                replay_personas = await PersonaStore(replay_handle.db).list_personas()
+                for p in replay_personas:
+                    if p.begin_dialogs and p.begin_dialogs not in seen:
+                        seen.add(p.begin_dialogs)
+                        dialogs.append(p.begin_dialogs)
+            except Exception:
+                pass
+        p_store = persona_store or owned_persona_store
+        if p_store is not None:
+            try:
+                for p in await p_store.list_personas():
+                    if p.begin_dialogs and p.begin_dialogs not in seen:
+                        seen.add(p.begin_dialogs)
+                        dialogs.append(p.begin_dialogs)
+            except Exception:
+                pass
+        elif owned_db is not None:
+            try:
+                for p in await PersonaStore(owned_db).list_personas():
+                    if p.begin_dialogs and p.begin_dialogs not in seen:
+                        seen.add(p.begin_dialogs)
+                        dialogs.append(p.begin_dialogs)
+            except Exception:
+                pass
+        else:
+            try:
+                db_path, _ = await asyncio.to_thread(
+                    _load_persona_storage_paths,
+                    resolved_config_path,
+                )
+                for bd in await asyncio.to_thread(
+                    _read_begin_dialogs_from_sqlite_file, db_path
+                ):
+                    if bd not in seen:
+                        seen.add(bd)
+                        dialogs.append(bd)
+            except Exception:
+                pass
+        return dialogs
+
+    def _enrich_model_call_begin_dialogs(
+        call: Mapping[str, Any],
+        known_dialogs: Sequence[Sequence[str]],
+    ) -> dict[str, Any]:
+        out = dict(call)
+        req_obj = out.get("request")
+        req_msgs = req_obj.get("messages") if isinstance(req_obj, Mapping) else None
+        if (
+            isinstance(req_msgs, Sequence)
+            and not isinstance(req_msgs, (str, bytes, bytearray))
+            and known_dialogs
+        ):
+            out["begin_dialogs_count"] = detect_begin_dialogs_prefix_count(
+                req_msgs, known_dialogs
+            )
+        else:
+            out["begin_dialogs_count"] = 0
+        return out
+
     @app.get("/api/traces/<trace_id>")
     @app.get("/api/traces/<trace_id>/payload")
     async def _get_trace_payload(trace_id: str) -> Response | tuple[Response, int]:
@@ -4968,11 +5116,42 @@ def create_webui_app(
         calls = await asyncio.to_thread(
             mc_store.get_calls_by_trace_id, trace_id, include_payload=True
         )
+        if data is None and not calls:
+            return _json_err(404, "Not Found", "未找到对应的追踪载荷记录。")
+
+        known_dialogs = await _get_known_begin_dialogs(replay_handle)
+        enriched_calls = [
+            _enrich_model_call_begin_dialogs(c, known_dialogs) for c in calls
+        ]
         if data is not None:
-            return jsonify({**data, "model_calls": calls}), 200
-        if calls:
-            return jsonify({"trace_id": trace_id, "model_calls": calls}), 200
-        return _json_err(404, "Not Found", "未找到对应的追踪载荷记录。")
+            out_data = dict(data)
+            raw_payload = out_data.get("payload")
+            if isinstance(raw_payload, Mapping):
+                payload_copy = dict(raw_payload)
+                raw_ctx = payload_copy.get("context")
+                if isinstance(raw_ctx, Mapping):
+                    ctx_copy = dict(raw_ctx)
+                    existing_bdc = ctx_copy.get("begin_dialogs_count")
+                    if not (
+                        isinstance(existing_bdc, int)
+                        and not isinstance(existing_bdc, bool)
+                        and existing_bdc >= 0
+                    ):
+                        llm_msgs = ctx_copy.get("llm_input_messages")
+                        if isinstance(llm_msgs, Sequence) and not isinstance(
+                            llm_msgs, (str, bytes, bytearray)
+                        ):
+                            ctx_copy["begin_dialogs_count"] = (
+                                detect_begin_dialogs_prefix_count(
+                                    llm_msgs, known_dialogs
+                                )
+                            )
+                        else:
+                            ctx_copy["begin_dialogs_count"] = 0
+                    payload_copy["context"] = ctx_copy
+                    out_data["payload"] = payload_copy
+            return jsonify({**out_data, "model_calls": enriched_calls}), 200
+        return jsonify({"trace_id": trace_id, "model_calls": enriched_calls}), 200
 
     @app.get("/api/model-calls")
     async def _get_model_calls() -> Response | tuple[Response, int]:
@@ -5032,11 +5211,10 @@ def create_webui_app(
             else await _get_model_call_store()
         )
         detail = await asyncio.to_thread(mc_store.get_call_detail, call_id)
-        return (
-            (jsonify(detail), 200)
-            if detail is not None
-            else _json_err(404, "Not Found", "未找到对应的模型调用记录。")
-        )
+        if detail is None:
+            return _json_err(404, "Not Found", "未找到对应的模型调用记录。")
+        known_dialogs = await _get_known_begin_dialogs(replay_handle)
+        return jsonify(_enrich_model_call_begin_dialogs(detail, known_dialogs)), 200
 
     @app.get("/api/eval/datasets")
     async def _list_eval_datasets() -> Response | tuple[Response, int]:

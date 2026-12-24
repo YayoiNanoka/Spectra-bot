@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import json
 import re
+import secrets
+import sqlite3
 import time
 from collections import Counter
 from collections.abc import Mapping, Sequence
@@ -94,16 +96,30 @@ _MIGRATIONS: tuple[str, ...] = (
           AND is_dry_run = 0
           AND recalled = 0;
     """,
+    """
+    ALTER TABLE messages ADD COLUMN msg_uuid TEXT;
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_msg_uuid
+        ON messages (msg_uuid)
+        WHERE msg_uuid IS NOT NULL;
+    """,
 )
 
 _RECALL_TOMBSTONE_TTL_SEC = 180.0
 _RECALL_TOMBSTONE_MAX_SIZE = 2048
 
-_SELECT_COLUMNS = (
+_SELECT_COLUMNS_NO_UUID = (
     "id, group_id, user_id, sender_name, role, content, created_at, "
     "platform_message_id, reply_to_message_id, media_json, group_seq, topic_id, "
     "is_dry_run, recalled"
 )
+_SELECT_COLUMNS = f"{_SELECT_COLUMNS_NO_UUID}, msg_uuid"
+
+
+def generate_message_uuid() -> str:
+    """Generate a compact globally-unique message ID (e.g. ``msg_8f3a2c91b4e0``)."""
+    return f"msg_{secrets.token_hex(6)}"
+
+
 _MEDIA_TAG_RE = re.compile(
     r"\[(?:表情包|图片|梗图|擦边/色图|表情)(?:\s*[:：][^\]]*)?\]"
 )
@@ -183,6 +199,7 @@ class MessageRecord:
     topic_id: int | None = None
     is_dry_run: bool = False
     recalled: bool = False
+    msg_uuid: str = ""
 
 
 def _normalize_optional_id(value: str | None) -> str | None:
@@ -220,6 +237,7 @@ def _row_to_record(row: aiosqlite.Row) -> MessageRecord:
     raw_topic_id = row["topic_id"] if "topic_id" in keys else None
     raw_is_dry_run = row["is_dry_run"] if "is_dry_run" in keys else 0
     raw_recalled = row["recalled"] if "recalled" in keys else 0
+    raw_msg_uuid = row["msg_uuid"] if "msg_uuid" in keys else ""
     return MessageRecord(
         id=int(row["id"]),
         group_id=row["group_id"],
@@ -235,6 +253,7 @@ def _row_to_record(row: aiosqlite.Row) -> MessageRecord:
         topic_id=int(raw_topic_id) if raw_topic_id is not None else None,
         is_dry_run=bool(raw_is_dry_run),
         recalled=bool(raw_recalled),
+        msg_uuid=str(raw_msg_uuid or ""),
     )
 
 
@@ -248,6 +267,21 @@ class MessageStore:
     def __init__(self, db: Database) -> None:
         self._db = db
         self._recall_tombstones: dict[tuple[str, str], float] = {}
+        self._has_msg_uuid_col: bool | None = None
+
+    async def _has_msg_uuid_column(self) -> bool:
+        """Return whether the underlying ``messages`` table has ``msg_uuid``."""
+        if self._has_msg_uuid_col is not None:
+            return self._has_msg_uuid_col
+        rows = await self._db.fetchall("PRAGMA table_info(messages)")
+        has_col = any(str(row["name"]) == "msg_uuid" for row in rows)
+        self._has_msg_uuid_col = has_col
+        return has_col
+
+    async def _select_columns(self) -> str:
+        if await self._has_msg_uuid_column():
+            return _SELECT_COLUMNS
+        return _SELECT_COLUMNS_NO_UUID
 
     def _prune_recall_tombstones(self, now: float | None = None) -> None:
         if not self._recall_tombstones:
@@ -297,8 +331,37 @@ class MessageStore:
         return matched
 
     async def init(self) -> None:
-        """Apply schema migrations for the ``messages`` module."""
+        """Apply schema migrations for ``messages`` and backfill ``msg_uuid``."""
+        if self._db.read_only:
+            await self._has_msg_uuid_column()
+            return
         await self._db.migrate("messages", _MIGRATIONS)
+        self._has_msg_uuid_col = True
+        async with self._db.transaction() as tx:
+            missing_rows = await tx.fetchall(
+                "SELECT id FROM messages WHERE msg_uuid IS NULL OR trim(msg_uuid) = ''"
+            )
+            if missing_rows:
+                used: set[str] = set()
+                for row in missing_rows:
+                    row_id = int(row["id"])
+                    for _attempt in range(8):
+                        candidate = generate_message_uuid()
+                        if candidate in used:
+                            continue
+                        try:
+                            await tx.execute(
+                                "UPDATE messages SET msg_uuid = ? WHERE id = ?",
+                                (candidate, row_id),
+                            )
+                            used.add(candidate)
+                            break
+                        except sqlite3.IntegrityError:
+                            continue
+                    else:
+                        raise RuntimeError(
+                            f"Failed to allocate unique msg_uuid for id={row_id}"
+                        )
 
     async def _append_message_internal(
         self,
@@ -314,6 +377,7 @@ class MessageStore:
         extra_platform_ids: Sequence[str] = (),
         media: Sequence[Mapping[str, Any]] | None = None,
         is_dry_run: bool = False,
+        msg_uuid: str | None = None,
     ) -> MessageRecord:
         if role not in ("user", "assistant"):
             raise ValueError(f"Invalid message role: {role!r}")
@@ -327,6 +391,7 @@ class MessageStore:
         ts = int(time.time()) if created_at is None else int(created_at)
         norm_platform_id = _normalize_optional_id(platform_message_id)
         norm_reply_to = _normalize_optional_id(reply_to_message_id)
+        norm_msg_uuid = _normalize_optional_id(msg_uuid) or generate_message_uuid()
 
         platform_ids: list[str] = []
         seen_ids: set[str] = set()
@@ -387,8 +452,8 @@ class MessageStore:
                 result = await tx.execute(
                     "INSERT INTO messages (group_id, user_id, sender_name, role, "
                     "content, created_at, platform_message_id, reply_to_message_id, "
-                    "media_json, group_seq, is_dry_run, recalled) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "media_json, group_seq, is_dry_run, recalled, msg_uuid) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         gid,
                         str(user_id),
@@ -402,6 +467,7 @@ class MessageStore:
                         group_seq,
                         dry_run_flag,
                         recalled_flag,
+                        norm_msg_uuid,
                     ),
                 )
                 msg_id = result.lastrowid
@@ -426,12 +492,14 @@ class MessageStore:
                 topic_id=None,
                 is_dry_run=bool(is_dry_run),
                 recalled=recalled_on_insert,
+                msg_uuid=norm_msg_uuid,
             )
 
         result = await self._db.execute(
             "INSERT INTO messages (group_id, user_id, sender_name, role, content, "
             "created_at, platform_message_id, reply_to_message_id, media_json, "
-            "is_dry_run, recalled) VALUES (NULL, ?, ?, ?, ?, ?, NULL, ?, ?, ?, 0)",
+            "is_dry_run, recalled, msg_uuid) "
+            "VALUES (NULL, ?, ?, ?, ?, ?, NULL, ?, ?, ?, 0, ?)",
             (
                 str(user_id),
                 sender_name,
@@ -441,6 +509,7 @@ class MessageStore:
                 norm_reply_to,
                 media_json,
                 dry_run_flag,
+                norm_msg_uuid,
             ),
         )
         return MessageRecord(
@@ -458,6 +527,7 @@ class MessageStore:
             topic_id=None,
             is_dry_run=bool(is_dry_run),
             recalled=False,
+            msg_uuid=norm_msg_uuid,
         )
 
     async def append_message_record(
@@ -474,6 +544,7 @@ class MessageStore:
         extra_platform_ids: Sequence[str] = (),
         media: Sequence[Mapping[str, Any]] | None = None,
         is_dry_run: bool = False,
+        msg_uuid: str | None = None,
     ) -> MessageRecord:
         """Insert a chat message row and return the persisted :class:`MessageRecord`.
 
@@ -492,6 +563,7 @@ class MessageStore:
             extra_platform_ids=extra_platform_ids,
             media=media,
             is_dry_run=is_dry_run,
+            msg_uuid=msg_uuid,
         )
 
     async def append_message_with_seq(
@@ -508,6 +580,7 @@ class MessageStore:
         extra_platform_ids: Sequence[str] = (),
         media: Sequence[Mapping[str, Any]] | None = None,
         is_dry_run: bool = False,
+        msg_uuid: str | None = None,
     ) -> tuple[int, int | None]:
         """Insert a chat message row and return ``(id, group_seq)``.
 
@@ -528,6 +601,7 @@ class MessageStore:
             extra_platform_ids=extra_platform_ids,
             media=media,
             is_dry_run=is_dry_run,
+            msg_uuid=msg_uuid,
         )
         return rec.id, rec.group_seq
 
@@ -538,9 +612,23 @@ class MessageStore:
 
     async def get_message(self, msg_id: int) -> MessageRecord | None:
         """Fetch a single message row by primary key ``id``."""
+        cols = await self._select_columns()
         row = await self._db.fetchone(
-            f"SELECT {_SELECT_COLUMNS} FROM messages WHERE id = ?",
+            f"SELECT {cols} FROM messages WHERE id = ?",
             (int(msg_id),),
+        )
+        return _row_to_record(row) if row is not None else None
+
+    async def get_message_by_uuid(self, msg_uuid: str) -> MessageRecord | None:
+        """Fetch a single message row by exact ``msg_uuid`` (trimming whitespace)."""
+        cleaned = str(msg_uuid or "").strip()
+        if not cleaned:
+            return None
+        if not await self._has_msg_uuid_column():
+            return None
+        row = await self._db.fetchone(
+            f"SELECT {_SELECT_COLUMNS} FROM messages WHERE msg_uuid = ?",
+            (cleaned,),
         )
         return _row_to_record(row) if row is not None else None
 
@@ -551,9 +639,10 @@ class MessageStore:
         unique_ids = list(dict.fromkeys(int(mid) for mid in msg_ids if int(mid) > 0))
         if not unique_ids:
             return {}
+        cols = await self._select_columns()
         placeholders = ", ".join("?" for _ in unique_ids)
         rows = await self._db.fetchall(
-            f"SELECT {_SELECT_COLUMNS} FROM messages WHERE id IN ({placeholders})",
+            f"SELECT {cols} FROM messages WHERE id IN ({placeholders})",
             tuple(unique_ids),
         )
         return {int(row["id"]): _row_to_record(row) for row in rows}
@@ -756,10 +845,11 @@ class MessageStore:
 
         dry_clause = "" if include_dry_run else " AND is_dry_run = 0"
         recalled_clause = "" if include_recalled else " AND recalled = 0"
+        cols = await self._select_columns()
         if group_id is not None:
             rows = await self._db.fetchall(
                 f"""
-                SELECT {_SELECT_COLUMNS}
+                SELECT {cols}
                 FROM messages
                 WHERE group_id = ? AND id >= ? AND id <= ?{dry_clause}{recalled_clause}
                 ORDER BY id ASC
@@ -769,7 +859,7 @@ class MessageStore:
         else:
             rows = await self._db.fetchall(
                 f"""
-                SELECT {_SELECT_COLUMNS}
+                SELECT {cols}
                 FROM messages
                 WHERE group_id IS NULL
                   AND user_id = ?
@@ -884,10 +974,11 @@ class MessageStore:
         dry_clause = "" if include_dry_run else " AND is_dry_run = 0"
         recalled_clause = "" if include_recalled else " AND recalled = 0"
         filter_clause = f"{dry_clause}{recalled_clause}"
+        cols = await self._select_columns()
         if after_id is None and before_id is None:
             rows = await self._db.fetchall(
                 f"""
-                SELECT {_SELECT_COLUMNS}
+                SELECT {cols}
                 FROM messages
                 WHERE group_id = ?{filter_clause}
                 ORDER BY id DESC
@@ -899,7 +990,7 @@ class MessageStore:
         elif after_id is None:
             rows = await self._db.fetchall(
                 f"""
-                SELECT {_SELECT_COLUMNS}
+                SELECT {cols}
                 FROM messages
                 WHERE group_id = ? AND id < ?{filter_clause}
                 ORDER BY id DESC
@@ -911,7 +1002,7 @@ class MessageStore:
         elif before_id is None:
             rows = await self._db.fetchall(
                 f"""
-                SELECT {_SELECT_COLUMNS}
+                SELECT {cols}
                 FROM messages
                 WHERE group_id = ? AND id > ?{filter_clause}
                 ORDER BY id ASC
@@ -922,7 +1013,7 @@ class MessageStore:
         else:
             rows = await self._db.fetchall(
                 f"""
-                SELECT {_SELECT_COLUMNS}
+                SELECT {cols}
                 FROM messages
                 WHERE group_id = ? AND id > ? AND id < ?{filter_clause}
                 ORDER BY id ASC
@@ -953,9 +1044,10 @@ class MessageStore:
         dry_clause = "" if include_dry_run else " AND is_dry_run = 0"
         recalled_clause = "" if include_recalled else " AND recalled = 0"
         filter_clause = f"{dry_clause}{recalled_clause}"
+        cols = await self._select_columns()
         rows = await self._db.fetchall(
             f"""
-            SELECT {_SELECT_COLUMNS}
+            SELECT {cols}
             FROM messages
             WHERE group_id = ? AND id > ? AND role = 'assistant'{filter_clause}
             ORDER BY id DESC
@@ -1000,10 +1092,11 @@ class MessageStore:
         dry_clause = "" if include_dry_run else " AND is_dry_run = 0"
         recalled_clause = "" if include_recalled else " AND recalled = 0"
         filter_clause = f"{dry_clause}{recalled_clause}"
+        cols = await self._select_columns()
         if after_id is None:
             rows = await self._db.fetchall(
                 f"""
-                SELECT {_SELECT_COLUMNS}
+                SELECT {cols}
                 FROM messages
                 WHERE group_id IS NULL AND user_id = ?{filter_clause}
                 ORDER BY id DESC
@@ -1015,7 +1108,7 @@ class MessageStore:
         else:
             rows = await self._db.fetchall(
                 f"""
-                SELECT {_SELECT_COLUMNS}
+                SELECT {cols}
                 FROM messages
                 WHERE group_id IS NULL AND user_id = ? AND id > ?{filter_clause}
                 ORDER BY id ASC
@@ -1226,21 +1319,30 @@ class MessageStore:
         if before_id is not None:
             clauses.append("id < ?")
             params.append(int(before_id))
+        has_uuid = await self._has_msg_uuid_column()
+        cols = _SELECT_COLUMNS if has_uuid else _SELECT_COLUMNS_NO_UUID
         needle = q.strip()
         if needle:
             escaped = (
                 needle.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
             )
             like = f"%{escaped}%"
-            clauses.append(
-                "(content LIKE ? ESCAPE '\\' OR sender_name LIKE ? ESCAPE '\\')"
-            )
-            params.extend([like, like])
+            if has_uuid:
+                clauses.append(
+                    "(content LIKE ? ESCAPE '\\' OR sender_name LIKE ? ESCAPE '\\' "
+                    "OR msg_uuid LIKE ? ESCAPE '\\')"
+                )
+                params.extend([like, like, like])
+            else:
+                clauses.append(
+                    "(content LIKE ? ESCAPE '\\' OR sender_name LIKE ? ESCAPE '\\')"
+                )
+                params.extend([like, like])
 
         where_sql = " AND ".join(clauses)
         rows = await self._db.fetchall(
             f"""
-            SELECT {_SELECT_COLUMNS}
+            SELECT {cols}
             FROM messages
             WHERE {where_sql}
             ORDER BY id DESC
@@ -1254,6 +1356,7 @@ class MessageStore:
         messages = [
             {
                 "id": int(r["id"]),
+                "msg_uuid": str(r["msg_uuid"] or "") if has_uuid else "",
                 "group_id": str(r["group_id"]) if r["group_id"] is not None else None,
                 "user_id": str(r["user_id"]),
                 "sender_name": str(r["sender_name"]),
@@ -1305,21 +1408,30 @@ class MessageStore:
             return []
 
         cap = max(1, min(100, int(limit)))
+        has_uuid = await self._has_msg_uuid_column()
+        cols = _SELECT_COLUMNS if has_uuid else _SELECT_COLUMNS_NO_UUID
         needle = q.strip()
         if needle:
             escaped = (
                 needle.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
             )
             like = f"%{escaped}%"
-            clauses.append(
-                "(content LIKE ? ESCAPE '\\' OR sender_name LIKE ? ESCAPE '\\')"
-            )
-            params.extend([like, like])
+            if has_uuid:
+                clauses.append(
+                    "(content LIKE ? ESCAPE '\\' OR sender_name LIKE ? ESCAPE '\\' "
+                    "OR msg_uuid LIKE ? ESCAPE '\\')"
+                )
+                params.extend([like, like, like])
+            else:
+                clauses.append(
+                    "(content LIKE ? ESCAPE '\\' OR sender_name LIKE ? ESCAPE '\\')"
+                )
+                params.extend([like, like])
 
         where_sql = " AND ".join(clauses)
         rows = await self._db.fetchall(
             f"""
-            SELECT {_SELECT_COLUMNS}
+            SELECT {cols}
             FROM messages
             WHERE {where_sql}
             ORDER BY id ASC

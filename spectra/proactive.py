@@ -917,6 +917,7 @@ class ProactiveChatScheduler:
                     },
                     "context": {
                         "persona_id": persona.persona_id,
+                        "begin_dialogs_count": len(persona.begin_dialogs),
                         "llm_input_messages": context_snapshot,
                     },
                     "llm": {
