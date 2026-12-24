@@ -2013,6 +2013,123 @@ details.nested-collapsible[open] > .nested-summary .collapse-chevron {
   border-top: 1px solid var(--border);
 }
 
+/* Speaker Shared System Prompt Card */
+.speaker-sysprompt-card {
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  margin-bottom: 18px;
+  overflow: hidden;
+}
+
+.speaker-sysprompt-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 18px;
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+}
+
+.speaker-sysprompt-summary::-webkit-details-marker {
+  display: none;
+}
+
+.speaker-sysprompt-title-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.speaker-sysprompt-chevron {
+  display: inline-block;
+  color: var(--text-muted);
+  transition: transform 0.16s ease;
+  flex-shrink: 0;
+}
+
+.speaker-sysprompt-card[open] .speaker-sysprompt-chevron {
+  transform: rotate(90deg);
+}
+
+.speaker-sysprompt-title {
+  font-size: 14.5px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.speaker-sysprompt-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.speaker-sysprompt-count {
+  font-size: 12px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.speaker-sysprompt-body {
+  padding: 0 18px 16px;
+  border-top: 1px solid var(--border);
+}
+
+.speaker-sysprompt-desc {
+  margin: 12px 0 10px;
+}
+
+.speaker-sysprompt-textarea {
+  width: 100%;
+  min-height: 220px;
+  resize: vertical;
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.speaker-sysprompt-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-top: 12px;
+}
+
+.speaker-sysprompt-path {
+  font-size: 12px;
+  color: var(--text-muted);
+  word-break: break-all;
+}
+
+.speaker-sysprompt-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+@media (max-width: 720px) {
+  .speaker-sysprompt-summary {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+
+  .speaker-sysprompt-footer {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .speaker-sysprompt-actions {
+    justify-content: flex-end;
+  }
+}
+
 /* Session Binding Panel */
 .binding-panel {
   background: var(--bg-elevated);

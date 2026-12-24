@@ -107,7 +107,7 @@ from spectra.poke import (
 )
 from spectra.proactive import ProactiveChatScheduler
 from spectra.profile_synthesis import ProfileSynthesisManager
-from spectra.prompts import PromptLoader
+from spectra.prompts import DEFAULT_SPEAKER_SYSTEM_PROMPT, PromptLoader
 from spectra.sanitizer import clean_assistant_text
 from spectra.sessions import (
     ClosedEpisode,
@@ -115,7 +115,6 @@ from spectra.sessions import (
     filter_recalled_memories_for_window,
     format_content_with_duplicate_image_tags,
     format_director_dynamic_reminder,
-    format_private_identity_reminder,
 )
 from spectra.signature import SignatureManager, build_set_signature_tool
 from spectra.stickers import (
@@ -225,27 +224,7 @@ def _merge_director_batches(
     return tuple(sorted(merged, key=lambda m: m.db_id))
 
 
-_GROUP_SPEAKER_NO_EMPTY_TALK_PROMPT = (
-    "【群聊系统边界】\n"
-    "多人 QQ 群聊环境只聚焦回应本轮提示指定的对象，不揽入 `@他人` 对话；"
-    "只有 `assistant` 轮次是你自己的发言，"
-    "严禁认领其他群友或外部 AI 的身份、外号或经历。\n"
-    "只在群里文字聊天（被拉连麦/联机时自然当云观众），"
-    "看不到视频画面与未抓取链接正文；客观事实不确定绝不硬编，"
-    "有 `web_search_anysearch` 先查证，查不到直说记不清；"
-    "对群友认真分享的穿搭、照片或作品保持温和，不做刻薄打分或难听比喻。\n"
-    "像在群里随手发消息一样，通常一句话就够（需拆多气泡用 `\\n`，"
-    "配图用 `&&动作描述&&`），长度服从表达，绝不为凑短把语气、人设和笑点砍没了；"
-    "接不上话直接只输出 `[NO_REPLY]`。\n"
-    "内容与逻辑底线：\n"
-    "- 只接原话或图片之外的新一层意思：严禁把图描述、卡牌说明或对方原话换词复述，"
-    "也严禁用「力度太大了 / 没毛病 / 确实」这类万能空评价敷衍；\n"
-    "- 涉及数字、人物和因果关系时先核对清楚再开口，不看反、不胡说；\n"
-    "- 不熟悉的游戏或领域不装懂、不凭截图念面板说明书，"
-    "别人已经分析过的内容不再重复讲解，可从吃瓜群友立场聊人或聊气氛；\n"
-    "- 回复前先在心里想清（不要输出思考）：对方真正在吐槽/炫耀什么？"
-    "反差或笑点在哪？我这句比原话多出了什么新意？"
-)
+_GROUP_SPEAKER_NO_EMPTY_TALK_PROMPT = DEFAULT_SPEAKER_SYSTEM_PROMPT
 
 _NO_REPLY_STRIP_CHARS = " \t\r\n`\"'“”‘’.,。!！?？*"
 
@@ -2221,6 +2200,20 @@ class SpectraBot:
         else:
             self._group_member_roles.pop(key, None)
 
+    def _owner_ids(self) -> frozenset[str]:
+        """Return the set of configured owner QQ IDs."""
+        owner_qq = self._config.access.owner_qq.strip()
+        return frozenset({owner_qq}) if owner_qq else frozenset()
+
+    def _load_speaker_system_prompt(self) -> str:
+        """Load and identity-render the shared Speaker system base prompt."""
+        raw = (
+            self._prompt_loader.load_speaker_system_prompt()
+            if self._prompt_loader is not None
+            else DEFAULT_SPEAKER_SYSTEM_PROMPT
+        )
+        return self._render_identity_text(raw).strip()
+
     def _resolve_target_identity_role(
         self,
         *,
@@ -2439,6 +2432,13 @@ class SpectraBot:
                 default_persona_id=self._config.session.default_persona_id,
             )
             effective_system_prompt = self._render_identity_text(persona.system_prompt)
+            speaker_sys_prompt = self._load_speaker_system_prompt()
+            if speaker_sys_prompt:
+                effective_system_prompt = (
+                    f"{effective_system_prompt}\n\n{speaker_sys_prompt}"
+                    if effective_system_prompt
+                    else speaker_sys_prompt
+                )
             if (
                 self._config.stickers.enabled
                 and self._config.stickers.inject_system_prompt
@@ -2510,6 +2510,7 @@ class SpectraBot:
                 begin_dialogs=persona.begin_dialogs,
                 now=now_ts,
                 include_dry_run=self._is_dry_run(None, user_id=owner_qq),
+                owner_ids=self._owner_ids(),
             )
 
             facts_text = (
@@ -3509,11 +3510,12 @@ class SpectraBot:
             )
             persona_scope.enter_context(model_call_scope(persona_id=persona.persona_id))
             effective_system_prompt = self._render_identity_text(persona.system_prompt)
-            if is_director:
+            speaker_sys_prompt = self._load_speaker_system_prompt()
+            if speaker_sys_prompt:
                 effective_system_prompt = (
-                    f"{effective_system_prompt}\n\n{_GROUP_SPEAKER_NO_EMPTY_TALK_PROMPT}"
+                    f"{effective_system_prompt}\n\n{speaker_sys_prompt}"
                     if effective_system_prompt
-                    else _GROUP_SPEAKER_NO_EMPTY_TALK_PROMPT
+                    else speaker_sys_prompt
                 )
             stickers_available = bool(
                 self._config.stickers.enabled
@@ -3569,6 +3571,7 @@ class SpectraBot:
                     target_user_id=decision.user_id,
                     batch=decision.messages,
                 )
+                owner_ids = self._owner_ids()
                 context_messages = await self._session_store.build_context(
                     session_key=decision.session_key,
                     group_id=decision.group_id,
@@ -3580,20 +3583,15 @@ class SpectraBot:
                     now=batch_ts,
                     include_dry_run=session_dry_run,
                     target_identity_role=private_identity_role,
+                    owner_ids=owner_ids,
                 )
                 if len(context_messages) == prefix_len:
                     fallback_content = self._session_store.format_inbound_batch(
                         decision.messages,
                         is_group=False,
+                        owner_ids=owner_ids,
                     )
                     if fallback_content:
-                        private_identity_reminder = format_private_identity_reminder(
-                            private_identity_role
-                        )
-                        if private_identity_reminder:
-                            fallback_content = (
-                                f"{fallback_content}\n\n{private_identity_reminder}"
-                            )
                         context_messages.append(
                             {"role": "user", "content": fallback_content}
                         )
@@ -3930,6 +3928,7 @@ class SpectraBot:
                         dynamic_reminder=_build_dynamic_reminder,
                         fallback_batch=decision.messages,
                         include_dry_run=session_dry_run,
+                        owner_ids=self._owner_ids(),
                     )
                 )
 
@@ -5868,7 +5867,9 @@ class SpectraBot:
                 {
                     "id": r.id,
                     "role": r.role,
+                    "user_id": r.user_id,
                     "sender_name": r.sender_name,
+                    "sender_role": r.sender_role,
                     "content": h_content,
                     "created_at": r.created_at,
                 }
@@ -5994,6 +5995,8 @@ class SpectraBot:
                 tz=ZoneInfo(self._config.session.timezone),
                 bot_name=self._config.napcat.bot_name,
                 bot_aliases=self._config.napcat.bot_aliases,
+                owner_ids=self._owner_ids(),
+                bot_user_ids=frozenset(uid for uid, is_b in bot_flags.items() if is_b),
             )
 
         batch_by_id = {m.db_id: m for m in batch}

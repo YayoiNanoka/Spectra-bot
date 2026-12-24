@@ -102,6 +102,9 @@ _MIGRATIONS: tuple[str, ...] = (
         ON messages (msg_uuid)
         WHERE msg_uuid IS NOT NULL;
     """,
+    """
+    ALTER TABLE messages ADD COLUMN sender_role TEXT;
+    """,
 )
 
 _RECALL_TOMBSTONE_TTL_SEC = 180.0
@@ -112,7 +115,7 @@ _SELECT_COLUMNS_NO_UUID = (
     "platform_message_id, reply_to_message_id, media_json, group_seq, topic_id, "
     "is_dry_run, recalled"
 )
-_SELECT_COLUMNS = f"{_SELECT_COLUMNS_NO_UUID}, msg_uuid"
+_SELECT_COLUMNS = f"{_SELECT_COLUMNS_NO_UUID}, msg_uuid, sender_role"
 
 
 def generate_message_uuid() -> str:
@@ -200,6 +203,7 @@ class MessageRecord:
     is_dry_run: bool = False
     recalled: bool = False
     msg_uuid: str = ""
+    sender_role: str = ""
 
 
 def _normalize_optional_id(value: str | None) -> str | None:
@@ -207,6 +211,16 @@ def _normalize_optional_id(value: str | None) -> str | None:
         return None
     cleaned = str(value).strip()
     return cleaned or None
+
+
+def _normalize_sender_role(value: str | None) -> str | None:
+    """Normalize group member role to ``'owner'``, ``'admin'``, or ``None``."""
+    if value is None:
+        return None
+    cleaned = str(value).strip().lower()
+    if cleaned in ("owner", "admin"):
+        return cleaned
+    return None
 
 
 def _parse_media_json(raw: Any) -> list[dict[str, Any]]:
@@ -238,6 +252,7 @@ def _row_to_record(row: aiosqlite.Row) -> MessageRecord:
     raw_is_dry_run = row["is_dry_run"] if "is_dry_run" in keys else 0
     raw_recalled = row["recalled"] if "recalled" in keys else 0
     raw_msg_uuid = row["msg_uuid"] if "msg_uuid" in keys else ""
+    raw_sender_role = row["sender_role"] if "sender_role" in keys else ""
     return MessageRecord(
         id=int(row["id"]),
         group_id=row["group_id"],
@@ -254,6 +269,7 @@ def _row_to_record(row: aiosqlite.Row) -> MessageRecord:
         is_dry_run=bool(raw_is_dry_run),
         recalled=bool(raw_recalled),
         msg_uuid=str(raw_msg_uuid or ""),
+        sender_role=_normalize_sender_role(raw_sender_role) or "",
     )
 
 
@@ -268,20 +284,35 @@ class MessageStore:
         self._db = db
         self._recall_tombstones: dict[tuple[str, str], float] = {}
         self._has_msg_uuid_col: bool | None = None
+        self._has_sender_role_col: bool | None = None
+
+    async def _detect_optional_columns(self) -> None:
+        """Detect optional v7/v8 columns on the underlying ``messages`` table."""
+        if self._has_msg_uuid_col is not None and self._has_sender_role_col is not None:
+            return
+        rows = await self._db.fetchall("PRAGMA table_info(messages)")
+        col_names = {str(row["name"]) for row in rows}
+        self._has_msg_uuid_col = "msg_uuid" in col_names
+        self._has_sender_role_col = "sender_role" in col_names
 
     async def _has_msg_uuid_column(self) -> bool:
         """Return whether the underlying ``messages`` table has ``msg_uuid``."""
-        if self._has_msg_uuid_col is not None:
-            return self._has_msg_uuid_col
-        rows = await self._db.fetchall("PRAGMA table_info(messages)")
-        has_col = any(str(row["name"]) == "msg_uuid" for row in rows)
-        self._has_msg_uuid_col = has_col
-        return has_col
+        await self._detect_optional_columns()
+        return bool(self._has_msg_uuid_col)
+
+    async def _has_sender_role_column(self) -> bool:
+        """Return whether the underlying ``messages`` table has ``sender_role``."""
+        await self._detect_optional_columns()
+        return bool(self._has_sender_role_col)
 
     async def _select_columns(self) -> str:
-        if await self._has_msg_uuid_column():
-            return _SELECT_COLUMNS
-        return _SELECT_COLUMNS_NO_UUID
+        await self._detect_optional_columns()
+        cols = _SELECT_COLUMNS_NO_UUID
+        if self._has_msg_uuid_col:
+            cols = f"{cols}, msg_uuid"
+        if self._has_sender_role_col:
+            cols = f"{cols}, sender_role"
+        return cols
 
     def _prune_recall_tombstones(self, now: float | None = None) -> None:
         if not self._recall_tombstones:
@@ -333,10 +364,11 @@ class MessageStore:
     async def init(self) -> None:
         """Apply schema migrations for ``messages`` and backfill ``msg_uuid``."""
         if self._db.read_only:
-            await self._has_msg_uuid_column()
+            await self._detect_optional_columns()
             return
         await self._db.migrate("messages", _MIGRATIONS)
         self._has_msg_uuid_col = True
+        self._has_sender_role_col = True
         async with self._db.transaction() as tx:
             missing_rows = await tx.fetchall(
                 "SELECT id FROM messages WHERE msg_uuid IS NULL OR trim(msg_uuid) = ''"
@@ -378,6 +410,7 @@ class MessageStore:
         media: Sequence[Mapping[str, Any]] | None = None,
         is_dry_run: bool = False,
         msg_uuid: str | None = None,
+        sender_role: str = "",
     ) -> MessageRecord:
         if role not in ("user", "assistant"):
             raise ValueError(f"Invalid message role: {role!r}")
@@ -392,6 +425,11 @@ class MessageStore:
         norm_platform_id = _normalize_optional_id(platform_message_id)
         norm_reply_to = _normalize_optional_id(reply_to_message_id)
         norm_msg_uuid = _normalize_optional_id(msg_uuid) or generate_message_uuid()
+        norm_sender_role = (
+            _normalize_sender_role(sender_role)
+            if group_id is not None and role == "user"
+            else None
+        )
 
         platform_ids: list[str] = []
         seen_ids: set[str] = set()
@@ -452,8 +490,9 @@ class MessageStore:
                 result = await tx.execute(
                     "INSERT INTO messages (group_id, user_id, sender_name, role, "
                     "content, created_at, platform_message_id, reply_to_message_id, "
-                    "media_json, group_seq, is_dry_run, recalled, msg_uuid) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "media_json, group_seq, is_dry_run, recalled, msg_uuid, "
+                    "sender_role) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         gid,
                         str(user_id),
@@ -468,6 +507,7 @@ class MessageStore:
                         dry_run_flag,
                         recalled_flag,
                         norm_msg_uuid,
+                        norm_sender_role,
                     ),
                 )
                 msg_id = result.lastrowid
@@ -493,13 +533,14 @@ class MessageStore:
                 is_dry_run=bool(is_dry_run),
                 recalled=recalled_on_insert,
                 msg_uuid=norm_msg_uuid,
+                sender_role=norm_sender_role or "",
             )
 
         result = await self._db.execute(
             "INSERT INTO messages (group_id, user_id, sender_name, role, content, "
             "created_at, platform_message_id, reply_to_message_id, media_json, "
-            "is_dry_run, recalled, msg_uuid) "
-            "VALUES (NULL, ?, ?, ?, ?, ?, NULL, ?, ?, ?, 0, ?)",
+            "is_dry_run, recalled, msg_uuid, sender_role) "
+            "VALUES (NULL, ?, ?, ?, ?, ?, NULL, ?, ?, ?, 0, ?, NULL)",
             (
                 str(user_id),
                 sender_name,
@@ -528,6 +569,7 @@ class MessageStore:
             is_dry_run=bool(is_dry_run),
             recalled=False,
             msg_uuid=norm_msg_uuid,
+            sender_role="",
         )
 
     async def append_message_record(
@@ -545,6 +587,7 @@ class MessageStore:
         media: Sequence[Mapping[str, Any]] | None = None,
         is_dry_run: bool = False,
         msg_uuid: str | None = None,
+        sender_role: str = "",
     ) -> MessageRecord:
         """Insert a chat message row and return the persisted :class:`MessageRecord`.
 
@@ -564,6 +607,7 @@ class MessageStore:
             media=media,
             is_dry_run=is_dry_run,
             msg_uuid=msg_uuid,
+            sender_role=sender_role,
         )
 
     async def append_message_with_seq(
@@ -581,6 +625,7 @@ class MessageStore:
         media: Sequence[Mapping[str, Any]] | None = None,
         is_dry_run: bool = False,
         msg_uuid: str | None = None,
+        sender_role: str = "",
     ) -> tuple[int, int | None]:
         """Insert a chat message row and return ``(id, group_seq)``.
 
@@ -602,6 +647,7 @@ class MessageStore:
             media=media,
             is_dry_run=is_dry_run,
             msg_uuid=msg_uuid,
+            sender_role=sender_role,
         )
         return rec.id, rec.group_seq
 
@@ -626,8 +672,9 @@ class MessageStore:
             return None
         if not await self._has_msg_uuid_column():
             return None
+        cols = await self._select_columns()
         row = await self._db.fetchone(
-            f"SELECT {_SELECT_COLUMNS} FROM messages WHERE msg_uuid = ?",
+            f"SELECT {cols} FROM messages WHERE msg_uuid = ?",
             (cleaned,),
         )
         return _row_to_record(row) if row is not None else None
@@ -740,8 +787,9 @@ class MessageStore:
                 "media_json = '[]' WHERE id = ?",
                 (msg_id,),
             )
+            cols = await self._select_columns()
             updated = await tx.fetchone(
-                f"SELECT {_SELECT_COLUMNS} FROM messages WHERE id = ?",
+                f"SELECT {cols} FROM messages WHERE id = ?",
                 (msg_id,),
             )
         return _row_to_record(updated) if updated is not None else None
@@ -1320,7 +1368,7 @@ class MessageStore:
             clauses.append("id < ?")
             params.append(int(before_id))
         has_uuid = await self._has_msg_uuid_column()
-        cols = _SELECT_COLUMNS if has_uuid else _SELECT_COLUMNS_NO_UUID
+        cols = await self._select_columns()
         needle = q.strip()
         if needle:
             escaped = (
@@ -1409,7 +1457,7 @@ class MessageStore:
 
         cap = max(1, min(100, int(limit)))
         has_uuid = await self._has_msg_uuid_column()
-        cols = _SELECT_COLUMNS if has_uuid else _SELECT_COLUMNS_NO_UUID
+        cols = await self._select_columns()
         needle = q.strip()
         if needle:
             escaped = (

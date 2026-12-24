@@ -427,6 +427,7 @@ def _format_qq_markdown_details(
     raw_md: str,
     *,
     self_id: str = "",
+    bot_name: str = "",
 ) -> tuple[str, set[str], str, str]:
     """Return ``(cleaned_body, mentions, plain_no_mentions, plain_with_labels)``."""
     if not raw_md or not raw_md.strip():
@@ -485,8 +486,9 @@ def _format_qq_markdown_details(
                 dedup_with_label_parts.append(raw_label.strip() or "@全体成员")
             elif self_id_norm and (tinyid == self_id_norm or uin == self_id_norm):
                 mention_targets.add(self_id_norm)
-                body_parts.append("＠Bot")
-                dedup_with_label_parts.append(raw_label.strip() or "@Bot")
+                self_label = str(bot_name or "").strip() or display_name or "自己"
+                body_parts.append(f"＠{self_label}")
+                dedup_with_label_parts.append(raw_label.strip() or f"@{self_label}")
             elif effective_id:
                 if tinyid:
                     mention_targets.add(tinyid)
@@ -553,6 +555,7 @@ def _format_qq_markdown(
     raw_md: str,
     *,
     self_id: str = "",
+    bot_name: str = "",
 ) -> tuple[str, set[str], str]:
     """Clean a QQ official-bot ``markdown`` card segment into readable text.
 
@@ -561,7 +564,7 @@ def _format_qq_markdown(
     ``@Bot`` or ``@user(qq)`` heuristics downstream.
     """
     cleaned_body, mention_targets, plain_no_mentions, _ = _format_qq_markdown_details(
-        raw_md, self_id=self_id
+        raw_md, self_id=self_id, bot_name=bot_name
     )
     return cleaned_body, mention_targets, plain_no_mentions
 
@@ -570,6 +573,7 @@ def _dedup_markdown_fallback_segments(
     raw_segments: Sequence[Mapping[str, Any]],
     *,
     self_id: str = "",
+    bot_name: str = "",
 ) -> list[Mapping[str, Any]]:
     """Drop exact fallback ``text``/``at`` duplicates paired with QQ ``markdown`` cards.
 
@@ -590,7 +594,7 @@ def _dedup_markdown_fallback_segments(
         if not raw_md.strip():
             continue
         cleaned_body, mentions, plain_no_mentions, plain_with_labels = (
-            _format_qq_markdown_details(raw_md, self_id=self_id)
+            _format_qq_markdown_details(raw_md, self_id=self_id, bot_name=bot_name)
         )
         if not cleaned_body:
             continue
@@ -654,6 +658,7 @@ def _summarize_segments(
     *,
     max_len: int,
     self_id: str = "",
+    bot_name: str = "",
 ) -> str:
     """Non-recursive summary of OneBot message segments for quotes and forwards."""
     if isinstance(segments, str):
@@ -661,7 +666,9 @@ def _summarize_segments(
     if not isinstance(segments, list):
         return ""
 
-    deduped = _dedup_markdown_fallback_segments(segments, self_id=self_id)
+    deduped = _dedup_markdown_fallback_segments(
+        segments, self_id=self_id, bot_name=bot_name
+    )
     tokens: list[tuple[bool, str]] = []
     for seg in deduped:
         if not isinstance(seg, Mapping):
@@ -675,7 +682,9 @@ def _summarize_segments(
             tokens.append((True, str(data.get("text") or "")))
         elif seg_type == "markdown":
             raw_md = str(data.get("content") or data.get("markdown") or "")
-            cleaned_md, _, _ = _format_qq_markdown(raw_md, self_id=self_id)
+            cleaned_md, _, _ = _format_qq_markdown(
+                raw_md, self_id=self_id, bot_name=bot_name
+            )
             if cleaned_md:
                 one_line = " ".join(cleaned_md.split())
                 tokens.append((False, f"[卡片消息: {one_line}]"))
@@ -1282,10 +1291,17 @@ class NapCatAdapter:
         effective_self_id = str(self_id or self._last_self_id or "").strip()
         if not isinstance(segments, list) or self._captioner is None:
             return _summarize_segments(
-                segments, max_len=max_len, self_id=effective_self_id
+                segments,
+                max_len=max_len,
+                self_id=effective_self_id,
+                bot_name=self._config.napcat.bot_name,
             )
 
-        deduped = _dedup_markdown_fallback_segments(segments, self_id=effective_self_id)
+        deduped = _dedup_markdown_fallback_segments(
+            segments,
+            self_id=effective_self_id,
+            bot_name=self._config.napcat.bot_name,
+        )
         tokens: list[tuple[bool, str]] = []
         for seg in deduped:
             if not isinstance(seg, Mapping):
@@ -1300,7 +1316,9 @@ class NapCatAdapter:
             elif seg_type == "markdown":
                 raw_md = str(data.get("content") or data.get("markdown") or "")
                 cleaned_md, _, _ = _format_qq_markdown(
-                    raw_md, self_id=effective_self_id
+                    raw_md,
+                    self_id=effective_self_id,
+                    bot_name=self._config.napcat.bot_name,
                 )
                 if cleaned_md:
                     one_line = " ".join(cleaned_md.split())
@@ -1658,7 +1676,11 @@ class NapCatAdapter:
         deferred_slots: list[_DeferredVisionSlot] = []
         has_non_deferred_non_sticker = False
 
-        segments = _dedup_markdown_fallback_segments(raw_segments, self_id=self_id)
+        segments = _dedup_markdown_fallback_segments(
+            raw_segments,
+            self_id=self_id,
+            bot_name=self._config.napcat.bot_name,
+        )
         for seg in segments:
             if not isinstance(seg, Mapping):
                 continue
@@ -1673,7 +1695,11 @@ class NapCatAdapter:
                         saw_substantive_segment = True
                 elif seg_type == "markdown":
                     md = str(data.get("content") or data.get("markdown") or "")
-                    md_cleaned, _, _ = _format_qq_markdown(md, self_id=self_id)
+                    md_cleaned, _, _ = _format_qq_markdown(
+                        md,
+                        self_id=self_id,
+                        bot_name=self._config.napcat.bot_name,
+                    )
                     if md_cleaned:
                         saw_substantive_segment = True
                 elif seg_type == "at":
@@ -1722,7 +1748,16 @@ class NapCatAdapter:
                     tokens.append((False, "@全体成员"))
                 elif qq == self_id:
                     is_mentioned_bot = True
-                    tokens.append((False, "@Bot"))
+                    self_label = str(self._config.napcat.bot_name or "").strip()
+                    if not self_label:
+                        resolved_self = await self._resolve_member_name(
+                            group_id,
+                            self_id,
+                            routing,
+                        )
+                        if resolved_self and resolved_self != self_id:
+                            self_label = resolved_self
+                    tokens.append((False, f"@{self_label or '自己'}"))
                 elif qq:
                     member_name = await self._resolve_member_name(
                         group_id,
@@ -1924,7 +1959,11 @@ class NapCatAdapter:
                 tokens.append((True, text_chunk))
             elif seg_type == "markdown":
                 md_chunk = str(data.get("content") or data.get("markdown") or "")
-                md_cleaned, _, _ = _format_qq_markdown(md_chunk, self_id=self_id)
+                md_cleaned, _, _ = _format_qq_markdown(
+                    md_chunk,
+                    self_id=self_id,
+                    bot_name=self._config.napcat.bot_name,
+                )
                 if md_cleaned:
                     has_non_sticker_content = True
                     tokens.append((False, f"[卡片消息]\n{md_cleaned}"))
@@ -2019,6 +2058,7 @@ class NapCatAdapter:
                 platform_message_id=message_id.strip() or None,
                 reply_to_message_id=reply_to_message_id,
                 media=media_items or None,
+                sender_role=sender_role,
             )
             db_id = saved_record.id
             if saved_record.recalled:
@@ -2041,6 +2081,7 @@ class NapCatAdapter:
                 platform_message_id=message_id.strip() or None,
                 reply_to_message_id=reply_to_message_id,
                 media=media_items or None,
+                sender_role=sender_role,
             )
         inbound = InboundMessage(
             db_id=db_id,

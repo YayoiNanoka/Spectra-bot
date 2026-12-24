@@ -76,6 +76,7 @@ from spectra.personas import (
     PersonaStore,
     detect_begin_dialogs_prefix_count,
 )
+from spectra.prompts import PromptLoader
 from spectra.qrcode_gen import render_qr_png
 from spectra.sessions import SessionStore
 from spectra.stickers import StickerRecord, StickerStore
@@ -3044,6 +3045,96 @@ def create_webui_app(
             ),
             200,
         )
+
+    async def _get_speaker_prompt_loader() -> PromptLoader:
+        active_persona_store = persona_store or owned_persona_store
+        if active_persona_store is not None:
+            injected_loader = getattr(active_persona_store, "prompt_loader", None)
+            if isinstance(injected_loader, PromptLoader):
+                return injected_loader
+        _, prompts_dir = await asyncio.to_thread(
+            _load_persona_storage_paths,
+            resolved_config_path,
+        )
+        return PromptLoader(prompts_dir)
+
+    @app.get("/api/prompts/speaker-system")
+    async def _get_speaker_system_prompt() -> Response | tuple[Response, int]:
+        denied = _check_auth()
+        if denied is not None:
+            return denied
+        loader = await _get_speaker_prompt_loader()
+        status = await asyncio.to_thread(loader.get_speaker_system_prompt_status)
+        return jsonify(status), 200
+
+    @app.put("/api/prompts/speaker-system")
+    async def _put_speaker_system_prompt() -> Response | tuple[Response, int]:
+        csrf_denied = _check_same_origin()
+        if csrf_denied is not None:
+            return csrf_denied
+        denied = _check_auth()
+        if denied is not None:
+            return denied
+        payload, err_resp, err_status = await _parse_json_object()
+        if err_resp is not None or payload is None:
+            assert err_resp is not None
+            return err_resp, err_status
+
+        raw_content = payload.get("content")
+        if not isinstance(raw_content, str) or not raw_content.strip():
+            return (
+                jsonify(
+                    {
+                        "error": "Validation Error",
+                        "detail": "系统底座设定 content 必须为非空字符串。",
+                    }
+                ),
+                422,
+            )
+
+        loader = await _get_speaker_prompt_loader()
+        try:
+            await asyncio.to_thread(loader.save_speaker_system_prompt, raw_content)
+        except ValueError as exc:
+            return jsonify({"error": "Validation Error", "detail": str(exc)}), 422
+        except OSError as exc:
+            logger.exception("Failed to write speaker_system.md: %s", exc)
+            return (
+                jsonify(
+                    {
+                        "error": "Internal Server Error",
+                        "detail": f"写入 speaker_system.md 失败：{exc}",
+                    }
+                ),
+                500,
+            )
+        status = await asyncio.to_thread(loader.get_speaker_system_prompt_status)
+        return jsonify(status), 200
+
+    @app.post("/api/prompts/speaker-system/reset")
+    async def _reset_speaker_system_prompt() -> Response | tuple[Response, int]:
+        csrf_denied = _check_same_origin()
+        if csrf_denied is not None:
+            return csrf_denied
+        denied = _check_auth()
+        if denied is not None:
+            return denied
+        loader = await _get_speaker_prompt_loader()
+        try:
+            await asyncio.to_thread(loader.reset_speaker_system_prompt)
+        except OSError as exc:
+            logger.exception("Failed to reset speaker_system.md: %s", exc)
+            return (
+                jsonify(
+                    {
+                        "error": "Internal Server Error",
+                        "detail": f"恢复 speaker_system.md 默认失败：{exc}",
+                    }
+                ),
+                500,
+            )
+        status = await asyncio.to_thread(loader.get_speaker_system_prompt_status)
+        return jsonify(status), 200
 
     @app.get("/api/personas")
     async def _list_personas() -> Response | tuple[Response, int]:

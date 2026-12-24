@@ -282,16 +282,36 @@ def _derive_event_flags(
     media_json: str,
     bot_user_ids: frozenset[str],
     assistant_platform_ids: frozenset[str],
+    bot_names: frozenset[str] = frozenset(),
 ) -> tuple[bool, bool, bool]:
     """Derive ``(is_mentioned_bot, starts_with_at_other, is_pure_sticker)``."""
     body = _strip_leading_reply_prefix(content)
 
-    # 1. is_mentioned_bot (matches @Bot token, @name(bot_qq), or reply to assistant)
+    # 1. is_mentioned_bot (@Bot, @{bot_name}, @name(bot_qq), or reply to assistant)
     is_mentioned_bot = False
     if reply_to_message_id and reply_to_message_id in assistant_platform_ids:
         is_mentioned_bot = True
     if not is_mentioned_bot and _AT_BOT_TOKEN_RE.search(body):
         is_mentioned_bot = True
+    if not is_mentioned_bot and bot_names:
+        # Strip non-bot @name(qq) mentions first so a peer sharing bot_name
+        # (e.g. @Spectra(22222)) or a CJK prefix (@小雪球(33333)) never matches.
+        body_without_at_other = _AT_USER_MENTION_RE.sub(
+            lambda m: m.group(0) if m.group(2).strip() in bot_user_ids else " ",
+            body,
+        )
+        for bname in bot_names:
+            cleaned_name = str(bname or "").strip()
+            if not cleaned_name:
+                continue
+            escaped = re.escape(cleaned_name)
+            if re.search(
+                rf"(?<![A-Za-z0-9_])@{escaped}(?=$|[\s,，.。!！?？:：;；、\)\]】])",
+                body_without_at_other,
+                re.IGNORECASE,
+            ):
+                is_mentioned_bot = True
+                break
     if not is_mentioned_bot and bot_user_ids:
         for match in _AT_USER_MENTION_RE.finditer(body):
             if match.group(2) in bot_user_ids:
@@ -480,13 +500,18 @@ def export_dataset(
                 f"start_ts ({resolved_start}) must be <= end_ts ({resolved_end})."
             )
 
-        # Collect bot user IDs and assistant platform message IDs for flag derivation.
+        # Collect bot user IDs, names, and assistant platform message IDs.
         bot_uid_rows = src_conn.execute(
-            "SELECT DISTINCT user_id FROM messages "
+            "SELECT DISTINCT user_id, sender_name FROM messages "
             "WHERE role = 'assistant' AND group_id IS NOT NULL"
         ).fetchall()
         bot_user_ids = frozenset(
             str(r["user_id"]).strip() for r in bot_uid_rows if r["user_id"]
+        )
+        bot_names = frozenset(
+            str(r["sender_name"]).strip()
+            for r in bot_uid_rows
+            if r["sender_name"] and str(r["sender_name"]).strip()
         )
 
         asst_pid_rows = src_conn.execute(
@@ -579,6 +604,7 @@ def export_dataset(
                     media_json=media_json,
                     bot_user_ids=bot_user_ids,
                     assistant_platform_ids=assistant_pid_set,
+                    bot_names=bot_names,
                 )
 
                 insert_events.append(

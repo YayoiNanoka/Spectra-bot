@@ -346,7 +346,7 @@ def test_dynamic_reminder_chinese_datetime_full_year_and_no_english_tags() -> No
         "- 身份提醒：本条提到其他群友 [小周]，不是说你，绝不认领或替其辩解。"
         in rem_plain
     )
-    assert "- 外部机器人（仅背景参考，绝不认领其身份）：外部机器人A" in rem_plain
+    assert "外部机器人（仅背景参考" not in rem_plain
     assert (
         "相关记忆（仅背景参考，勿把他人特点套到自己头上）：\n- 阿哲喜欢浅烘"
         in rem_plain

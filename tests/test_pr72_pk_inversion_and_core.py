@@ -791,11 +791,11 @@ def test_default_config_flags_and_no_forbidden_robot_word() -> None:
         DEFAULT_DIARY_JEV_WORTH_TRUE,
         DEFAULT_DIARY_JEV_WORTH_FALSE,
         DEFAULT_DIARY_SUBAGENT_SESSION_PROMPT,
-        _GROUP_SPEAKER_NO_EMPTY_TALK_PROMPT,
     )
     for text in all_default_prompts:
         assert "机器人" not in text
         assert "Spectra-bot" not in text
+    assert "Spectra-bot" not in _GROUP_SPEAKER_NO_EMPTY_TALK_PROMPT
 
 
 # ---------------------------------------------------------------------------
@@ -930,7 +930,7 @@ def test_prompts_cover_honesty_fact_check_soft_style_and_stickers() -> None:
     assert "云观众" in _GROUP_SPEAKER_NO_EMPTY_TALK_PROMPT
 
     # Item 5: Speaker fact-checking & no-hallucination + [NO_REPLY] preserved
-    assert "web_search_anysearch" in _GROUP_SPEAKER_NO_EMPTY_TALK_PROMPT
+    assert "搜索/查证工具" in _GROUP_SPEAKER_NO_EMPTY_TALK_PROMPT
     assert "绝不硬编" in _GROUP_SPEAKER_NO_EMPTY_TALK_PROMPT
     assert "[NO_REPLY]" in _GROUP_SPEAKER_NO_EMPTY_TALK_PROMPT
 

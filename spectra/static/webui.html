@@ -361,6 +361,39 @@
           </div>
         </div>
 
+        <details id="speaker-sysprompt-card" class="speaker-sysprompt-card">
+          <summary class="speaker-sysprompt-summary">
+            <div class="speaker-sysprompt-title-group">
+              <span class="speaker-sysprompt-chevron" aria-hidden="true">▸</span>
+              <span class="speaker-sysprompt-title">系统底座设定（所有角色共享 · speaker_system.md）</span>
+            </div>
+            <div class="speaker-sysprompt-meta">
+              <span id="speaker-sysprompt-badge" class="persona-badge">默认</span>
+              <span id="speaker-sysprompt-count" class="speaker-sysprompt-count">0 字</span>
+            </div>
+          </summary>
+          <div class="speaker-sysprompt-body">
+            <p class="section-desc speaker-sysprompt-desc">
+              此底座设定会自动拼接在每位角色的个人 System Prompt 之后（群聊与私聊共用），负责统一约束行内身份标识、工具查证边界、输出协议与逻辑底线；修改保存后下一轮对话热生效。
+            </p>
+            <textarea
+              id="speaker-sysprompt-editor"
+              class="textarea-input speaker-sysprompt-textarea"
+              rows="12"
+              spellcheck="false"
+              placeholder="加载系统底座设定中..."
+              aria-label="系统底座设定内容"
+            ></textarea>
+            <div class="speaker-sysprompt-footer">
+              <span id="speaker-sysprompt-path" class="speaker-sysprompt-path"></span>
+              <div class="speaker-sysprompt-actions">
+                <button id="btn-speaker-sysprompt-reset" class="btn btn-secondary" type="button">恢复系统默认</button>
+                <button id="btn-speaker-sysprompt-save" class="btn btn-primary" type="button">保存（热生效）</button>
+              </div>
+            </div>
+          </div>
+        </details>
+
           <div id="persona-grid" class="persona-grid">
             <div class="loading-state">正在加载人格预设列表...</div>
           </div>

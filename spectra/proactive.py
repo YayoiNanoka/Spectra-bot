@@ -50,6 +50,7 @@ from spectra.poke import (
     PokeManager,
     build_send_poke_tool,
 )
+from spectra.prompts import DEFAULT_SPEAKER_SYSTEM_PROMPT
 from spectra.sanitizer import clean_assistant_text
 from spectra.sessions import SessionStore
 from spectra.stickers import (
@@ -574,6 +575,24 @@ class ProactiveChatScheduler:
             bot_name=self._config.napcat.bot_name,
             bot_aliases=self._config.napcat.bot_aliases,
         )
+        prompt_loader = getattr(self._persona_store, "prompt_loader", None)
+        raw_speaker_sys = (
+            prompt_loader.load_speaker_system_prompt()
+            if prompt_loader is not None
+            and hasattr(prompt_loader, "load_speaker_system_prompt")
+            else DEFAULT_SPEAKER_SYSTEM_PROMPT
+        )
+        speaker_sys_prompt = render_bot_identity_placeholders(
+            raw_speaker_sys,
+            bot_name=self._config.napcat.bot_name,
+            bot_aliases=self._config.napcat.bot_aliases,
+        ).strip()
+        if speaker_sys_prompt:
+            effective_system_prompt = (
+                f"{effective_system_prompt}\n\n{speaker_sys_prompt}"
+                if effective_system_prompt
+                else speaker_sys_prompt
+            )
         if (
             self._config.stickers.enabled
             and self._config.stickers.inject_system_prompt
@@ -640,6 +659,8 @@ class ProactiveChatScheduler:
             None,
             user_id=uid,
         )
+        owner_qq = self._config.access.owner_qq.strip()
+        owner_ids = frozenset({owner_qq}) if owner_qq else frozenset()
         context_messages = await self._session_store.build_context(
             session_key=session_key,
             group_id=None,
@@ -648,6 +669,7 @@ class ProactiveChatScheduler:
             begin_dialogs=persona.begin_dialogs,
             now=now_ts,
             include_dry_run=dry_run,
+            owner_ids=owner_ids,
         )
 
         tz_label = local_dt.strftime("%Z") or self._config.session.timezone

@@ -28,9 +28,9 @@ def test_speaker_prompt_unshackled_and_has_logic_baselines() -> None:
         assert removed not in prompt, f"Unexpected legacy phrase in prompt: {removed}"
 
     # Identity isolation and natural length guidance preserved/added.
-    assert "只有 `assistant` 轮次是你自己的发言" in prompt
-    assert "严禁认领其他群友或外部 AI 的身份、外号或经历" in prompt
-    assert "像在群里随手发消息一样，通常一句话就够" in prompt
+    assert "只有 `assistant` 轮次是你自己发过的话" in prompt
+    assert "绝不认领其身份、外号或经历" in prompt
+    assert "像在聊天里随手发消息一样，通常一句话就够" in prompt
     assert "长度服从表达，绝不为凑短把语气、人设和笑点砍没了" in prompt
     assert "[NO_REPLY]" in prompt
     assert "&&动作描述&&" in prompt
@@ -48,7 +48,7 @@ def test_speaker_prompt_unshackled_and_has_logic_baselines() -> None:
     # Capability & tone boundaries preserved.
     assert "只在群里文字聊天" in prompt
     assert "看不到视频画面与未抓取链接正文" in prompt
-    assert "web_search_anysearch" in prompt
+    assert "搜索/查证工具" in prompt
     assert "对群友认真分享的穿搭、照片或作品保持温和" in prompt
 
 
@@ -69,7 +69,8 @@ def test_system_reminder_unshackled_tone_anchor_and_external_bot_isolation() -> 
     )
     assert "≤12字" not in rem_humor
     assert "模仿其口癖" not in rem_humor
-    assert "- 外部机器人（仅背景参考，绝不认领其身份）：外部AI小甲" in rem_humor
+    # PR #108: external bot identity moved to inline [bot] badges; reminder stays clean.
+    assert "外部机器人（仅背景参考" not in rem_humor
     assert (
         "保持你当前人设的自然口吻，通常 1 条气泡为主，轻斗嘴或连击时最多 3 条，"
         "长度服从表达；"

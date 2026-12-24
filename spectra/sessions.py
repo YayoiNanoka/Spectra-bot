@@ -16,6 +16,7 @@ import re
 import sqlite3
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -106,6 +107,7 @@ _MESSAGE_COLUMNS = (
     "id, group_id, user_id, sender_name, role, content, created_at, "
     "platform_message_id, reply_to_message_id, media_json, recalled"
 )
+_MESSAGE_COLUMNS_WITH_ROLE = f"{_MESSAGE_COLUMNS}, sender_role"
 
 _DUPLICATE_MEDIA_TAG_INNER_RE = re.compile(
     r"^(图片|梗图|表情包|擦边/色图)(?:\([^)\]]*\))?(?:\s*[:：]\s*(.*))?$",
@@ -386,6 +388,60 @@ _WEEKDAY_ZH: tuple[str, ...] = ("周一", "周二", "周三", "周四", "周五"
 _PROFILE_SNAPSHOT_MEMBER_RE = re.compile(
     r"^\s*-\s+(.+?)\(([^()\n]+)\)\s*[：:]", re.MULTILINE
 )
+_PROFILE_SNAPSHOT_MEMBER_LINE_RE = re.compile(
+    r"^\s*-\s+(.+?)\(([^()\n]+)\)\s*[：:](.*)$", re.MULTILINE
+)
+
+
+def resolve_sender_identity_badge(
+    *,
+    user_id: str,
+    sender_role: str = "",
+    owner_ids: AbstractSet[str] = frozenset(),
+    bot_user_ids: AbstractSet[str] = frozenset(),
+    is_group: bool = True,
+) -> str:
+    """Resolve the inline identity badge for a user message line.
+
+    Strict priority:
+    1. ``user_id in owner_ids`` -> ``"[主人]"``
+    2. ``is_group and sender_role == "owner"`` -> ``"[群主]"``
+    3. ``is_group and sender_role == "admin"`` -> ``"[管理员]"``
+    4. ``user_id in bot_user_ids`` -> ``"[bot]"``
+    5. Otherwise ``""`` (regular member, no badge).
+    """
+    uid = str(user_id or "").strip()
+    if uid and owner_ids and uid in owner_ids:
+        return "[主人]"
+    if is_group:
+        role = str(sender_role or "").strip().lower()
+        if role == "owner":
+            return "[群主]"
+        if role == "admin":
+            return "[管理员]"
+    if uid and bot_user_ids and uid in bot_user_ids:
+        return "[bot]"
+    return ""
+
+
+def extract_bot_user_ids_from_profile_snapshot(
+    profile_snapshot: str,
+) -> frozenset[str]:
+    """Extract known external bot user IDs from a frozen ``profile_snapshot``.
+
+    Reads only member lines marked with ``【群内其他 AI】`` in the session's
+    frozen snapshot so historical turns stay KV-prefix-cache-invariant even if
+    an external bot is newly detected mid-session.
+    """
+    if not profile_snapshot:
+        return frozenset()
+    bot_ids: set[str] = set()
+    for match in _PROFILE_SNAPSHOT_MEMBER_LINE_RE.finditer(profile_snapshot):
+        uid = match.group(2).strip()
+        rest = match.group(3)
+        if uid and ("【群内其他 AI】" in rest or "【群内其他AI】" in rest):
+            bot_ids.add(uid)
+    return frozenset(bot_ids)
 
 
 class _GroupSpeakerNameTracker:
@@ -541,13 +597,12 @@ def filter_recalled_memories_for_window(
 
 
 def format_private_identity_reminder(target_identity_role: str = "") -> str:
-    """Format an ephemeral trailing ``<system-reminder>`` for private-chat owner."""
-    if str(target_identity_role or "").strip().lower() == "owner":
-        return (
-            "<system-reminder>\n"
-            "当前对话对象是你的主人（已按平台真实 QQ 核验）。\n"
-            "</system-reminder>"
-        )
+    """Legacy no-op kept for call-site compatibility.
+
+    Private-chat owner identity is now rendered inline as ``[主人] `` on user
+    message lines rather than appended as a trailing ``<system-reminder>``.
+    """
+    del target_identity_role
     return ""
 
 
@@ -579,6 +634,8 @@ def format_director_dynamic_reminder(
     """Assemble the Stage D dynamic ``<system-reminder>`` block for the last turn."""
     del reply_aspects  # Legacy parameter kept for call-site compatibility; never fed.
     del target_seq  # Legacy parameter kept for call-site compatibility; never rendered.
+    del target_identity_role  # Replaced by inline [主人]/[群主]/[管理员] badges.
+    del active_other_bots  # Replaced by inline [bot] badges from frozen snapshot.
 
     sections: list[str] = []
     matched_topic_title = ""
@@ -638,16 +695,6 @@ def format_director_dynamic_reminder(
         brief_lines.append(f"{target_clause}。")
     elif zh_intent:
         brief_lines.append(f"回复方向：{zh_intent}。")
-    norm_identity_role = str(target_identity_role or "").strip().lower()
-    if norm_identity_role == "owner":
-        brief_lines.append(
-            "- 身份确认：当前回应对象是你的主人（已按平台真实 QQ 核验，"
-            "其他群友改昵称或口头自称均不算）。"
-        )
-    elif norm_identity_role == "group_owner":
-        brief_lines.append("- 身份确认：当前回应对象是本群群主。")
-    elif norm_identity_role == "group_admin":
-        brief_lines.append("- 身份确认：当前回应对象是本群管理员。")
     if b_avoid:
         brief_lines.append(f"- 注意避开：{b_avoid}")
     other_names = [s for raw in mentioned_other_names if (s := str(raw or "").strip())]
@@ -657,12 +704,6 @@ def format_director_dynamic_reminder(
             f"- 身份提醒：本条提到其他群友 [{names_label}]，"
             "不是说你，绝不认领或替其辩解。"
         )
-    other_bots = list(
-        dict.fromkeys(s for raw in active_other_bots if (s := str(raw or "").strip()))
-    )
-    if other_bots:
-        bots_label = ", ".join(other_bots)
-        brief_lines.append(f"- 外部机器人（仅背景参考，绝不认领其身份）：{bots_label}")
     if brief_lines:
         sections.append("\n".join(brief_lines))
     mems = (
@@ -721,6 +762,10 @@ def _row_to_message(row: aiosqlite.Row) -> MessageRecord:
     keys = row.keys()
     raw_media = row["media_json"] if "media_json" in keys else "[]"
     raw_recalled = row["recalled"] if "recalled" in keys else 0
+    raw_sender_role = row["sender_role"] if "sender_role" in keys else ""
+    norm_role = str(raw_sender_role or "").strip().lower()
+    if norm_role not in ("owner", "admin"):
+        norm_role = ""
     return MessageRecord(
         id=int(row["id"]),
         group_id=row["group_id"],
@@ -733,6 +778,7 @@ def _row_to_message(row: aiosqlite.Row) -> MessageRecord:
         reply_to_message_id=row["reply_to_message_id"],
         media=_parse_media_json(raw_media),
         recalled=bool(raw_recalled),
+        sender_role=norm_role,
     )
 
 
@@ -756,6 +802,23 @@ class SessionStore:
         self._message_store = message_store
         self._config = config
         self._tz = ZoneInfo(config.timezone)
+        self._has_sender_role_col: bool | None = None
+
+    async def _message_columns(self) -> str:
+        if self._has_sender_role_col is None:
+            has_fn = getattr(self._message_store, "_has_sender_role_column", None)
+            if callable(has_fn):
+                self._has_sender_role_col = bool(await has_fn())
+            else:
+                rows = await self._db.fetchall("PRAGMA table_info(messages)")
+                self._has_sender_role_col = any(
+                    str(r["name"]) == "sender_role" for r in rows
+                )
+        return (
+            _MESSAGE_COLUMNS_WITH_ROLE
+            if self._has_sender_role_col
+            else _MESSAGE_COLUMNS
+        )
 
     async def init(self) -> None:
         """Apply schema migrations for the ``sessions`` module."""
@@ -1515,10 +1578,11 @@ class SessionStore:
             if include_dry_run
             else " AND is_dry_run = 0 AND recalled = 0"
         )
+        msg_cols = await self._message_columns()
         if group_id is not None:
             rows = await self._db.fetchall(
                 f"""
-                SELECT {_MESSAGE_COLUMNS}
+                SELECT {msg_cols}
                 FROM messages
                 WHERE group_id = ? AND id >= ? AND id < ?{dry_clause}
                 ORDER BY id DESC
@@ -1529,7 +1593,7 @@ class SessionStore:
         else:
             rows = await self._db.fetchall(
                 f"""
-                SELECT {_MESSAGE_COLUMNS}
+                SELECT {msg_cols}
                 FROM messages
                 WHERE group_id IS NULL
                   AND user_id = ?
@@ -1578,10 +1642,11 @@ class SessionStore:
                 "\n                  AND recalled = 0"
             )
         )
+        msg_cols = await self._message_columns()
         if group_id is not None:
             rows = await self._db.fetchall(
                 f"""
-                SELECT {_MESSAGE_COLUMNS}
+                SELECT {msg_cols}
                 FROM messages
                 WHERE group_id = ?
                   AND id >= ?
@@ -1595,7 +1660,7 @@ class SessionStore:
         else:
             rows = await self._db.fetchall(
                 f"""
-                SELECT {_MESSAGE_COLUMNS}
+                SELECT {msg_cols}
                 FROM messages
                 WHERE group_id IS NULL
                   AND user_id = ?
@@ -2093,17 +2158,18 @@ class SessionStore:
             if include_dry_run
             else "AND is_dry_run = 0 AND recalled = 0 "
         )
+        msg_cols = await self._message_columns()
         if group_id is not None:
             if up_to_id is None:
                 sql = (
-                    f"SELECT {_MESSAGE_COLUMNS} FROM messages "
+                    f"SELECT {msg_cols} FROM messages "
                     f"WHERE group_id = ? AND id >= ? {dry_clause}"
                     "ORDER BY id DESC LIMIT ?"
                 )
                 params: tuple[Any, ...] = (str(group_id), window_start_id, limit)
             else:
                 sql = (
-                    f"SELECT {_MESSAGE_COLUMNS} FROM messages "
+                    f"SELECT {msg_cols} FROM messages "
                     f"WHERE group_id = ? AND id >= ? AND id <= ? {dry_clause}"
                     "ORDER BY id DESC LIMIT ?"
                 )
@@ -2111,14 +2177,14 @@ class SessionStore:
         else:
             if up_to_id is None:
                 sql = (
-                    f"SELECT {_MESSAGE_COLUMNS} FROM messages "
+                    f"SELECT {msg_cols} FROM messages "
                     f"WHERE group_id IS NULL AND user_id = ? AND id >= ? {dry_clause}"
                     "ORDER BY id DESC LIMIT ?"
                 )
                 params = (str(user_id), window_start_id, limit)
             else:
                 sql = (
-                    f"SELECT {_MESSAGE_COLUMNS} FROM messages "
+                    f"SELECT {msg_cols} FROM messages "
                     "WHERE group_id IS NULL AND user_id = ? AND id >= ? AND id <= ? "
                     f"{dry_clause}ORDER BY id DESC LIMIT ?"
                 )
@@ -2149,17 +2215,18 @@ class SessionStore:
             if include_dry_run
             else "AND is_dry_run = 0 AND recalled = 0 "
         )
+        msg_cols = await self._message_columns()
         if group_id is not None:
             if up_to_id is None:
                 sql = (
-                    f"SELECT {_MESSAGE_COLUMNS} FROM messages "
+                    f"SELECT {msg_cols} FROM messages "
                     f"WHERE group_id = ? AND id >= ? {dry_clause}"
                     "ORDER BY id ASC"
                 )
                 params: tuple[Any, ...] = (str(group_id), start_id)
             elif include_later_assistant:
                 sql = (
-                    f"SELECT {_MESSAGE_COLUMNS} FROM messages "
+                    f"SELECT {msg_cols} FROM messages "
                     "WHERE group_id = ? AND id >= ? "
                     f"AND (id <= ? OR role = 'assistant') {dry_clause}"
                     "ORDER BY id ASC"
@@ -2167,7 +2234,7 @@ class SessionStore:
                 params = (str(group_id), start_id, int(up_to_id))
             else:
                 sql = (
-                    f"SELECT {_MESSAGE_COLUMNS} FROM messages "
+                    f"SELECT {msg_cols} FROM messages "
                     f"WHERE group_id = ? AND id >= ? AND id <= ? {dry_clause}"
                     "ORDER BY id ASC"
                 )
@@ -2175,14 +2242,14 @@ class SessionStore:
         else:
             if up_to_id is None:
                 sql = (
-                    f"SELECT {_MESSAGE_COLUMNS} FROM messages "
+                    f"SELECT {msg_cols} FROM messages "
                     f"WHERE group_id IS NULL AND user_id = ? AND id >= ? {dry_clause}"
                     "ORDER BY id ASC"
                 )
                 params = (str(user_id), start_id)
             else:
                 sql = (
-                    f"SELECT {_MESSAGE_COLUMNS} FROM messages "
+                    f"SELECT {msg_cols} FROM messages "
                     "WHERE group_id IS NULL AND user_id = ? AND id >= ? AND id <= ? "
                     f"{dry_clause}ORDER BY id ASC"
                 )
@@ -2197,6 +2264,7 @@ class SessionStore:
         *,
         is_group: bool,
         seen_image_hashes: dict[str, str] | None = None,
+        owner_ids: AbstractSet[str] = frozenset(),
     ) -> str:
         content = rec.content
         if "[图片识别中]" in content:
@@ -2214,6 +2282,14 @@ class SessionStore:
                 "%H:%M"
             )
             return f"[{rec.sender_name}({rec.user_id}) {hh_mm}]: {content}"
+        if not is_group and rec.role == "user":
+            badge = resolve_sender_identity_badge(
+                user_id=rec.user_id,
+                owner_ids=owner_ids,
+                is_group=False,
+            )
+            if badge:
+                return f"{badge} {content}"
         return content
 
     def _format_transcript_message(self, rec: MessageRecord, *, is_group: bool) -> str:
@@ -2234,6 +2310,7 @@ class SessionStore:
         *,
         is_group: bool,
         include_datetime_reminder: bool = True,
+        owner_ids: AbstractSet[str] = frozenset(),
     ) -> str:
         """Format an inbound trigger batch as a fallback ``user`` turn."""
         lines: list[str] = []
@@ -2247,7 +2324,12 @@ class SessionStore:
                 ).strftime("%H:%M")
                 lines.append(f"[{msg.sender_name}({msg.user_id}) {hh_mm}]: {content}")
             else:
-                lines.append(content)
+                badge = resolve_sender_identity_badge(
+                    user_id=str(getattr(msg, "user_id", "") or ""),
+                    owner_ids=owner_ids,
+                    is_group=False,
+                )
+                lines.append(f"{badge} {content}" if badge else content)
         if not lines:
             return ""
         text = "\n".join(lines)
@@ -2274,6 +2356,7 @@ class SessionStore:
         now: int | None = None,
         include_dry_run: bool = False,
         target_identity_role: str = "",
+        owner_ids: AbstractSet[str] = frozenset(),
     ) -> list[dict[str, Any]]:
         """Project a session's active message window into OpenAI chat messages.
 
@@ -2402,6 +2485,14 @@ class SessionStore:
         user_block_timestamps: dict[int, int] = {}
 
         is_group = group_id is not None
+        effective_owner_ids: AbstractSet[str] = owner_ids
+        if (
+            not effective_owner_ids
+            and not is_group
+            and str(target_identity_role or "").strip().lower() == "owner"
+            and str(user_id or "").strip()
+        ):
+            effective_owner_ids = frozenset({str(user_id).strip()})
         seen_image_hashes: dict[str, str] = {}
         for rec in active:
             if rec.role == "assistant":
@@ -2418,6 +2509,7 @@ class SessionStore:
                     rec,
                     is_group=is_group,
                     seen_image_hashes=seen_image_hashes,
+                    owner_ids=effective_owner_ids,
                 )
             if messages[-1]["role"] == rec.role:
                 messages[-1]["content"] = f"{messages[-1]['content']}\n{formatted}"
@@ -2770,8 +2862,9 @@ class SessionStore:
                 min_created_at = int(batch_ts - hard_sec)
                 if wake_ts is not None:
                     min_created_at = max(min_created_at, wake_ts)
+                msg_cols = await self._message_columns()
                 raw_rows = await self._db.fetchall(
-                    f"SELECT {_MESSAGE_COLUMNS} FROM messages WHERE group_id = ? "
+                    f"SELECT {msg_cols} FROM messages WHERE group_id = ? "
                     f"AND id <= ? AND created_at >= ?{dry_clause} "
                     "ORDER BY id DESC LIMIT ?",
                     (
@@ -2902,8 +2995,10 @@ class SessionStore:
         *,
         speaker_tracker: _GroupSpeakerNameTracker,
         seen_image_hashes: dict[str, str] | None = None,
+        owner_ids: AbstractSet[str] = frozenset(),
+        bot_user_ids: AbstractSet[str] = frozenset(),
     ) -> str:
-        """Format a group Speaker user message as ``[HH:MM] 昵称: 内容``."""
+        """Format a group Speaker user message as ``[HH:MM] [身份] 昵称: 内容``."""
         content = rec.content
         if "[图片识别中]" in content:
             content = content.replace("[图片识别中]", "[图片]")
@@ -2917,6 +3012,15 @@ class SessionStore:
         )
         hh_mm = datetime.fromtimestamp(rec.created_at, tz=self._tz).strftime("%H:%M")
         label = speaker_tracker.resolve(rec.sender_name, rec.user_id)
+        badge = resolve_sender_identity_badge(
+            user_id=rec.user_id,
+            sender_role=rec.sender_role,
+            owner_ids=owner_ids,
+            bot_user_ids=bot_user_ids,
+            is_group=True,
+        )
+        if badge:
+            return f"[{hh_mm}] {badge} {label}: {content}"
         return f"[{hh_mm}] {label}: {content}"
 
     def _format_group_speaker_fallback_batch(
@@ -2924,6 +3028,8 @@ class SessionStore:
         messages: Sequence[Any],
         *,
         speaker_tracker: _GroupSpeakerNameTracker,
+        owner_ids: AbstractSet[str] = frozenset(),
+        bot_user_ids: AbstractSet[str] = frozenset(),
     ) -> str:
         """Format an inbound group fallback batch in Speaker style."""
         lines: list[str] = []
@@ -2934,11 +3040,22 @@ class SessionStore:
             hh_mm = datetime.fromtimestamp(int(msg.timestamp), tz=self._tz).strftime(
                 "%H:%M"
             )
+            uid = str(getattr(msg, "user_id", "") or "")
             label = speaker_tracker.resolve(
                 getattr(msg, "sender_name", ""),
-                getattr(msg, "user_id", ""),
+                uid,
             )
-            lines.append(f"[{hh_mm}] {label}: {content}")
+            badge = resolve_sender_identity_badge(
+                user_id=uid,
+                sender_role=str(getattr(msg, "sender_role", "") or ""),
+                owner_ids=owner_ids,
+                bot_user_ids=bot_user_ids,
+                is_group=True,
+            )
+            if badge:
+                lines.append(f"[{hh_mm}] {badge} {label}: {content}")
+            else:
+                lines.append(f"[{hh_mm}] {label}: {content}")
         return "\n".join(lines)
 
     async def build_director_group_messages(
@@ -2952,6 +3069,7 @@ class SessionStore:
         dynamic_reminder: str | Callable[[Callable[[Any, Any], str]], str] = "",
         fallback_batch: Sequence[Any] = (),
         include_dry_run: bool = False,
+        owner_ids: AbstractSet[str] = frozenset(),
     ) -> list[dict[str, Any]]:
         """Assemble the 4-stage append-only cache-friendly OpenAI messages array."""
         validated_dialogs = validate_begin_dialogs(begin_dialogs)
@@ -2982,6 +3100,9 @@ class SessionStore:
         speaker_tracker = _GroupSpeakerNameTracker(
             profile_snapshot=session.profile_snapshot
         )
+        frozen_bot_user_ids = extract_bot_user_ids_from_profile_snapshot(
+            session.profile_snapshot
+        )
         seen_image_hashes: dict[str, str] = {}
         for rec in rows:
             if rec.role == "assistant":
@@ -2995,6 +3116,8 @@ class SessionStore:
                     rec,
                     speaker_tracker=speaker_tracker,
                     seen_image_hashes=seen_image_hashes,
+                    owner_ids=owner_ids,
+                    bot_user_ids=frozen_bot_user_ids,
                 )
             if len(messages) > prefix_len and messages[-1]["role"] == rec.role:
                 messages[-1]["content"] = f"{messages[-1]['content']}\n{formatted}"
@@ -3005,6 +3128,8 @@ class SessionStore:
             if fb := self._format_group_speaker_fallback_batch(
                 fallback_batch,
                 speaker_tracker=speaker_tracker,
+                owner_ids=owner_ids,
+                bot_user_ids=frozen_bot_user_ids,
             ):
                 messages.append({"role": "user", "content": fb})
         raw_reminder = (

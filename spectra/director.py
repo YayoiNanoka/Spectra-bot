@@ -7,6 +7,7 @@ import logging
 import re
 import time
 from collections.abc import Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Literal, Self
@@ -32,6 +33,7 @@ from spectra.model_transport import (
 )
 from spectra.providers import resolve_openai_compat
 from spectra.sanitizer import clean_assistant_text
+from spectra.sessions import resolve_sender_identity_badge
 from spectra.usage import UsageCallback, UsageRecord, emit_usage
 
 logger = logging.getLogger(__name__)
@@ -304,6 +306,8 @@ def build_director_history_messages(
     history_messages: Sequence[Mapping[str, Any]],
     *,
     tz: ZoneInfo | None = None,
+    owner_ids: AbstractSet[str] = frozenset(),
+    bot_user_ids: AbstractSet[str] = frozenset(),
 ) -> list[dict[str, str]]:
     """Build immutable Stage-2 alternating ``user``/``assistant`` chat turns."""
     turns: list[dict[str, str]] = []
@@ -326,6 +330,15 @@ def build_director_history_messages(
             mid = _as_int(item.get("id"))
             sender = str(item.get("sender_name") or "").strip() or "群友"
             ts = _as_int(item.get("created_at"))
+            uid = str(item.get("user_id") or "").strip()
+            s_role = str(item.get("sender_role") or "").strip()
+            badge = resolve_sender_identity_badge(
+                user_id=uid,
+                sender_role=s_role,
+                owner_ids=owner_ids,
+                bot_user_ids=bot_user_ids,
+                is_group=True,
+            )
             prefix_parts: list[str] = []
             if ts is not None and ts > 0:
                 dt = (
@@ -336,6 +349,8 @@ def build_director_history_messages(
                 prefix_parts.append(f"[{dt.strftime('%H:%M')}]")
             if mid is not None:
                 prefix_parts.append(f"#{mid}")
+            if badge:
+                prefix_parts.append(badge)
             prefix_parts.append(f"{sender}:")
             formatted = f"{' '.join(prefix_parts)} {content}"
             turn_role = "user"
@@ -344,6 +359,9 @@ def build_director_history_messages(
         else:
             turns.append({"role": turn_role, "content": formatted})
     return turns
+
+
+format_director_history_turns = build_director_history_messages
 
 
 def build_director_user_payload(
@@ -594,6 +612,8 @@ class DirectorClient:
         tz: ZoneInfo | None = None,
         bot_name: str = "Spectra",
         bot_aliases: Sequence[str] = (),
+        owner_ids: AbstractSet[str] = frozenset(),
+        bot_user_ids: AbstractSet[str] = frozenset(),
     ) -> DirectorResult:
         """Run one structured 3-segment Director call with Fail-Closed fallback."""
         started = time.monotonic()
@@ -610,7 +630,12 @@ class DirectorClient:
             bot_name=bot_name,
             bot_aliases=bot_aliases,
         )
-        history_turns = build_director_history_messages(history_messages, tz=tz)
+        history_turns = build_director_history_messages(
+            history_messages,
+            tz=tz,
+            owner_ids=owner_ids,
+            bot_user_ids=bot_user_ids,
+        )
         user_obj = build_director_user_payload(
             active_topics=active_topics,
             unassigned_msg_ids=unassigned_msg_ids,

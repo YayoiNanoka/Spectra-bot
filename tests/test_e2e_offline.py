@@ -363,7 +363,7 @@ async def test_e2e_group_rich_message_gif_vision_cache_llm_tool_loop_segmented_r
         )
         assert [(str(r["module"]), int(r["version"])) for r in migration_rows] == [
             ("image_cache", 3),
-            ("messages", 7),
+            ("messages", 8),
         ]
 
         llm_client = LLMClient(
@@ -596,7 +596,7 @@ async def test_e2e_group_rich_message_gif_vision_cache_llm_tool_loop_segmented_r
         # Verify InboundMessage & persisted messages row for User B.
         expected_b_fragments = (
             "[回复 AliceCard: 周五发版前记得核对排期]",
-            "@Bot",
+            "@Spectra",
             "@AliceCard(20001)",
             "[图片: 一只橘猫随着节拍开心跳舞]",
             "帮我查一下 Spectra 的发布排期",

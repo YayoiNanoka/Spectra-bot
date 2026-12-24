@@ -388,7 +388,7 @@ async def test_bot_fullstack_e2e_group_mention_tool_loop_and_trace(
             assert first_req["messages"][1] == {
                 "role": "user",
                 "content": (
-                    "[10:30] 小明: @Bot 帮我查下上海天气 "
+                    "[10:30] 小明: @Spectra 帮我查下上海天气 "
                     "[图片: 晴朗蓝天白云]\n\n"
                     "<system-reminder>\n"
                     "现在是 2026-01-01 周四 10:30\n\n"
@@ -536,8 +536,9 @@ async def test_bot_private_chat_no_quote_and_multi_turn_context(
             assert len(llm_requests) == 2
             assert llm_requests[1]["messages"][0] == llm_requests[0]["messages"][0]
             assert llm_requests[1]["messages"][1] == llm_requests[0]["messages"][1]
-            assert llm_requests[1]["messages"] == [
-                {"role": "system", "content": "私聊专属人设"},
+            assert llm_requests[1]["messages"][0]["role"] == "system"
+            assert llm_requests[1]["messages"][0]["content"].startswith("私聊专属人设")
+            assert llm_requests[1]["messages"][1:] == [
                 {
                     "role": "user",
                     "content": (
@@ -984,7 +985,7 @@ async def test_bot_fallback_user_turn_when_db_rows_missing(tmp_path: Path) -> No
             assert len(seen_messages) == 1
             assert [m["role"] for m in seen_messages[0]] == ["system", "user"]
             assert seen_messages[0][1]["content"] == (
-                "[10:30] 小明: @Bot 测试兜底\n\n"
+                "[10:30] 小明: @Spectra 测试兜底\n\n"
                 "<system-reminder>\n"
                 "现在是 2026-01-01 周四 10:30\n\n"
                 "这句在接 小明 (10:30) 的话。\n\n"

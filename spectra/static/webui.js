@@ -936,6 +936,14 @@ const state = {
   personasLoaded: false,
   personasLoading: false,
   personaModal: null, // { mode: "create" | "edit", originalId, pairs, saving }
+  speakerSystemPrompt: {
+    loaded: false,
+    saving: false,
+    content: "",
+    defaultContent: "",
+    isCustom: false,
+    path: "",
+  },
   stickers: [],
   stickerCategories: [],
   stickerCategory: "",
@@ -1297,6 +1305,13 @@ function initElements() {
     btnPersonaNew: document.getElementById("btn-persona-new"),
     btnPersonaImport: document.getElementById("btn-persona-import"),
     personaImportFile: document.getElementById("persona-import-file"),
+    speakerSyspromptCard: document.getElementById("speaker-sysprompt-card"),
+    speakerSyspromptBadge: document.getElementById("speaker-sysprompt-badge"),
+    speakerSyspromptCount: document.getElementById("speaker-sysprompt-count"),
+    speakerSyspromptEditor: document.getElementById("speaker-sysprompt-editor"),
+    speakerSyspromptPath: document.getElementById("speaker-sysprompt-path"),
+    btnSpeakerSyspromptReset: document.getElementById("btn-speaker-sysprompt-reset"),
+    btnSpeakerSyspromptSave: document.getElementById("btn-speaker-sysprompt-save"),
     personaGrid: document.getElementById("persona-grid"),
     bindingForm: document.getElementById("binding-form"),
     bindingScope: document.getElementById("binding-scope"),
@@ -4186,13 +4201,186 @@ function renderPersonasView() {
   els.bindingListWrap.appendChild(table);
 }
 
+export function formatSpeakerSystemPromptMeta(status, draftText) {
+  const savedContent = String(status?.content || "");
+  const effectiveText =
+    typeof draftText === "string" ? draftText : savedContent;
+  const charCount = effectiveText.length;
+  const isCustom = Boolean(status?.is_custom ?? status?.isCustom);
+  const dirty = effectiveText.trim() !== savedContent.trim();
+  return {
+    badgeText: isCustom ? "已自定义" : "默认",
+    isCustom,
+    charCount,
+    charCountText: `${charCount} 字`,
+    dirty,
+  };
+}
+
+function renderSpeakerSystemPromptCard({ syncTextarea = false } = {}) {
+  const sp = state.speakerSystemPrompt;
+  if (syncTextarea && els.speakerSyspromptEditor) {
+    els.speakerSyspromptEditor.value = sp.content;
+  }
+  const currentDraft = els.speakerSyspromptEditor
+    ? els.speakerSyspromptEditor.value
+    : sp.content;
+  const meta = formatSpeakerSystemPromptMeta(sp, currentDraft);
+  if (els.speakerSyspromptBadge) {
+    els.speakerSyspromptBadge.textContent = meta.badgeText;
+    els.speakerSyspromptBadge.classList.toggle("persona-badge-accent", meta.isCustom);
+  }
+  if (els.speakerSyspromptCount) {
+    els.speakerSyspromptCount.textContent = meta.dirty
+      ? `${meta.charCountText} · 未保存`
+      : meta.charCountText;
+  }
+  if (els.speakerSyspromptPath) {
+    els.speakerSyspromptPath.textContent = sp.path ? `文件：${sp.path}` : "";
+  }
+  if (els.btnSpeakerSyspromptSave) {
+    els.btnSpeakerSyspromptSave.disabled = sp.saving;
+  }
+  if (els.btnSpeakerSyspromptReset) {
+    els.btnSpeakerSyspromptReset.disabled = sp.saving;
+  }
+}
+
+async function loadSpeakerSystemPrompt() {
+  try {
+    const res = await apiFetch("/api/prompts/speaker-system");
+    if (res.status === 401) {
+      openAuthModal(getAuthToken() ? "令牌无效或已过期，请重试。" : "");
+      return false;
+    }
+    if (!res.ok || !res.data) {
+      if (els.speakerSyspromptBadge) {
+        els.speakerSyspromptBadge.textContent = "加载失败";
+      }
+      if (els.speakerSyspromptEditor) {
+        els.speakerSyspromptEditor.placeholder = "加载系统底座设定失败，请刷新重试。";
+      }
+      showToast(res.data?.detail || "加载系统底座设定失败。", "danger");
+      return false;
+    }
+    state.speakerSystemPrompt = {
+      loaded: true,
+      saving: false,
+      content: String(res.data.content || ""),
+      defaultContent: String(res.data.default_content || ""),
+      isCustom: Boolean(res.data.is_custom),
+      path: String(res.data.path || ""),
+    };
+    renderSpeakerSystemPromptCard({ syncTextarea: true });
+    return true;
+  } catch (err) {
+    if (els.speakerSyspromptBadge) {
+      els.speakerSyspromptBadge.textContent = "加载失败";
+    }
+    if (els.speakerSyspromptEditor) {
+      els.speakerSyspromptEditor.placeholder = "加载系统底座设定失败，请检查网络连接。";
+    }
+    showToast(
+      `加载系统底座设定失败：${err instanceof Error ? err.message : String(err)}`,
+      "danger"
+    );
+    return false;
+  }
+}
+
+async function saveSpeakerSystemPrompt() {
+  if (!els.speakerSyspromptEditor || state.speakerSystemPrompt.saving) return;
+  const draft = els.speakerSyspromptEditor.value.trim();
+  if (!draft) {
+    showToast("系统底座设定不能为空。", "danger");
+    return;
+  }
+  state.speakerSystemPrompt.saving = true;
+  renderSpeakerSystemPromptCard();
+  try {
+    const res = await apiFetch("/api/prompts/speaker-system", {
+      method: "PUT",
+      body: JSON.stringify({ content: draft }),
+    });
+    if (res.status === 401) {
+      openAuthModal("令牌无效或已过期，请重新验证。");
+      return;
+    }
+    if (!res.ok || !res.data) {
+      showToast(res.data?.detail || "保存系统底座设定失败。", "danger");
+      return;
+    }
+    state.speakerSystemPrompt = {
+      loaded: true,
+      saving: false,
+      content: String(res.data.content || ""),
+      defaultContent: String(res.data.default_content || ""),
+      isCustom: Boolean(res.data.is_custom),
+      path: String(res.data.path || ""),
+    };
+    renderSpeakerSystemPromptCard({ syncTextarea: true });
+    showToast("系统底座设定已保存，下一轮对话立即生效。", "success");
+  } catch (err) {
+    showToast(
+      `保存系统底座设定失败：${err instanceof Error ? err.message : String(err)}`,
+      "danger"
+    );
+  } finally {
+    state.speakerSystemPrompt.saving = false;
+    renderSpeakerSystemPromptCard();
+  }
+}
+
+async function resetSpeakerSystemPrompt() {
+  if (state.speakerSystemPrompt.saving) return;
+  if (!window.confirm("确认将系统底座设定恢复为内置默认值吗？当前自定义内容将被覆盖。")) {
+    return;
+  }
+  state.speakerSystemPrompt.saving = true;
+  renderSpeakerSystemPromptCard();
+  try {
+    const res = await apiFetch("/api/prompts/speaker-system/reset", {
+      method: "POST",
+    });
+    if (res.status === 401) {
+      openAuthModal("令牌无效或已过期，请重新验证。");
+      return;
+    }
+    if (!res.ok || !res.data) {
+      showToast(res.data?.detail || "恢复系统默认失败。", "danger");
+      return;
+    }
+    state.speakerSystemPrompt = {
+      loaded: true,
+      saving: false,
+      content: String(res.data.content || ""),
+      defaultContent: String(res.data.default_content || ""),
+      isCustom: Boolean(res.data.is_custom),
+      path: String(res.data.path || ""),
+    };
+    renderSpeakerSystemPromptCard({ syncTextarea: true });
+    showToast("已恢复系统底座默认设定。", "success");
+  } catch (err) {
+    showToast(
+      `恢复系统默认失败：${err instanceof Error ? err.message : String(err)}`,
+      "danger"
+    );
+  } finally {
+    state.speakerSystemPrompt.saving = false;
+    renderSpeakerSystemPromptCard();
+  }
+}
+
 async function loadPersonas() {
   state.personasLoading = true;
   if (!state.personasLoaded) {
     renderPersonasView();
   }
   try {
-    const res = await apiFetch("/api/personas");
+    const [res] = await Promise.all([
+      apiFetch("/api/personas"),
+      loadSpeakerSystemPrompt(),
+    ]);
     if (res.status === 401) {
       openAuthModal(getAuthToken() ? "令牌无效或已过期，请重试。" : "");
       return false;
@@ -15874,6 +16062,24 @@ function bindEvents() {
       if (ev.target === els.stickerModal) {
         closeStickerModal();
       }
+    });
+  }
+
+  if (els.speakerSyspromptEditor) {
+    els.speakerSyspromptEditor.addEventListener("input", () => {
+      renderSpeakerSystemPromptCard();
+    });
+  }
+
+  if (els.btnSpeakerSyspromptSave) {
+    els.btnSpeakerSyspromptSave.addEventListener("click", () => {
+      void saveSpeakerSystemPrompt();
+    });
+  }
+
+  if (els.btnSpeakerSyspromptReset) {
+    els.btnSpeakerSyspromptReset.addEventListener("click", () => {
+      void resetSpeakerSystemPrompt();
     });
   }
 

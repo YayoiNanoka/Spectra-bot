@@ -108,7 +108,7 @@ def test_format_qq_markdown_meta_anchor_mentions_and_single_image() -> None:
     assert "mqqapi://" not in cleaned
     assert "qqbot.ugcimg.cn" not in cleaned
     assert not cleaned.startswith("###")
-    assert "＠Bot" in cleaned
+    assert "＠小助手" in cleaned
     assert "@Bot" not in cleaned
     assert "＠甲同学(30003)" in cleaned
     assert "@甲同学(30003)" not in cleaned
@@ -176,7 +176,8 @@ async def test_welcome_card_dedups_fallback_at_and_text_and_never_mentions_bot(
     assert inbound.is_mentioned_bot is False
     assert inbound.starts_with_at_other is False
     assert inbound.content.startswith("[卡片消息]\n")
-    assert "＠Bot" in inbound.content
+    assert "＠Spectra" in inbound.content
+    assert "@Spectra" not in inbound.content
     assert "@Bot" not in inbound.content
     assert inbound.content.count("欢迎来到测试群，请先阅读群公告！") == 1
 
@@ -235,7 +236,8 @@ async def test_independent_segments_preserved_and_real_at_bot_still_mentions(
     assert inbound.is_mentioned_bot is True
     assert "[回复]" in inbound.content
     assert "[卡片消息]\n今日运势：上上签\n[签到]" in inbound.content
-    assert "@Bot" in inbound.content
+    assert "@Spectra" in inbound.content
+    assert "@Bot" not in inbound.content
     assert "帮我看看这个签文" in inbound.content
 
     # Placeholder at("0") with exact matching fallback text IS deduped,
@@ -287,9 +289,12 @@ async def test_summarize_segments_and_cache_and_json_card_prompt_fallback(
     s2 = await adapter._summarize_segments_with_cache(
         segs, max_len=200, self_id="10001"
     )
+    assert s1.startswith("[卡片消息: ")
+    assert "＠小助手 欢迎入群！" in s1
+    assert s2.startswith("[卡片消息: ")
+    assert "＠Spectra 欢迎入群！" in s2
     for summary in (s1, s2):
-        assert summary.startswith("[卡片消息: ")
-        assert "＠Bot 欢迎入群！" in summary
+        assert "@Bot" not in summary
         assert "[卡片图片×2]" in summary
         assert "[签到]" in summary
         assert summary.count("欢迎入群！") == 1

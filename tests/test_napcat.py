@@ -116,7 +116,7 @@ async def test_inbound_at_bot_and_callback_and_persistence(store: MessageStore) 
     assert inbound.is_mentioned_bot is True
     assert inbound.starts_with_at_other is False
     assert inbound.sender_name == "AliceCard"
-    assert inbound.content == "@Bot 你好呀"
+    assert inbound.content == "@Spectra 你好呀"
     assert len(received) == 1
     assert received[0] == inbound
 
@@ -124,7 +124,7 @@ async def test_inbound_at_bot_and_callback_and_persistence(store: MessageStore) 
     assert len(rows) == 1
     assert rows[0].id == inbound.db_id
     assert rows[0].role == "user"
-    assert rows[0].content == "@Bot 你好呀"
+    assert rows[0].content == "@Spectra 你好呀"
 
 
 async def test_inbound_at_all_does_not_wake_and_at_other_sets_flag(
