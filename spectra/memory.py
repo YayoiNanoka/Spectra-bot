@@ -1805,14 +1805,37 @@ class MemoryStore:
         user_id: str,
         *,
         excluded_aliases: Sequence[str] = (),
+        is_owner: bool = False,
+        owner_name: str = "",
+        owner_aliases: Sequence[str] = (),
     ) -> str:
         """Render a compact Chinese Markdown section for a DM user profile."""
+        owner_line = ""
+        if is_owner:
+            resolved_name = str(owner_name or "").strip() or "主人"
+            safe_owner_aliases = [
+                a
+                for a in _filter_conflicting_aliases(owner_aliases, excluded_aliases)
+                if a.casefold() != resolved_name.casefold()
+            ]
+            if safe_owner_aliases:
+                owner_line = (
+                    f"- 身份：我的主人（称呼：{resolved_name}；"
+                    f"常用群名：{'、'.join(safe_owner_aliases)}）"
+                )
+            else:
+                owner_line = f"- 身份：我的主人（称呼：{resolved_name}）"
+
         profile = await self.get_user_profile(user_id)
         if profile is None:
-            return ""
+            return f"## 当前私聊对象画像\n{owner_line}" if owner_line else ""
         if profile.detailed_profile:
+            if owner_line:
+                return f"## 当前私聊对象画像\n{owner_line}\n{profile.detailed_profile}"
             return f"## 当前私聊对象画像\n{profile.detailed_profile}"
         lines: list[str] = []
+        if owner_line:
+            lines.append(owner_line)
         safe_aliases = _filter_conflicting_aliases(profile.aliases, excluded_aliases)
         if safe_aliases:
             lines.append(f"- 昵称/别名：{'、'.join(safe_aliases)}")
@@ -1862,6 +1885,8 @@ class MemoryStore:
         top_user_ids: Sequence[str],
         *,
         excluded_aliases: Sequence[str] = (),
+        owner_qq: str = "",
+        owner_name: str = "",
     ) -> tuple[str, tuple[str, ...]]:
         """Render group profile plus public briefs for top active members.
 
@@ -1870,6 +1895,8 @@ class MemoryStore:
         ``(combined_snapshot_text, actually_included_user_ids)``.
         """
         group_block = await self.render_group_profile(group_id)
+        norm_owner_qq = str(owner_qq or "").strip()
+        norm_owner_name = str(owner_name or "").strip()
         member_lines: list[str] = []
         included_ids: list[str] = []
         for uid in _normalize_speaker_ids(top_user_ids):
@@ -1879,7 +1906,18 @@ class MemoryStore:
             if entry is None:
                 continue
             label, brief_text = entry
-            member_lines.append(f"- {label}：{brief_text}")
+            if norm_owner_qq and uid == norm_owner_qq:
+                label_head = label.rsplit("(", 1)[0].strip()
+                name_hint = (
+                    f"（主人称呼：{norm_owner_name}）"
+                    if norm_owner_name
+                    and norm_owner_name != "主人"
+                    and norm_owner_name.casefold() != label_head.casefold()
+                    else ""
+                )
+                member_lines.append(f"- [主人] {label}{name_hint}：{brief_text}")
+            else:
+                member_lines.append(f"- {label}：{brief_text}")
             included_ids.append(uid)
 
         sections: list[str] = []

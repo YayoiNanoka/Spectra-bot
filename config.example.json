@@ -5,6 +5,8 @@
   },
   "access": {
     "owner_qq": "",
+    "owner_name": "",
+    "owner_aliases": [],
     "admin_users": [],
     "ignored_users": [
       "2854196310"

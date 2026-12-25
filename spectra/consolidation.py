@@ -505,22 +505,33 @@ class MemoryConsolidator:
         records: list[MessageRecord],
         *,
         is_group: bool,
+        owner_qq: str | None = None,
     ) -> str:
         lines: list[str] = []
         persona_name = self._resolve_persona_name()
+        resolved_owner_qq = str(
+            owner_qq if owner_qq is not None else self._config.access.owner_qq
+        ).strip()
         for rec in records:
             ts_str = datetime.fromtimestamp(rec.created_at, tz=self._tz).strftime(
                 "%Y-%m-%d %H:%M"
             )
             if rec.role == "assistant":
                 lines.append(f"[{ts_str}] {persona_name}(你): {rec.content}")
-            elif is_group:
-                lines.append(
-                    f"[{ts_str}] #{rec.id} {rec.sender_name}({rec.user_id}): "
-                    f"{rec.content}"
-                )
             else:
-                lines.append(f"[{ts_str}] User({rec.user_id}): {rec.content}")
+                is_owner = bool(
+                    resolved_owner_qq and str(rec.user_id).strip() == resolved_owner_qq
+                )
+                owner_tag = "[主人] " if is_owner else ""
+                if is_group:
+                    lines.append(
+                        f"[{ts_str}] #{rec.id} {owner_tag}{rec.sender_name}"
+                        f"({rec.user_id}): {rec.content}"
+                    )
+                else:
+                    lines.append(
+                        f"[{ts_str}] {owner_tag}User({rec.user_id}): {rec.content}"
+                    )
         return "\n".join(lines)
 
     def _build_shared_prefix(
@@ -532,6 +543,8 @@ class MemoryConsolidator:
         human_speaker_ids: list[str],
         topic_meta: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
+        owner_qq = self._config.access.owner_qq.strip()
+        owner_name = self._config.access.owner_name.strip()
         meta: dict[str, Any] = {
             "chat_type": "group" if is_group else "private",
             "session_key": episode.session_key,
@@ -546,12 +559,26 @@ class MemoryConsolidator:
                 else {"user_id": episode.user_id}
             ),
         }
+        if owner_qq:
+            meta["owner_user_id"] = owner_qq
+            if owner_name:
+                meta["owner_name"] = owner_name
         if topic_meta:
             meta.update(topic_meta)
         mj = json.dumps(meta, ensure_ascii=False, indent=2)
+        owner_note = ""
+        if owner_qq:
+            persona_name = self._resolve_persona_name()
+            name_hint = f"（称呼：{owner_name}）" if owner_name else ""
+            owner_note = (
+                f"\n\n## 主人身份说明\n"
+                f"对话中标有 `[主人]` 的用户（QQ：{owner_qq}）{name_hint}就是"
+                f"「{persona_name}」的主人；记忆提取与画像观察应准确认知其主人身份，"
+                "严禁将其与角色本人混淆，同时严格保持输出 JSON 结构不变。"
+            )
         c = (
             f"以下是已结束的对话片段（上下文 A）：\n## 对话元信息（JSON）\n{mj}"
-            f"\n\n## 已结束对话片段原文\n{transcript}"
+            f"{owner_note}\n\n## 已结束对话片段原文\n{transcript}"
         )
         return {"role": "system", "content": c}
 

@@ -27,6 +27,7 @@ from spectra.memory import (
 )
 from spectra.messages import MessageStore
 from spectra.model_transport import model_call_scope
+from spectra.owner_identity import OwnerIdentity, OwnerIdentityCache
 
 logger = logging.getLogger(__name__)
 
@@ -92,16 +93,41 @@ class ProfileSynthesisManager:
         message_store: MessageStore,
         memory_store: MemoryStore,
         llm_client: LLMClient,
+        adapter: Any = None,
         time_fn: Callable[[], float] = time.time,
         sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         self._cfg, self._msg, self._mem = config, message_store, memory_store
         self._llm, self._time_fn, self._sleep_fn = llm_client, time_fn, sleep_fn
+        self._adapter = adapter
+        self._owner_identity_cache = OwnerIdentityCache()
         self._tz = ZoneInfo(config.session.timezone)
         self._lock = asyncio.Lock()
         self._task: asyncio.Task[None] | None = None
         self._last_scheduled_date: date | None = None
         self._closed = False
+
+    def set_adapter(self, adapter: Any) -> None:
+        """Attach or replace the NapCat adapter used for owner nickname resolution."""
+        self._adapter = adapter
+        self._owner_identity_cache.invalidate()
+
+    def invalidate_owner_identity_cache(self) -> None:
+        """Invalidate cached owner identity metadata (e.g. after config reload)."""
+        self._owner_identity_cache.invalidate()
+
+    async def _resolve_owner_identity(self) -> OwnerIdentity:
+        bot_names = tuple(
+            str(n).strip()
+            for n in (self._cfg.napcat.bot_name, *self._cfg.napcat.bot_aliases)
+            if str(n).strip()
+        )
+        return await self._owner_identity_cache.get(
+            self._cfg.access,
+            adapter=self._adapter,
+            db=getattr(self._msg, "_db", None),
+            excluded_names=bot_names,
+        )
 
     async def __aenter__(self) -> Self:
         self.start()
@@ -339,6 +365,7 @@ class ProfileSynthesisManager:
                 u_map.setdefault(o.user_id, []).append(o)
         sel_users, sel_uids, obs_als, done_ids = [], set(), {}, [o.id for o in g_obs]
         user_bot_meta: dict[str, tuple[bool, bool]] = {}
+        owner_identity = await self._resolve_owner_identity()
         for uid, uo in u_map.items():
             pub = await self._mem.get_public_user_profile(uid)
             existing_brief = _extract_public_brief_text(pub) if pub else ""
@@ -350,20 +377,20 @@ class ProfileSynthesisManager:
             user_bot_meta[uid] = (is_bot, is_bot_locked)
             sel_uids.add(uid)
             obs_als[uid] = [a for o in uo for a in o.aliases]
-            sel_users.append(
-                {
-                    "user_id": uid,
-                    "aliases": list(pub.aliases) if pub else [],
-                    "observed_aliases": obs_als[uid],
-                    "existing_brief_profile": existing_brief,
-                    "current_affinity_tier": await self._resolve_affinity_tier_label(
-                        uid
-                    ),
-                    "is_bot": is_bot,
-                    "is_bot_locked": is_bot_locked,
-                    "observations": [o.note for o in uo],
-                }
-            )
+            user_entry: dict[str, Any] = {
+                "user_id": uid,
+                "aliases": list(pub.aliases) if pub else [],
+                "observed_aliases": obs_als[uid],
+                "existing_brief_profile": existing_brief,
+                "current_affinity_tier": await self._resolve_affinity_tier_label(uid),
+                "is_bot": is_bot,
+                "is_bot_locked": is_bot_locked,
+                "observations": [o.note for o in uo],
+            }
+            if owner_identity.is_configured and uid == owner_identity.owner_qq:
+                user_entry["is_owner"] = True
+                user_entry["owner_name"] = owner_identity.display_name
+            sel_users.append(user_entry)
         if not g_obs and not sel_users:
             return False, 0, expired_orphans
         mems = await self._mem.list_active_memories(
@@ -373,7 +400,7 @@ class ProfileSynthesisManager:
         cur_txt = (
             cur.summary or await self._mem.render_group_profile(gid) if cur else ""
         )
-        payload = {
+        payload: dict[str, Any] = {
             "group_id": gid,
             "existing_group_profile": cur_txt,
             "group_observations": [o.note for o in g_obs],
@@ -386,6 +413,12 @@ class ProfileSynthesisManager:
             ],
             "users_to_update": sel_users,
         }
+        if owner_identity.is_configured:
+            payload["owner_identity"] = {
+                "owner_qq": owner_identity.owner_qq,
+                "display_name": owner_identity.display_name,
+                "aliases": list(owner_identity.aliases),
+            }
         gl, bl = m.group_profile_max_chars, m.user_brief_profile_max_chars
         persona_name = (
             str(getattr(self._cfg.napcat, "bot_name", "") or "").strip() or "Spectra"
@@ -396,6 +429,14 @@ class ProfileSynthesisManager:
             .replace("{group_max_chars}", str(gl))
             .replace("{brief_max_chars}", str(bl))
         )
+        if owner_identity.is_configured:
+            sys_p = (
+                f"{sys_p}\n"
+                "8. 主人身份识别：若成员条目带有 `is_owner=true`"
+                "（对应顶层 `owner_identity`），"
+                f"说明该成员就是「{persona_name}」的主人，请准确认知其主人身份"
+                "（称呼可参考 `owner_name`）。"
+            )
         run_tid = f"profile:group:{gid}:{uuid4().hex[:8]}"
         with model_call_scope(trace_id=run_tid, session_key=f"group:{gid}"):
             parsed = await self._call_json(
@@ -485,7 +526,9 @@ class ProfileSynthesisManager:
         mems = await self._mem.list_active_memories(
             group_id=None, user_id=uid, limit=30
         )
-        payload = {
+        owner_identity = await self._resolve_owner_identity()
+        is_owner = bool(owner_identity.is_configured and uid == owner_identity.owner_qq)
+        payload: dict[str, Any] = {
             "user_id": uid,
             "existing_detailed_profile": (
                 cur.detailed_profile or cur.private_notes if cur else ""
@@ -498,17 +541,35 @@ class ProfileSynthesisManager:
                 for x in mems
             ],
         }
+        if owner_identity.is_configured:
+            payload["owner_identity"] = {
+                "owner_qq": owner_identity.owner_qq,
+                "display_name": owner_identity.display_name,
+                "aliases": list(owner_identity.aliases),
+            }
+        if is_owner:
+            payload["is_owner"] = True
+            payload["owner_name"] = owner_identity.display_name
         dl = m.user_detailed_profile_max_chars
         persona_name = (
             str(getattr(self._cfg.napcat, "bot_name", "") or "").strip() or "Spectra"
         )
         tpl = m.prompts.private_profile_synthesis_prompt.strip() or _DEF_PRIV
+        sys_p = tpl.replace("{persona_name}", persona_name).replace(
+            "{detailed_max_chars}", str(dl)
+        )
+        if is_owner:
+            sys_p = (
+                f"{sys_p}\n"
+                "主人身份识别：输入带有 `is_owner=true`，"
+                f"该私聊对象就是「{persona_name}」的主人"
+                f"（称呼：{owner_identity.effective_name}），"
+                "请准确体现主人身份与相处默契。"
+            )
         run_tid = f"profile:private:{uid}:{uuid4().hex[:8]}"
         with model_call_scope(trace_id=run_tid, session_key=f"private:{uid}"):
             parsed = await self._call_json(
-                tpl.replace("{persona_name}", persona_name).replace(
-                    "{detailed_max_chars}", str(dl)
-                ),
+                sys_p,
                 payload,
                 f"spectra:profile_synth:p:{uid}",
             )

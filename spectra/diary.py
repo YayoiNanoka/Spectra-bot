@@ -35,6 +35,11 @@ from spectra.messages import MessageRecord, MessageStore, _row_to_record
 from spectra.model_transport import model_call_scope
 from spectra.napcat import NapCatAdapter
 from spectra.owner_channel import OwnerChannel
+from spectra.owner_identity import (
+    OwnerIdentity,
+    OwnerIdentityCache,
+    format_owner_identity_anchor,
+)
 from spectra.personas import PersonaStore
 
 logger = logging.getLogger(__name__)
@@ -177,10 +182,12 @@ def build_hourly_digest(
     tz: ZoneInfo,
     samples_per_hour: int,
     max_chars: int,
+    owner_qq: str = "",
 ) -> str:
     """Build an hourly bucketed, uniformly sampled digest truncated to ``max_chars``."""
     if not records or max_chars <= 0:
         return ""
+    norm_owner_qq = str(owner_qq or "").strip()
     buckets: dict[tuple[date, int], list[MessageRecord]] = defaultdict(list)
     for rec in sorted(records, key=lambda r: (r.created_at, r.id)):
         dt = datetime.fromtimestamp(rec.created_at, tz=tz)
@@ -206,6 +213,8 @@ def build_hourly_digest(
             who = f"{self_label}(你)"
         else:
             who = rec.sender_name.strip() or rec.user_id
+            if norm_owner_qq and str(rec.user_id).strip() == norm_owner_qq:
+                who = f"[主人] {who}"
         lines.append(f"[{dt.strftime('%H:%M')} {who}]: {text}")
 
     joined = "\n".join(lines)
@@ -697,6 +706,23 @@ class DiaryManager:
         self._task: asyncio.Task[None] | None = None
         self._closed = False
         self._empty_dates_cache: set[str] | None = None
+        self._owner_identity_cache = OwnerIdentityCache()
+
+    def invalidate_owner_identity_cache(self) -> None:
+        """Invalidate cached owner identity metadata (e.g. after config reload)."""
+        self._owner_identity_cache.invalidate()
+
+    def _bot_identity_names(self) -> tuple[str, ...]:
+        names = [self._config.napcat.bot_name, *self._config.napcat.bot_aliases]
+        return tuple(str(n).strip() for n in names if str(n).strip())
+
+    async def _resolve_owner_identity(self) -> OwnerIdentity:
+        return await self._owner_identity_cache.get(
+            self._config.access,
+            adapter=self._adapter,
+            db=self._db,
+            excluded_names=self._bot_identity_names(),
+        )
 
     def _tz(self) -> ZoneInfo:
         return ZoneInfo(self._config.session.timezone)
@@ -724,13 +750,19 @@ class DiaryManager:
         weight: float,
         sem: asyncio.Semaphore,
         trace_id: str | None = None,
+        owner_identity: OwnerIdentity | None = None,
     ) -> SessionDiaryRecord | None:
         scope_kw: dict[str, Any] = {"session_key": cand["session_key"]}
         if trace_id is not None:
             scope_kw["trace_id"] = trace_id
         with model_call_scope(**scope_kw):
             return await self._run_subagent_body(
-                diary_date, cand, worth_score=worth_score, weight=weight, sem=sem
+                diary_date,
+                cand,
+                worth_score=worth_score,
+                weight=weight,
+                sem=sem,
+                owner_identity=owner_identity,
             )
 
     async def _run_subagent_body(
@@ -741,9 +773,15 @@ class DiaryManager:
         worth_score: float,
         weight: float,
         sem: asyncio.Semaphore,
+        owner_identity: OwnerIdentity | None = None,
     ) -> SessionDiaryRecord | None:
         async with sem:
             gid, uid, skey = cand["group_id"], cand["user_id"], cand["session_key"]
+            resolved_owner = (
+                owner_identity
+                if owner_identity is not None
+                else await self._resolve_owner_identity()
+            )
             persona = await self._persona_store.resolve_effective_persona(
                 group_id=gid,
                 user_id=uid,
@@ -751,10 +789,21 @@ class DiaryManager:
             )
             profile = ""
             if self._memory_store is not None and self._config.memory.enabled:
+                is_owner_dm = bool(
+                    gid is None
+                    and resolved_owner.is_configured
+                    and uid == resolved_owner.owner_qq
+                )
                 profile = (
                     await self._memory_store.render_group_profile(gid)
                     if gid is not None
-                    else await self._memory_store.render_private_profile(uid)
+                    else await self._memory_store.render_private_profile(
+                        uid,
+                        excluded_aliases=self._bot_identity_names(),
+                        is_owner=is_owner_dm,
+                        owner_name=resolved_owner.display_name if is_owner_dm else "",
+                        owner_aliases=resolved_owner.aliases if is_owner_dm else (),
+                    )
                 ).strip()
             task_prompt = (
                 self._config.diary.prompts.subagent_session_prompt.strip()
@@ -768,6 +817,18 @@ class DiaryManager:
             sys_parts = [p for p in (rendered_persona, task_prompt) if p]
             scene = "公开群聊" if gid is not None else "私密单聊"
             user_parts = [f"日期：{diary_date}", f"会话类型：{scene}（{skey}）"]
+            if resolved_owner.is_configured:
+                owner_anchor = format_owner_identity_anchor(
+                    resolved_owner,
+                    guidance=(
+                        "群聊或私聊摘要中标有 `[主人]` 的发言就是主人本人，"
+                        "请准确识别主人身份，不要把主人当成陌生群友。\n"
+                        "填写 `owner_watch_item` 时必须以「向主人本人汇报」的视角，"
+                        "严禁把主人自己的发言或经历写成第三人称陌生人让主人去围观。"
+                    ),
+                )
+                if owner_anchor:
+                    user_parts.append(owner_anchor)
             if profile:
                 user_parts.append(f"【记忆画像】\n{profile}")
             user_parts.append(f"【今日对话摘要】\n{cand['digest']}")
@@ -811,9 +872,18 @@ class DiaryManager:
             )
 
     async def _run_supervisor(
-        self, diary_date: str, session_notes: Sequence[SessionDiaryRecord]
+        self,
+        diary_date: str,
+        session_notes: Sequence[SessionDiaryRecord],
+        *,
+        owner_identity: OwnerIdentity | None = None,
     ) -> DailyDiaryRecord:
         owner_qq = self._config.access.owner_qq.strip()
+        resolved_owner = (
+            owner_identity
+            if owner_identity is not None
+            else await self._resolve_owner_identity()
+        )
         persona = await self._persona_store.resolve_effective_persona(
             group_id=None,
             user_id="",
@@ -833,6 +903,19 @@ class DiaryManager:
             limit=3, before_date=diary_date
         )
         sections: list[str] = [f"日期：{diary_date}"]
+        if resolved_owner.is_configured:
+            owner_name = resolved_owner.effective_name
+            owner_anchor = format_owner_identity_anchor(
+                resolved_owner,
+                guidance=(
+                    "`public_diary` 中提到主人时请自然称呼（可用群名或昵称）；\n"
+                    f"`private_diary` 与 `owner_brief` 是直接写给主人本人看的，"
+                    f"提到主人在群里的事必须用第二人称「你」或「{owner_name}」，"
+                    "绝不能说「他/她」或叫主人去围观自己的事！"
+                ),
+            )
+            if owner_anchor:
+                sections.append(owner_anchor)
         if recent:
             recent_lines = [
                 f"- {r.diary_date}（心情：{r.mood}）《{r.title}》" for r in recent
@@ -968,6 +1051,7 @@ class DiaryManager:
                     tz=tz,
                     samples_per_hour=cfg.samples_per_hour,
                     max_chars=cfg.max_digest_chars,
+                    owner_qq=owner_qq,
                 )
                 if digest:
                     candidates.append(
@@ -1045,6 +1129,7 @@ class DiaryManager:
                 weighted.sort(
                     key=lambda it: (it[0], it[1], it[2]["user_msgs"]), reverse=True
                 )
+                owner_identity = await self._resolve_owner_identity()
                 sem = asyncio.Semaphore(cfg.subagent_concurrency)
                 results = await asyncio.gather(
                     *(
@@ -1055,6 +1140,7 @@ class DiaryManager:
                             weight=w,
                             sem=sem,
                             trace_id=run_trace_id,
+                            owner_identity=owner_identity,
                         )
                         for w, s, c in weighted[: cfg.max_sessions_per_day]
                     ),
@@ -1078,7 +1164,9 @@ class DiaryManager:
                     return None, False
 
                 notes.sort(key=lambda n: n.weight, reverse=True)
-                daily = await self._run_supervisor(diary_date, notes)
+                daily = await self._run_supervisor(
+                    diary_date, notes, owner_identity=owner_identity
+                )
                 if self._on_daily_diary_created is not None:
                     try:
                         await self._on_daily_diary_created(daily)

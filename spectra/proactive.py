@@ -44,6 +44,7 @@ from spectra.napcat import (
     sanitize_outbound_reply_text,
 )
 from spectra.owner_channel import OwnerChannel, OwnerOutboundMessage
+from spectra.owner_identity import resolve_owner_identity
 from spectra.personas import PersonaStore
 from spectra.poke import (
     POKE_OUTBOUND_ACTION_TEXT,
@@ -615,13 +616,28 @@ class ProactiveChatScheduler:
         if self._config.memory.enabled and self._memory_store is not None:
             session = await self._session_store.get_or_create(session_key, now=now_ts)
             if not session.profile_snapshot.strip():
+                excluded_names = (
+                    self._config.napcat.bot_name,
+                    *self._config.napcat.bot_aliases,
+                )
+                owner_name = ""
+                owner_aliases: tuple[str, ...] = ()
+                if is_owner:
+                    resolved_owner = await resolve_owner_identity(
+                        self._config.access,
+                        adapter=self._adapter,
+                        db=self._db,
+                        excluded_names=excluded_names,
+                    )
+                    owner_name = resolved_owner.display_name
+                    owner_aliases = resolved_owner.aliases
                 rendered_profile = (
                     await self._memory_store.render_private_profile(
                         uid,
-                        excluded_aliases=(
-                            self._config.napcat.bot_name,
-                            *self._config.napcat.bot_aliases,
-                        ),
+                        excluded_aliases=excluded_names,
+                        is_owner=is_owner,
+                        owner_name=owner_name,
+                        owner_aliases=owner_aliases,
                     )
                 ).strip()
                 if rendered_profile:

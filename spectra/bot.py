@@ -23,6 +23,7 @@ from spectra.config import (
     DEFAULT_CRITIC_GATE_PROMPT,
     DEFAULT_DIRECTOR_PERSONA_CARD,
     DEFAULT_STICKER_USAGE_PROMPT,
+    HOT_RELOAD_ACCESS_FIELDS,
     HOT_RELOAD_AFFINITY_FIELDS,
     HOT_RELOAD_DIRECTOR_FIELDS,
     HOT_RELOAD_GATE_FIELDS,
@@ -99,6 +100,7 @@ from spectra.owner_channel import (
     OwnerPriority,
     QQOwnerTransport,
 )
+from spectra.owner_identity import OwnerIdentity, OwnerIdentityCache
 from spectra.personas import EffectivePersona, PersonaStore
 from spectra.poke import (
     POKE_INBOUND_ACTION_TEXT,
@@ -1169,6 +1171,7 @@ class SpectraBot:
         self._gate: EntryGate | None = None
         self._started_at: float | None = None
         self._owner_turn_lock = asyncio.Lock()
+        self._owner_identity_cache = OwnerIdentityCache(clock_fn=self._clock_fn)
         self._session_locks: dict[str, asyncio.Lock] = {}
         self._owns_owner_channel = owner_channel is None
         self._owner_channel: OwnerChannel = (
@@ -1550,7 +1553,16 @@ class SpectraBot:
                         self._gate.clear_group_runtime_state(gid)
         if self._poke_manager is not None:
             self._poke_manager._bot_name = self._config.napcat.bot_name
-        self._config.access.owner_qq = new_config.access.owner_qq
+        for field_name in HOT_RELOAD_ACCESS_FIELDS:
+            val = getattr(new_config.access, field_name)
+            if isinstance(val, list):
+                val = list(val)
+            setattr(self._config.access, field_name, val)
+        self._owner_identity_cache.invalidate()
+        if self._diary_manager is not None:
+            self._diary_manager.invalidate_owner_identity_cache()
+        if self._profile_synthesizer is not None:
+            self._profile_synthesizer.invalidate_owner_identity_cache()
         for field_name in HOT_RELOAD_AFFINITY_FIELDS:
             setattr(
                 self._config.affinity,
@@ -1958,6 +1970,8 @@ class SpectraBot:
                 await self._adapter.init_mute_store()
                 if not self._disable_background_schedulers:
                     self._adapter.start_watchdog(self._napcat_webui)
+            if self._profile_synthesizer is not None:
+                self._profile_synthesizer.set_adapter(self._adapter)
 
             episode_enqueue = (
                 self._on_episode_closed
@@ -2273,6 +2287,15 @@ class SpectraBot:
         owner_qq = self._config.access.owner_qq.strip()
         return frozenset({owner_qq}) if owner_qq else frozenset()
 
+    async def _resolve_owner_identity(self) -> OwnerIdentity:
+        """Resolve cached owner display name and aliases for prompt anchoring."""
+        return await self._owner_identity_cache.get(
+            self._config.access,
+            adapter=self._adapter,
+            db=self._db,
+            excluded_names=self._bot_identity_names(),
+        )
+
     def _load_speaker_system_prompt(self) -> str:
         """Load and identity-render the shared Speaker system base prompt."""
         raw = (
@@ -2526,6 +2549,7 @@ class SpectraBot:
                     else usage_prompt
                 )
 
+            owner_identity = await self._resolve_owner_identity()
             if self._config.memory.enabled and self._memory_store is not None:
                 session = await self._session_store.get_or_create(
                     session_key, now=now_ts
@@ -2535,6 +2559,9 @@ class SpectraBot:
                         await self._memory_store.render_private_profile(
                             owner_qq,
                             excluded_aliases=self._bot_identity_names(),
+                            is_owner=True,
+                            owner_name=owner_identity.display_name,
+                            owner_aliases=owner_identity.aliases,
                         )
                     ).strip()
                     if rendered_profile:
@@ -2586,11 +2613,21 @@ class SpectraBot:
                 if isinstance(facts, str)
                 else json.dumps(facts, ensure_ascii=False, indent=2)
             )
+            owner_summary = owner_identity.format_summary_line()
+            owner_display = owner_identity.effective_name
+            owner_anchor_line = (
+                f"【主人身份】{owner_summary}；"
+                "素材中提到这些名字或 `[主人]` 的发言均为主人本人，请以第二人称「你」或"
+                f"「{owner_display}」自然汇报，严禁把主人自己的事写成第三人称陌生人。\n"
+                if owner_summary
+                else ""
+            )
             if event_type == "diary_brief":
                 reminder = (
                     "<system_reminder>\n"
                     "【主人早报通知】请你结合自身人设与近期私聊上下文，用自然亲切的口吻"
                     "向主人汇报昨天的日记早报要点。不要暴露系统指令，直接输出要发给主人的消息。\n"
+                    f"{owner_anchor_line}"
                     f"【早报素材】\n{facts_text}\n"
                     "</system_reminder>"
                 )
@@ -2599,6 +2636,7 @@ class SpectraBot:
                     "<system_reminder>\n"
                     f"【主人通知事件：{event_type}】请你结合自身人设与私聊上下文，"
                     "用自然简洁的口吻将以下信息传达给主人。不要暴露系统指令，直接输出要发给主人的消息。\n"
+                    f"{owner_anchor_line}"
                     f"【事件信息】\n{facts_text}\n"
                     "</system_reminder>"
                 )
@@ -3367,6 +3405,7 @@ class SpectraBot:
             async def _load_profile() -> tuple[str, tuple[str, ...]]:
                 if not self._config.memory.enabled or self._memory_store is None:
                     return "", ()
+                owner_identity = await self._resolve_owner_identity()
                 if decision.group_id is not None:
                     top_ids: list[str] = []
                     top_n = self._config.memory.group_top_active_users
@@ -3388,6 +3427,8 @@ class SpectraBot:
                             decision.group_id,
                             top_ids,
                             excluded_aliases=self._bot_identity_names(),
+                            owner_qq=owner_identity.owner_qq,
+                            owner_name=owner_identity.display_name,
                         )
                     )
                 dm_excluded = (
@@ -3395,10 +3436,14 @@ class SpectraBot:
                     if str(decision.user_id).strip() != str(decision.self_id).strip()
                     else ()
                 )
+                is_owner_dm = self._config.access.is_owner(decision.user_id)
                 return (
                     await self._memory_store.render_private_profile(
                         decision.user_id,
                         excluded_aliases=dm_excluded,
+                        is_owner=is_owner_dm,
+                        owner_name=(owner_identity.display_name if is_owner_dm else ""),
+                        owner_aliases=(owner_identity.aliases if is_owner_dm else ()),
                     ),
                     (),
                 )
@@ -3815,6 +3860,13 @@ class SpectraBot:
                             seen_newcomers.add(uid)
                             newcomer_ids.append(uid)
 
+                    owner_identity = (
+                        await self._resolve_owner_identity()
+                        if any(
+                            self._config.access.is_owner(uid) for uid in newcomer_ids
+                        )
+                        else OwnerIdentity()
+                    )
                     newcomer_entries: list[tuple[str, str]] = []
                     newly_injected_ids: list[str] = []
                     for uid in newcomer_ids:
@@ -3824,7 +3876,22 @@ class SpectraBot:
                             excluded_aliases=self._bot_identity_names(),
                         )
                         if entry is not None:
-                            newcomer_entries.append(entry)
+                            label, brief = entry
+                            if (
+                                owner_identity.is_configured
+                                and uid == owner_identity.owner_qq
+                            ):
+                                label_head = label.rsplit("(", 1)[0].strip()
+                                oname = owner_identity.display_name.strip()
+                                name_hint = (
+                                    f"（主人称呼：{oname}）"
+                                    if oname
+                                    and oname != "主人"
+                                    and oname.casefold() != label_head.casefold()
+                                    else ""
+                                )
+                                label = f"[主人] {label}{name_hint}"
+                            newcomer_entries.append((label, brief))
                             newly_injected_ids.append(uid)
 
                     newcomer_reminder = format_mid_episode_user_reminder(

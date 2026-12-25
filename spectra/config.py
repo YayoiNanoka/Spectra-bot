@@ -570,6 +570,23 @@ class AccessConfig(BaseModel):
             "（用于日记简报推送、主动私聊探头与主人专属权限；填写后自动享有全部管理员豁免权）。"
         ),
     )
+    owner_name: str = Field(
+        default="",
+        title="主人称呼 / 昵称",
+        description=(
+            "对主人的首选称呼或昵称。留空时默认通过 owner_qq 自动读取对应 QQ 账号的"
+            " QQ 昵称，无法获取时回退为历史群昵称或「主人」。"
+        ),
+    )
+    owner_aliases: list[str] = Field(
+        default_factory=list,
+        title="主人常用群昵称 / 别名",
+        description=(
+            "主人在各群常用的群名片或外号列表（可选），用于跨群日记、早报与长期记忆"
+            "中的身份消歧。严格说明：主人身份与权限核验依然以 owner_qq 为唯一准绳，"
+            "绝不凭昵称认主以防冒充。"
+        ),
+    )
     admin_users: list[str] = Field(
         default_factory=list,
         title="管理员 QQ 列表",
@@ -4383,7 +4400,9 @@ HOT_RELOAD_NAPCAT_FIELDS: frozenset[str] = frozenset(
         "bot_aliases",
     }
 )
-HOT_RELOAD_ACCESS_FIELDS: frozenset[str] = frozenset({"owner_qq"})
+HOT_RELOAD_ACCESS_FIELDS: frozenset[str] = frozenset(
+    {"owner_qq", "owner_name", "owner_aliases"}
+)
 HOT_RELOAD_AFFINITY_FIELDS: frozenset[str] = frozenset(
     {"enabled", "estranged_avoid_direct_prob"}
 )
