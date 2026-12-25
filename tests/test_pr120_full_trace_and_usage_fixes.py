@@ -566,19 +566,19 @@ async def test_standalone_webui_observer_lifecycle_and_preset_test_dual_recordin
         # After shutdown (after_serving), owned observer MUST be restored to None.
         assert get_global_model_call_observer() is None
 
-        # Verify model_calls recorded preset_test with structured trace_id & session_key
+        # Verify model_calls recorded preset_test (2 steps: text + tool probe)
         mc_check = ModelCallStore(db_path, read_only=True)
         try:
             calls = mc_check.list_calls(scene="preset_test", limit=10)
-            assert len(calls) == 1
-            assert calls[0]["trace_id"].startswith("preset_test:p1:")
-            assert calls[0]["session_key"] == "preset:p1"
+            assert len(calls) == 2
+            assert all(c["trace_id"].startswith("preset_test:p1:") for c in calls)
+            assert all(c["session_key"] == "preset:p1" for c in calls)
             assert calls[0]["input_tokens"] == 11
             assert calls[0]["output_tokens"] == 2
         finally:
             mc_check.close()
 
-        # Verify model_usage_hourly also recorded preset_test
+        # Verify model_usage_hourly also recorded preset_test (aggregated 2 steps)
         async with Database(db_path) as db:
             u_store = UsageStore(db)
             await u_store.init()
@@ -588,8 +588,8 @@ async def test_standalone_webui_observer_lifecycle_and_preset_test_dual_recordin
             )
             assert len(rows) == 1
             assert rows[0]["model"] == "mock-p1"
-            assert rows[0]["input_tokens"] == 11
-            assert rows[0]["output_tokens"] == 2
+            assert rows[0]["input_tokens"] == 22
+            assert rows[0]["output_tokens"] == 4
     finally:
         for hc in created_clients:
             await hc.aclose()
@@ -1050,11 +1050,11 @@ async def test_p1_1_injected_model_call_store_records_without_global_observer(
             data = await resp.get_json()
             assert data["ok"] is True
 
-        # Global observer remains None, yet injected_store recorded exactly 1 call!
+        # Global observer remains None, yet injected_store recorded both test steps!
         assert get_global_model_call_observer() is None
         calls = injected_store.list_calls(scene="preset_test", limit=10)
-        assert len(calls) == 1
-        assert calls[0]["trace_id"].startswith("preset_test:p1:")
+        assert len(calls) == 2
+        assert all(c["trace_id"].startswith("preset_test:p1:") for c in calls)
     finally:
         injected_store.close()
         for hc in created_clients:
@@ -1515,12 +1515,12 @@ async def test_r2_p1_1_injected_store_records_even_with_unrelated_global_observe
             assert resp.status_code == 200
             assert (await resp.get_json())["ok"] is True
 
-        # Unrelated global observer preserved AND injected store recorded 1 call!
+        # Unrelated global observer preserved AND injected store recorded both steps!
         assert get_global_model_call_observer() is _unrelated_observer
-        assert len(unrelated_events) == 1
+        assert len(unrelated_events) == 2
         calls = injected_store.list_calls(scene="preset_test", limit=10)
-        assert len(calls) == 1
-        assert calls[0]["trace_id"].startswith("preset_test:p1:")
+        assert len(calls) == 2
+        assert all(c["trace_id"].startswith("preset_test:p1:") for c in calls)
     finally:
         injected_store.close()
         for hc in created_clients:
