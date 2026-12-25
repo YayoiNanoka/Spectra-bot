@@ -49,7 +49,9 @@ from spectra.character_kb import (
 from spectra.config import (
     HOT_RELOAD_FIELDS_BY_SECTION,
     AppConfig,
+    LLMConfig,
     ModelPresetConfig,
+    VisionConfig,
     WebUIConfig,
     config_change_requires_restart,
     load_config,
@@ -2364,6 +2366,8 @@ def create_webui_app(
     bind_host: str | None = None,
     allowed_import_roots: Sequence[Path | str] | None = None,
     llm_client: LLMClient | None = None,
+    llm_client_getter: Callable[[], LLMClient | None] | None = None,
+    captioner_getter: Callable[[], ImageCaptioner | None] | None = None,
 ) -> Quart:
     """Build the Quart ASGI application for the Spectra-bot Config WebUI.
 
@@ -4609,12 +4613,21 @@ def create_webui_app(
         else:
             all_records = records
         categories = sorted({r.category for r in all_records if r.category})
+        latest_cfg: AppConfig | None = None
+        try:
+            latest_cfg = await asyncio.to_thread(
+                _load_standalone_app_config, resolved_config_path
+            )
+        except Exception:
+            latest_cfg = None
+        vision_available = _is_sticker_vision_available(store, latest_cfg)
         return (
             jsonify(
                 {
                     "stickers": [_serialize_sticker(r) for r in records],
                     "categories": categories,
                     "import_job": dict(import_job),
+                    "vision_available": vision_available,
                 }
             ),
             200,
@@ -4771,6 +4784,166 @@ def create_webui_app(
             content_type=out_mime,
             headers=resp_headers,
         )
+
+    def _llm_config_signature(cfg: LLMConfig) -> tuple[Any, ...]:
+        return (
+            cfg.api_key.strip(),
+            cfg.base_url.strip().rstrip("/"),
+            cfg.model.strip(),
+            cfg.fallback_model.strip(),
+            float(cfg.timeout_sec),
+            getattr(cfg, "api_mode", ""),
+            tuple(
+                sorted(
+                    (k.lower(), v)
+                    for k, v in (getattr(cfg, "custom_headers", {}) or {}).items()
+                )
+            ),
+            json.dumps(
+                getattr(cfg, "extra_body", {}) or {},
+                sort_keys=True,
+                ensure_ascii=False,
+            ),
+        )
+
+    def _vision_config_signature(cfg: VisionConfig) -> tuple[Any, ...]:
+        return (
+            bool(cfg.enabled),
+            cfg.api_key.strip(),
+            cfg.base_url.strip().rstrip("/"),
+            cfg.model.strip(),
+            float(cfg.timeout_sec),
+            int(cfg.max_size),
+            cfg.reasoning_effort.strip(),
+            tuple(
+                sorted(
+                    (k.lower(), v)
+                    for k, v in (getattr(cfg, "custom_headers", {}) or {}).items()
+                )
+            ),
+            json.dumps(
+                getattr(cfg, "extra_body", {}) or {},
+                sort_keys=True,
+                ensure_ascii=False,
+            ),
+        )
+
+    def _is_captioner_usable(captioner: ImageCaptioner | None) -> bool:
+        if captioner is None:
+            return False
+        cfg = getattr(captioner, "_config", None)
+        if cfg is not None:
+            if not bool(getattr(cfg, "enabled", True)):
+                return False
+            api_key = getattr(cfg, "api_key", None)
+            if api_key is not None and not str(api_key).strip():
+                return False
+        return True
+
+    def _is_sticker_vision_available(
+        store: StickerStore, latest_cfg: AppConfig | None
+    ) -> bool:
+        if (
+            runtime_baseline_cfg is not None
+            and latest_cfg is not None
+            and _vision_config_signature(latest_cfg.vision)
+            != _vision_config_signature(runtime_baseline_cfg.vision)
+        ):
+            return bool(latest_cfg.vision.enabled and latest_cfg.vision.api_key.strip())
+        candidate = (
+            captioner_getter()
+            if captioner_getter is not None
+            else (getattr(store, "_captioner", None) or owned_captioner)
+        )
+        if _is_captioner_usable(candidate):
+            return True
+        if latest_cfg is not None:
+            return bool(latest_cfg.vision.enabled and latest_cfg.vision.api_key.strip())
+        return False
+
+    def _resolve_live_llm_client(
+        latest_cfg: AppConfig | None,
+        u_store: UsageStore,
+    ) -> tuple[LLMClient | None, LLMClient | None]:
+        """Return ``(active_llm, temp_llm_to_close)`` with hot-config safety."""
+        candidate = llm_client_getter() if llm_client_getter is not None else llm_client
+        llm_cfg_changed = (
+            runtime_baseline_cfg is not None
+            and latest_cfg is not None
+            and _llm_config_signature(latest_cfg.llm)
+            != _llm_config_signature(runtime_baseline_cfg.llm)
+        )
+        if candidate is not None:
+            cand_cfg = getattr(candidate, "_config", None)
+            if (
+                llm_cfg_changed
+                and isinstance(cand_cfg, LLMConfig)
+                and latest_cfg is not None
+            ):
+                if _llm_config_signature(cand_cfg) == _llm_config_signature(
+                    latest_cfg.llm
+                ):
+                    _ensure_client_usage_callback(candidate, u_store)
+                    return candidate, None
+                # Saved config changed after startup and candidate is stale:
+                # do not reuse the stale client.
+                candidate = None
+            else:
+                _ensure_client_usage_callback(candidate, u_store)
+                return candidate, None
+
+        if latest_cfg is None or not latest_cfg.llm.api_key.strip():
+            return None, None
+        temp = LLMClient(latest_cfg.llm, usage_callback=u_store.record)
+        return temp, temp
+
+    async def _resolve_live_captioner(
+        store: StickerStore,
+        latest_cfg: AppConfig | None,
+        u_store: UsageStore,
+    ) -> tuple[ImageCaptioner | None, ImageCaptioner | None]:
+        """Return ``(active_captioner, temp_captioner)`` with hot-config safety."""
+        candidate = (
+            captioner_getter()
+            if captioner_getter is not None
+            else (getattr(store, "_captioner", None) or owned_captioner)
+        )
+        vision_cfg_changed = (
+            runtime_baseline_cfg is not None
+            and latest_cfg is not None
+            and _vision_config_signature(latest_cfg.vision)
+            != _vision_config_signature(runtime_baseline_cfg.vision)
+        )
+        if candidate is not None:
+            cand_cfg = getattr(candidate, "_config", None)
+            if (
+                vision_cfg_changed
+                and isinstance(cand_cfg, VisionConfig)
+                and latest_cfg is not None
+            ):
+                if _vision_config_signature(cand_cfg) == _vision_config_signature(
+                    latest_cfg.vision
+                ):
+                    _ensure_client_usage_callback(candidate, u_store)
+                    return candidate, None
+                candidate = None
+            else:
+                _ensure_client_usage_callback(candidate, u_store)
+                return candidate, None
+
+        if (
+            latest_cfg is not None
+            and latest_cfg.vision.enabled
+            and latest_cfg.vision.api_key.strip()
+        ):
+            db = getattr(store, "_db", None)
+            if db is not None:
+                temp_cap = ImageCaptioner(
+                    db, latest_cfg.vision, usage_callback=u_store.record
+                )
+                await temp_cap.init()
+                return temp_cap, temp_cap
+        return None, None
 
     def _ensure_client_usage_callback(client: Any, u_store: UsageStore) -> None:
         if (
@@ -4986,46 +5159,43 @@ def create_webui_app(
         _ensure_client_usage_callback(
             getattr(store, "_embedding_client", None), u_store
         )
-        u_store = await _get_usage_store()
-        storage_dir = getattr(getattr(store, "_config", None), "storage_dir", None)
-        standalone_cfg: AppConfig | None = None
-        if storage_dir is None:
-            standalone_cfg = await asyncio.to_thread(
+        latest_cfg: AppConfig | None = None
+        try:
+            latest_cfg = await asyncio.to_thread(
                 _load_standalone_app_config, resolved_config_path
             )
-            storage_dir = standalone_cfg.stickers.storage_dir
+        except Exception:
+            latest_cfg = None
+        storage_dir = getattr(getattr(store, "_config", None), "storage_dir", None)
+        if storage_dir is None and latest_cfg is not None:
+            storage_dir = latest_cfg.stickers.storage_dir
         resolved_storage_dir = _resolve_relative_path(
-            Path(storage_dir), resolved_config_path.parent
+            Path(storage_dir) if storage_dir is not None else Path("data/stickers"),
+            resolved_config_path.parent,
         )
-        captioner = getattr(store, "_captioner", None) or owned_captioner
-        _ensure_client_usage_callback(captioner, u_store)
 
-        active_llm: LLMClient | None = llm_client
+        active_llm: LLMClient | None = None
         temp_llm: LLMClient | None = None
+        active_captioner: ImageCaptioner | None = None
+        temp_captioner: ImageCaptioner | None = None
         try:
-            if not req_model.vision:
+            if req_model.vision:
+                active_captioner, temp_captioner = await _resolve_live_captioner(
+                    store, latest_cfg, u_store
+                )
+            else:
+                active_llm, temp_llm = _resolve_live_llm_client(latest_cfg, u_store)
                 if active_llm is None:
-                    if standalone_cfg is None:
-                        standalone_cfg = await asyncio.to_thread(
-                            _load_standalone_app_config, resolved_config_path
-                        )
-                    if not standalone_cfg.llm.api_key.strip():
-                        return _json_err(
-                            503,
-                            "Service Unavailable",
-                            "主语言模型未配置 API Key，无法使用 AI 纠错。",
-                        )
-                    temp_llm = LLMClient(
-                        standalone_cfg.llm, usage_callback=u_store.record
+                    return _json_err(
+                        503,
+                        "Service Unavailable",
+                        "主语言模型未配置 API Key，无法使用 AI 纠错。",
                     )
-                    active_llm = temp_llm
-                else:
-                    _ensure_client_usage_callback(active_llm, u_store)
 
             editor = StickerAIEditor(
                 store,
                 llm_client=active_llm,
-                captioner=captioner,
+                captioner=active_captioner,
                 storage_dir=resolved_storage_dir,
             )
             short_id = uuid.uuid4().hex[:12]
@@ -5047,6 +5217,8 @@ def create_webui_app(
         finally:
             if temp_llm is not None:
                 await temp_llm.close()
+            if temp_captioner is not None:
+                await temp_captioner.close()
 
     @app.post("/api/stickers/ai/apply")
     async def _apply_sticker_ai_edits() -> Response | tuple[Response, int]:
@@ -9413,6 +9585,8 @@ class WebUIServer:
         on_config_saved: Callable[[AppConfig], Awaitable[None]] | None = None,
         allowed_import_roots: Sequence[Path | str] | None = None,
         llm_client: LLMClient | None = None,
+        llm_client_getter: Callable[[], LLMClient | None] | None = None,
+        captioner_getter: Callable[[], ImageCaptioner | None] | None = None,
     ) -> None:
         self._config = config
         self._config_path = Path(config_path)
@@ -9454,6 +9628,8 @@ class WebUIServer:
             bind_host=self._bind_host,
             allowed_import_roots=allowed_import_roots,
             llm_client=llm_client,
+            llm_client_getter=llm_client_getter,
+            captioner_getter=captioner_getter,
         )
         self._shutdown_event = asyncio.Event()
         self._ready_event = asyncio.Event()

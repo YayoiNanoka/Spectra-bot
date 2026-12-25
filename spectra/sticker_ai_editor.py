@@ -10,6 +10,7 @@ the caller explicitly applies validated patches via
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import re
@@ -596,12 +597,26 @@ class StickerAIEditor:
             },
         ]
 
+        complete_kwargs: dict[str, Any] = {
+            "scene": "sticker_ai_edit",
+            "role_label": "sticker_ai_edit",
+            "temperature": 0.2,
+        }
+        try:
+            params = inspect.signature(self._llm_client.complete).parameters  # type: ignore[union-attr]
+            has_var_kw = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+        except (TypeError, ValueError):
+            params = {}
+            has_var_kw = True
+        if has_var_kw or "reasoning_effort_override" in params:
+            complete_kwargs["reasoning_effort_override"] = "none"
+
         try:
             resp = await self._llm_client.complete(  # type: ignore[union-attr]
                 messages,
-                scene="sticker_ai_edit",
-                role_label="sticker_ai_edit",
-                temperature=0.2,
+                **complete_kwargs,
             )
         except asyncio.CancelledError:
             raise
@@ -736,7 +751,7 @@ class StickerAIEditor:
             )
 
         storage_dir = self._resolve_storage_dir()
-        sem = asyncio.Semaphore(min(self._max_concurrency, DEFAULT_AI_EDIT_CONCURRENCY))
+        sem = asyncio.Semaphore(self._max_concurrency)
 
         async def _analyze_one(
             rec: StickerRecord,
@@ -873,4 +888,126 @@ class StickerAIEditor:
             items=items,
             errors=errors,
             vision_used=True,
+        )
+
+    async def preview_edits_batched(
+        self,
+        *,
+        ids: Sequence[int],
+        instruction: str,
+        vision: bool = False,
+        previous_patches: Mapping[str, Mapping[str, Any]] | None = None,
+        followup_instruction: str | None = None,
+        max_concurrency: int | None = None,
+    ) -> StickerAIPreviewResult:
+        """Split ``ids`` into mode-sized batches and preview them concurrently.
+
+        Preserves exact input order for returned items, isolates per-batch
+        transient failures into per-ID errors without discarding successful
+        batches, and preserves ``contextvars`` across concurrent tasks.
+        """
+        if not isinstance(ids, Sequence) or isinstance(ids, (str, bytes)) or not ids:
+            raise ValueError("ids 必须是非空正整数列表。")
+        deduped_ids: list[int] = []
+        seen: set[int] = set()
+        for raw_id in ids:
+            sid = _ensure_strict_positive_int(raw_id, field_name="ids 项")
+            if sid not in seen:
+                seen.add(sid)
+                deduped_ids.append(sid)
+
+        batch_size = MAX_VISION_PREVIEW_IDS if vision else MAX_TEXT_PREVIEW_IDS
+        chunks = [
+            deduped_ids[i : i + batch_size]
+            for i in range(0, len(deduped_ids), batch_size)
+        ]
+        if len(chunks) == 1:
+            return await self.preview_edits(
+                ids=chunks[0],
+                instruction=instruction,
+                vision=vision,
+                previous_patches=previous_patches,
+                followup_instruction=followup_instruction,
+            )
+
+        effective_conc = (
+            self._max_concurrency
+            if max_concurrency is None
+            else max(1, min(int(max_concurrency), 4))
+        )
+        sem = asyncio.Semaphore(effective_conc)
+
+        async def _run_chunk(
+            chunk: list[int],
+        ) -> tuple[StickerAIPreviewResult | None, StickerAIEditorError | None]:
+            async with sem:
+                chunk_prev = (
+                    {
+                        str(sid): previous_patches[str(sid)]
+                        for sid in chunk
+                        if str(sid) in previous_patches
+                    }
+                    if previous_patches is not None
+                    else None
+                )
+                try:
+                    res = await self.preview_edits(
+                        ids=chunk,
+                        instruction=instruction,
+                        vision=vision,
+                        previous_patches=chunk_prev or None,
+                        followup_instruction=followup_instruction,
+                    )
+                    return res, None
+                except asyncio.CancelledError:
+                    raise
+                except StickerAIEditorError as exc:
+                    if exc.status_code in (400, 503):
+                        return None, exc
+                    return (
+                        StickerAIPreviewResult(
+                            items=[],
+                            errors=[
+                                StickerAIPreviewError(id=sid, detail=exc.detail)
+                                for sid in chunk
+                            ],
+                            vision_used=vision,
+                        ),
+                        None,
+                    )
+                except Exception as exc:
+                    logger.warning("Sticker AI batch preview failed: %s", exc)
+                    return (
+                        StickerAIPreviewResult(
+                            items=[],
+                            errors=[
+                                StickerAIPreviewError(
+                                    id=sid,
+                                    detail="AI 批次处理异常，请稍后重试。",
+                                )
+                                for sid in chunk
+                            ],
+                            vision_used=vision,
+                        ),
+                        None,
+                    )
+
+        outcomes = await asyncio.gather(*(_run_chunk(chunk) for chunk in chunks))
+        merged_items: list[StickerAIPreviewItem] = []
+        merged_errors: list[StickerAIPreviewError] = []
+        fatal_error: StickerAIEditorError | None = None
+        for res, err in outcomes:
+            if err is not None and fatal_error is None:
+                fatal_error = err
+            if res is not None:
+                merged_items.extend(res.items)
+                merged_errors.extend(res.errors)
+
+        if fatal_error is not None and not merged_items:
+            raise fatal_error
+
+        return StickerAIPreviewResult(
+            items=merged_items,
+            errors=merged_errors,
+            vision_used=vision,
         )

@@ -1439,7 +1439,7 @@
                 id="sticker-modal-ai-input"
                 class="text-input sticker-modal-ai-input"
                 type="text"
-                placeholder="一句话让 AI 纠错（例如：把主角名改为小猫、补全吐槽标签）..."
+                placeholder="一句话让 AI 纠错（Enter 生成建议，如：把主角名改为小猫、补全吐槽标签）..."
                 autocomplete="off"
                 aria-label="单张表情包 AI 纠错指令"
               />
@@ -2008,7 +2008,7 @@
             id="sticker-ai-instruction"
             class="text-input sticker-ai-instruction-input"
             type="text"
-            placeholder="例如：统一把描述里的“狗子”改成“柴犬”，情绪标签精简为 2~3 个中文短词..."
+            placeholder="例如：统一把描述里的“狗子”改成“柴犬”（Enter 生成建议）..."
             autocomplete="off"
             aria-label="AI 纠错指令"
           />
@@ -2019,6 +2019,7 @@
           <button id="sticker-ai-generate" class="btn btn-primary btn-sm" type="button">生成修改建议</button>
           <button id="sticker-ai-stop" class="btn btn-danger btn-sm hidden" type="button">停止</button>
         </div>
+        <div id="sticker-ai-vision-hint" class="sticker-ai-vision-hint hidden" role="note"></div>
         <div id="sticker-ai-progress-wrap" class="sticker-ai-progress-wrap hidden" role="status">
           <div class="sticker-progress-top">
             <span id="sticker-ai-progress-text">正在生成建议...</span>
@@ -2031,6 +2032,8 @@
         <div id="sticker-ai-error" class="inline-error hidden" role="alert"></div>
       </div>
 
+      <div id="sticker-ai-summary" class="sticker-ai-summary-bar hidden" role="status"></div>
+
       <div id="sticker-ai-results" class="sticker-ai-results">
         <div class="sticker-ai-empty">请输入纠错指令并点击「生成修改建议」。</div>
       </div>
@@ -2041,7 +2044,7 @@
             id="sticker-ai-followup"
             class="text-input sticker-ai-followup-input"
             type="text"
-            placeholder="对当前预览不满意？输入追问微调要求（如：描述再简短一点、不要改分类）..."
+            placeholder="对当前预览不满意？输入追问微调要求（Enter 发送，如：描述再简短一点）..."
             autocomplete="off"
             aria-label="追问微调指令"
             disabled

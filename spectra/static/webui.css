@@ -6529,8 +6529,10 @@ body.is-chat-resizing {
 .sticker-modal-ai-preview {
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  padding: 10px;
+  gap: 6px;
+  padding: 8px 10px;
+  max-height: 190px;
+  overflow-y: auto;
   border-radius: 8px;
   border: 1px solid var(--border);
   background: var(--bg);
@@ -6541,6 +6543,37 @@ body.is-chat-resizing {
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
+  padding-top: 2px;
+}
+
+.sticker-ai-vision-hint {
+  font-size: 12px;
+  color: var(--text-muted);
+  padding: 2px 2px 0;
+}
+
+.sticker-ai-summary-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  font-size: 12px;
+  color: var(--text);
+}
+
+.sticker-ai-summary-text {
+  font-weight: 500;
+}
+
+.sticker-ai-summary-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
 }
 
 .sticker-ai-modal-card {
@@ -6649,15 +6682,86 @@ body.is-chat-resizing {
   flex-wrap: wrap;
 }
 
+.sticker-ai-card-head-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
 .sticker-ai-card-id {
   font-size: 12px;
   font-weight: 600;
   color: var(--text);
 }
 
+.sticker-ai-edited-badge {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(59, 130, 246, 0.14);
+  color: var(--accent, #2563eb);
+  font-weight: 500;
+}
+
 .sticker-ai-card-reason {
   font-size: 12px;
   color: var(--text-muted);
+}
+
+.sticker-ai-edit-toggle {
+  flex-shrink: 0;
+  padding: 2px 8px;
+  font-size: 12px;
+}
+
+.sticker-ai-inline-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 4px;
+  padding: 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+}
+
+.sticker-ai-inline-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.sticker-ai-inline-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.sticker-ai-inline-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.sticker-ai-inline-input {
+  width: 100%;
+  font-size: 12px;
+  padding: 5px 8px;
+}
+
+.sticker-ai-inline-error {
+  font-size: 12px;
+  color: var(--danger, #dc2626);
+}
+
+.sticker-ai-inline-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
 }
 
 .sticker-ai-diff-list {
@@ -6785,6 +6889,10 @@ body.is-chat-resizing {
 
   .sticker-ai-footer-actions .btn {
     flex: 1 1 auto;
+  }
+
+  .sticker-ai-inline-row {
+    grid-template-columns: 1fr;
   }
 }
 

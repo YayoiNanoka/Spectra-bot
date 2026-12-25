@@ -701,6 +701,8 @@ async def test_run_bot_starts_and_closes_webui_when_enabled(
             owner_channel: Any = None,
             log_buffer: Any = None,
             on_config_saved: Any = None,
+            llm_client_getter: Any = None,
+            captioner_getter: Any = None,
         ) -> None:
             assert bot_running is True
             assert config_path == cfg_path
@@ -719,6 +721,8 @@ async def test_run_bot_starts_and_closes_webui_when_enabled(
             assert napcat_webui is sentinel_napcat_webui
             assert owner_channel is sentinel_owner_channel
             assert callable(on_config_saved)
+            assert callable(llm_client_getter)
+            assert callable(captioner_getter)
             self._stop = asyncio.Event()
 
         async def start(self) -> None:

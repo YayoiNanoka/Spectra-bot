@@ -269,6 +269,8 @@ async def _run_bot(
                 owner_channel=bot.owner_channel,
                 log_buffer=log_buffer,
                 on_config_saved=bot.apply_hot_config,
+                llm_client_getter=lambda: getattr(bot, "llm_client", None),
+                captioner_getter=lambda: getattr(bot, "captioner", None),
             )
             await webui.start()
         if webui is None:
