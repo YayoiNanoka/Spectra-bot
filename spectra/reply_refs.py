@@ -8,11 +8,12 @@ situational reply templates / meme references, combining:
    a ``precomputed_query_vec`` from memory recall for 0 extra Embedding API
    calls, or lazily embedding on demand when no keyword matched).
 3. **Persona scoping, probability lottery & per-session cooldown**: prevents
-   repetitive parroting while keeping persona boundaries clean.
+   repetitive parroting while keeping persona boundaries clean; cooldowns are
+   committed only after real non-dry-run delivery succeeds.
 4. **Safe placeholder rendering & prompt formatting**: single-pass substitution
-   for ``{bot_name}``, ``{user_name}``, and ``{owner_name}`` without ever
-   crashing on user-authored braces, plus compact trailing
-   ``<system-reminder>`` and 1-line Critic Gate anti-false-positive hints.
+   for ``{bot_name}``, ``{user_name}``, and ``{owner_name}`` with boundary
+   sanitization, plus compact trailing ``<system-reminder>`` and bounded 1-line
+   Critic Gate anti-false-positive hints.
 """
 
 from __future__ import annotations
@@ -32,7 +33,8 @@ from typing import Any, Literal
 import numpy as np
 
 from spectra.db import Database
-from spectra.embedding import EmbeddingClient
+from spectra.embedding import EmbeddingClient, EmbeddingResult
+from spectra.personas import validate_persona_id
 from spectra.vector_index import VectorIndex
 
 logger = logging.getLogger(__name__)
@@ -41,6 +43,19 @@ ReplyRefMode = Literal["soft", "prefer"]
 MatchSource = Literal["keyword", "vector"]
 
 VALID_MODES: frozenset[str] = frozenset({"soft", "prefer"})
+ALLOWED_PAYLOAD_FIELDS: frozenset[str] = frozenset(
+    {
+        "title",
+        "situation",
+        "keywords",
+        "variants",
+        "persona_id",
+        "mode",
+        "probability",
+        "cooldown_seconds",
+        "enabled",
+    }
+)
 MAX_TITLE_CHARS = 120
 MAX_SITUATION_CHARS = 1000
 MAX_KEYWORDS = 50
@@ -49,9 +64,15 @@ MAX_VARIANTS = 10
 MAX_VARIANT_CHARS = 1000
 MAX_RENDERED_VARIANTS = 3
 MAX_IMPORT_ITEMS = 200
+MAX_COOLDOWN_SECONDS = 86400
 MAX_COOLDOWN_ENTRIES = 4096
+MAX_INT64 = (1 << 63) - 1
+MAX_CRITIC_HINT_CHARS = 280
+DEFAULT_BACKFILL_LIMIT = 128
 
 _PLACEHOLDER_RE = re.compile(r"\{(bot_name|user_name|owner_name)\}")
+_REMINDER_TAG_RE = re.compile(r"</?system-reminder\b[^>]*>", re.IGNORECASE)
+_WHITESPACE_RUN_RE = re.compile(r"[\r\n\t]+")
 
 _MIGRATIONS: tuple[str, ...] = (
     """
@@ -150,6 +171,24 @@ class ReplyRefHit:
         }
 
 
+def validate_ref_id(ref_id: int) -> int:
+    """Validate that ``ref_id`` is a positive SQLite int64 primary key."""
+    if isinstance(ref_id, bool) or not isinstance(ref_id, int):
+        raise ValueError("条目 ID 必须为正整数。")
+    if ref_id < 1 or ref_id > MAX_INT64:
+        raise ValueError("条目 ID 超出合法范围。")
+    return ref_id
+
+
+def _sanitize_prompt_inline(text: str) -> str:
+    """Collapse newlines and strip ``<system-reminder>`` boundary tags."""
+    if not text:
+        return ""
+    cleaned = _REMINDER_TAG_RE.sub("", str(text))
+    cleaned = _WHITESPACE_RUN_RE.sub(" ", cleaned)
+    return cleaned.strip()
+
+
 def render_variant(
     template: str,
     *,
@@ -166,9 +205,9 @@ def render_variant(
     if not template:
         return ""
     values = {
-        "bot_name": str(bot_name or "").strip(),
-        "user_name": str(user_name or "").strip(),
-        "owner_name": str(owner_name or "").strip(),
+        "bot_name": _sanitize_prompt_inline(bot_name),
+        "user_name": _sanitize_prompt_inline(user_name),
+        "owner_name": _sanitize_prompt_inline(owner_name),
     }
     return _PLACEHOLDER_RE.sub(lambda m: values[m.group(1)], template)
 
@@ -188,11 +227,14 @@ def format_reply_refs_reminder(
     prefer_lines: list[str] = []
     soft_lines: list[str] = []
     for hit in hits:
-        variants = [v.strip() for v in hit.rendered_variants if v and v.strip()]
+        variants = [
+            s for v in hit.rendered_variants if v and (s := _sanitize_prompt_inline(v))
+        ]
         if not variants:
             continue
+        safe_title = _sanitize_prompt_inline(hit.ref.title) or f"#{hit.ref.id}"
         joined = " / ".join(variants)
-        line = f"- 「{hit.ref.title}」：{joined}"
+        line = f"- 「{safe_title}」：{joined}"
         if hit.ref.mode == "prefer":
             prefer_lines.append(line)
         else:
@@ -219,28 +261,35 @@ def format_reply_refs_reminder(
 
 
 def format_reply_refs_critic_hint(hits: Sequence[ReplyRefHit]) -> str:
-    """Return a single-line hint for Critic Gate to prevent meme false drops."""
+    """Return a bounded 1-line hint for Critic Gate to prevent meme false drops."""
     if not hits:
         return ""
     snippets: list[str] = []
     for hit in hits:
-        sample = next(
-            (v.strip() for v in hit.rendered_variants if v and v.strip()),
-            "",
-        )
-        if sample:
-            if len(sample) > 40:
-                sample = sample[:39] + "…"
-            snippets.append(f"「{hit.ref.title}」({sample})")
+        safe_title = _sanitize_prompt_inline(hit.ref.title) or f"#{hit.ref.id}"
+        samples = [
+            s for v in hit.rendered_variants if v and (s := _sanitize_prompt_inline(v))
+        ]
+        if samples:
+            joined_samples = " / ".join(samples[:2])
+            if len(joined_samples) > 48:
+                joined_samples = joined_samples[:47] + "…"
+            snippets.append(f"「{safe_title}」({joined_samples})")
         else:
-            snippets.append(f"「{hit.ref.title}」")
+            snippets.append(f"「{safe_title}」")
     if not snippets:
         return ""
-    joined = "；".join(snippets)
-    return (
-        f"【授权玩梗/参考话术提示】本轮允许参考预设情景话术（{joined}），"
-        "若草稿自然化用了上述预设梗或台词，属授权表达，勿误判为怪话或出戏。"
+
+    prefix = "【授权玩梗/参考话术提示】本轮允许自然化用预设话术（"
+    suffix = (
+        "），若草稿化用了上述预设梗属授权表达，勿误判为怪话或出戏；"
+        "但其他重复、低价值、跑题或打断对话等 DROP 红线照常生效。"
     )
+    budget = max(24, MAX_CRITIC_HINT_CHARS - len(prefix) - len(suffix))
+    joined = "；".join(snippets)
+    if len(joined) > budget:
+        joined = joined[: budget - 1] + "…"
+    return _sanitize_prompt_inline(f"{prefix}{joined}{suffix}")
 
 
 def _normalize_str_list(
@@ -288,20 +337,16 @@ def validate_reply_ref_payload(
 ) -> dict[str, Any]:
     """Validate and normalize a create/update/import payload for a reply ref.
 
-    Args:
-        data: Raw JSON dictionary.
-        partial: When ``True`` (PUT update), omitted fields are left out of the
-            returned dict; when ``False`` (POST create / import), required
-            fields must be present and defaults are filled.
-
-    Returns:
-        Normalized dictionary of validated fields.
-
-    Raises:
-        ValueError: If any field is invalid or missing when required.
+    Rejects unknown fields (including mistyped scope keys like ``persona_scope``)
+    so scope or settings are never silently coerced.
     """
     if not isinstance(data, Mapping):
         raise ValueError("Payload must be a JSON object.")
+
+    unknown_keys = sorted(str(k) for k in data if k not in ALLOWED_PAYLOAD_FIELDS)
+    if unknown_keys:
+        joined = ", ".join(unknown_keys[:5])
+        raise ValueError(f"包含不支持的字段：{joined}（作用域字段请使用 persona_id）。")
 
     out: dict[str, Any] = {}
 
@@ -350,7 +395,10 @@ def validate_reply_ref_payload(
             raw_pid = ""
         if not isinstance(raw_pid, str):
             raise ValueError("persona_id 必须为字符串。")
-        out["persona_id"] = raw_pid.strip()
+        pid = raw_pid.strip()
+        if pid:
+            pid = validate_persona_id(pid)
+        out["persona_id"] = pid
 
     if not partial or "mode" in data:
         raw_mode = data.get("mode", "soft")
@@ -362,7 +410,10 @@ def validate_reply_ref_payload(
         raw_prob = data.get("probability", 1.0)
         if isinstance(raw_prob, bool) or not isinstance(raw_prob, (int, float)):
             raise ValueError("probability 必须为 0.0 ~ 1.0 之间的数字。")
-        prob = float(raw_prob)
+        try:
+            prob = float(raw_prob)
+        except OverflowError as exc:
+            raise ValueError("probability 数值溢出，必须在 0.0 ~ 1.0 之间。") from exc
         if not math.isfinite(prob) or prob < 0.0 or prob > 1.0:
             raise ValueError("probability 必须为 0.0 ~ 1.0 之间的有限数字。")
         out["probability"] = prob
@@ -371,8 +422,10 @@ def validate_reply_ref_payload(
         raw_cd = data.get("cooldown_seconds", 0)
         if isinstance(raw_cd, bool) or not isinstance(raw_cd, int):
             raise ValueError("cooldown_seconds 必须为非负整数。")
-        if raw_cd < 0:
-            raise ValueError("cooldown_seconds 不能为负数。")
+        if raw_cd < 0 or raw_cd > MAX_COOLDOWN_SECONDS:
+            raise ValueError(
+                f"cooldown_seconds 必须在 0 ~ {MAX_COOLDOWN_SECONDS} 秒之间。"
+            )
         out["cooldown_seconds"] = raw_cd
 
     if not partial or "enabled" in data:
@@ -440,6 +493,8 @@ class ReplyRefStore:
         self._table_available: bool = True
         self._vector_index = VectorIndex(loader=self._load_vector_entries)
         self._enabled_cache: list[ReplyReference] | None = None
+        self._cache_fingerprint: tuple[int, int, int, int] | None = None
+        # Maps (session_key, ref_id) -> cooldown expiry wall-clock timestamp.
         self._cooldowns: dict[tuple[str, int], float] = {}
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._closed: bool = False
@@ -455,14 +510,12 @@ class ReplyRefStore:
                 self._table_available = row is not None
             except sqlite3.OperationalError:
                 self._table_available = False
-            self._enabled_cache = None
-            self._vector_index.invalidate()
+            self._invalidate_caches()
             return
 
         await self._db.migrate("reply_references", _MIGRATIONS)
         self._table_available = True
-        self._enabled_cache = None
-        self._vector_index.invalidate()
+        self._invalidate_caches()
 
     async def close(self) -> None:
         """Cancel and await any pending background embedding tasks."""
@@ -474,29 +527,100 @@ class ReplyRefStore:
             await asyncio.gather(*tasks, return_exceptions=True)
         self._bg_tasks.clear()
 
-    def _spawn_bg_task(self, coro: Any) -> None:
+    def _on_bg_task_done(self, task: asyncio.Task[Any]) -> None:
+        self._bg_tasks.discard(task)
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            logger.warning(
+                "Unhandled exception in ReplyRefStore background task: %s",
+                exc,
+                exc_info=exc,
+            )
+
+    def _spawn_bg_task(self, coro: Any) -> asyncio.Task[Any] | None:
         if self._closed:
             coro.close()
-            return
+            return None
         task = asyncio.create_task(coro)
         self._bg_tasks.add(task)
-        task.add_done_callback(self._bg_tasks.discard)
+        task.add_done_callback(self._on_bg_task_done)
+        return task
 
     def _embedding_ready(self) -> bool:
+        """Check whether the attached EmbeddingClient is configured and open."""
+        client = self._embedding_client
+        if client is None or getattr(client, "_closed", False):
+            return False
+        cfg = getattr(client, "_config", None)
+        if cfg is not None:
+            return bool(getattr(cfg, "is_configured", False)) and bool(
+                getattr(client, "endpoint", "")
+            )
+        return callable(getattr(client, "embed_one", None))
+
+    def _resolve_target_model_tag(self) -> str | None:
+        client = self._embedding_client
+        if client is None or not self._embedding_ready():
+            return None
+        resolver = getattr(client, "resolve_target_model_tag", None)
+        if callable(resolver):
+            try:
+                tag = resolver(asymmetric=True)
+                if isinstance(tag, str) and tag.strip():
+                    return tag.strip()
+            except Exception:
+                return None
+        return None
+
+    async def _db_fingerprint(self) -> tuple[int, int, int, int] | None:
+        if not self._table_available:
+            return None
+        try:
+            row = await self._db.fetchone(
+                "SELECT COUNT(*) AS cnt, "
+                "COALESCE(MAX(id), 0) AS max_id, "
+                "COALESCE(MAX(updated_at), 0) AS max_upd, "
+                "COALESCE(SUM(CASE WHEN enabled = 1 AND embedding IS NOT NULL "
+                "AND length(embedding) > 0 THEN 1 ELSE 0 END), 0) AS emb_cnt "
+                "FROM reply_references"
+            )
+        except sqlite3.OperationalError as exc:
+            if _is_missing_table_error(exc):
+                self._table_available = False
+                return None
+            raise
+        if row is None:
+            return (0, 0, 0, 0)
         return (
-            self._embedding_client is not None
-            and getattr(self._embedding_client, "is_configured", False)
-            and not getattr(self._embedding_client, "_closed", False)
+            int(row["cnt"]),
+            int(row["max_id"]),
+            int(row["max_upd"]),
+            int(row["emb_cnt"]),
         )
 
-    async def _load_vector_entries(self) -> list[tuple[int, bytes]]:
+    async def _load_vector_entries(
+        self,
+        *,
+        model_tag: str | None = None,
+    ) -> list[tuple[int, bytes]]:
         if not self._table_available:
             return []
         try:
-            rows = await self._db.fetchall(
-                "SELECT id, embedding FROM reply_references "
-                "WHERE enabled = 1 AND embedding IS NOT NULL AND length(embedding) > 0"
-            )
+            if model_tag:
+                rows = await self._db.fetchall(
+                    "SELECT id, embedding FROM reply_references "
+                    "WHERE enabled = 1 AND embedding IS NOT NULL "
+                    "AND length(embedding) > 0 AND embedding_model = ?",
+                    (model_tag,),
+                )
+            else:
+                rows = await self._db.fetchall(
+                    "SELECT id, embedding FROM reply_references "
+                    "WHERE enabled = 1 AND embedding IS NOT NULL "
+                    "AND length(embedding) > 0"
+                )
         except sqlite3.OperationalError as exc:
             if _is_missing_table_error(exc):
                 self._table_available = False
@@ -507,7 +631,10 @@ class ReplyRefStore:
     async def _get_enabled_refs(self) -> list[ReplyReference]:
         if not self._table_available:
             return []
-        if self._enabled_cache is not None:
+        fp = await self._db_fingerprint()
+        if fp is None:
+            return []
+        if self._enabled_cache is not None and self._cache_fingerprint == fp:
             return self._enabled_cache
         try:
             rows = await self._db.fetchall(
@@ -522,12 +649,65 @@ class ReplyRefStore:
                 return []
             raise
         refs = [_row_to_ref(r) for r in rows]
+        if self._cache_fingerprint != fp:
+            self._vector_index.invalidate()
         self._enabled_cache = refs
+        self._cache_fingerprint = fp
         return refs
 
     def _invalidate_caches(self) -> None:
         self._enabled_cache = None
+        self._cache_fingerprint = None
         self._vector_index.invalidate()
+
+    def start_backfill_task(
+        self, *, limit: int = DEFAULT_BACKFILL_LIMIT
+    ) -> asyncio.Task[Any] | None:
+        """Schedule bounded background backfill for missing or stale embeddings."""
+        if self._closed or self._db.read_only or not self._embedding_ready():
+            return None
+        return self._spawn_bg_task(self.backfill_stale_embeddings(limit=limit))
+
+    async def backfill_stale_embeddings(
+        self, *, limit: int = DEFAULT_BACKFILL_LIMIT
+    ) -> int:
+        """Backfill up to ``limit`` rows missing or mismatched with active model."""
+        if (
+            self._closed
+            or self._db.read_only
+            or not self._table_available
+            or not self._embedding_ready()
+            or limit <= 0
+        ):
+            return 0
+        target_tag = self._resolve_target_model_tag()
+        try:
+            if target_tag:
+                rows = await self._db.fetchall(
+                    "SELECT id, situation FROM reply_references "
+                    "WHERE enabled = 1 AND ("
+                    "embedding IS NULL OR length(embedding) = 0 "
+                    "OR embedding_model != ?"
+                    ") ORDER BY updated_at DESC, id DESC LIMIT ?",
+                    (target_tag, int(limit)),
+                )
+            else:
+                rows = await self._db.fetchall(
+                    "SELECT id, situation FROM reply_references "
+                    "WHERE enabled = 1 AND ("
+                    "embedding IS NULL OR length(embedding) = 0"
+                    ") ORDER BY updated_at DESC, id DESC LIMIT ?",
+                    (int(limit),),
+                )
+        except sqlite3.OperationalError as exc:
+            if _is_missing_table_error(exc):
+                self._table_available = False
+                return 0
+            raise
+        if not rows:
+            return 0
+        entries = [(int(r["id"]), str(r["situation"] or "")) for r in rows]
+        return await self._backfill_embeddings_batch(entries)
 
     async def list_refs(
         self,
@@ -582,12 +762,16 @@ class ReplyRefStore:
         if not self._table_available:
             return None
         try:
+            valid_id = validate_ref_id(ref_id)
+        except ValueError:
+            return None
+        try:
             row = await self._db.fetchone(
                 "SELECT id, title, situation, keywords_json, variants_json, "
                 "persona_id, mode, probability, cooldown_seconds, enabled, "
                 "embedding, embedding_model, created_at, updated_at "
                 "FROM reply_references WHERE id = ?",
-                (int(ref_id),),
+                (valid_id,),
             )
         except sqlite3.OperationalError as exc:
             if _is_missing_table_error(exc):
@@ -596,12 +780,25 @@ class ReplyRefStore:
             raise
         return _row_to_ref(row) if row is not None else None
 
+    async def _persist_embedding_cas(
+        self,
+        ref_id: int,
+        expected_situation: str,
+        blob: bytes,
+        model_tag: str,
+    ) -> bool:
+        """CAS-write embedding only if ``situation`` still matches."""
+        upd = await self._db.execute(
+            "UPDATE reply_references SET embedding = ?, embedding_model = ? "
+            "WHERE id = ? AND situation = ?",
+            (blob, model_tag, int(ref_id), expected_situation),
+        )
+        return upd.rowcount > 0
+
     async def _embed_and_store(
         self,
         ref_id: int,
         situation: str,
-        *,
-        enabled: bool,
     ) -> None:
         if self._closed or self._db.read_only or not self._embedding_ready():
             return
@@ -624,13 +821,9 @@ class ReplyRefStore:
         if res is None:
             return
         try:
-            upd = await self._db.execute(
-                "UPDATE reply_references SET embedding = ?, embedding_model = ? "
-                "WHERE id = ? AND situation = ?",
-                (res.blob, res.model_tag, int(ref_id), situation),
+            updated = await self._persist_embedding_cas(
+                ref_id, situation, res.blob, res.model_tag
             )
-            if upd.rowcount == 0:
-                return
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -640,12 +833,8 @@ class ReplyRefStore:
                 exc_info=True,
             )
             return
-        self._enabled_cache = None
-        if enabled:
-            if not self._vector_index.upsert(ref_id, res.blob, model_tag=res.model_tag):
-                self._vector_index.invalidate()
-        else:
-            self._vector_index.remove(ref_id)
+        if updated:
+            self._invalidate_caches()
 
     async def set_embedding(
         self,
@@ -655,10 +844,11 @@ class ReplyRefStore:
         model_tag: str = "",
     ) -> None:
         """Persist a precomputed unit-normalized embedding blob for ``ref_id``."""
+        valid_id = validate_ref_id(ref_id)
         await self._db.execute(
             "UPDATE reply_references SET embedding = ?, embedding_model = ? "
             "WHERE id = ?",
-            (bytes(blob), str(model_tag or ""), int(ref_id)),
+            (bytes(blob), str(model_tag or ""), valid_id),
         )
         self._invalidate_caches()
 
@@ -717,11 +907,7 @@ class ReplyRefStore:
         ref_id = int(res.lastrowid)
         self._invalidate_caches()
         if not embed_sync and emb_blob is None and self._embedding_ready():
-            self._spawn_bg_task(
-                self._embed_and_store(
-                    ref_id, norm["situation"], enabled=bool(norm["enabled"])
-                )
-            )
+            self._spawn_bg_task(self._embed_and_store(ref_id, norm["situation"]))
         created = await self.get_ref(ref_id)
         assert created is not None
         return created
@@ -733,95 +919,117 @@ class ReplyRefStore:
         *,
         embed_sync: bool = False,
     ) -> ReplyReference | None:
-        """Update an existing reply reference; re-embeds if ``situation`` changes."""
-        existing = await self.get_ref(ref_id)
-        if existing is None:
-            return None
-        patch = validate_reply_ref_payload(data, partial=True)
-        if not patch:
-            return existing
+        """Atomically update an existing reply reference inside a transaction.
 
-        new_title = patch.get("title", existing.title)
-        new_situation = patch.get("situation", existing.situation)
-        new_keywords = patch.get("keywords", existing.keywords)
-        new_variants = patch.get("variants", existing.variants)
-        new_persona_id = patch.get("persona_id", existing.persona_id)
-        new_mode = patch.get("mode", existing.mode)
-        new_probability = patch.get("probability", existing.probability)
-        new_cooldown = patch.get("cooldown_seconds", existing.cooldown_seconds)
-        new_enabled = patch.get("enabled", existing.enabled)
+        Embedding network calls always execute outside the SQLite transaction
+        and write back via ``WHERE id = ? AND situation = ?`` CAS.
+        """
+        valid_id = validate_ref_id(ref_id)
+        patch = validate_reply_ref_payload(data, partial=True)
         now = int(self._time_fn())
 
-        situation_changed = new_situation != existing.situation
-        needs_reembed = situation_changed or not existing.has_embedding
+        needs_reembed = False
+        new_situation = ""
+        updated_ref: ReplyReference | None = None
 
-        if situation_changed:
-            await self._db.execute(
-                "UPDATE reply_references SET "
-                "title = ?, situation = ?, keywords_json = ?, variants_json = ?, "
-                "persona_id = ?, mode = ?, probability = ?, cooldown_seconds = ?, "
-                "enabled = ?, embedding = NULL, embedding_model = '', updated_at = ? "
-                "WHERE id = ?",
-                (
-                    new_title,
-                    new_situation,
-                    json.dumps(list(new_keywords), ensure_ascii=False),
-                    json.dumps(list(new_variants), ensure_ascii=False),
-                    new_persona_id,
-                    new_mode,
-                    new_probability,
-                    new_cooldown,
-                    1 if new_enabled else 0,
-                    now,
-                    int(ref_id),
-                ),
+        async with self._db.transaction() as tx:
+            row = await tx.fetchone(
+                "SELECT id, title, situation, keywords_json, variants_json, "
+                "persona_id, mode, probability, cooldown_seconds, enabled, "
+                "embedding, embedding_model, created_at, updated_at "
+                "FROM reply_references WHERE id = ?",
+                (valid_id,),
             )
-        else:
-            await self._db.execute(
-                "UPDATE reply_references SET "
-                "title = ?, situation = ?, keywords_json = ?, variants_json = ?, "
-                "persona_id = ?, mode = ?, probability = ?, cooldown_seconds = ?, "
-                "enabled = ?, updated_at = ? "
-                "WHERE id = ?",
-                (
-                    new_title,
-                    new_situation,
-                    json.dumps(list(new_keywords), ensure_ascii=False),
-                    json.dumps(list(new_variants), ensure_ascii=False),
-                    new_persona_id,
-                    new_mode,
-                    new_probability,
-                    new_cooldown,
-                    1 if new_enabled else 0,
-                    now,
-                    int(ref_id),
-                ),
+            if row is None:
+                return None
+            existing = _row_to_ref(row)
+            if not patch:
+                return existing
+
+            new_title = patch.get("title", existing.title)
+            new_situation = patch.get("situation", existing.situation)
+            new_keywords = patch.get("keywords", existing.keywords)
+            new_variants = patch.get("variants", existing.variants)
+            new_persona_id = patch.get("persona_id", existing.persona_id)
+            new_mode = patch.get("mode", existing.mode)
+            new_probability = patch.get("probability", existing.probability)
+            new_cooldown = patch.get("cooldown_seconds", existing.cooldown_seconds)
+            new_enabled = patch.get("enabled", existing.enabled)
+
+            situation_changed = new_situation != existing.situation
+            needs_reembed = situation_changed or not existing.has_embedding
+
+            if situation_changed:
+                await tx.execute(
+                    "UPDATE reply_references SET "
+                    "title = ?, situation = ?, keywords_json = ?, variants_json = ?, "
+                    "persona_id = ?, mode = ?, probability = ?, cooldown_seconds = ?, "
+                    "enabled = ?, embedding = NULL, embedding_model = '', "
+                    "updated_at = ? WHERE id = ?",
+                    (
+                        new_title,
+                        new_situation,
+                        json.dumps(list(new_keywords), ensure_ascii=False),
+                        json.dumps(list(new_variants), ensure_ascii=False),
+                        new_persona_id,
+                        new_mode,
+                        new_probability,
+                        new_cooldown,
+                        1 if new_enabled else 0,
+                        now,
+                        valid_id,
+                    ),
+                )
+            else:
+                await tx.execute(
+                    "UPDATE reply_references SET "
+                    "title = ?, situation = ?, keywords_json = ?, variants_json = ?, "
+                    "persona_id = ?, mode = ?, probability = ?, cooldown_seconds = ?, "
+                    "enabled = ?, updated_at = ? WHERE id = ?",
+                    (
+                        new_title,
+                        new_situation,
+                        json.dumps(list(new_keywords), ensure_ascii=False),
+                        json.dumps(list(new_variants), ensure_ascii=False),
+                        new_persona_id,
+                        new_mode,
+                        new_probability,
+                        new_cooldown,
+                        1 if new_enabled else 0,
+                        now,
+                        valid_id,
+                    ),
+                )
+
+            refreshed_row = await tx.fetchone(
+                "SELECT id, title, situation, keywords_json, variants_json, "
+                "persona_id, mode, probability, cooldown_seconds, enabled, "
+                "embedding, embedding_model, created_at, updated_at "
+                "FROM reply_references WHERE id = ?",
+                (valid_id,),
             )
+            if refreshed_row is not None:
+                updated_ref = _row_to_ref(refreshed_row)
 
         self._invalidate_caches()
         if needs_reembed and self._embedding_ready():
             if embed_sync:
-                await self._embed_and_store(
-                    ref_id, new_situation, enabled=bool(new_enabled)
-                )
+                await self._embed_and_store(valid_id, new_situation)
+                updated_ref = await self.get_ref(valid_id)
             else:
-                self._spawn_bg_task(
-                    self._embed_and_store(
-                        ref_id, new_situation, enabled=bool(new_enabled)
-                    )
-                )
-        return await self.get_ref(ref_id)
+                self._spawn_bg_task(self._embed_and_store(valid_id, new_situation))
+        return updated_ref
 
     async def delete_ref(self, ref_id: int) -> bool:
         """Delete a reply reference by ID. Returns ``True`` if a row was removed."""
+        valid_id = validate_ref_id(ref_id)
         res = await self._db.execute(
             "DELETE FROM reply_references WHERE id = ?",
-            (int(ref_id),),
+            (valid_id,),
         )
         deleted = res.rowcount > 0
         if deleted:
-            self._enabled_cache = None
-            self._vector_index.remove(int(ref_id))
+            self._invalidate_caches()
         return deleted
 
     async def import_refs(
@@ -846,7 +1054,7 @@ class ReplyRefStore:
                 raise ValueError(f"第 {idx + 1} 条数据无效：{exc}") from exc
 
         now = int(self._time_fn())
-        inserted_ids: list[tuple[int, str, bool]] = []
+        inserted: list[tuple[int, str]] = []
         async with self._db.transaction() as tx:
             for norm in validated:
                 res = await tx.execute(
@@ -869,16 +1077,14 @@ class ReplyRefStore:
                         now,
                     ),
                 )
-                inserted_ids.append(
-                    (int(res.lastrowid), norm["situation"], bool(norm["enabled"]))
-                )
+                inserted.append((int(res.lastrowid), norm["situation"]))
 
         self._invalidate_caches()
         if embed_async and self._embedding_ready():
-            self._spawn_bg_task(self._backfill_embeddings_batch(inserted_ids))
+            self._spawn_bg_task(self._backfill_embeddings_batch(inserted))
 
         created: list[ReplyReference] = []
-        for ref_id, _, _ in inserted_ids:
+        for ref_id, _ in inserted:
             ref = await self.get_ref(ref_id)
             if ref is not None:
                 created.append(ref)
@@ -886,12 +1092,17 @@ class ReplyRefStore:
 
     async def _backfill_embeddings_batch(
         self,
-        entries: Sequence[tuple[int, str, bool]],
-    ) -> None:
-        if self._closed or self._db.read_only or not self._embedding_ready():
-            return
+        entries: Sequence[tuple[int, str]],
+    ) -> int:
+        if (
+            self._closed
+            or self._db.read_only
+            or not self._embedding_ready()
+            or not entries
+        ):
+            return 0
         assert self._embedding_client is not None
-        texts = [sit for _, sit, _ in entries]
+        texts = [sit for _, sit in entries]
         try:
             results = await self._embedding_client.embed_texts(
                 texts,
@@ -904,18 +1115,16 @@ class ReplyRefStore:
             logger.warning(
                 "Batch embedding backfill for reply_refs failed.", exc_info=True
             )
-            return
-        updated = False
-        for (ref_id, _, _), emb in zip(entries, results, strict=False):
+            return 0
+        updated_count = 0
+        for (ref_id, expected_situation), emb in zip(entries, results, strict=False):
             if emb is None:
                 continue
             try:
-                await self._db.execute(
-                    "UPDATE reply_references SET embedding = ?, embedding_model = ? "
-                    "WHERE id = ?",
-                    (emb.blob, emb.model_tag, int(ref_id)),
-                )
-                updated = True
+                if await self._persist_embedding_cas(
+                    ref_id, expected_situation, emb.blob, emb.model_tag
+                ):
+                    updated_count += 1
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -924,18 +1133,43 @@ class ReplyRefStore:
                     ref_id,
                     exc_info=True,
                 )
-        if updated:
+        if updated_count > 0:
             self._invalidate_caches()
+        return updated_count
 
-    def _record_cooldown(self, session_key: str, ref_id: int, now_ts: float) -> None:
-        if not session_key:
+    def commit_cooldowns(
+        self,
+        session_key: str,
+        hits: Sequence[ReplyRefHit],
+        *,
+        now: float | None = None,
+    ) -> None:
+        """Commit per-session cooldowns ONLY after real non-dry-run delivery."""
+        norm_sk = str(session_key or "").strip()
+        if not norm_sk or not hits:
             return
-        if len(self._cooldowns) >= MAX_COOLDOWN_ENTRIES:
-            # Prune oldest half to bound memory cleanly.
-            sorted_keys = sorted(self._cooldowns.items(), key=lambda kv: kv[1])
-            for k, _ in sorted_keys[: MAX_COOLDOWN_ENTRIES // 2]:
+        now_ts = float(self._time_fn() if now is None else now)
+
+        to_record = [
+            (hit.ref.id, hit.ref.cooldown_seconds)
+            for hit in hits
+            if hit.ref.cooldown_seconds > 0
+        ]
+        if not to_record:
+            return
+
+        if len(self._cooldowns) + len(to_record) > MAX_COOLDOWN_ENTRIES:
+            expired_keys = [k for k, exp in self._cooldowns.items() if exp <= now_ts]
+            for k in expired_keys:
                 self._cooldowns.pop(k, None)
-        self._cooldowns[(session_key, int(ref_id))] = now_ts
+            overflow = len(self._cooldowns) + len(to_record) - MAX_COOLDOWN_ENTRIES
+            if overflow > 0:
+                oldest = sorted(self._cooldowns.items(), key=lambda kv: kv[1])
+                for k, _ in oldest[:overflow]:
+                    self._cooldowns.pop(k, None)
+
+        for ref_id, cd_sec in to_record:
+            self._cooldowns[(norm_sk, int(ref_id))] = now_ts + float(cd_sec)
 
     async def recall(
         self,
@@ -946,7 +1180,10 @@ class ReplyRefStore:
         bot_name: str = "",
         user_name: str = "",
         owner_name: str = "",
-        precomputed_query_vec: np.ndarray | bytes | Sequence[float] | None = None,
+        precomputed_query_vec: (
+            EmbeddingResult | np.ndarray | bytes | Sequence[float] | None
+        ) = None,
+        precomputed_query_model_tag: str | None = None,
         max_items: int = 2,
         min_vector_similarity: float = 0.60,
         rng: random.Random | None = None,
@@ -954,24 +1191,8 @@ class ReplyRefStore:
     ) -> list[ReplyRefHit]:
         """Recall matching situational reply references via keyword + vector tracks.
 
-        Args:
-            query_text: Target message content (plus quoted snippet / focus).
-            persona_id: Active persona ID; matches global (``""``) and this persona.
-            session_key: Session key for per-session cooldown tracking.
-            bot_name: Bot display name for ``{bot_name}`` rendering.
-            user_name: Target user name for ``{user_name}`` rendering.
-            owner_name: Owner display name for ``{owner_name}`` rendering.
-            precomputed_query_vec: Optional already-computed query embedding
-                (bytes blob, ndarray, or float sequence) reused from memory
-                recall for zero extra embedding API calls.
-            max_items: Maximum number of references to return (default 2).
-            min_vector_similarity: Cosine similarity threshold for vector track
-                (default 0.60).
-            rng: Optional deterministic :class:`random.Random` for tests.
-            now: Optional wall-clock timestamp override for cooldown checks.
-
-        Returns:
-            List of matched and rendered :class:`ReplyRefHit` instances.
+        Read-only with respect to cooldown state: callers must invoke
+        :meth:`commit_cooldowns` only after a real (non-dry-run) reply is sent.
         """
         if not self._table_available or max_items <= 0:
             return []
@@ -989,11 +1210,13 @@ class ReplyRefStore:
 
         eligible: list[ReplyReference] = []
         for ref in all_enabled:
+            if ref.probability <= 0.0:
+                continue
             if ref.persona_id and ref.persona_id != norm_pid:
                 continue
             if norm_sk and ref.cooldown_seconds > 0:
-                last_ts = self._cooldowns.get((norm_sk, ref.id))
-                if last_ts is not None and (now_ts - last_ts) < ref.cooldown_seconds:
+                expiry_ts = self._cooldowns.get((norm_sk, ref.id))
+                if expiry_ts is not None and expiry_ts > now_ts:
                     continue
             eligible.append(ref)
 
@@ -1015,9 +1238,20 @@ class ReplyRefStore:
             if ref.id not in candidates and ref.has_embedding
         }
         if vector_eligible:
-            query_vec: np.ndarray | bytes | Sequence[float] | None = (
-                precomputed_query_vec
+            query_vec: np.ndarray | bytes | Sequence[float] | None
+            query_model_tag: str | None = (
+                precomputed_query_model_tag.strip()
+                if isinstance(precomputed_query_model_tag, str)
+                and precomputed_query_model_tag.strip()
+                else None
             )
+            if isinstance(precomputed_query_vec, EmbeddingResult):
+                query_vec = precomputed_query_vec.blob
+                if not query_model_tag and precomputed_query_vec.model_tag:
+                    query_model_tag = precomputed_query_vec.model_tag
+            else:
+                query_vec = precomputed_query_vec
+
             if (
                 query_vec is None
                 and not candidates
@@ -1033,6 +1267,8 @@ class ReplyRefStore:
                     )
                     if emb_res is not None:
                         query_vec = emb_res.blob
+                        if not query_model_tag and emb_res.model_tag:
+                            query_model_tag = emb_res.model_tag
                 except asyncio.CancelledError:
                     raise
                 except Exception:
@@ -1042,16 +1278,44 @@ class ReplyRefStore:
                     )
 
             if query_vec is not None:
-                vec_hits = await self._vector_index.search(
-                    query_vec,
-                    top_k=max(max_items * 4, 8),
-                    min_score=float(min_vector_similarity),
-                    allowed_ids=vector_eligible.keys(),
-                )
-                for ref_id, score in vec_hits:
-                    ref_obj = vector_eligible.get(ref_id)
-                    if ref_obj is not None:
-                        candidates[ref_id] = (ref_obj, "vector", float(score))
+                if query_model_tag:
+                    compatible_ids = {
+                        rid: r
+                        for rid, r in vector_eligible.items()
+                        if r.embedding_model == query_model_tag
+                    }
+                else:
+                    compatible_ids = vector_eligible
+
+                if compatible_ids:
+                    bucket_k = max(max_items * 4, 8)
+                    persona_ids = [
+                        rid for rid, r in compatible_ids.items() if r.persona_id
+                    ]
+                    global_ids = [
+                        rid for rid, r in compatible_ids.items() if not r.persona_id
+                    ]
+
+                    async def _scoped_loader() -> list[tuple[int, bytes]]:
+                        return await self._load_vector_entries(
+                            model_tag=query_model_tag
+                        )
+
+                    for bucket in (persona_ids, global_ids):
+                        if not bucket:
+                            continue
+                        vec_hits = await self._vector_index.search(
+                            query_vec,
+                            top_k=bucket_k,
+                            min_score=float(min_vector_similarity),
+                            allowed_ids=bucket,
+                            loader=_scoped_loader,
+                            model_tag=query_model_tag,
+                        )
+                        for ref_id, score in vec_hits:
+                            ref_obj = compatible_ids.get(ref_id)
+                            if ref_obj is not None:
+                                candidates[ref_id] = (ref_obj, "vector", float(score))
 
         if not candidates:
             return []
@@ -1074,8 +1338,6 @@ class ReplyRefStore:
             if len(selected) >= max_items:
                 break
             prob = ref.probability
-            if prob <= 0.0:
-                continue
             if prob < 1.0 and rand_src.random() >= prob:
                 continue
 
@@ -1088,12 +1350,14 @@ class ReplyRefStore:
                 r
                 for v in sampled
                 if (
-                    r := render_variant(
-                        v,
-                        bot_name=bot_name,
-                        user_name=user_name,
-                        owner_name=owner_name,
-                    ).strip()
+                    r := _sanitize_prompt_inline(
+                        render_variant(
+                            v,
+                            bot_name=bot_name,
+                            user_name=user_name,
+                            owner_name=owner_name,
+                        )
+                    )
                 )
             )
             if not rendered:
@@ -1106,7 +1370,5 @@ class ReplyRefStore:
                     rendered_variants=rendered,
                 )
             )
-            if norm_sk and ref.cooldown_seconds > 0:
-                self._record_cooldown(norm_sk, ref.id, now_ts)
 
         return selected

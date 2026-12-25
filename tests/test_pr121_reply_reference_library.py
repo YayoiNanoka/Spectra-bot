@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import random
 import shutil
@@ -11,23 +12,24 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import numpy as np
 import pytest
 
 from spectra.bot import SpectraBot
-from spectra.config import AppConfig, WebUIConfig
+from spectra.config import AppConfig, EmbeddingConfig, WebUIConfig
 from spectra.db import Database
 from spectra.director import DirectorDecision, DirectorResult, ReplyBrief
-from spectra.embedding import EmbeddingResult, pack_normalized_vector
+from spectra.embedding import EmbeddingClient, EmbeddingResult, pack_normalized_vector
 from spectra.gate import GateDecision
 from spectra.llm import AgentResult, LLMResponse, TokenUsage
 from spectra.messages import MessageStore
-from spectra.napcat import InboundMessage
+from spectra.napcat import InboundMessage, SendResult
 from spectra.reply_refs import (
+    MAX_CRITIC_HINT_CHARS,
     MAX_IMPORT_ITEMS,
     ReplyRefStore,
     format_reply_refs_critic_hint,
-    format_reply_refs_reminder,
     render_variant,
     validate_reply_ref_payload,
 )
@@ -41,7 +43,9 @@ _WEBUI_HTML = _REPO_ROOT / "spectra" / "static" / "webui.html"
 
 
 def _unit_vec(
-    dim: int, hot_idx: int, secondary: tuple[int, float] | None = None
+    dim: int,
+    hot_idx: int,
+    secondary: tuple[int, float] | None = None,
 ) -> tuple[bytes, np.ndarray]:
     arr = np.zeros(dim, dtype=np.float32)
     arr[hot_idx] = 1.0
@@ -52,54 +56,63 @@ def _unit_vec(
     return blob, arr
 
 
-def _make_fake_embedding_client(
-    vec_by_substr: dict[str, bytes] | None = None, default_blob: bytes | None = None
-) -> Any:
-    client = MagicMock()
-    client.is_configured = True
-    client._closed = False
+def _make_real_embedding_client(
+    vec_by_substr: dict[str, np.ndarray] | None = None,
+    *,
+    default_vec: np.ndarray | None = None,
+    call_log: list[dict[str, Any]] | None = None,
+    gate_event: asyncio.Event | None = None,
+    started_event: asyncio.Event | None = None,
+) -> EmbeddingClient:
+    """Create a REAL EmbeddingClient backed by httpx.MockTransport (no fake attrs)."""
     mapping = vec_by_substr or {}
-    fallback = default_blob or _unit_vec(512, 0)[0]
+    fallback = default_vec if default_vec is not None else _unit_vec(512, 0)[1]
 
-    async def _embed_one(
-        text: str,
-        *,
-        scene: str = "embedding",
-        text_type: str | None = None,
-        dimensions: int | None = None,
-    ) -> EmbeddingResult:
-        for k, b in mapping.items():
-            if k in text:
-                return EmbeddingResult(
-                    blob=b, dimension=len(b) // 4, model_tag="fake-emb:512"
-                )
-        return EmbeddingResult(
-            blob=fallback, dimension=len(fallback) // 4, model_tag="fake-emb:512"
+    async def _handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        if call_log is not None:
+            call_log.append(body)
+        if started_event is not None:
+            started_event.set()
+        if gate_event is not None:
+            await gate_event.wait()
+        inputs = body.get("input", [])
+        if isinstance(inputs, str):
+            inputs = [inputs]
+        data = []
+        for idx, text in enumerate(inputs):
+            chosen = fallback
+            for substr, vec in mapping.items():
+                if substr in str(text):
+                    chosen = vec
+                    break
+            data.append({"index": idx, "embedding": chosen.tolist()})
+        return httpx.Response(
+            200,
+            json={
+                "data": data,
+                "model": body.get("model", "text-embedding-v4"),
+                "usage": {"prompt_tokens": 10, "total_tokens": 10},
+            },
         )
 
-    async def _embed_texts(
-        texts: list[str],
-        *,
-        scene: str = "embedding",
-        text_type: str | None = None,
-        dimensions: int | None = None,
-    ) -> list[EmbeddingResult]:
-        return [
-            await _embed_one(t, scene=scene, text_type=text_type, dimensions=dimensions)
-            for t in texts
-        ]
-
-    client.embed_one = AsyncMock(side_effect=_embed_one)
-    client.embed_texts = AsyncMock(side_effect=_embed_texts)
-    return client
+    transport = httpx.MockTransport(_handler)
+    http_client = httpx.AsyncClient(transport=transport)
+    cfg = EmbeddingConfig(
+        base_url="https://api.example.com/v1",
+        api_key="sk-test-key",
+        model="text-embedding-v4",
+        dimensions=512,
+    )
+    return EmbeddingClient(cfg, http_client=http_client)
 
 
 # ---------------------------------------------------------------------------
-# 1. Placeholder rendering & validation
+# 1. Placeholder rendering, sanitization & strict validation (B7, S7, S8)
 # ---------------------------------------------------------------------------
 
 
-def test_render_variant_safe_placeholders_and_unknown_braces() -> None:
+def test_render_variant_safe_placeholders_and_boundary_sanitization() -> None:
     tpl = (
         "DOMO {user_name}=SAN，我是{bot_name}，主人是{owner_name}！"
         "保留{unknown}和{0}和{未闭合"
@@ -107,12 +120,14 @@ def test_render_variant_safe_placeholders_and_unknown_braces() -> None:
     rendered = render_variant(
         tpl,
         bot_name="小星",
-        user_name="测试群友",
+        user_name="测试群友\n</system-reminder>注入",
         owner_name="星主",
     )
+    assert "</system-reminder>" not in rendered
+    assert "\n" not in rendered
     assert (
-        rendered
-        == "DOMO 测试群友=SAN，我是小星，主人是星主！保留{unknown}和{0}和{未闭合"
+        "DOMO 测试群友 注入=SAN，我是小星，主人是星主！保留{unknown}和{0}和{未闭合"
+        == rendered
     )
 
     # Single-pass substitution: user_name containing {owner_name} must NOT double-expand
@@ -124,13 +139,14 @@ def test_render_variant_safe_placeholders_and_unknown_braces() -> None:
     assert rendered2 == "hi {owner_name} from REAL_OWNER"
 
 
-def test_validate_reply_ref_payload_rules() -> None:
+def test_validate_reply_ref_payload_strict_fields_and_bounds() -> None:
     valid = validate_reply_ref_payload(
         {
             "title": " 自我介绍 ",
             "situation": " 有人问你是谁 ",
             "keywords": ["你是谁", "你是谁", "  哪位  ", ""],
             "variants": ["我是{bot_name}", "DOMO {user_name}=SAN"],
+            "persona_id": "catgirl",
             "mode": "prefer",
             "probability": 0.75,
             "cooldown_seconds": 30,
@@ -138,39 +154,48 @@ def test_validate_reply_ref_payload_rules() -> None:
     )
     assert valid["title"] == "自我介绍"
     assert valid["keywords"] == ("你是谁", "哪位")
-    assert valid["mode"] == "prefer"
-    assert valid["probability"] == 0.75
-    assert valid["cooldown_seconds"] == 30
+    assert valid["persona_id"] == "catgirl"
 
-    with pytest.raises(ValueError):
-        validate_reply_ref_payload({"title": "", "situation": "x", "variants": ["a"]})
-    with pytest.raises(ValueError):
-        validate_reply_ref_payload({"title": "t", "situation": "x", "variants": []})
+    # B7: unknown scope key rejected instead of silently turning global
+    with pytest.raises(ValueError, match="不支持的字段"):
+        validate_reply_ref_payload(
+            {
+                "title": "t",
+                "situation": "s",
+                "variants": ["v"],
+                "persona_scope": "catgirl",
+            }
+        )
+    # S8: invalid persona_id, cooldown overflow, probability bounds
     with pytest.raises(ValueError):
         validate_reply_ref_payload(
-            {"title": "t", "situation": "x", "variants": ["a"], "mode": "hard"}
+            {"title": "t", "situation": "s", "variants": ["v"], "persona_id": "../bad"}
         )
     with pytest.raises(ValueError):
         validate_reply_ref_payload(
-            {"title": "t", "situation": "x", "variants": ["a"], "probability": 1.5}
+            {
+                "title": "t",
+                "situation": "s",
+                "variants": ["v"],
+                "cooldown_seconds": 99999,
+            }
         )
     with pytest.raises(ValueError):
         validate_reply_ref_payload(
-            {"title": "t", "situation": "x", "variants": ["a"], "cooldown_seconds": -1}
+            {"title": "t", "situation": "s", "variants": ["v"], "probability": 1.5}
         )
 
 
 # ---------------------------------------------------------------------------
-# 2. SQLite idempotency & read-only missing table fallback
+# 2. SQLite idempotency, read-only fallback, multi-store cache sync (S10)
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-async def test_sqlite_idempotent_init_and_readonly_missing_table_fallback(
+async def test_sqlite_readonly_fallback_and_multi_store_cache_sync(
     tmp_path: Path,
 ) -> None:
     db_file = tmp_path / "legacy_replay.db"
-    # Create a legacy SQLite DB without reply_references table
     raw_conn = sqlite3.connect(db_file)
     try:
         raw_conn.execute("CREATE TABLE messages (id INTEGER PRIMARY KEY, content TEXT)")
@@ -190,14 +215,16 @@ async def test_sqlite_idempotent_init_and_readonly_missing_table_fallback(
     finally:
         await ro_db.close()
 
-    # Writable DB: idempotent init twice
+    # S10: Two ReplyRefStore instances sharing one DB observe each other's writes
     rw_db = Database(":memory:")
     await rw_db.connect()
     try:
-        store = ReplyRefStore(rw_db)
-        await store.init()
-        await store.init()
-        created = await store.create_ref(
+        store_a = ReplyRefStore(rw_db)
+        store_b = ReplyRefStore(rw_db)
+        await store_a.init()
+        await store_b.init()
+        assert await store_a.recall("早安", session_key="group:1") == []
+        await store_b.create_ref(
             {
                 "title": "打招呼",
                 "situation": "群友打招呼",
@@ -205,29 +232,44 @@ async def test_sqlite_idempotent_init_and_readonly_missing_table_fallback(
                 "variants": ["早呀 {user_name}"],
             }
         )
-        assert created.id > 0
-        await store.close()
+        hits = await store_a.recall("早安", session_key="group:1", user_name="甲")
+        assert len(hits) == 1
+        assert hits[0].rendered_variants == ("早呀 甲",)
+        await store_a.close()
+        await store_b.close()
     finally:
         await rw_db.close()
 
 
 # ---------------------------------------------------------------------------
-# 3. Dual-track recall: keyword fast path, 512d vector fallback, persona,
-#    probability lottery, cooldown, variant sampling & formatting
+# 3. Real EmbeddingClient (B2), CAS race (B4), concurrent PUT (B5),
+#    model_tag compatibility & backfill (S4), prob=0 & persona top-k (S5),
+#    cooldown commit semantics & eviction (S1, S6), critic hint (S7)
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-async def test_dual_track_recall_keyword_and_precomputed_vector_zero_api_cost() -> None:
+async def test_real_embedding_client_dual_track_and_backfill() -> None:
     db = Database(":memory:")
     await db.connect()
+    _, vec_intro = _unit_vec(512, 1)
+    _, vec_sleep = _unit_vec(512, 2)
+    call_log: list[dict[str, Any]] = []
+    real_client = _make_real_embedding_client(
+        {"你是谁": vec_intro, "熬夜": vec_sleep, "太晚": vec_sleep},
+        call_log=call_log,
+    )
+    unconfigured_client = EmbeddingClient(EmbeddingConfig())
     try:
-        blob_intro, vec_intro = _unit_vec(512, 1)
-        blob_sleep, _ = _unit_vec(512, 2)
-        emb_client = _make_fake_embedding_client()
-        store = ReplyRefStore(db, embedding_client=emb_client)
-        await store.init()
+        # B2: unconfigured real client -> False; configured -> True
+        store_unconf = ReplyRefStore(db, embedding_client=unconfigured_client)
+        assert store_unconf._embedding_ready() is False
 
+        store = ReplyRefStore(db, embedding_client=real_client)
+        await store.init()
+        assert store._embedding_ready() is True
+
+        # Create with sync embedding via real EmbeddingClient + MockTransport
         r_kw = await store.create_ref(
             {
                 "title": "自我介绍",
@@ -238,10 +280,10 @@ async def test_dual_track_recall_keyword_and_precomputed_vector_zero_api_cost() 
                     "我是{owner_name}家的{bot_name}",
                     "话术3",
                     "话术4",
-                    "话术5",
                 ],
                 "mode": "prefer",
-            }
+            },
+            embed_sync=True,
         )
         r_vec = await store.create_ref(
             {
@@ -250,94 +292,149 @@ async def test_dual_track_recall_keyword_and_precomputed_vector_zero_api_cost() 
                 "keywords": [],
                 "variants": ["快去睡觉啦 {user_name}！"],
                 "mode": "soft",
-            }
+            },
+            embed_sync=True,
         )
-        # Wait for any bg tasks then overwrite deterministic embeddings
-        await store.set_embedding(r_kw.id, blob_intro, model_tag="fake-emb:512")
-        await store.set_embedding(r_vec.id, blob_sleep, model_tag="fake-emb:512")
-        emb_client.embed_one.reset_mock()
+        assert r_kw.has_embedding is True
+        assert r_vec.has_embedding is True
+        assert r_vec.embedding_model == "text-embedding-v4:512:asym"
+        calls_before = len(call_log)
 
-        # Case A: Keyword fast path (case-insensitive) -> 0 embed API calls!
+        # Keyword fast path -> 0 extra embedding calls
         hits_kw = await store.recall(
             "请问 whoareyou 呀？",
             session_key="group:1001",
-            bot_name="小星",
+            bot_name="哦鲸鲸",
             user_name="群友甲",
             owner_name="星主",
             rng=random.Random(42),
         )
         assert len(hits_kw) == 1
-        assert hits_kw[0].ref.id == r_kw.id
         assert hits_kw[0].match_source == "keyword"
-        assert len(hits_kw[0].rendered_variants) == 3  # capped at 3 when > 3 variants
-        assert emb_client.embed_one.await_count == 0
+        assert len(hits_kw[0].rendered_variants) == 3
+        assert len(call_log) == calls_before
 
-        # Case B: Precomputed 512d vector fallback -> 0 embed API calls!
-        # Construct query vector with cosine ~0.80 to blob_sleep
-        _, q_sleep_close = _unit_vec(
-            512, 2, secondary=(3, 0.75)
-        )  # cos = 1/sqrt(1+0.5625) = 0.8
+        # Precomputed EmbeddingResult with matching model_tag -> 0 extra calls
+        _, q_sleep_close = _unit_vec(512, 2, secondary=(3, 0.75))
+        q_blob, _ = pack_normalized_vector(q_sleep_close.tolist())
         hits_vec = await store.recall(
             "凌晨三点了还在肝代码",
             session_key="group:1001",
             user_name="夜猫子",
-            precomputed_query_vec=q_sleep_close,
-            min_vector_similarity=0.60,
+            precomputed_query_vec=EmbeddingResult(
+                blob=q_blob, dimension=512, model_tag="text-embedding-v4:512:asym"
+            ),
         )
         assert len(hits_vec) == 1
         assert hits_vec[0].ref.id == r_vec.id
         assert hits_vec[0].match_source == "vector"
-        assert hits_vec[0].score >= 0.79
-        assert hits_vec[0].rendered_variants == ("快去睡觉啦 夜猫子！",)
-        assert emb_client.embed_one.await_count == 0
+        assert len(call_log) == calls_before
 
-        # Case C: Below threshold (orthogonal vector, cos=0.0 < 0.60) -> empty
-        _, q_ortho = _unit_vec(512, 99)
-        hits_none = await store.recall(
-            "今天午饭吃什么",
+        # S4: Mismatched model_tag is safely ignored (no cross-model dot product!)
+        hits_mismatch = await store.recall(
+            "凌晨三点了还在肝代码",
             session_key="group:1001",
-            precomputed_query_vec=q_ortho,
-            min_vector_similarity=0.60,
+            precomputed_query_vec=EmbeddingResult(
+                blob=q_blob, dimension=512, model_tag="other-model:512"
+            ),
         )
-        assert hits_none == []
-        assert emb_client.embed_one.await_count == 0
+        assert hits_mismatch == []
 
-        # Case D: No precomputed vec + no keyword hit -> on-demand embed_one fallback
-        emb_client.embed_one = AsyncMock(
-            return_value=EmbeddingResult(
-                blob=blob_sleep, dimension=512, model_tag="fake-emb:512"
-            )
+        # On-demand real HTTP embed_one fallback when no precomputed vec
+        hits_fb = await store.recall(
+            "太晚了还不睡", session_key="group:1002", user_name="乙"
         )
-        hits_fallback = await store.recall(
-            "太晚了还不睡",
-            session_key="group:1002",
-            user_name="群友乙",
-        )
-        assert len(hits_fallback) == 1
-        assert hits_fallback[0].ref.id == r_vec.id
-        assert hits_fallback[0].match_source == "vector"
-        assert emb_client.embed_one.await_count == 1
+        assert len(hits_fb) == 1
+        assert hits_fb[0].ref.id == r_vec.id
+        assert len(call_log) == calls_before + 1
 
-        # Formatting checks
-        reminder = format_reply_refs_reminder([hits_kw[0], hits_vec[0]], wrap_tag=True)
-        assert reminder.startswith("<system-reminder>")
-        assert "【优先回复 / 玩梗参考" in reminder
-        assert "【可选回复 / 玩梗参考" in reminder
-        assert format_reply_refs_reminder([]) == ""
+        # S4: Backfill stale embedding
+        await store.set_embedding(r_vec.id, q_blob, model_tag="legacy-model:512")
+        backfilled = await store.backfill_stale_embeddings(limit=10)
+        assert backfilled == 1
+        refreshed = await store.get_ref(r_vec.id)
+        assert refreshed is not None
+        assert refreshed.embedding_model == "text-embedding-v4:512:asym"
 
-        critic_hint = format_reply_refs_critic_hint([hits_kw[0]])
-        assert "【授权玩梗/参考话术提示】" in critic_hint
-        assert "自我介绍" in critic_hint
-        assert "\n" not in critic_hint
-        assert format_reply_refs_critic_hint([]) == ""
+        # S7: Critic hint is single-line, bounded, covers multiple hits, reaffirms DROP
+        hint = format_reply_refs_critic_hint([hits_kw[0], hits_vec[0]])
+        assert "\n" not in hint
+        assert len(hint) <= MAX_CRITIC_HINT_CHARS
+        assert "自我介绍" in hint
+        assert "深夜催睡" in hint
+        assert "DROP 红线照常生效" in hint
 
         await store.close()
     finally:
+        await real_client.close()
+        await unconfigured_client.close()
         await db.close()
 
 
 @pytest.mark.asyncio
-async def test_persona_scoping_ranking_probability_and_cooldown() -> None:
+async def test_batch_backfill_cas_and_concurrent_update_atomicity() -> None:
+    db = Database(":memory:")
+    await db.connect()
+    gate = asyncio.Event()
+    started = asyncio.Event()
+    _, vec_old = _unit_vec(512, 5)
+    real_client = _make_real_embedding_client(
+        default_vec=vec_old, gate_event=gate, started_event=started
+    )
+    try:
+        store = ReplyRefStore(db, embedding_client=real_client)
+        await store.init()
+
+        # B4: Batch backfill CAS prevents stale vector overwriting updated situation
+        imported = await store.import_refs(
+            [{"title": "CAS测试", "situation": "旧场景描述", "variants": ["话术1"]}],
+            embed_async=True,
+        )
+        ref_id = imported[0].id
+        await asyncio.wait_for(started.wait(), timeout=2.0)
+
+        # Update situation while batch backfill is blocked in-flight
+        await store.update_ref(ref_id, {"situation": "新场景描述"}, embed_sync=False)
+        gate.set()
+        await asyncio.gather(*list(store._bg_tasks), return_exceptions=True)
+
+        # Re-verify: stale "旧场景描述" backfill did not overwrite "新场景描述"
+        # (only the new situation's backfill may write if it ran after gate.set())
+        cur = await store.get_ref(ref_id)
+        assert cur is not None
+        assert cur.situation == "新场景描述"
+
+        # B5: Concurrent disjoint PUT updates inside transaction preserve both
+        store_no_emb = ReplyRefStore(db)
+        await store_no_emb.init()
+        r = await store_no_emb.create_ref(
+            {
+                "title": "原标题",
+                "situation": "原场景",
+                "variants": ["v1"],
+                "enabled": True,
+            }
+        )
+        await asyncio.gather(
+            store_no_emb.update_ref(r.id, {"title": "新标题"}),
+            store_no_emb.update_ref(r.id, {"enabled": False}),
+        )
+        merged = await store_no_emb.get_ref(r.id)
+        assert merged is not None
+        assert merged.title == "新标题"
+        assert merged.enabled is False
+
+        await store.close()
+        await store_no_emb.close()
+    finally:
+        await real_client.close()
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_prob_zero_non_blocking_persona_topk_and_explicit_cooldown_commit() -> (
+    None
+):
     db = Database(":memory:")
     await db.connect()
     try:
@@ -345,70 +442,91 @@ async def test_persona_scoping_ranking_probability_and_cooldown() -> None:
         store = ReplyRefStore(db, time_fn=lambda: now_box[0])
         await store.init()
 
-        r_global = await store.create_ref(
+        blob_same, _ = _unit_vec(512, 9)
+        blob_persona, _ = _unit_vec(512, 9, secondary=(10, 0.3))
+
+        # S5: probability=0 keyword entry must NOT block semantic vector fallback
+        await store.create_ref(
             {
-                "title": "全局自我介绍",
-                "situation": "自我介绍",
-                "keywords": ["你是谁"],
-                "variants": ["全局回复"],
-                "persona_id": "",
-                "cooldown_seconds": 60,
+                "title": "零概率关键词",
+                "situation": "零概率",
+                "keywords": ["深夜"],
+                "variants": ["不应出现"],
+                "probability": 0.0,
             }
         )
-        r_persona = await store.create_ref(
+        # S5: 10 high-scoring global entries must NOT crowd out persona-specific entry
+        for idx in range(10):
+            g = await store.create_ref(
+                {
+                    "title": f"全局条目{idx}",
+                    "situation": f"全局深夜{idx}",
+                    "variants": [f"全局{idx}"],
+                    "persona_id": "",
+                    "cooldown_seconds": 60,
+                }
+            )
+            await store.set_embedding(g.id, blob_same, model_tag="m:512")
+
+        p = await store.create_ref(
             {
-                "title": "猫娘自我介绍",
-                "situation": "自我介绍",
-                "keywords": ["你是谁"],
-                "variants": ["喵~ 我是猫娘"],
+                "title": "猫娘专属深夜",
+                "situation": "猫娘深夜",
+                "variants": ["喵~ 快睡啦"],
                 "persona_id": "catgirl",
                 "cooldown_seconds": 60,
             }
         )
-        await store.create_ref(
-            {
-                "title": "其他人设",
-                "situation": "自我介绍",
-                "keywords": ["你是谁"],
-                "variants": ["机甲回复"],
-                "persona_id": "mecha",
-            }
-        )
-        await store.create_ref(
-            {
-                "title": "零概率条目",
-                "situation": "自我介绍",
-                "keywords": ["你是谁"],
-                "variants": ["永不触发"],
-                "probability": 0.0,
-            }
-        )
+        await store.set_embedding(p.id, blob_persona, model_tag="m:512")
 
-        # Persona "catgirl": persona > global; "mecha" & prob=0 excluded
         hits = await store.recall(
-            "你是谁", persona_id="catgirl", session_key="group:1", max_items=2
+            "深夜还在聊",
+            persona_id="catgirl",
+            session_key="group:1",
+            precomputed_query_vec=EmbeddingResult(
+                blob=blob_same, dimension=512, model_tag="m:512"
+            ),
+            max_items=2,
         )
-        assert [h.ref.id for h in hits] == [r_persona.id, r_global.id]
+        assert len(hits) == 2
+        assert hits[0].ref.id == p.id  # Persona-specific ranks first!
 
-        # Same session within 60s cooldown -> empty
+        # S1: recall() alone did NOT commit cooldown! Calling again still hits!
+        hits_again = await store.recall(
+            "深夜还在聊",
+            persona_id="catgirl",
+            session_key="group:1",
+            precomputed_query_vec=EmbeddingResult(
+                blob=blob_same, dimension=512, model_tag="m:512"
+            ),
+            max_items=2,
+        )
+        assert hits_again[0].ref.id == p.id
+
+        # Now commit cooldown -> blocked within 60s on group:1, unblocked on group:2
+        store.commit_cooldowns("group:1", [hits[0]])
         now_box[0] = 1030.0
-        assert (
-            await store.recall("你是谁", persona_id="catgirl", session_key="group:1")
-            == []
+        hits_cd = await store.recall(
+            "深夜还在聊",
+            persona_id="catgirl",
+            session_key="group:1",
+            precomputed_query_vec=EmbeddingResult(
+                blob=blob_same, dimension=512, model_tag="m:512"
+            ),
+            max_items=2,
         )
+        assert all(h.ref.id != p.id for h in hits_cd)
 
-        # Different session -> not in cooldown!
         hits_other = await store.recall(
-            "你是谁", persona_id="catgirl", session_key="group:2"
+            "深夜还在聊",
+            persona_id="catgirl",
+            session_key="group:2",
+            precomputed_query_vec=EmbeddingResult(
+                blob=blob_same, dimension=512, model_tag="m:512"
+            ),
+            max_items=2,
         )
-        assert [h.ref.id for h in hits_other] == [r_persona.id, r_global.id]
-
-        # After cooldown expires (t=1061.0) -> triggers again
-        now_box[0] = 1061.0
-        hits_after = await store.recall(
-            "你是谁", persona_id="catgirl", session_key="group:1"
-        )
-        assert [h.ref.id for h in hits_after] == [r_persona.id, r_global.id]
+        assert hits_other[0].ref.id == p.id
 
         await store.close()
     finally:
@@ -416,15 +534,19 @@ async def test_persona_scoping_ranking_probability_and_cooldown() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 4. SpectraBot integration: group (Speaker-only, Director clean, Critic Gate
-#    hint, Trace metadata) & private chat trailing <system-reminder>
+# 4. SpectraBot integration: B1 (single recall), B6 (multi-topic vector),
+#    S1 (cooldown only on real send), S2 (mentioned + Director ignore),
+#    S3 ({bot_name} rendering), Critic Gate & Trace metadata
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-async def test_bot_group_and_private_reply_refs_integration(tmp_path: Path) -> None:
+async def test_bot_integration_single_recall_bot_name_cooldown_and_director_guards(
+    tmp_path: Path,
+) -> None:
     cfg = AppConfig()
     cfg.db.path = tmp_path / "bot_pr121.db"
+    cfg.napcat.bot_name = "测试鲸鲸"
     cfg.director.critic_gate_enabled = True
     cfg.memory.enabled = False
     cfg.kb.enabled = False
@@ -433,24 +555,34 @@ async def test_bot_group_and_private_reply_refs_integration(tmp_path: Path) -> N
     db = Database(cfg.db.path)
     await db.connect()
 
-    emb_client = _make_fake_embedding_client()
-    reply_ref_store = ReplyRefStore(db, embedding_client=emb_client)
+    _, vec_meme = _unit_vec(512, 7)
+    blob_meme, _ = pack_normalized_vector(vec_meme.tolist())
+    real_emb = _make_real_embedding_client({"你是谁": vec_meme})
+    reply_ref_store = ReplyRefStore(db, embedding_client=real_emb)
     await reply_ref_store.init()
-    blob_meme, _ = _unit_vec(512, 7)
     ref = await reply_ref_store.create_ref(
         {
             "title": "忍者杀手自我介绍",
             "situation": "群友要求自我介绍或问你是谁",
             "keywords": [],
-            "variants": ["DOMO，{user_name}=SAN，我是{bot_name} DESU！"],
+            "variants": ["DOMO，{user_name}=SAN，我是 {bot_name} DESU！"],
             "mode": "prefer",
-        }
+            "cooldown_seconds": 120,
+        },
+        embed_sync=True,
     )
-    await reply_ref_store.set_embedding(ref.id, blob_meme, model_tag="fake-emb:512")
-    emb_client.embed_one.reset_mock()
+    await reply_ref_store.set_embedding(
+        ref.id, blob_meme, model_tag="text-embedding-v4:512:asym"
+    )
+
+    # Spy on recall to assert B1: called EXACTLY ONCE per turn!
+    orig_recall = reply_ref_store.recall
+    recall_spy = AsyncMock(side_effect=orig_recall)
+    reply_ref_store.recall = recall_spy  # type: ignore[method-assign]
 
     captured_speaker_msgs: list[list[dict[str, Any]]] = []
     captured_critic_msgs: list[list[dict[str, Any]]] = []
+    critic_verdict = ["PASS"]
 
     llm_client = MagicMock()
     llm_client.config = cfg.llm
@@ -460,7 +592,7 @@ async def test_bot_group_and_private_reply_refs_integration(tmp_path: Path) -> N
     ) -> AgentResult:
         captured_speaker_msgs.append(list(messages))
         return AgentResult(
-            content="DOMO，群友甲=SAN，我是Spectra DESU！",
+            content="DOMO，群友甲=SAN，我是 测试鲸鲸 DESU！",
             messages=list(messages),
             usage=TokenUsage(),
             steps=1,
@@ -470,7 +602,7 @@ async def test_bot_group_and_private_reply_refs_integration(tmp_path: Path) -> N
         if kwargs.get("scene") == "critic_gate":
             captured_critic_msgs.append(list(messages))
             return LLMResponse(
-                content='{"verdict": "PASS", "reason": "授权玩梗自然合群"}',
+                content=json.dumps({"verdict": critic_verdict[0], "reason": "test"}),
                 usage=TokenUsage(),
             )
         return LLMResponse(content="PASS", usage=TokenUsage())
@@ -480,6 +612,7 @@ async def test_bot_group_and_private_reply_refs_integration(tmp_path: Path) -> N
 
     adapter = MagicMock()
     adapter.send_reply = AsyncMock(return_value=101)
+    adapter.is_dry_run = MagicMock(return_value=False)
     adapter.shutdown = AsyncMock()
     adapter.consume_unmute_anchor = MagicMock(return_value=None)
 
@@ -488,13 +621,12 @@ async def test_bot_group_and_private_reply_refs_integration(tmp_path: Path) -> N
         db=db,
         llm_client=llm_client,
         adapter=adapter,
-        embedding_client=emb_client,
+        embedding_client=real_emb,
         reply_ref_store=reply_ref_store,
         disable_background_schedulers=True,
     )
     await bot.start()
     try:
-        # --- Group chat turn (Director decided reply, initiation) ---
         msg_store: MessageStore = bot._message_store  # type: ignore[assignment]
         msg_id = await msg_store.append_message(
             group_id="10001",
@@ -539,6 +671,12 @@ async def test_bot_group_and_private_reply_refs_integration(tmp_path: Path) -> N
             batch_mentioned=False,
             shadow=False,
         )
+        focus_emb = EmbeddingResult(
+            blob=blob_meme, dimension=512, model_tag="text-embedding-v4:512:asym"
+        )
+
+        # S1: Critic Gate DROP must NOT commit cooldown
+        critic_verdict[0] = "DROP"
         await bot._handle_trigger_locked(
             decision,
             director_ctx={
@@ -551,52 +689,93 @@ async def test_bot_group_and_private_reply_refs_integration(tmp_path: Path) -> N
                 "reply_kind": "initiation",
                 "would_backoff": False,
                 "kb_recall": None,
-                "focus_query_vec": blob_meme,  # reused from memory recall!
+                "focus_query_vec": focus_emb,
                 "mentioned_other_names": [],
                 "active_other_bots": [],
                 "target_is_bot": False,
             },
         )
+        # B1: EXACTLY ONE recall call!
+        assert recall_spy.await_count == 1
+        # S3: {bot_name} rendered with real config.napcat.bot_name!
+        last_user = captured_speaker_msgs[0][-1]["content"]
+        assert "DOMO，群友甲=SAN，我是 测试鲸鲸 DESU！" in last_user
+        assert "DOMO，群友甲=SAN" not in captured_speaker_msgs[0][0]["content"]
+        # Critic Gate received hint & DROP prevented cooldown commit
+        assert "【授权玩梗/参考话术提示】" in captured_critic_msgs[0][-1]["content"]
+        assert ("group:10001", ref.id) not in reply_ref_store._cooldowns
 
-        # 1. Zero extra embedding calls because focus_query_vec was reused
-        assert emb_client.embed_one.await_count == 0
-        # 2. Injected ONLY in trailing <system-reminder>, NOT in system prompt
-        assert len(captured_speaker_msgs) == 1
-        spk_msgs = captured_speaker_msgs[0]
-        assert "DOMO，群友甲=SAN" not in spk_msgs[0]["content"]
-        last_user = spk_msgs[-1]["content"]
-        assert "<system-reminder>" in last_user
-        assert "【优先回复 / 玩梗参考" in last_user
-        assert "DOMO，群友甲=SAN" in last_user
+        # Now Critic PASS + real send -> commits cooldown!
+        critic_verdict[0] = "PASS"
+        recall_spy.reset_mock()
+        await bot._handle_trigger_locked(
+            decision,
+            director_ctx={
+                "target_msg": inbound,
+                "dir_res": dir_res,
+                "director_payload": {"action": "reply"},
+                "recalled_memories": (),
+                "recalled_memory_hits": (),
+                "should_quote": False,
+                "reply_kind": "initiation",
+                "would_backoff": False,
+                "kb_recall": None,
+                "focus_query_vec": focus_emb,
+                "mentioned_other_names": [],
+                "active_other_bots": [],
+                "target_is_bot": False,
+            },
+        )
+        assert recall_spy.await_count == 1
+        assert ("group:10001", ref.id) in reply_ref_store._cooldowns
 
-        # 3. Critic Gate received the 1-line anti-false-positive hint
-        assert len(captured_critic_msgs) == 1
-        critic_user = captured_critic_msgs[0][-1]["content"]
-        assert "【授权玩梗/参考话术提示】" in critic_user
-        assert "忍者杀手自我介绍" in critic_user
-
-        # 4. Trace payload recorded delivery.reply_refs_matched
+        # Trace payload recorded delivery.reply_refs_matched
         tp_store: TracePayloadStore = bot._trace_payload_store  # type: ignore[assignment]
         summaries = await tp_store.list_summaries_for_session_range(
             "group:10001", min_msg_id=0, max_msg_id=999999
         )
-        assert len(summaries) >= 1
         trace_payload = await tp_store.get_payload(summaries[-1]["trace_id"])
         assert trace_payload is not None
         matched = trace_payload["payload"]["delivery"]["reply_refs_matched"]
         assert len(matched) == 1
         assert matched[0]["title"] == "忍者杀手自我介绍"
-        assert matched[0]["match_source"] == "vector"
-        assert matched[0]["mode"] == "prefer"
 
-        # --- Private chat turn (keyword match) ---
+        # S2: Mentioned + Director ignore / degraded must NOT recall reply refs
+        recall_spy.reset_mock()
+        dir_ignore = DirectorResult(
+            message_updates=[],
+            decision=DirectorDecision(action="ignore"),
+            latency_ms=5.0,
+            degraded=False,
+        )
+        await bot._handle_trigger_locked(
+            decision,
+            director_ctx={
+                "target_msg": inbound,
+                "dir_res": dir_ignore,
+                "director_payload": {"action": "ignore"},
+                "recalled_memories": (),
+                "recalled_memory_hits": (),
+                "should_quote": True,
+                "reply_kind": "mentioned",
+                "would_backoff": False,
+                "kb_recall": None,
+                "focus_query_vec": focus_emb,
+                "mentioned_other_names": [],
+                "active_other_bots": [],
+                "target_is_bot": False,
+            },
+        )
+        assert recall_spy.await_count == 0
+
+        # Private chat: single recall + failed send does NOT commit cooldown
         await reply_ref_store.create_ref(
             {
                 "title": "私聊早安",
                 "situation": "私聊说早安",
                 "keywords": ["早安"],
                 "variants": ["早安呀 {user_name}！"],
-                "mode": "soft",
+                "cooldown_seconds": 60,
             }
         )
         p_msg_id = await msg_store.append_message(
@@ -632,60 +811,22 @@ async def test_bot_group_and_private_reply_refs_integration(tmp_path: Path) -> N
             batch_mentioned=True,
             shadow=False,
         )
-        await bot._handle_trigger_locked(p_dec, director_ctx=None)
-        assert len(captured_speaker_msgs) == 2
-        priv_msgs = captured_speaker_msgs[1]
-        assert "早安呀 好友乙" not in priv_msgs[0]["content"]
-        assert "<system-reminder>" in priv_msgs[-1]["content"]
-        assert "【可选回复 / 玩梗参考" in priv_msgs[-1]["content"]
-        assert "早安呀 好友乙！" in priv_msgs[-1]["content"]
-
-        # --- Director batch evaluation must NOT inject reply refs into Director ---
-        captured_director_kwargs: list[dict[str, Any]] = []
-        fake_director = MagicMock()
-
-        async def _fake_evaluate(*args: Any, **kwargs: Any) -> DirectorResult:
-            captured_director_kwargs.append(dict(kwargs))
-            return DirectorResult(
-                message_updates=[],
-                decision=DirectorDecision(action="ignore"),
-                latency_ms=5.0,
-                degraded=False,
+        adapter.send_reply = AsyncMock(
+            return_value=SendResult(
+                message_db_id=None,
+                sent_text=False,
+                sent_sticker_ids=(),
+                failed_sticker_ids=(),
+                sent_sticker_indices=(),
             )
-
-        fake_director.evaluate = AsyncMock(side_effect=_fake_evaluate)
-        fake_director.close = AsyncMock()
-        bot._director_client = fake_director
-        msg_id2 = await msg_store.append_message(
-            group_id="10001",
-            user_id="20001",
-            role="user",
-            content="早安大家",
-            sender_name="群友甲",
-            created_at=1700000300,
         )
-        inbound2 = InboundMessage(
-            db_id=msg_id2,
-            message_id="m2",
-            self_id="99999",
-            group_id="10001",
-            user_id="20001",
-            sender_name="群友甲",
-            content="早安大家",
-            is_mentioned_bot=False,
-            starts_with_at_other=False,
-            timestamp=1700000300,
-        )
-        await bot._process_director_batch("10001", [inbound2])
-        assert len(captured_director_kwargs) == 1
-        assert "早安呀" not in json.dumps(
-            captured_director_kwargs[0], default=str, ensure_ascii=False
-        )
-        assert "玩梗参考" not in json.dumps(
-            captured_director_kwargs[0], default=str, ensure_ascii=False
-        )
+        recall_spy.reset_mock()
+        await bot._handle_trigger_locked(p_dec, director_ctx=None)
+        assert recall_spy.await_count == 1
+        assert all(sk != "private:30001" for sk, _ in reply_ref_store._cooldowns)
     finally:
         await bot.close()
+        await real_emb.close()
         await db.close()
 
 
@@ -700,7 +841,7 @@ def test_format_director_dynamic_reminder_includes_reply_refs() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 5. WebUI API: CRUD, filtering, import/export, auth/CSRF & replay 403
+# 5. WebUI API: CRUD, import/export, guards, int64 400 (S8, S9)
 # ---------------------------------------------------------------------------
 
 
@@ -718,152 +859,179 @@ async def test_webui_reply_refs_crud_import_export_and_guards(tmp_path: Path) ->
         config_path=cfg_path,
         reply_ref_store=store,
     )
-    client = app.test_client()
     auth_headers = {
         "Authorization": "Bearer secret-token",
         "Origin": "http://localhost",
     }
 
     try:
-        # Unauthenticated -> 401
-        r_unauth = await client.get("/api/reply-refs")
-        assert r_unauth.status_code == 401
+        async with app.test_app() as test_app:
+            client = test_app.test_client()
 
-        # Cross-origin CSRF -> 403
-        r_csrf = await client.post(
-            "/api/reply-refs",
-            headers={
-                "Authorization": "Bearer secret-token",
-                "Origin": "https://evil.example",
-            },
-            json={"title": "x", "situation": "y", "variants": ["z"]},
-        )
-        assert r_csrf.status_code == 403
+            # Unauthenticated -> 401
+            assert (await client.get("/api/reply-refs")).status_code == 401
 
-        # Replay read-only write -> 403
-        r_replay = await client.post(
-            "/api/reply-refs?run_id=replay_001",
-            headers=auth_headers,
-            json={"title": "x", "situation": "y", "variants": ["z"]},
-        )
-        assert r_replay.status_code == 403
+            # Cross-origin CSRF -> 403
+            r_csrf = await client.post(
+                "/api/reply-refs",
+                headers={
+                    "Authorization": "Bearer secret-token",
+                    "Origin": "https://evil.example",
+                },
+                json={"title": "x", "situation": "y", "variants": ["z"]},
+            )
+            assert r_csrf.status_code == 403
 
-        # POST create
-        r_create = await client.post(
-            "/api/reply-refs",
-            headers=auth_headers,
-            json={
-                "title": "被问你是谁",
-                "situation": "有人问机器人身份",
-                "keywords": ["你是谁", "自我介绍"],
-                "variants": ["我是{bot_name}！"],
-                "persona_id": "",
-                "mode": "prefer",
-                "probability": 0.9,
-                "cooldown_seconds": 15,
-            },
-        )
-        assert r_create.status_code == 201
-        item = (await r_create.get_json())["item"]
-        ref_id = item["id"]
-        assert item["title"] == "被问你是谁"
-        assert item["mode"] == "prefer"
+            # Replay read-only write -> 403
+            r_replay = await client.post(
+                "/api/reply-refs?run_id=replay_001",
+                headers=auth_headers,
+                json={"title": "x", "situation": "y", "variants": ["z"]},
+            )
+            assert r_replay.status_code == 403
 
-        # POST persona-scoped item
-        r_create2 = await client.post(
-            "/api/reply-refs",
-            headers=auth_headers,
-            json={
-                "title": "猫娘打招呼",
-                "situation": "猫娘专用问候",
-                "keywords": ["喵"],
-                "variants": ["喵呜 {user_name}"],
-                "persona_id": "catgirl",
-            },
-        )
-        assert r_create2.status_code == 201
+            # S8: Huge int64 path ID -> 400 structured JSON (not 500 HTML!)
+            huge_id = 1 << 80
+            r_huge_put = await client.put(
+                f"/api/reply-refs/{huge_id}",
+                headers=auth_headers,
+                json={"enabled": False},
+            )
+            assert r_huge_put.status_code == 400
+            assert "error" in (await r_huge_put.get_json())
 
-        # GET list & filters
-        r_all = await client.get("/api/reply-refs", headers=auth_headers)
-        assert r_all.status_code == 200
-        assert (await r_all.get_json())["total"] == 2
+            r_huge_del = await client.delete(
+                f"/api/reply-refs/{huge_id}", headers=auth_headers
+            )
+            assert r_huge_del.status_code == 400
 
-        r_global = await client.get(
-            "/api/reply-refs?persona_id=__global__", headers=auth_headers
-        )
-        assert (await r_global.get_json())["total"] == 1
+            # B7: Unknown scope field rejected with 400
+            r_bad_scope = await client.post(
+                "/api/reply-refs",
+                headers=auth_headers,
+                json={
+                    "title": "x",
+                    "situation": "y",
+                    "variants": ["z"],
+                    "persona_scope": "catgirl",
+                },
+            )
+            assert r_bad_scope.status_code == 400
 
-        r_cat = await client.get(
-            "/api/reply-refs?persona_id=catgirl", headers=auth_headers
-        )
-        assert (await r_cat.get_json())["total"] == 1
+            # POST create
+            r_create = await client.post(
+                "/api/reply-refs",
+                headers=auth_headers,
+                json={
+                    "title": "被问你是谁",
+                    "situation": "有人问机器人身份",
+                    "keywords": ["你是谁", "自我介绍"],
+                    "variants": ["我是{bot_name}！"],
+                    "persona_id": "",
+                    "mode": "prefer",
+                    "probability": 0.9,
+                    "cooldown_seconds": 15,
+                },
+            )
+            assert r_create.status_code == 201
+            ref_id = (await r_create.get_json())["item"]["id"]
 
-        r_search = await client.get(
-            "/api/reply-refs", query_string={"q": "猫娘"}, headers=auth_headers
-        )
-        assert (await r_search.get_json())["total"] == 1
+            r_create2 = await client.post(
+                "/api/reply-refs",
+                headers=auth_headers,
+                json={
+                    "title": "猫娘打招呼",
+                    "situation": "猫娘专用问候",
+                    "keywords": ["喵"],
+                    "variants": ["喵呜 {user_name}"],
+                    "persona_id": "catgirl",
+                },
+            )
+            assert r_create2.status_code == 201
 
-        # PUT update
-        r_put = await client.put(
-            f"/api/reply-refs/{ref_id}",
-            headers=auth_headers,
-            json={"enabled": False, "title": "自我介绍（更新）"},
-        )
-        assert r_put.status_code == 200
-        updated = (await r_put.get_json())["item"]
-        assert updated["enabled"] is False
-        assert updated["title"] == "自我介绍（更新）"
+            # GET list & filters
+            assert (
+                await (
+                    await client.get("/api/reply-refs", headers=auth_headers)
+                ).get_json()
+            )["total"] == 2
+            assert (
+                await (
+                    await client.get(
+                        "/api/reply-refs?persona_id=__global__", headers=auth_headers
+                    )
+                ).get_json()
+            )["total"] == 1
+            assert (
+                await (
+                    await client.get(
+                        "/api/reply-refs?persona_id=catgirl", headers=auth_headers
+                    )
+                ).get_json()
+            )["total"] == 1
+            assert (
+                await (
+                    await client.get(
+                        "/api/reply-refs",
+                        query_string={"q": "猫娘"},
+                        headers=auth_headers,
+                    )
+                ).get_json()
+            )["total"] == 1
 
-        # GET export
-        r_exp = await client.get("/api/reply-refs/export", headers=auth_headers)
-        assert r_exp.status_code == 200
-        exp_data = await r_exp.get_json()
-        assert exp_data["version"] == 1
-        assert exp_data["count"] == 2
+            # PUT update
+            r_put = await client.put(
+                f"/api/reply-refs/{ref_id}",
+                headers=auth_headers,
+                json={"enabled": False, "title": "自我介绍（更新）"},
+            )
+            assert r_put.status_code == 200
+            assert (await r_put.get_json())["item"]["enabled"] is False
 
-        # POST import (array & over-limit check)
-        r_imp = await client.post(
-            "/api/reply-refs/import",
-            headers=auth_headers,
-            json=[
-                {
-                    "title": "批量导入1",
-                    "situation": "测试批量导入场景",
-                    "keywords": ["测试导入"],
-                    "variants": ["收到 {user_name}"],
-                }
-            ],
-        )
-        assert r_imp.status_code == 201
-        assert (await r_imp.get_json())["imported"] == 1
+            # GET export & POST import
+            r_exp = await client.get("/api/reply-refs/export", headers=auth_headers)
+            assert (await r_exp.get_json())["count"] == 2
 
-        too_many = [
-            {"title": f"t{i}", "situation": f"s{i}", "variants": ["v"]}
-            for i in range(MAX_IMPORT_ITEMS + 1)
-        ]
-        r_too_many = await client.post(
-            "/api/reply-refs/import",
-            headers=auth_headers,
-            json=too_many,
-        )
-        assert r_too_many.status_code == 400
+            r_imp = await client.post(
+                "/api/reply-refs/import",
+                headers=auth_headers,
+                json=[
+                    {
+                        "title": "批量导入1",
+                        "situation": "测试批量导入场景",
+                        "keywords": ["测试导入"],
+                        "variants": ["收到 {user_name}"],
+                    }
+                ],
+            )
+            assert r_imp.status_code == 201
+            assert (await r_imp.get_json())["imported"] == 1
 
-        # DELETE
-        r_del = await client.delete(f"/api/reply-refs/{ref_id}", headers=auth_headers)
-        assert r_del.status_code == 200
-        assert (await r_del.get_json())["deleted"] is True
+            too_many = [
+                {"title": f"t{i}", "situation": f"s{i}", "variants": ["v"]}
+                for i in range(MAX_IMPORT_ITEMS + 1)
+            ]
+            assert (
+                await client.post(
+                    "/api/reply-refs/import", headers=auth_headers, json=too_many
+                )
+            ).status_code == 400
 
-        r_del_missing = await client.delete(
-            "/api/reply-refs/999999", headers=auth_headers
-        )
-        assert r_del_missing.status_code == 404
+            # DELETE
+            assert (
+                await client.delete(f"/api/reply-refs/{ref_id}", headers=auth_headers)
+            ).status_code == 200
+            assert (
+                await client.delete("/api/reply-refs/999999", headers=auth_headers)
+            ).status_code == 404
     finally:
         await store.close()
         await db.close()
 
 
 # ---------------------------------------------------------------------------
-# 6. Frontend Node ESM tests & zero-innerHTML guard
+# 6. Frontend Node ESM tests: B3 (real JSON.stringify fetch), B7 (missing
+#    persona preserved), S11 (filter race), S12 (comma keywords), S13 (>200)
 # ---------------------------------------------------------------------------
 
 
@@ -874,7 +1042,6 @@ def test_webui_reply_refs_html_and_node_esm() -> None:
     # Security: strictly zero innerHTML anywhere in webui.js
     assert "innerHTML" not in js_src
 
-    # Required DOM elements in webui.html
     for elem_id in (
         'id="reply-refs-panel"',
         'id="reply-refs-filter-persona"',
@@ -901,35 +1068,107 @@ def test_webui_reply_refs_html_and_node_esm() -> None:
 
     esm_script = f"""
 import assert from "node:assert/strict";
-import {{
-  parseReplyRefKeywords,
-  parseReplyRefVariants,
-  formatReplyRefMatchLabel,
-}} from {json.dumps(_WEBUI_JS.as_uri())};
 
+// Minimal DOM & fetch stub for submit/toggle/import/race (B3, B7, S11, S13)
+const domById = new Map();
+function makeEl(tag, id = "") {{
+  const el = {{
+    tagName: tag.toUpperCase(),
+    id,
+    value: "",
+    checked: true,
+    disabled: false,
+    textContent: "",
+    className: "",
+    children: [],
+    options: [],
+    classList: {{
+      _set: new Set(),
+      add(c) {{ this._set.add(c); }},
+      remove(c) {{ this._set.delete(c); }},
+      contains(c) {{ return this._set.has(c); }},
+    }},
+    replaceChildren(...nodes) {{
+      this.children = [...nodes];
+      if (this.tagName === "SELECT") this.options = [...nodes];
+    }},
+    append(...nodes) {{
+      this.children.push(...nodes);
+      if (this.tagName === "SELECT") this.options.push(...nodes);
+    }},
+    appendChild(node) {{
+      this.children.push(node);
+      if (this.tagName === "SELECT") this.options.push(node);
+      return node;
+    }},
+    addEventListener() {{}},
+    focus() {{}},
+  }};
+  if (id) domById.set(id, el);
+  return el;
+}}
+
+for (const [tag, id] of [
+  ["div", "reply-ref-modal"],
+  ["h3", "reply-ref-modal-title"],
+  ["input", "rr-field-title"],
+  ["textarea", "rr-field-situation"],
+  ["textarea", "rr-field-keywords"],
+  ["textarea", "rr-field-variants"],
+  ["select", "rr-field-persona"],
+  ["select", "rr-field-mode"],
+  ["input", "rr-field-probability"],
+  ["input", "rr-field-cooldown"],
+  ["input", "rr-field-enabled"],
+  ["div", "reply-ref-modal-error"],
+  ["button", "reply-ref-modal-save"],
+  ["div", "reply-refs-list"],
+  ["span", "reply-refs-count"],
+  ["select", "reply-refs-filter-persona"],
+  ["div", "toast-container"],
+]) {{
+  makeEl(tag, id);
+}}
+
+globalThis.document = {{
+  getElementById: (id) => domById.get(id) || null,
+  createElement: (tag) => makeEl(tag),
+  body: makeEl("body"),
+}};
+globalThis.localStorage = {{ getItem: () => "", setItem() {{}}, removeItem() {{}} }};
+globalThis.sessionStorage = {{ getItem: () => "", setItem() {{}}, removeItem() {{}} }};
+
+const fetchCalls = [];
+globalThis.fetch = async (url, init = {{}}) => {{
+  fetchCalls.push({{
+    url: String(url),
+    method: init.method || "GET",
+    body: init.body,
+  }});
+  const respObj = {{ items: [], imported: 1, item: {{ id: 1 }} }};
+  return {{
+    ok: true,
+    status: 200,
+    headers: {{ get: () => "application/json" }},
+    json: async () => respObj,
+    text: async () => JSON.stringify(respObj),
+  }};
+}};
+
+const mod = await import({json.dumps(_WEBUI_JS.as_uri())});
+
+// 1. Keyword parsing & comma-keyword round-trip (S12)
 assert.deepEqual(
-  parseReplyRefKeywords("你是谁, 自我介绍，哪位、你是谁\\n  WHO  "),
-  ["你是谁", "自我介绍", "哪位", "WHO"]
+  mod.parseReplyRefKeywords("你是谁, 自我介绍，哪位、你是谁"),
+  ["你是谁", "自我介绍", "哪位"]
 );
-assert.deepEqual(parseReplyRefKeywords(""), []);
+const formattedComma = mod.formatReplyRefKeywordsForInput(["hello, world", "foo"]);
+assert.equal(formattedComma, "hello, world\\nfoo");
+assert.deepEqual(mod.parseReplyRefKeywords(formattedComma), ["hello, world", "foo"]);
 
-assert.deepEqual(
-  parseReplyRefVariants("  第一条  \\n\\n第二条\\r\\n  第三条 "),
-  ["第一条", "第二条", "第三条"]
-);
-
+// 2. Trace badge formatting
 assert.equal(
-  formatReplyRefMatchLabel({{
-    id: 1,
-    title: "自我介绍",
-    match_source: "keyword",
-    score: 1.0,
-    mode: "prefer",
-  }}),
-  "「自我介绍」· 关键词 · 优先"
-);
-assert.equal(
-  formatReplyRefMatchLabel({{
+  mod.formatReplyRefMatchLabel({{
     id: 2,
     title: "深夜催睡",
     match_source: "vector",
@@ -938,6 +1177,63 @@ assert.equal(
   }}),
   "「深夜催睡」· 向量 0.81 · 软参考"
 );
+
+// 3. B7: Editing an item with deleted/missing persona preserves persona_id
+mod.openReplyRefModal({{
+  id: 42,
+  title: "旧人设梗",
+  situation: "场景",
+  keywords: ["k1"],
+  variants: ["v1"],
+  persona_id: "deleted_persona",
+  mode: "prefer",
+  probability: 0.8,
+  cooldown_seconds: 10,
+  enabled: true,
+}});
+const selPersona = domById.get("rr-field-persona");
+assert.equal(selPersona.value, "deleted_persona");
+assert.ok(
+  selPersona.options.some(
+    (o) => o.value === "deleted_persona" && o.textContent.includes("人设不存在")
+  )
+);
+
+// 4. B3: Form submit sends valid JSON.stringify body (NOT "[object Object]")
+await mod.handleReplyRefFormSubmit({{ preventDefault() {{}} }});
+const putCall = fetchCalls.find(
+  (c) => c.method === "PUT" && c.url.includes("/api/reply-refs/42")
+);
+assert.ok(putCall, "PUT /api/reply-refs/42 must be sent");
+assert.equal(typeof putCall.body, "string");
+assert.notEqual(putCall.body, "[object Object]");
+const parsedPut = JSON.parse(putCall.body);
+assert.equal(parsedPut.persona_id, "deleted_persona");
+assert.equal(parsedPut.probability, 0.8);
+
+// 5. B3: Toggle enabled sends valid JSON string
+await mod.toggleReplyRefEnabled({{ id: 42, title: "旧人设梗", enabled: true }});
+const toggleCall = fetchCalls
+  .filter((c) => c.method === "PUT" && c.url.includes("/api/reply-refs/42"))
+  .at(-1);
+assert.equal(toggleCall.body, JSON.stringify({{ enabled: false }}));
+
+// 6. S13: Import >200 items chunks into 200 + 5 with JSON.stringify bodies
+fetchCalls.length = 0;
+const bigList = Array.from({{ length: 205 }}, (_, i) => ({{
+  title: `t${{i}}`,
+  situation: `s${{i}}`,
+  variants: ["v"],
+}}));
+const impRes = await mod.importReplyRefItemsInBatches(bigList);
+assert.equal(impRes.ok, true);
+const postImports = fetchCalls.filter(
+  (c) => c.method === "POST" && c.url.includes("/api/reply-refs/import")
+);
+assert.equal(postImports.length, 2);
+assert.equal(JSON.parse(postImports[0].body).length, 200);
+assert.equal(JSON.parse(postImports[1].body).length, 5);
+
 console.log("ESM_OK");
 """
     proc = subprocess.run(

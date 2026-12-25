@@ -85,7 +85,7 @@ from spectra.personas import (
 )
 from spectra.prompts import PromptLoader
 from spectra.qrcode_gen import render_qr_png
-from spectra.reply_refs import MAX_IMPORT_ITEMS, ReplyRefStore
+from spectra.reply_refs import MAX_IMPORT_ITEMS, ReplyRefStore, validate_ref_id
 from spectra.sessions import SessionStore
 from spectra.stickers import (
     PREVIEW_VERSION,
@@ -2599,11 +2599,16 @@ def create_webui_app(
             db = await _ensure_owned_db(db_path)
             captioner: ImageCaptioner | None = None
             embedding_client: EmbeddingClient | None = None
+            created_emb = False
             try:
                 if cfg.vision.enabled:
                     captioner = ImageCaptioner(db, cfg.vision)
                     await captioner.init()
-                embedding_client = EmbeddingClient(cfg.embedding)
+                if owned_embedding_client is not None:
+                    embedding_client = owned_embedding_client
+                else:
+                    embedding_client = EmbeddingClient(cfg.embedding)
+                    created_emb = True
                 store = StickerStore(
                     db,
                     sticker_cfg,
@@ -2615,11 +2620,12 @@ def create_webui_app(
             except BaseException:
                 if captioner is not None:
                     await captioner.close()
-                if embedding_client is not None:
+                if created_emb and embedding_client is not None:
                     await embedding_client.close()
                 raise
             owned_captioner = captioner
-            owned_embedding_client = embedding_client
+            if created_emb:
+                owned_embedding_client = embedding_client
             owned_sticker_store = store
             return store
 
@@ -8814,7 +8820,7 @@ def create_webui_app(
         store = await _get_reply_ref_store()
         try:
             created = await store.create_ref(payload)
-        except ValueError as exc:
+        except (ValueError, OverflowError) as exc:
             return _json_err(400, "Bad Request", str(exc))
         return jsonify({"item": created.to_dict()}), 201
 
@@ -8826,6 +8832,10 @@ def create_webui_app(
         origin_err = _check_same_origin()
         if origin_err is not None:
             return origin_err
+        try:
+            valid_id = validate_ref_id(ref_id)
+        except ValueError as exc:
+            return _json_err(400, "Bad Request", str(exc))
         payload, err_resp, err_status = await _parse_json_object()
         if err_resp is not None or payload is None:
             return err_resp or _json_err(
@@ -8833,11 +8843,11 @@ def create_webui_app(
             ), err_status
         store = await _get_reply_ref_store()
         try:
-            updated = await store.update_ref(ref_id, payload)
-        except ValueError as exc:
+            updated = await store.update_ref(valid_id, payload)
+        except (ValueError, OverflowError) as exc:
             return _json_err(400, "Bad Request", str(exc))
         if updated is None:
-            return _json_err(404, "Not Found", f"未找到回复参考条目 #{ref_id}。")
+            return _json_err(404, "Not Found", f"未找到回复参考条目 #{valid_id}。")
         return jsonify({"item": updated.to_dict()}), 200
 
     @app.delete("/api/reply-refs/<int:ref_id>")
@@ -8848,11 +8858,15 @@ def create_webui_app(
         origin_err = _check_same_origin()
         if origin_err is not None:
             return origin_err
+        try:
+            valid_id = validate_ref_id(ref_id)
+        except ValueError as exc:
+            return _json_err(400, "Bad Request", str(exc))
         store = await _get_reply_ref_store()
-        deleted = await store.delete_ref(ref_id)
+        deleted = await store.delete_ref(valid_id)
         if not deleted:
-            return _json_err(404, "Not Found", f"未找到回复参考条目 #{ref_id}。")
-        return jsonify({"deleted": True, "id": ref_id}), 200
+            return _json_err(404, "Not Found", f"未找到回复参考条目 #{valid_id}。")
+        return jsonify({"deleted": True, "id": valid_id}), 200
 
     @app.post("/api/reply-refs/import")
     async def api_import_reply_refs() -> tuple[Response, int]:
@@ -8867,6 +8881,13 @@ def create_webui_app(
                 415,
                 "Unsupported Media Type",
                 "请求的 Content-Type 必须为 application/json。",
+            )
+        content_length = request.content_length
+        if content_length is not None and content_length > max_body_bytes:
+            return _json_err(
+                413,
+                "Payload Too Large",
+                f"请求体超出最大允许大小（{max_body_bytes} 字节）。",
             )
         raw_bytes = await request.get_data(cache=False, as_text=False)
         if len(raw_bytes) > max_body_bytes:

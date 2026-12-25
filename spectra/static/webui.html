@@ -500,7 +500,12 @@
                   aria-label="搜索回复参考"
                 />
                 <div class="reply-refs-toolbar-actions">
-                  <button id="btn-reply-refs-import" class="btn btn-secondary" type="button">导入 JSON</button>
+                  <button
+                    id="btn-reply-refs-import"
+                    class="btn btn-secondary"
+                    type="button"
+                    title="追加导入 JSON（不会覆盖现有条目；超过 200 条将自动按每批 200 条顺序提交）"
+                  >追加导入 JSON</button>
                   <input id="reply-refs-import-file" type="file" accept=".json,application/json" class="hidden" />
                   <button id="btn-reply-refs-export" class="btn btn-secondary" type="button">导出 JSON</button>
                   <button id="btn-reply-refs-new" class="btn btn-primary" type="button">+ 新建参考</button>
@@ -1849,12 +1854,12 @@
 
   <!-- Reply Reference Modal (PR #121) -->
   <div id="reply-ref-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="reply-ref-modal-title">
-    <div class="modal-card reply-ref-modal-card">
+    <div class="modal-card persona-modal-card reply-ref-modal-card">
       <div class="modal-header">
         <h3 id="reply-ref-modal-title">新建情景回复参考</h3>
       </div>
-      <form id="reply-ref-form" class="modal-form">
-        <div class="modal-scroll-body">
+      <form id="reply-ref-form" class="modal-form persona-modal-form">
+        <div class="modal-scroll-body persona-modal-scroll">
           <div class="persona-form-field">
             <label class="field-label" for="rr-field-title">场景标题 *</label>
             <input
@@ -1880,13 +1885,13 @@
           </div>
 
           <div class="persona-form-field">
-            <label class="field-label" for="rr-field-keywords">触发关键词（可选，逗号 / 顿号 / 换行分隔，零延迟快路径）</label>
-            <input
+            <label class="field-label" for="rr-field-keywords">触发关键词（可选，每行一条或逗号/顿号分隔；含逗号的词请按行填写）</label>
+            <textarea
               id="rr-field-keywords"
-              class="text-input"
-              type="text"
-              placeholder="例如：你是谁, 自我介绍, 哪位"
-            />
+              class="textarea-input"
+              rows="2"
+              placeholder="例如：你是谁, 自我介绍, 哪位（或每行一条）"
+            ></textarea>
           </div>
 
           <div class="persona-form-field">
@@ -1923,20 +1928,21 @@
                 id="rr-field-probability"
                 class="text-input mono"
                 type="number"
-                step="0.05"
+                step="any"
                 min="0"
                 max="1"
                 value="1"
               />
             </div>
             <div class="persona-form-field">
-              <label class="field-label" for="rr-field-cooldown">单会话冷却秒数（0 表示不限）</label>
+              <label class="field-label" for="rr-field-cooldown">单会话冷却秒数（0 ~ 86400）</label>
               <input
                 id="rr-field-cooldown"
                 class="text-input mono"
                 type="number"
                 step="1"
                 min="0"
+                max="86400"
                 value="0"
               />
             </div>

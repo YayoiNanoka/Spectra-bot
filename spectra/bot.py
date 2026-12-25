@@ -1965,6 +1965,12 @@ class SpectraBot:
                     time_fn=self._wall_clock_fn,
                 )
             await self._reply_ref_store.init()
+            if (
+                not self._disable_background_schedulers
+                and self._config.embedding.is_configured
+                and hasattr(self._reply_ref_store, "start_backfill_task")
+            ):
+                self._reply_ref_store.start_backfill_task()
             if self._kb_distiller is None:
                 self._kb_distiller = KBWebDistiller(
                     self._kb,
@@ -3570,6 +3576,7 @@ class SpectraBot:
         continuity_probability: float | None = None
         continuity_debug: dict[str, Any] | None = None
         matched_jargon_list: list[dict[str, str]] = []
+        reply_ref_hits: list[ReplyRefHit] = []
         newcomer_profiles_injected: list[dict[str, str]] = []
         llm_input_messages: list[dict[str, Any]] = []
         tool_steps: list[dict[str, Any]] = []
@@ -3655,21 +3662,6 @@ class SpectraBot:
             dir_target_seq: int | None = None
             dir_target_db_id: int | None = None
             dir_target_timestamp: int | None = None
-            dir_reply_brief_for_refs: Any = None
-            if is_director and director_ctx is not None:
-                _dr = director_ctx.get("dir_res")
-                if _dr is not None:
-                    dir_reply_brief_for_refs = _dr.decision.reply_brief
-            reply_ref_hits: list[ReplyRefHit] = await self._recall_reply_refs(
-                decision=decision,
-                persona=persona,
-                director_ctx=director_ctx,
-                reply_brief=dir_reply_brief_for_refs,
-                batch_ts=batch_ts,
-            )
-            dir_reply_refs_text = format_reply_refs_reminder(
-                reply_ref_hits, wrap_tag=False
-            )
 
             if is_director:
                 assert decision.group_id is not None
@@ -3746,21 +3738,6 @@ class SpectraBot:
                         target_platform_msg_id or fallback_target.message_id,
                     )
                     return False
-            dir_reply_brief_for_refs: Any = None
-            if is_director and director_ctx is not None:
-                _dr = director_ctx.get("dir_res")
-                if _dr is not None:
-                    dir_reply_brief_for_refs = _dr.decision.reply_brief
-            reply_ref_hits: list[ReplyRefHit] = await self._recall_reply_refs(
-                decision=decision,
-                persona=persona,
-                director_ctx=director_ctx,
-                reply_brief=dir_reply_brief_for_refs,
-                batch_ts=batch_ts,
-            )
-            dir_reply_refs_text = format_reply_refs_reminder(
-                reply_ref_hits, wrap_tag=False
-            )
 
             if is_director:
                 if trec is not None and trec.topic_id is not None:
@@ -5078,6 +5055,17 @@ class SpectraBot:
                 reply_db_id = send_res.message_db_id
             reply_sent = True
             if (
+                reply_ref_hits
+                and reply_text
+                and self._reply_ref_store is not None
+                and not session_dry_run
+            ):
+                self._reply_ref_store.commit_cooldowns(
+                    decision.session_key,
+                    reply_ref_hits,
+                    now=float(batch_ts) if batch_ts > 0 else None,
+                )
+            if (
                 sent_sticker_ids
                 and self._sticker_store is not None
                 and not session_dry_run
@@ -5371,6 +5359,13 @@ class SpectraBot:
         """Recall situational reply references for the Speaker turn only."""
         if self._reply_ref_store is None:
             return []
+        if isinstance(director_ctx, Mapping):
+            dir_res = director_ctx.get("dir_res")
+            if dir_res is not None and (
+                getattr(dir_res, "degraded", False)
+                or getattr(getattr(dir_res, "decision", None), "action", "") != "reply"
+            ):
+                return []
         target_msg: Any = (
             director_ctx.get("target_msg")
             if isinstance(director_ctx, Mapping) and "target_msg" in director_ctx
@@ -5406,7 +5401,7 @@ class SpectraBot:
         if not base_query and precomputed_vec is None:
             return []
 
-        bot_name = str(getattr(persona, "name", "") or "").strip()
+        bot_name = str(self._config.napcat.bot_name or "").strip()
         user_name = (
             str(getattr(target_msg, "sender_name", "") or "").strip()
             if target_msg is not None
@@ -6442,6 +6437,7 @@ class SpectraBot:
         kb_recall: KBRecallResult | None = None
         kb_topic_key = ""
         focus_query_vec: bytes | None = None
+        recall_query_embs: dict[str, Any] = {}
         q_txt = "\n".join(m.content for m in batch if m.content.strip())
 
         if self._config.memory.enabled and self._memory_store is not None:
@@ -6461,6 +6457,8 @@ class SpectraBot:
                             focus_query_vec = getattr(query_embs[0], "blob", None)
                         merged_hits: dict[int, MemorySearchHit] = {}
                         for rq, q_emb in zip(recall_queries, query_embs, strict=True):
+                            if q_emb is not None and (rq_key := rq.strip()):
+                                recall_query_embs[rq_key] = q_emb
                             sub_hits = await self._memory_store.search_memories(
                                 rq,
                                 group_id=group_id,
@@ -7221,6 +7219,8 @@ class SpectraBot:
         )
         if stage_flags_out is not None:
             stage_flags_out["speaker"] = True
+        target_content_key = str(getattr(target_msg, "content", "") or "").strip()
+        target_query_emb = recall_query_embs.get(target_content_key)
         await self._handle_trigger_locked(
             reply_dec,
             director_ctx={
@@ -7233,7 +7233,7 @@ class SpectraBot:
                 "reply_kind": reply_kind,
                 "would_backoff": would_backoff,
                 "kb_recall": kb_recall,
-                "focus_query_vec": focus_query_vec,
+                "focus_query_vec": target_query_emb,
                 "mentioned_other_names": list(target_mentioned_others),
                 "active_other_bots": list(active_other_bots),
                 "target_is_bot": target_is_bot,

@@ -21236,9 +21236,14 @@ function bindModelPresetsEvents() {
 
 // === Reply Reference Library (PR #121) ===
 
+const REPLY_REF_IMPORT_BATCH_SIZE = 200;
+
 export function parseReplyRefKeywords(raw) {
   if (typeof raw !== "string") return [];
-  const parts = raw.split(/[\n,，、]+/g);
+  const hasNewline = /[\r\n]/.test(raw);
+  const parts = hasNewline
+    ? raw.split(/\r?\n/g)
+    : raw.split(/[,，、]+/g);
   const out = [];
   const seen = new Set();
   for (const part of parts) {
@@ -21250,6 +21255,13 @@ export function parseReplyRefKeywords(raw) {
     out.push(s);
   }
   return out;
+}
+
+export function formatReplyRefKeywordsForInput(keywords) {
+  if (!Array.isArray(keywords) || keywords.length === 0) return "";
+  const cleaned = keywords.map((k) => String(k || "").trim()).filter(Boolean);
+  const needsLines = cleaned.some((k) => /[,，、]/.test(k));
+  return cleaned.join(needsLines ? "\n" : ", ");
 }
 
 export function parseReplyRefVariants(raw) {
@@ -21272,15 +21284,18 @@ export function formatReplyRefMatchLabel(hit) {
   return `「${title}」· ${src}${scorePart} · ${mode}`;
 }
 
-const replyRefsState = {
+export const replyRefsState = {
   items: [],
   loaded: false,
   loading: false,
+  loadSeq: 0,
   filterPersona: "__all__",
   searchQuery: "",
   searchTimer: null,
   modalOpen: false,
+  modalSessionSeq: 0,
   editingId: null,
+  pendingIds: new Set(),
   eventsBound: false,
 };
 
@@ -21314,6 +21329,12 @@ function _getRrEls() {
   };
 }
 
+function _rrToast(message, variant = "info") {
+  if (typeof window !== "undefined" && els?.toastContainer) {
+    showToast(message, variant);
+  }
+}
+
 function _setReplyRefModalError(msg) {
   const rrEls = _getRrEls();
   if (!rrEls.modalError) return;
@@ -21326,12 +21347,13 @@ function _setReplyRefModalError(msg) {
   }
 }
 
-function syncReplyRefPersonaOptions() {
+function syncReplyRefPersonaOptions(preservedPersonaId = "") {
   const rrEls = _getRrEls();
   const personas = Array.isArray(state.personas) ? state.personas : [];
 
   if (rrEls.filterPersona) {
-    const cur = rrEls.filterPersona.value || replyRefsState.filterPersona || "__all__";
+    const cur =
+      rrEls.filterPersona.value || replyRefsState.filterPersona || "__all__";
     rrEls.filterPersona.replaceChildren();
     const optAll = document.createElement("option");
     optAll.value = "__all__";
@@ -21356,24 +21378,32 @@ function syncReplyRefPersonaOptions() {
   }
 
   if (rrEls.fieldPersona) {
-    const cur = rrEls.fieldPersona.value || "";
+    const targetPid =
+      preservedPersonaId !== ""
+        ? String(preservedPersonaId).trim()
+        : String(rrEls.fieldPersona.value || "").trim();
     rrEls.fieldPersona.replaceChildren();
     const optGlobal = document.createElement("option");
     optGlobal.value = "";
     optGlobal.textContent = "全局通用（所有人设生效）";
     rrEls.fieldPersona.appendChild(optGlobal);
+    const knownIds = new Set([""]);
     for (const p of personas) {
       const pid = String(p.persona_id || "").trim();
       if (!pid) continue;
+      knownIds.add(pid);
       const opt = document.createElement("option");
       opt.value = pid;
       opt.textContent = `${p.name || pid} (${pid})`;
       rrEls.fieldPersona.appendChild(opt);
     }
-    const validVals = new Set(
-      Array.from(rrEls.fieldPersona.options).map((o) => o.value)
-    );
-    rrEls.fieldPersona.value = validVals.has(cur) ? cur : "";
+    if (targetPid && !knownIds.has(targetPid)) {
+      const optMissing = document.createElement("option");
+      optMissing.value = targetPid;
+      optMissing.textContent = `人设不存在（${targetPid}）`;
+      rrEls.fieldPersona.appendChild(optMissing);
+    }
+    rrEls.fieldPersona.value = targetPid;
   }
 }
 
@@ -21382,7 +21412,7 @@ function _resolvePersonaLabel(personaId) {
   if (!pid) return "全局通用";
   const personas = Array.isArray(state.personas) ? state.personas : [];
   const found = personas.find((p) => String(p.persona_id || "").trim() === pid);
-  return found && found.name ? `${found.name} (${pid})` : pid;
+  return found && found.name ? `${found.name} (${pid})` : `人设不存在 (${pid})`;
 }
 
 function renderReplyRefsList() {
@@ -21407,12 +21437,13 @@ function renderReplyRefsList() {
     empty.textContent =
       replyRefsState.searchQuery || replyRefsState.filterPersona !== "__all__"
         ? "当前筛选条件下没有匹配的回复参考条目。"
-        : "尚未添加情景玩梗 / 回复参考条目，点击右上角「+ 新建参考」或「导入 JSON」开始配置。";
+        : "尚未添加情景玩梗 / 回复参考条目，点击右上角「+ 新建参考」或「追加导入 JSON」开始配置。";
     rrEls.list.appendChild(empty);
     return;
   }
 
   for (const item of replyRefsState.items) {
+    const isPending = replyRefsState.pendingIds.has(item.id);
     const card = document.createElement("article");
     card.className = `reply-ref-card${item.enabled ? "" : " is-disabled"}`;
 
@@ -21495,6 +21526,7 @@ function renderReplyRefsList() {
     btnToggle.type = "button";
     btnToggle.className = "btn btn-secondary btn-sm";
     btnToggle.textContent = item.enabled ? "停用" : "启用";
+    btnToggle.disabled = isPending;
     btnToggle.addEventListener("click", () => {
       void toggleReplyRefEnabled(item);
     });
@@ -21503,12 +21535,14 @@ function renderReplyRefsList() {
     btnEdit.type = "button";
     btnEdit.className = "btn btn-secondary btn-sm";
     btnEdit.textContent = "编辑";
+    btnEdit.disabled = isPending;
     btnEdit.addEventListener("click", () => openReplyRefModal(item));
 
     const btnDel = document.createElement("button");
     btnDel.type = "button";
     btnDel.className = "btn btn-danger btn-sm";
     btnDel.textContent = "删除";
+    btnDel.disabled = isPending;
     btnDel.addEventListener("click", () => {
       void deleteReplyRefItem(item);
     });
@@ -21520,7 +21554,8 @@ function renderReplyRefsList() {
   }
 }
 
-async function loadReplyRefs() {
+export async function loadReplyRefs() {
+  const reqSeq = ++replyRefsState.loadSeq;
   replyRefsState.loading = true;
   if (!replyRefsState.loaded) {
     renderReplyRefsList();
@@ -21535,12 +21570,15 @@ async function loadReplyRefs() {
     }
     const qs = params.toString();
     const res = await apiFetch(`/api/reply-refs${qs ? `?${qs}` : ""}`);
+    if (reqSeq !== replyRefsState.loadSeq) {
+      return false;
+    }
     if (res.status === 401) {
       openAuthModal(getAuthToken() ? "令牌无效或已过期，请重试。" : "");
       return false;
     }
     if (!res.ok || !res.data) {
-      showToast(res.data?.detail || "加载回复参考库失败。", "danger");
+      _rrToast(res.data?.detail || "加载回复参考库失败。", "danger");
       return false;
     }
     replyRefsState.items = Array.isArray(res.data.items) ? res.data.items : [];
@@ -21548,24 +21586,32 @@ async function loadReplyRefs() {
     renderReplyRefsList();
     return true;
   } catch (err) {
-    showToast(
+    if (reqSeq !== replyRefsState.loadSeq) {
+      return false;
+    }
+    _rrToast(
       `加载回复参考库失败：${err instanceof Error ? err.message : String(err)}`,
       "danger"
     );
     return false;
   } finally {
-    replyRefsState.loading = false;
+    if (reqSeq === replyRefsState.loadSeq) {
+      replyRefsState.loading = false;
+    }
   }
 }
 
-function openReplyRefModal(item) {
+export function openReplyRefModal(item) {
   const rrEls = _getRrEls();
   if (!rrEls.modal) return;
-  syncReplyRefPersonaOptions();
-  _setReplyRefModalError("");
   const isEdit = Boolean(item && typeof item.id === "number");
+  const preservedPid = isEdit ? String(item.persona_id || "").trim() : "";
+  syncReplyRefPersonaOptions(preservedPid);
+  _setReplyRefModalError("");
+  replyRefsState.modalSessionSeq += 1;
   replyRefsState.editingId = isEdit ? item.id : null;
   replyRefsState.modalOpen = true;
+  if (rrEls.modalSave) rrEls.modalSave.disabled = false;
   if (rrEls.modalTitle) {
     rrEls.modalTitle.textContent = isEdit ? "编辑情景回复参考" : "新建情景回复参考";
   }
@@ -21575,15 +21621,16 @@ function openReplyRefModal(item) {
   }
   if (rrEls.fieldKeywords) {
     rrEls.fieldKeywords.value =
-      isEdit && Array.isArray(item.keywords) ? item.keywords.join(", ") : "";
+      isEdit && Array.isArray(item.keywords)
+        ? formatReplyRefKeywordsForInput(item.keywords)
+        : "";
   }
   if (rrEls.fieldVariants) {
     rrEls.fieldVariants.value =
       isEdit && Array.isArray(item.variants) ? item.variants.join("\n") : "";
   }
   if (rrEls.fieldPersona) {
-    const pid = isEdit ? String(item.persona_id || "") : "";
-    rrEls.fieldPersona.value = pid;
+    rrEls.fieldPersona.value = preservedPid;
   }
   if (rrEls.fieldMode) {
     rrEls.fieldMode.value = isEdit && item.mode === "prefer" ? "prefer" : "soft";
@@ -21601,18 +21648,21 @@ function openReplyRefModal(item) {
   rrEls.fieldTitle?.focus();
 }
 
-function closeReplyRefModal() {
+export function closeReplyRefModal() {
   const rrEls = _getRrEls();
+  replyRefsState.modalSessionSeq += 1;
   replyRefsState.modalOpen = false;
   replyRefsState.editingId = null;
   _setReplyRefModalError("");
+  if (rrEls.modalSave) rrEls.modalSave.disabled = false;
   rrEls.modal?.classList.add("hidden");
 }
 
-async function handleReplyRefFormSubmit(ev) {
-  ev.preventDefault();
+export async function handleReplyRefFormSubmit(ev) {
+  ev?.preventDefault?.();
   const rrEls = _getRrEls();
   _setReplyRefModalError("");
+  const submitSeq = replyRefsState.modalSessionSeq;
 
   const title = String(rrEls.fieldTitle?.value || "").trim();
   const situation = String(rrEls.fieldSituation?.value || "").trim();
@@ -21620,33 +21670,47 @@ async function handleReplyRefFormSubmit(ev) {
   const variants = parseReplyRefVariants(String(rrEls.fieldVariants?.value || ""));
   const personaId = String(rrEls.fieldPersona?.value || "").trim();
   const mode = String(rrEls.fieldMode?.value || "soft").trim();
-  const probability = Number(rrEls.fieldProbability?.value ?? 1);
-  const cooldownSeconds = Number(rrEls.fieldCooldown?.value ?? 0);
+  const rawProbStr = String(rrEls.fieldProbability?.value ?? "").trim();
+  const rawCdStr = String(rrEls.fieldCooldown?.value ?? "").trim();
   const enabled = Boolean(rrEls.fieldEnabled?.checked ?? true);
 
   if (!title) {
     _setReplyRefModalError("请填写场景标题。");
-    return;
+    return false;
   }
   if (!situation) {
     _setReplyRefModalError("请填写触发场景描述。");
-    return;
+    return false;
   }
   if (!variants.length) {
     _setReplyRefModalError("请至少填写 1 条参考回复话术（每行一条）。");
-    return;
+    return false;
   }
   if (variants.length > 10) {
     _setReplyRefModalError("参考回复话术最多支持 10 条。");
-    return;
+    return false;
   }
+  if (rawProbStr === "") {
+    _setReplyRefModalError("请填写触发概率（0.0 ~ 1.0）。");
+    return false;
+  }
+  const probability = Number(rawProbStr);
   if (!Number.isFinite(probability) || probability < 0 || probability > 1) {
     _setReplyRefModalError("触发概率必须在 0.0 ~ 1.0 之间。");
-    return;
+    return false;
   }
-  if (!Number.isInteger(cooldownSeconds) || cooldownSeconds < 0) {
-    _setReplyRefModalError("冷却秒数必须为非负整数。");
-    return;
+  if (rawCdStr === "") {
+    _setReplyRefModalError("请填写冷却秒数（0 ~ 86400）。");
+    return false;
+  }
+  const cooldownSeconds = Number(rawCdStr);
+  if (
+    !Number.isInteger(cooldownSeconds) ||
+    cooldownSeconds < 0 ||
+    cooldownSeconds > 86400
+  ) {
+    _setReplyRefModalError("冷却秒数必须为 0 ~ 86400 之间的整数。");
+    return false;
   }
 
   const body = {
@@ -21669,80 +21733,141 @@ async function handleReplyRefFormSubmit(ev) {
 
   if (rrEls.modalSave) rrEls.modalSave.disabled = true;
   try {
-    const res = await apiFetch(url, { method, body });
+    const res = await apiFetch(url, { method, body: JSON.stringify(body) });
+    if (submitSeq !== replyRefsState.modalSessionSeq) {
+      return false;
+    }
     if (res.status === 401) {
       openAuthModal(getAuthToken() ? "令牌无效或已过期，请重试。" : "");
-      return;
+      return false;
     }
     if (!res.ok) {
       _setReplyRefModalError(res.data?.detail || "保存失败，请检查输入。");
-      return;
+      return false;
     }
     closeReplyRefModal();
     await loadReplyRefs();
-    showToast(isEdit ? `已更新参考「${title}」` : `已新建参考「${title}」`, "success");
-  } catch (err) {
-    _setReplyRefModalError(
-      `保存失败：${err instanceof Error ? err.message : String(err)}`
+    _rrToast(
+      isEdit ? `已更新参考「${title}」` : `已新建参考「${title}」`,
+      "success"
     );
+    return true;
+  } catch (err) {
+    if (submitSeq === replyRefsState.modalSessionSeq) {
+      _setReplyRefModalError(
+        `保存失败：${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+    return false;
   } finally {
-    if (rrEls.modalSave) rrEls.modalSave.disabled = false;
+    if (submitSeq === replyRefsState.modalSessionSeq && rrEls.modalSave) {
+      rrEls.modalSave.disabled = false;
+    }
   }
 }
 
-async function toggleReplyRefEnabled(item) {
-  if (!item || typeof item.id !== "number") return;
+export async function toggleReplyRefEnabled(item) {
+  if (!item || typeof item.id !== "number") return false;
+  if (replyRefsState.pendingIds.has(item.id)) return false;
+  replyRefsState.pendingIds.add(item.id);
+  renderReplyRefsList();
   try {
-    const res = await apiFetch(`/api/reply-refs/${encodeURIComponent(String(item.id))}`, {
-      method: "PUT",
-      body: { enabled: !item.enabled },
-    });
+    const res = await apiFetch(
+      `/api/reply-refs/${encodeURIComponent(String(item.id))}`,
+      {
+        method: "PUT",
+        body: JSON.stringify({ enabled: !item.enabled }),
+      }
+    );
     if (res.status === 401) {
       openAuthModal(getAuthToken() ? "令牌无效或已过期，请重试。" : "");
-      return;
+      return false;
     }
     if (!res.ok) {
-      showToast(res.data?.detail || "切换状态失败。", "danger");
-      return;
+      _rrToast(res.data?.detail || "切换状态失败。", "danger");
+      return false;
     }
     await loadReplyRefs();
-    showToast(
+    _rrToast(
       !item.enabled ? `已启用「${item.title}」` : `已停用「${item.title}」`,
       "success"
     );
+    return true;
   } catch (err) {
-    showToast(
+    _rrToast(
       `切换状态失败：${err instanceof Error ? err.message : String(err)}`,
       "danger"
     );
+    return false;
+  } finally {
+    replyRefsState.pendingIds.delete(item.id);
+    renderReplyRefsList();
   }
 }
 
-async function deleteReplyRefItem(item) {
-  if (!item || typeof item.id !== "number") return;
-  if (typeof window !== "undefined" && !window.confirm(`确定删除参考条目「${item.title}」吗？`)) {
-    return;
+export async function deleteReplyRefItem(item) {
+  if (!item || typeof item.id !== "number") return false;
+  if (replyRefsState.pendingIds.has(item.id)) return false;
+  if (
+    typeof window !== "undefined" &&
+    !window.confirm(`确定删除参考条目「${item.title}」吗？`)
+  ) {
+    return false;
   }
+  replyRefsState.pendingIds.add(item.id);
+  renderReplyRefsList();
   try {
-    const res = await apiFetch(`/api/reply-refs/${encodeURIComponent(String(item.id))}`, {
-      method: "DELETE",
-    });
+    const res = await apiFetch(
+      `/api/reply-refs/${encodeURIComponent(String(item.id))}`,
+      {
+        method: "DELETE",
+      }
+    );
     if (res.status === 401) {
       openAuthModal(getAuthToken() ? "令牌无效或已过期，请重试。" : "");
-      return;
+      return false;
     }
     if (!res.ok) {
-      showToast(res.data?.detail || "删除失败。", "danger");
-      return;
+      _rrToast(res.data?.detail || "删除失败。", "danger");
+      return false;
     }
     await loadReplyRefs();
-    showToast(`已删除参考「${item.title}」`, "success");
+    _rrToast(`已删除参考「${item.title}」`, "success");
+    return true;
   } catch (err) {
-    showToast(
+    _rrToast(
       `删除失败：${err instanceof Error ? err.message : String(err)}`,
       "danger"
     );
+    return false;
+  } finally {
+    replyRefsState.pendingIds.delete(item.id);
+    renderReplyRefsList();
   }
+}
+
+export async function importReplyRefItemsInBatches(items) {
+  let totalImported = 0;
+  for (let i = 0; i < items.length; i += REPLY_REF_IMPORT_BATCH_SIZE) {
+    const chunk = items.slice(i, i + REPLY_REF_IMPORT_BATCH_SIZE);
+    const res = await apiFetch("/api/reply-refs/import", {
+      method: "POST",
+      body: JSON.stringify(chunk),
+    });
+    if (res.status === 401) {
+      openAuthModal(getAuthToken() ? "令牌无效或已过期，请重试。" : "");
+      return { ok: false, imported: totalImported, unauthorized: true };
+    }
+    if (!res.ok) {
+      return {
+        ok: false,
+        imported: totalImported,
+        detail: res.data?.detail || "批量导入失败。",
+      };
+    }
+    totalImported += Number(res.data?.imported ?? chunk.length);
+  }
+  return { ok: true, imported: totalImported };
 }
 
 async function handleReplyRefImportFile(ev) {
@@ -21757,24 +21882,22 @@ async function handleReplyRefImportFile(ev) {
       : parsed && typeof parsed === "object" && Array.isArray(parsed.items)
         ? parsed.items
         : null;
-    if (!payload) {
-      showToast('导入文件必须是 JSON 数组或包含 "items" 数组的对象。', "danger");
+    if (!payload || payload.length === 0) {
+      showToast('导入文件必须是包含至少 1 条记录的 JSON 数组或 "items" 对象。', "danger");
       return;
     }
-    const res = await apiFetch("/api/reply-refs/import", {
-      method: "POST",
-      body: payload,
-    });
-    if (res.status === 401) {
-      openAuthModal(getAuthToken() ? "令牌无效或已过期，请重试。" : "");
+    const result = await importReplyRefItemsInBatches(payload);
+    if (result.unauthorized) return;
+    if (result.imported > 0) {
+      await loadReplyRefs();
+    }
+    if (!result.ok) {
+      const partialNote =
+        result.imported > 0 ? `（已成功导入前 ${result.imported} 条）` : "";
+      showToast(`${result.detail || "批量导入失败。"}${partialNote}`, "danger");
       return;
     }
-    if (!res.ok) {
-      showToast(res.data?.detail || "批量导入失败。", "danger");
-      return;
-    }
-    await loadReplyRefs();
-    showToast(`成功导入 ${res.data?.imported ?? payload.length} 条回复参考`, "success");
+    showToast(`成功追加导入 ${result.imported} 条回复参考`, "success");
   } catch (err) {
     showToast(
       `导入失败：${err instanceof Error ? err.message : String(err)}`,
