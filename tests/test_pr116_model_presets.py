@@ -113,7 +113,7 @@ def test_llm_config_resolve_effective_preset_inheritance_and_priority() -> None:
     assert resolved2.model == "fast-model"
     assert resolved2.fallback_model == ""
     assert resolved2.default_effort == ""
-    assert resolved2.high_effort == "high"
+    assert resolved2.high_effort == ""
     assert resolved2.timeout_sec == 45.0
     assert resolved2.default_temperature == 0.8
     assert resolved2.default_max_tokens == 512

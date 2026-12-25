@@ -27,6 +27,7 @@ from html import escape as html_escape
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Self
 from urllib.parse import urljoin, urlsplit
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -72,7 +73,13 @@ from spectra.log_system import RingBufferLogHandler, read_log_file_tail, redact_
 from spectra.memory import MemoryStore
 from spectra.messages import MessageStore
 from spectra.model_calls import ModelCallStore
-from spectra.model_transport import get_global_model_call_observer, model_call_scope
+from spectra.model_transport import (
+    ModelCallObserver,
+    get_current_trace_id,
+    model_call_scope,
+    register_global_model_call_observer,
+    unregister_global_model_call_observer,
+)
 from spectra.napcat_webui import (
     NapCatQRRefreshStuckError,
     NapCatWebUIClient,
@@ -2401,6 +2408,9 @@ def create_webui_app(
     owned_session_store: SessionStore | None = None
     owned_trace_payload_store: TracePayloadStore | None = None
     owned_model_call_store: ModelCallStore | None = None
+    owned_model_call_observer_token: int | None = None
+    owned_mc_init_task: asyncio.Task[ModelCallStore] | None = None
+    app_closing = False
     owned_usage_store: UsageStore | None = None
     owned_character_kb: CharacterKB | None = None
     owned_kb_store: KnowledgeBase | None = None
@@ -2549,6 +2559,7 @@ def create_webui_app(
         if owned_reply_ref_store is not None:
             return owned_reply_ref_store
         u_store = await _get_usage_store()
+        await _get_model_call_store()
         async with store_lock:
             if owned_reply_ref_store is not None:
                 return owned_reply_ref_store
@@ -2587,7 +2598,7 @@ def create_webui_app(
                         break
             if emb_client is None and cfg.embedding.is_configured:
                 owned_embedding_client = EmbeddingClient(
-                    cfg.embedding, usage_callback=u_store.record
+                    cfg.embedding, usage_callback=u_store.record_safe
                 )
                 emb_client = owned_embedding_client
             store = ReplyRefStore(db, embedding_client=emb_client)
@@ -2602,6 +2613,7 @@ def create_webui_app(
         if owned_sticker_store is not None:
             return owned_sticker_store
         u_store = await _get_usage_store()
+        await _get_model_call_store()
         async with store_lock:
             if owned_sticker_store is not None:
                 return owned_sticker_store
@@ -2620,14 +2632,14 @@ def create_webui_app(
             try:
                 if cfg.vision.enabled:
                     captioner = ImageCaptioner(
-                        db, cfg.vision, usage_callback=u_store.record
+                        db, cfg.vision, usage_callback=u_store.record_safe
                     )
                     await captioner.init()
                 if owned_embedding_client is not None:
                     embedding_client = owned_embedding_client
                 else:
                     embedding_client = EmbeddingClient(
-                        cfg.embedding, usage_callback=u_store.record
+                        cfg.embedding, usage_callback=u_store.record_safe
                     )
                     created_emb = True
                 store = StickerStore(
@@ -2777,8 +2789,31 @@ def create_webui_app(
             owned_trace_payload_store = store
             return store
 
+    def _call_sink_for_store(
+        mc_store: ModelCallStore | None,
+    ) -> ModelCallObserver | None:
+        """Return per-scope sink; dispatch-time dedup prevents double recording."""
+        return mc_store.record if mc_store is not None else None
+
+    def _scoped_model_call(
+        mc_store: ModelCallStore | None,
+        *,
+        trace_id: str,
+        session_key: str,
+    ) -> Any:
+        """Preserve any parent trace_id/session_key while attaching mc_store sink."""
+        sink = _call_sink_for_store(mc_store)
+        if get_current_trace_id():
+            return model_call_scope(sink=sink)
+        return model_call_scope(
+            trace_id=trace_id,
+            session_key=session_key,
+            sink=sink,
+        )
+
     async def _get_model_call_store() -> ModelCallStore:
-        nonlocal owned_model_call_store
+        nonlocal owned_model_call_store, owned_model_call_observer_token
+        nonlocal owned_mc_init_task
         if model_call_store is not None:
             return model_call_store
         if owned_model_call_store is not None:
@@ -2807,8 +2842,25 @@ def create_webui_app(
                 shared_db_path = _resolve_relative_path(
                     cfg.db.path, resolved_config_path.parent
                 )
-            owned_model_call_store = await asyncio.to_thread(
-                ModelCallStore, shared_db_path
+            task = owned_mc_init_task
+            if task is None or (
+                task.done() and (task.cancelled() or task.exception() is not None)
+            ):
+                task = asyncio.create_task(
+                    asyncio.to_thread(ModelCallStore, shared_db_path),
+                    name="spectra-webui-mc-store-init",
+                )
+                owned_mc_init_task = task
+            store = await asyncio.shield(task)
+            if app_closing:
+                if owned_mc_init_task is task:
+                    owned_mc_init_task = None
+                store.close()
+                raise asyncio.CancelledError("WebUI shutting down")
+            owned_mc_init_task = None
+            owned_model_call_store = store
+            owned_model_call_observer_token = register_global_model_call_observer(
+                store.record, only_if_empty=True
             )
             return owned_model_call_store
 
@@ -2899,6 +2951,7 @@ def create_webui_app(
             return kb_store
         if owned_kb_store is not None:
             return owned_kb_store
+        await _get_model_call_store()
         async with store_lock:
             if owned_kb_store is not None:
                 return owned_kb_store
@@ -3026,7 +3079,9 @@ def create_webui_app(
         nonlocal owned_embedding_client, owned_sticker_store, owned_diary_store
         nonlocal owned_memory_store, owned_message_store, owned_session_store
         nonlocal owned_trace_payload_store, owned_usage_store, owned_avatar_client
-        nonlocal owned_model_call_store, owned_character_kb, owned_kb_store
+        nonlocal owned_model_call_store, owned_model_call_observer_token
+        nonlocal owned_mc_init_task, owned_character_kb, owned_kb_store, app_closing
+        app_closing = True
         nonlocal import_task, prewarm_task, owned_napcat_webui, owned_napcat_webui_sig
         task = import_task
         import_task = None
@@ -3038,6 +3093,15 @@ def create_webui_app(
         if pw_task is not None and not pw_task.done():
             pw_task.cancel()
             await asyncio.gather(pw_task, return_exceptions=True)
+        mc_init_task = owned_mc_init_task
+        owned_mc_init_task = None
+        if mc_init_task is not None:
+            try:
+                orphan_store = await mc_init_task
+            except BaseException:
+                orphan_store = None
+            if orphan_store is not None and orphan_store is not owned_model_call_store:
+                orphan_store.close()
         async with store_lock:
             captioner = owned_captioner
             embedding_client = owned_embedding_client
@@ -3059,6 +3123,8 @@ def create_webui_app(
             owned_trace_payload_store = None
             mc_store = owned_model_call_store
             owned_model_call_store = None
+            mc_observer_token = owned_model_call_observer_token
+            owned_model_call_observer_token = None
             owned_usage_store = None
             owned_character_kb = None
             owned_kb_store = None
@@ -3077,6 +3143,7 @@ def create_webui_app(
             await s_store.close()
         if rr_store is not None:
             await rr_store.close()
+        unregister_global_model_call_observer(mc_observer_token)
         if mc_store is not None:
             mc_store.close()
         if nc_webui is not None:
@@ -3095,6 +3162,14 @@ def create_webui_app(
     @app.before_serving
     async def _startup_background_tasks() -> None:
         nonlocal prewarm_task
+        if model_call_store is None:
+            try:
+                await _get_model_call_store()
+            except Exception:
+                logger.warning(
+                    "Failed to initialize standalone ModelCallStore at startup.",
+                    exc_info=True,
+                )
         if sticker_store is not None and (prewarm_task is None or prewarm_task.done()):
 
             async def _run_prewarm() -> int:
@@ -4456,16 +4531,23 @@ def create_webui_app(
                 "timeout_sec": min(float(resolved_llm.timeout_sec), 25.0),
             }
         )
-        client = LLMClient(test_cfg)
+        mc_store = await _get_model_call_store()
+        u_store = await _get_usage_store()
+        client = LLMClient(test_cfg, usage_callback=u_store.record_safe)
         started = time.monotonic()
         try:
-            resp = await client.complete(
-                [{"role": "user", "content": "Reply with OK"}],
-                effort="default",
-                max_tokens=8,
-                scene="preset_test",
-                role_label="preset_test",
-            )
+            with _scoped_model_call(
+                mc_store,
+                trace_id=f"preset_test:{resolved_id}:{uuid4().hex[:8]}",
+                session_key=f"preset:{resolved_id}",
+            ):
+                resp = await client.complete(
+                    [{"role": "user", "content": "Reply with OK"}],
+                    effort="default",
+                    max_tokens=8,
+                    scene="preset_test",
+                    role_label="preset_test",
+                )
             latency_ms = round(max(0.0, (time.monotonic() - started) * 1000.0), 1)
             return (
                 jsonify(
@@ -4754,22 +4836,16 @@ def create_webui_app(
         if expected_revision is not None and not isinstance(expected_revision, str):
             return _invalid("expected_revision 必须是字符串。")
 
-        store = await _get_sticker_store()
         mc_store = await _get_model_call_store()
+        store = await _get_sticker_store()
         u_store = await _get_usage_store()
         _ensure_client_usage_callback(
             getattr(store, "_embedding_client", None), u_store
         )
-        short_id = uuid.uuid4().hex[:12]
-        scope_sink = (
-            mc_store.record
-            if mc_store is not None and get_global_model_call_observer() is None
-            else None
-        )
-        with model_call_scope(
-            trace_id=f"sticker_ai:{short_id}",
-            session_key="stickers:ai_edit",
-            sink=scope_sink,
+        with _scoped_model_call(
+            mc_store,
+            trace_id=f"sticker:{uuid4().hex[:8]}",
+            session_key=f"sticker:{sticker_id}",
         ):
             updated, update_status = await store.update_sticker_with_revision(
                 sticker_id,
@@ -4953,15 +5029,10 @@ def create_webui_app(
                 storage_dir=resolved_storage_dir,
             )
             short_id = uuid.uuid4().hex[:12]
-            scope_sink = (
-                mc_store.record
-                if mc_store is not None and get_global_model_call_observer() is None
-                else None
-            )
-            with model_call_scope(
+            with _scoped_model_call(
+                mc_store,
                 trace_id=f"sticker_ai:{short_id}",
                 session_key="stickers:ai_edit",
-                sink=scope_sink,
             ):
                 result = await editor.preview_edits(
                     ids=req_model.ids,
@@ -5011,15 +5082,10 @@ def create_webui_app(
         stickers_out: list[dict[str, Any]] = []
 
         short_id = uuid.uuid4().hex[:12]
-        scope_sink = (
-            mc_store.record
-            if mc_store is not None and get_global_model_call_observer() is None
-            else None
-        )
-        with model_call_scope(
+        with _scoped_model_call(
+            mc_store,
             trace_id=f"sticker_ai:{short_id}",
             session_key="stickers:ai_edit",
-            sink=scope_sink,
         ):
             for item in req_model.items:
                 try:
@@ -5151,6 +5217,19 @@ def create_webui_app(
             )
 
         trusted = bool(payload.get("trusted", True))
+        mc_store = await _get_model_call_store()
+        if import_job["running"] or (
+            import_task is not None and not import_task.done()
+        ):
+            return (
+                jsonify(
+                    {
+                        "error": "Conflict",
+                        "detail": "已有表情包导入任务正在进行，请等待完成后重试。",
+                    }
+                ),
+                409,
+            )
         import_job.update(
             {
                 "running": True,
@@ -5168,12 +5247,17 @@ def create_webui_app(
 
         async def _run_import() -> None:
             try:
-                res = await store.import_meme_pack(
-                    target_dir,
-                    concurrency=4,
-                    trusted=trusted,
-                    on_progress=_on_progress,
-                )
+                with _scoped_model_call(
+                    mc_store,
+                    trace_id=f"sticker:{uuid4().hex[:8]}",
+                    session_key="sticker:import",
+                ):
+                    res = await store.import_meme_pack(
+                        target_dir,
+                        concurrency=4,
+                        trusted=trusted,
+                        on_progress=_on_progress,
+                    )
                 import_job["done"] = res.total
                 import_job["total"] = res.total
                 import_job["result"] = {
@@ -5218,9 +5302,15 @@ def create_webui_app(
                 ),
                 400,
             )
+        mc_store = await _get_model_call_store()
         store = await _get_sticker_store()
         try:
-            res = await store.sync_qq_favorites(adapter)
+            with _scoped_model_call(
+                mc_store,
+                trace_id=f"sticker:{uuid4().hex[:8]}",
+                session_key="sticker:sync_qq",
+            ):
+                res = await store.sync_qq_favorites(adapter)
         except Exception as exc:
             logger.warning("Failed to sync QQ favorite stickers: %s", exc)
             return (
@@ -8704,18 +8794,24 @@ def create_webui_app(
         if not scope or not name or not card:
             return _json_err(400, "Bad Request", "scope、name、card 不能为空。")
 
+        mc_store = await _get_model_call_store()
         store = await _get_kb_store()
         try:
-            eid, merged = await store.upsert_entity(
-                scope=scope,
-                name=name,
-                card=card,
-                basis=basis_raw,  # type: ignore[arg-type]
-                aliases=aliases,
-                verified=verified,
-                compute_embedding=verified,
-                allow_overwrite_manual=(basis_raw == "manual"),
-            )
+            with _scoped_model_call(
+                mc_store,
+                trace_id=f"kb:{uuid4().hex[:8]}",
+                session_key=f"kb:{scope}",
+            ):
+                eid, merged = await store.upsert_entity(
+                    scope=scope,
+                    name=name,
+                    card=card,
+                    basis=basis_raw,  # type: ignore[arg-type]
+                    aliases=aliases,
+                    verified=verified,
+                    compute_embedding=verified,
+                    allow_overwrite_manual=(basis_raw == "manual"),
+                )
         except ValueError as exc:
             return _json_err(400, "Bad Request", str(exc))
         ent = await store.get_entity(eid)
@@ -8755,15 +8851,21 @@ def create_webui_app(
             else:
                 return _json_err(400, "Bad Request", "aliases 必须为数组或字符串。")
 
+        mc_store = await _get_model_call_store()
         store = await _get_kb_store()
         try:
-            ent = await store.update_entity(
-                entity_id,
-                name=name,
-                card=card,
-                aliases=aliases,
-                scope=scope,
-            )
+            with _scoped_model_call(
+                mc_store,
+                trace_id=f"kb:{uuid4().hex[:8]}",
+                session_key=f"kb:entity:{entity_id}",
+            ):
+                ent = await store.update_entity(
+                    entity_id,
+                    name=name,
+                    card=card,
+                    aliases=aliases,
+                    scope=scope,
+                )
         except ValueError as exc:
             return _json_err(400, "Bad Request", str(exc))
         if ent is None:
@@ -8776,8 +8878,14 @@ def create_webui_app(
             return denied
         if (csrf_denied := _check_same_origin()) is not None:
             return csrf_denied
+        mc_store = await _get_model_call_store()
         store = await _get_kb_store()
-        ent = await store.verify_entity(entity_id)
+        with _scoped_model_call(
+            mc_store,
+            trace_id=f"kb:{uuid4().hex[:8]}",
+            session_key=f"kb:entity:{entity_id}",
+        ):
+            ent = await store.verify_entity(entity_id)
         if ent is None:
             return _json_err(404, "Not Found", "未找到对应的知识卡片。")
         return jsonify({"entity": ent.to_dict()}), 200

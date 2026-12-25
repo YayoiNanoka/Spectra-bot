@@ -7,7 +7,6 @@ import base64
 import dataclasses
 import io
 import json
-import sqlite3
 import time
 from pathlib import Path
 from typing import Any
@@ -101,55 +100,59 @@ def test_model_call_store_roundtrip_sanitize_prune_badges_and_filters(
 ) -> None:
     db_path = tmp_path / "bot.db"
     store = ModelCallStore(db_path, max_rows=3, prune_every=1)
-    b64 = base64.b64encode(_jpeg()).decode("ascii")
-    cid1 = store.record(
-        _ev(
-            scene="vision_inbound",
-            role_label="vision",
-            trace_id=None,
-            request_payload={
-                "api_key": "sk-secret-123456",
-                "image": f"data:image/jpeg;base64,{b64}",
-            },
-            response_payload={"choices": [{"message": {"content": "cat"}}]},
-            output_text="cat",
-            reasoning_content="saw a cat",
-        )
-    )
-    assert isinstance(cid1, int) and cid1 > 0
-    assert store.attach_trace_id([cid1], "trace-a", "group:100") == 1
-    det = store.get_call_detail(cid1)
-    assert det is not None and det["trace_id"] == "trace-a"
-    assert det["request"]["api_key"] == "[REDACTED]"
-    assert "<omitted base64 image: image/jpeg" in det["request"]["image"]
-    assert det["reasoning_content"] == "saw a cat" and det["output_text"] == "cat"
-
-    cid2 = store.record(
-        _ev(
-            scene="memory_extract",
-            trace_id=None,
-            status="http_error",
-            http_status=500,
-            error_code="http_500",
-            error_body="boom",
-        )
-    )
-    cid3 = store.record(_ev(scene="chat_reply", trace_id="trace-a"))
-    assert cid2 and cid3
-    badges = store.get_badges_by_trace_ids(["trace-a", "missing"])
-    assert [b["id"] for b in badges["trace-a"]] == [cid1, cid3]
-    assert badges["missing"] == [] and "request" not in badges["trace-a"][0]
-    assert [r["id"] for r in store.list_calls(background_only=True)] == [cid2]
-    assert [r["id"] for r in store.list_calls(errors_only=True)] == [cid2]
-    assert [r["id"] for r in store.list_calls(before_id=cid3)] == [cid2, cid1]
-
-    assert store.record(_ev(scene="signature", trace_id=None, session_key="sig"))
-    conn = sqlite3.connect(db_path)
     try:
-        assert conn.execute("SELECT COUNT(*) FROM model_calls").fetchone()[0] == 3
+        b64 = base64.b64encode(_jpeg()).decode("ascii")
+        cid1 = store.record(
+            _ev(
+                scene="vision_inbound",
+                role_label="vision",
+                trace_id=None,
+                request_payload={
+                    "api_key": "sk-secret-123456",
+                    "image": f"data:image/jpeg;base64,{b64}",
+                },
+                response_payload={"choices": [{"message": {"content": "cat"}}]},
+                output_text="cat",
+                reasoning_content="saw a cat",
+            )
+        )
+        assert isinstance(cid1, int) and cid1 > 0
+        assert store.attach_trace_id([cid1], "trace-a", "group:100") == 1
+        det = store.get_call_detail(cid1)
+        assert det is not None and det["trace_id"] == "trace-a"
+        assert det["request"]["api_key"] == "[REDACTED]"
+        assert "<omitted base64 image: image/jpeg" in det["request"]["image"]
+        assert det["reasoning_content"] == "saw a cat" and det["output_text"] == "cat"
+
+        cid2 = store.record(
+            _ev(
+                scene="memory_extract",
+                trace_id=None,
+                status="http_error",
+                http_status=500,
+                error_code="http_500",
+                error_body="boom",
+            )
+        )
+        cid3 = store.record(_ev(scene="chat_reply", trace_id="trace-a"))
+        assert cid2 and cid3
+        badges = store.get_badges_by_trace_ids(["trace-a", "missing"])
+        assert [b["id"] for b in badges["trace-a"]] == [cid1, cid3]
+        assert badges["missing"] == [] and "request" not in badges["trace-a"][0]
+        assert [r["id"] for r in store.list_calls(background_only=True)] == [cid2]
+        assert [r["id"] for r in store.list_calls(errors_only=True)] == [cid2]
+        assert [r["id"] for r in store.list_calls(before_id=cid3)] == [cid2, cid1]
+
+        assert store.record(_ev(scene="signature", trace_id=None, session_key="sig"))
+        # Protected rows (cid2, signature) live in the protected bucket; adding 2 more
+        # normal rows (total 4 > max_rows=3) evicts the oldest normal row (cid1).
+        assert store.record(_ev(scene="director", trace_id="trace-b"))
+        assert store.record(_ev(scene="chat_reply", trace_id="trace-b"))
+        assert store.get_call_detail(cid1) is None
+        assert store.get_call_detail(cid2) is not None
+        assert store.get_call_detail(cid3) is not None
     finally:
-        conn.close()
-    assert store.get_call_detail(cid1) is None
+        store.close()
 
 
 async def test_llm_tool_loop_deepseek_cache_and_error_events() -> None:

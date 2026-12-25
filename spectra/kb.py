@@ -28,16 +28,19 @@ import re
 import time
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
 from urllib.parse import urlparse
+from uuid import uuid4
 
 import aiosqlite
 
 from spectra.config import KBConfig
 from spectra.db import Database
 from spectra.embedding import EmbeddingClient, pack_normalized_vector
+from spectra.model_transport import get_current_trace_id, model_call_scope
 from spectra.vector_index import VectorIndex
 from spectra.web_search import norm
 
@@ -1563,9 +1566,17 @@ class KnowledgeBase:
                 )
         self._invalidate_caches()
         if need_reembed:
-            await self._refresh_entity_embedding_cas(
-                int(entity_id), reembed_name, reembed_card, ts
-            )
+            with ExitStack() as scope_stack:
+                if not get_current_trace_id():
+                    scope_stack.enter_context(
+                        model_call_scope(
+                            trace_id=f"kb:{uuid4().hex[:8]}",
+                            session_key=f"kb:entity:{int(entity_id)}",
+                        )
+                    )
+                await self._refresh_entity_embedding_cas(
+                    int(entity_id), reembed_name, reembed_card, ts
+                )
         return await self.get_entity(int(entity_id))
 
     async def verify_entity(
@@ -1586,7 +1597,17 @@ class KnowledgeBase:
             if ent.embedding is None or (
                 target_tag is not None and ent.embedding_model != target_tag
             ):
-                await self._refresh_entity_embedding_cas(ent.id, ent.name, ent.card, ts)
+                with ExitStack() as scope_stack:
+                    if not get_current_trace_id():
+                        scope_stack.enter_context(
+                            model_call_scope(
+                                trace_id=f"kb:{uuid4().hex[:8]}",
+                                session_key=f"kb:entity:{int(entity_id)}",
+                            )
+                        )
+                    await self._refresh_entity_embedding_cas(
+                        ent.id, ent.name, ent.card, ts
+                    )
                 ent = await self.get_entity(int(entity_id))
         return ent
 
@@ -3533,7 +3554,21 @@ class KBWebDistiller:
         self, *, now: int | None = None
     ) -> KBWebDistillReport:
         """Run one bounded pass of Channel B distillation, refresh, and shadowing."""
+        if not self._kb.config.enabled:
+            return KBWebDistillReport()
         ts = self._now(now)
+
+        with ExitStack() as scope_stack:
+            if not get_current_trace_id():
+                scope_stack.enter_context(
+                    model_call_scope(
+                        trace_id=f"kb:{uuid4().hex[:8]}",
+                        session_key="kb:web_distill",
+                    )
+                )
+            return await self._run_web_distillation_body(ts=ts)
+
+    async def _run_web_distillation_body(self, *, ts: int) -> KBWebDistillReport:
         attempted = 0
         created = 0
         merged = 0
@@ -3543,9 +3578,6 @@ class KBWebDistiller:
         skipped = 0
         failed = 0
         searches_used = [0]
-
-        if not self._kb.config.enabled:
-            return KBWebDistillReport()
 
         # 1. Scan search evidence grouped by (group_id, term_norm), eligible first.
         cand_rows = await self._db.fetchall(

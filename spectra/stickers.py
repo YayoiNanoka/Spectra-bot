@@ -15,9 +15,11 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import httpx
 from PIL import Image, ImageOps
@@ -32,6 +34,7 @@ from spectra.embedding import (
 )
 from spectra.jev import JevClient
 from spectra.llm import ToolSpec
+from spectra.model_transport import get_current_trace_id, model_call_scope
 from spectra.vision import ImageCaptioner
 
 logger = logging.getLogger(__name__)
@@ -1077,78 +1080,82 @@ class StickerStore:
                         batch_updated += 1
             return (batch_updated, batch_failed)
 
-        for pass_idx in range(max_passes):
-            self._reembed_dirty = False
-            now_ts = int(self._time_fn())
-            if pass_idx == 0:
-                rows = await self._db.fetchall(
-                    f"""
-                    SELECT {_SELECT_COLS}
-                    FROM stickers
-                    WHERE enabled = 1
-                      AND (
-                          embedding IS NULL
-                          OR embedding_model IS NULL
-                          OR embedding_model != ?
-                      )
-                    ORDER BY id ASC
-                    """,
-                    (resolved_tag,),
-                )
-            else:
-                # Compensation pass triggered by _reembed_dirty only fills rows
-                # still missing a vector (skipping active leases below); never
-                # hijacks another model's in-flight or completed embedding.
-                rows = await self._db.fetchall(
-                    f"""
-                    SELECT {_SELECT_COLS}
-                    FROM stickers
-                    WHERE enabled = 1
-                      AND embedding IS NULL
-                    ORDER BY id ASC
-                    """
-                )
-            if not rows:
-                break
-
-            batches: list[list[tuple[int, str, bool, str | None]]] = []
-            current: list[tuple[int, str, bool, str | None]] = []
-            for row in rows:
-                rec = _row_to_record(row)
-                if rec.embedding is None and _is_active_pending_lease(
-                    rec.embedding_model, now_ts
-                ):
-                    continue
-                retrieval_text = build_sticker_retrieval_text(rec)
-                if not retrieval_text:
-                    continue
-                old_model = row["embedding_model"]
-                current.append(
-                    (
-                        rec.id,
-                        retrieval_text,
-                        rec.embedding is None,
-                        str(old_model) if old_model is not None else None,
+        with model_call_scope(
+            trace_id=f"reembed:sticker:{uuid4().hex[:8]}",
+            session_key="reembed:sticker",
+        ):
+            for pass_idx in range(max_passes):
+                self._reembed_dirty = False
+                now_ts = int(self._time_fn())
+                if pass_idx == 0:
+                    rows = await self._db.fetchall(
+                        f"""
+                        SELECT {_SELECT_COLS}
+                        FROM stickers
+                        WHERE enabled = 1
+                          AND (
+                              embedding IS NULL
+                              OR embedding_model IS NULL
+                              OR embedding_model != ?
+                          )
+                        ORDER BY id ASC
+                        """,
+                        (resolved_tag,),
                     )
-                )
-                if len(current) >= eff_batch:
+                else:
+                    # Compensation pass triggered by _reembed_dirty only fills rows
+                    # still missing a vector (skipping active leases below); never
+                    # hijacks another model's in-flight or completed embedding.
+                    rows = await self._db.fetchall(
+                        f"""
+                        SELECT {_SELECT_COLS}
+                        FROM stickers
+                        WHERE enabled = 1
+                          AND embedding IS NULL
+                        ORDER BY id ASC
+                        """
+                    )
+                if not rows:
+                    break
+
+                batches: list[list[tuple[int, str, bool, str | None]]] = []
+                current: list[tuple[int, str, bool, str | None]] = []
+                for row in rows:
+                    rec = _row_to_record(row)
+                    if rec.embedding is None and _is_active_pending_lease(
+                        rec.embedding_model, now_ts
+                    ):
+                        continue
+                    retrieval_text = build_sticker_retrieval_text(rec)
+                    if not retrieval_text:
+                        continue
+                    old_model = row["embedding_model"]
+                    current.append(
+                        (
+                            rec.id,
+                            retrieval_text,
+                            rec.embedding is None,
+                            str(old_model) if old_model is not None else None,
+                        )
+                    )
+                    if len(current) >= eff_batch:
+                        batches.append(current)
+                        current = []
+                if current:
                     batches.append(current)
-                    current = []
-            if current:
-                batches.append(current)
-            if not batches:
-                break
+                if not batches:
+                    break
 
-            outcomes = await asyncio.gather(*(_process_batch(b) for b in batches))
-            pass_updated = sum(upd for upd, _ in outcomes)
-            pass_failed = sum(fail for _, fail in outcomes)
-            updated_total += pass_updated
-            failed_total += pass_failed
+                outcomes = await asyncio.gather(*(_process_batch(b) for b in batches))
+                pass_updated = sum(upd for upd, _ in outcomes)
+                pass_failed = sum(fail for _, fail in outcomes)
+                updated_total += pass_updated
+                failed_total += pass_failed
 
-            # Only re-check on pass 0 if a concurrent edit or start_reembed_task
-            # flagged dirty while we were running; avoids looping or overriding CAS.
-            if pass_idx + 1 >= max_passes or not self._reembed_dirty:
-                break
+                # Only re-check on pass 0 if a concurrent edit or start_reembed_task
+                # flagged dirty while we were running; avoids looping or overriding CAS.
+                if pass_idx + 1 >= max_passes or not self._reembed_dirty:
+                    break
 
         if updated_total > 0 or failed_total > 0:
             logger.info(
@@ -1319,31 +1326,39 @@ class StickerStore:
         scenarios = _parse_str_tuple(usage_scenarios or ())
         ocr = (ocr_text or "").strip()
 
-        if use_vlm and not desc and self._captioner is not None:
-            base = (
-                self._config.prompts.tagging_prompt.strip()
-                or DEFAULT_STICKER_TAGGING_PROMPT
-            )
-            prompt = f"{base}\n补充提示：{hint.strip()}" if hint.strip() else base
-            parsed = _parse_tagging_json(
-                await self._captioner.analyze_image_bytes(raw_bytes, prompt=prompt)
-            )
-            if parsed is not None:
-                if not trusted and parsed.get("is_sticker") is False:
-                    return None, "rejected"
-                desc = str(parsed.get("description") or "").strip()
-                tags = _parse_str_tuple(parsed.get("emotion_tags"))
-                scenarios = _parse_str_tuple(parsed.get("usage_scenarios"))
-                ocr = str(parsed.get("ocr_text") or "").strip()
+        with ExitStack() as scope_stack:
+            if not get_current_trace_id():
+                scope_stack.enter_context(
+                    model_call_scope(
+                        trace_id=f"sticker:{uuid4().hex[:8]}",
+                        session_key=scope,
+                    )
+                )
+            if use_vlm and not desc and self._captioner is not None:
+                base = (
+                    self._config.prompts.tagging_prompt.strip()
+                    or DEFAULT_STICKER_TAGGING_PROMPT
+                )
+                prompt = f"{base}\n补充提示：{hint.strip()}" if hint.strip() else base
+                parsed = _parse_tagging_json(
+                    await self._captioner.analyze_image_bytes(raw_bytes, prompt=prompt)
+                )
+                if parsed is not None:
+                    if not trusted and parsed.get("is_sticker") is False:
+                        return None, "rejected"
+                    desc = str(parsed.get("description") or "").strip()
+                    tags = _parse_str_tuple(parsed.get("emotion_tags"))
+                    scenarios = _parse_str_tuple(parsed.get("usage_scenarios"))
+                    ocr = str(parsed.get("ocr_text") or "").strip()
 
-        if not desc and hint.strip():
-            desc = hint.strip()[:60]
+            if not desc and hint.strip():
+                desc = hint.strip()[:60]
 
-        file_path = self._config.storage_dir / f"{digest}{ext}"
-        await asyncio.to_thread(_write_file_atomic, file_path, raw_bytes)
-        emb_blob, emb_model = await self._embed(
-            _join_retrieval_text(desc, tags, scenarios, ocr)
-        )
+            file_path = self._config.storage_dir / f"{digest}{ext}"
+            await asyncio.to_thread(_write_file_atomic, file_path, raw_bytes)
+            emb_blob, emb_model = await self._embed(
+                _join_retrieval_text(desc, tags, scenarios, ocr)
+            )
         ts = int(now if now is not None else self._time_fn())
         res = await self._db.execute(
             "INSERT OR IGNORE INTO stickers ("
@@ -2380,7 +2395,7 @@ class StickerStore:
           - If available pool size ``<= STICKER_FULL_JEV_THRESHOLD`` (48),
             skips vector search and sends the entire available pool directly to
             a single Jev Choice call.
-          - Otherwise runs wide recall (``top_k=max(16, recall_top_k)``) and
+          - Otherwise runs wide recall (``top_k=recall_top_k``, default 24) and
             passes those candidates to a single Jev Choice call.
           - On Jev degradation / ``none`` / missing ``jev_client``, safely
             returns no sticker instead of blindly picking Top-1.
@@ -2404,7 +2419,7 @@ class StickerStore:
 
         chosen: list[StickerRecord] = []
         seen_shas: set[str] = set()
-        wide_top_k = max(16, self._config.recall_top_k)
+        wide_top_k = max(1, self._config.recall_top_k)
 
         for query in queries:
             if len(chosen) >= cap:

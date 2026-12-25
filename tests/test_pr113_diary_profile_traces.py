@@ -478,11 +478,11 @@ def test_dual_bucket_pruning_and_background_only_compat(tmp_path: Path) -> None:
                 session_key="group:1001",
             )
         )
-        # Flood with 8 high-frequency non-protected calls
+        # Flood with 8 high-frequency normal calls
         normal_ids = [
             store.record(
                 _ev(
-                    scene="embedding_memory" if i % 2 == 0 else "director",
+                    scene="chat_reply" if i % 2 == 0 else "director",
                     trace_id=f"tr-live-{i}",
                     session_key="group:1001",
                 )

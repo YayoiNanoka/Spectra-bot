@@ -340,7 +340,7 @@
     "enabled": true,
     "storage_dir": "data/stickers",
     "send_probability": 1.0,
-    "recall_top_k": 16,
+    "recall_top_k": 24,
     "min_similarity": 0.2,
     "cooldown_seconds": 600,
     "cooldown_min_factor": 0.25,

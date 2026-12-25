@@ -37,7 +37,11 @@ from spectra.jev import JevClient
 from spectra.llm import LLMClient, ToolSpec
 from spectra.memory import MemoryStore, build_recall_memory_tool
 from spectra.messages import MessageStore
-from spectra.model_transport import model_call_scope
+from spectra.model_transport import (
+    collect_config_secrets,
+    model_call_scope,
+    sanitize_error_body,
+)
 from spectra.napcat import (
     NapCatAdapter,
     OutboundSticker,
@@ -553,10 +557,12 @@ class ProactiveChatScheduler:
         now_ts: int,
         local_dt: datetime,
     ) -> bool:
-        with model_call_scope(trace_id=None, session_key=f"private:{uid}"):
-            return await self._trigger_for_user_body(
-                uid, state=state, now_ts=now_ts, local_dt=local_dt
-            )
+        return await self._trigger_for_user_body(
+            uid,
+            state=state,
+            now_ts=now_ts,
+            local_dt=local_dt,
+        )
 
     async def _trigger_for_user_body(
         self,
@@ -570,12 +576,43 @@ class ProactiveChatScheduler:
         use_owner_channel = is_owner and self._owner_channel is not None
         if not use_owner_channel and self._adapter is None:
             return False
+        resolved_trace_id = new_trace_id()
         session_key = f"private:{uid}"
         persona = await self._persona_store.resolve_effective_persona(
             group_id=None,
             user_id=uid,
             default_persona_id=self._config.session.default_persona_id,
         )
+        with model_call_scope(
+            trace_id=resolved_trace_id,
+            session_key=session_key,
+            persona_id=persona.persona_id,
+        ):
+            return await self._trigger_for_user_with_persona(
+                uid,
+                state=state,
+                now_ts=now_ts,
+                local_dt=local_dt,
+                session_key=session_key,
+                persona=persona,
+                is_owner=is_owner,
+                use_owner_channel=use_owner_channel,
+                trace_id=resolved_trace_id,
+            )
+
+    async def _trigger_for_user_with_persona(
+        self,
+        uid: str,
+        *,
+        state: ProactiveStateRecord,
+        now_ts: int,
+        local_dt: datetime,
+        session_key: str,
+        persona: Any,
+        is_owner: bool,
+        use_owner_channel: bool,
+        trace_id: str,
+    ) -> bool:
         effective_system_prompt = render_bot_identity_placeholders(
             persona.system_prompt,
             bot_name=self._config.napcat.bot_name,
@@ -778,182 +815,43 @@ class ProactiveChatScheduler:
             and getattr(speaker_client, "config", None) is not None
             else self._config.llm.model
         )
-        result = await speaker_client.run_tool_loop(
-            context_messages,
-            tools=turn_tools,
-            effort="default",
-            session_key=session_key,
-            scene="proactive",
-        )
-        if getattr(result, "model", ""):
-            proactive_llm_model = result.model
-        llm_latency_ms = max(0.0, (time.monotonic() - llm_started) * 1000.0)
-        tool_steps = extract_tool_steps(
-            result.messages,
-            start_index=len(context_messages),
-        )
-        tool_names = [
-            str(fn.get("name"))
-            for step in tool_steps
-            if step.get("role") == "assistant"
-            for call in (step.get("tool_calls") or [])
-            if isinstance(call, dict)
-            and isinstance(fn := call.get("function"), dict)
-            and fn.get("name")
-        ]
-
-        raw_reply = clean_assistant_text(result.content)
+        llm_latency_ms = 0.0
+        result_steps = 0
+        input_other_tokens = 0
+        input_cached_tokens = 0
+        output_tokens = 0
+        tool_steps: list[dict[str, Any]] = []
+        tool_names: list[str] = []
+        raw_reply = ""
+        reply_text = ""
         sticker_queries: list[str] = []
-        if self._config.stickers.enabled and raw_reply:
-            reply_text, sticker_queries = extract_sticker_queries(
-                raw_reply,
-                max_queries=self._config.stickers.max_stickers_per_turn,
-            )
-        else:
-            reply_text = raw_reply
-        reply_text = sanitize_outbound_reply_text(reply_text)
-
         resolved_stickers: list[StickerRecord] = []
         outbound_stickers: list[OutboundSticker] = []
         sticker_load_failed_ids: list[int] = []
         sent_sticker_ids: list[int] = []
         failed_sticker_ids: list[int] = []
         sticker_debug: list[dict[str, Any]] = []
-        if (
-            sticker_queries
-            and self._config.stickers.enabled
-            and self._sticker_store is not None
-        ):
-            prob_hit = (not reply_text) or (
-                self._rand_fn() < self._config.stickers.send_probability
-            )
-            if prob_hit:
-                recent_rows = await self._message_store.get_private_messages(
-                    uid,
-                    limit=4,
-                    include_dry_run=dry_run,
-                )
-                resolved_stickers = (
-                    await self._sticker_store.resolve_stickers_for_queries(
-                        sticker_queries,
-                        group_id=None,
-                        user_id=uid,
-                        jev_client=self._jev_client,
-                        reply_text=reply_text,
-                        recent_messages=[r.content for r in recent_rows],
-                        debug_out=sticker_debug
-                        if self._config.trace.capture_payloads
-                        else None,
-                    )
-                )
-                for rec in resolved_stickers:
-                    uri = await asyncio.to_thread(
-                        load_sticker_base64_uri,
-                        rec,
-                        storage_dir=self._config.stickers.storage_dir,
-                    )
-                    if uri is not None:
-                        outbound_stickers.append(
-                            OutboundSticker(
-                                file_uri=uri,
-                                description=rec.description,
-                                sticker_id=rec.id,
-                            )
-                        )
-                    else:
-                        sticker_load_failed_ids.append(rec.id)
+        trace_written = False
 
-        pre_send = await self.get_state(uid)
-        if pre_send is not None and pre_send.last_user_msg_at > state.last_user_msg_at:
-            logger.info(
-                "Aborting proactive send for %s: "
-                "user activity advanced during generation.",
-                uid,
+        async def _write_proactive_trace(
+            *,
+            reply_sent_flag: bool,
+            msg_db_id: int | None,
+            error_text: str = "",
+        ) -> None:
+            nonlocal trace_written
+            trace_written = True
+            safe_error = (
+                sanitize_error_body(
+                    error_text,
+                    secrets=collect_config_secrets(self._config, speaker_client),
+                    max_len=500,
+                )
+                if error_text
+                else ""
             )
-            return False
-
-        reply_db_id: int | None = None
-        reply_sent = False
-        if not reply_text and not outbound_stickers:
-            if poke_sent_targets:
-                reply_db_id = await self._message_store.append_message(
-                    group_id=None,
-                    user_id=uid,
-                    sender_name=self._config.napcat.bot_name,
-                    role="assistant",
-                    content=POKE_OUTBOUND_ACTION_TEXT,
-                    created_at=now_ts,
-                    is_dry_run=dry_run,
-                )
-                await self._session_store.record_proactive_turn(
-                    session_key,
-                    message_id=reply_db_id,
-                    now=now_ts,
-                    consolidator_enqueue=self._consolidator_enqueue,
-                )
-                reply_sent = True
-        else:
-            if use_owner_channel and self._owner_channel is not None:
-                delivery = await self._owner_channel.send_direct(
-                    OwnerOutboundMessage(
-                        kind="proactive_checkin",
-                        text=reply_text,
-                        stickers=tuple(outbound_stickers),
-                        persist_to_history=True,
-                        sync_session=False,
-                        record_trace=False,
-                        metadata={
-                            "source": "proactive",
-                            "unanswered_count": state.unanswered_count,
-                        },
-                    )
-                )
-                sent_sticker_ids = (
-                    list(delivery.sent_sticker_ids) if delivery.ok else []
-                )
-                failed_sticker_ids = [
-                    *sticker_load_failed_ids,
-                    *list(delivery.failed_sticker_ids),
-                ]
-                if not delivery.ok:
-                    return False
-                reply_db_id = delivery.message_db_id
-            else:
-                assert self._adapter is not None
-                send_res = await send_reply_with_result(
-                    self._adapter,
-                    reply_text,
-                    stickers=outbound_stickers,
-                    group_id=None,
-                    user_id=uid,
-                )
-                sent_sticker_ids = list(send_res.sent_sticker_ids)
-                failed_sticker_ids = [
-                    *sticker_load_failed_ids,
-                    *list(send_res.failed_sticker_ids),
-                ]
-                if not send_res.delivered:
-                    return False
-                reply_db_id = send_res.message_db_id
-            if not dry_run and sent_sticker_ids and self._sticker_store is not None:
-                try:
-                    await self._sticker_store.record_used(sent_sticker_ids)
-                except asyncio.CancelledError:
-                    raise
-                except Exception:
-                    logger.warning(
-                        "Failed to record sticker usage after proactive delivery.",
-                        exc_info=True,
-                    )
-            await self._session_store.record_proactive_turn(
-                session_key,
-                message_id=reply_db_id,
-                now=now_ts,
-                consolidator_enqueue=self._consolidator_enqueue,
-            )
-            reply_sent = True
-
-        if self._trace_logger is not None or self._trace_payload_store is not None:
+            if self._trace_logger is None and self._trace_payload_store is None:
+                return
             capture = bool(
                 self._config.trace.capture_payloads
                 and self._trace_payload_store is not None
@@ -974,20 +872,21 @@ class ProactiveChatScheduler:
                 effort="default",
                 decision_latency_ms=0.0,
                 llm_model=proactive_llm_model,
-                steps=result.steps,
+                steps=result_steps,
                 tool_calls=tool_names,
-                input_other_tokens=result.usage.input_other,
-                input_cached_tokens=result.usage.input_cached,
-                output_tokens=result.usage.output,
+                input_other_tokens=input_other_tokens,
+                input_cached_tokens=input_cached_tokens,
+                output_tokens=output_tokens,
                 reply_chars=len(reply_text),
-                reply_sent=reply_sent,
+                reply_sent=reply_sent_flag,
                 llm_latency_ms=round(llm_latency_ms, 3),
                 total_latency_ms=round(
                     max(0.0, (time.monotonic() - started) * 1000.0), 3
                 ),
+                error=safe_error,
                 dry_run=dry_run,
-                trace_id=new_trace_id(),
-                reply_db_id=reply_db_id,
+                trace_id=trace_id,
+                reply_db_id=msg_db_id,
                 persona_id=persona.persona_id,
                 has_payload=capture,
                 source="proactive",
@@ -1010,13 +909,13 @@ class ProactiveChatScheduler:
                         "model": proactive_llm_model,
                         "model_preset_id": model_preset_id,
                         "effort": "default",
-                        "steps": result.steps,
+                        "steps": result_steps,
                         "llm_latency_ms": round(llm_latency_ms, 3),
-                        "input_other_tokens": result.usage.input_other,
-                        "input_cached_tokens": result.usage.input_cached,
-                        "output_tokens": result.usage.output,
+                        "input_other_tokens": input_other_tokens,
+                        "input_cached_tokens": input_cached_tokens,
+                        "output_tokens": output_tokens,
                         "cache_hit_rate": compute_cache_hit_rate(
-                            result.usage.input_other, result.usage.input_cached
+                            input_other_tokens, input_cached_tokens
                         ),
                         "tool_steps": tool_steps,
                         "raw_reply": raw_reply,
@@ -1025,7 +924,7 @@ class ProactiveChatScheduler:
                     "delivery": {
                         "dry_run": dry_run,
                         "model_preset_id": model_preset_id,
-                        "reply_db_id": reply_db_id,
+                        "reply_db_id": msg_db_id,
                         "sticker_queries": sticker_queries,
                         "sticker_debug": sticker_debug,
                         "stickers_sent": [
@@ -1047,7 +946,7 @@ class ProactiveChatScheduler:
                             if r.id in failed_sticker_ids
                         ],
                         "poke_sent_targets": poke_sent_targets,
-                        "error": None,
+                        "error": safe_error or None,
                     },
                 }
                 try:
@@ -1061,7 +960,231 @@ class ProactiveChatScheduler:
                     logger.warning(
                         "Failed to save proactive trace payload.", exc_info=True
                     )
-        return reply_sent
+
+        reply_db_id: int | None = None
+        reply_sent = False
+        delivered_text = False
+        try:
+            result = await speaker_client.run_tool_loop(
+                context_messages,
+                tools=turn_tools,
+                effort="default",
+                session_key=session_key,
+                scene="proactive",
+            )
+            if getattr(result, "model", ""):
+                proactive_llm_model = result.model
+            llm_latency_ms = max(0.0, (time.monotonic() - llm_started) * 1000.0)
+            result_steps = result.steps
+            input_other_tokens = result.usage.input_other
+            input_cached_tokens = result.usage.input_cached
+            output_tokens = result.usage.output
+            tool_steps = extract_tool_steps(
+                result.messages,
+                start_index=len(context_messages),
+            )
+            tool_names = [
+                str(fn.get("name"))
+                for step in tool_steps
+                if step.get("role") == "assistant"
+                for call in (step.get("tool_calls") or [])
+                if isinstance(call, dict)
+                and isinstance(fn := call.get("function"), dict)
+                and fn.get("name")
+            ]
+
+            raw_reply = clean_assistant_text(result.content)
+            if self._config.stickers.enabled and raw_reply:
+                reply_text, sticker_queries = extract_sticker_queries(
+                    raw_reply,
+                    max_queries=self._config.stickers.max_stickers_per_turn,
+                )
+            else:
+                reply_text = raw_reply
+            reply_text = sanitize_outbound_reply_text(reply_text)
+
+            if (
+                sticker_queries
+                and self._config.stickers.enabled
+                and self._sticker_store is not None
+            ):
+                prob_hit = (not reply_text) or (
+                    self._rand_fn() < self._config.stickers.send_probability
+                )
+                if prob_hit:
+                    recent_rows = await self._message_store.get_private_messages(
+                        uid,
+                        limit=4,
+                        include_dry_run=dry_run,
+                    )
+                    resolved_stickers = (
+                        await self._sticker_store.resolve_stickers_for_queries(
+                            sticker_queries,
+                            group_id=None,
+                            user_id=uid,
+                            jev_client=self._jev_client,
+                            reply_text=reply_text,
+                            recent_messages=[r.content for r in recent_rows],
+                            debug_out=sticker_debug
+                            if self._config.trace.capture_payloads
+                            else None,
+                        )
+                    )
+                    for rec in resolved_stickers:
+                        uri = await asyncio.to_thread(
+                            load_sticker_base64_uri,
+                            rec,
+                            storage_dir=self._config.stickers.storage_dir,
+                        )
+                        if uri is not None:
+                            outbound_stickers.append(
+                                OutboundSticker(
+                                    file_uri=uri,
+                                    description=rec.description,
+                                    sticker_id=rec.id,
+                                )
+                            )
+                        else:
+                            sticker_load_failed_ids.append(rec.id)
+
+            failed_sticker_ids = list(sticker_load_failed_ids)
+
+            pre_send = await self.get_state(uid)
+            if (
+                pre_send is not None
+                and pre_send.last_user_msg_at > state.last_user_msg_at
+            ):
+                logger.info(
+                    "Aborting proactive send for %s: "
+                    "user activity advanced during generation.",
+                    uid,
+                )
+                await _write_proactive_trace(
+                    reply_sent_flag=False,
+                    msg_db_id=None,
+                    error_text="aborted:user_activity_advanced",
+                )
+                return False
+
+            if not reply_text and not outbound_stickers:
+                if poke_sent_targets:
+                    reply_db_id = await self._message_store.append_message(
+                        group_id=None,
+                        user_id=uid,
+                        sender_name=self._config.napcat.bot_name,
+                        role="assistant",
+                        content=POKE_OUTBOUND_ACTION_TEXT,
+                        created_at=now_ts,
+                        is_dry_run=dry_run,
+                    )
+                    await self._session_store.record_proactive_turn(
+                        session_key,
+                        message_id=reply_db_id,
+                        now=now_ts,
+                        consolidator_enqueue=self._consolidator_enqueue,
+                    )
+                    reply_sent = True
+            else:
+                if use_owner_channel and self._owner_channel is not None:
+                    delivery = await self._owner_channel.send_direct(
+                        OwnerOutboundMessage(
+                            kind="proactive_checkin",
+                            text=reply_text,
+                            stickers=tuple(outbound_stickers),
+                            persist_to_history=True,
+                            sync_session=False,
+                            record_trace=False,
+                            metadata={
+                                "source": "proactive",
+                                "unanswered_count": state.unanswered_count,
+                            },
+                        )
+                    )
+                    sent_sticker_ids = (
+                        list(delivery.sent_sticker_ids) if delivery.ok else []
+                    )
+                    failed_sticker_ids = [
+                        *sticker_load_failed_ids,
+                        *list(delivery.failed_sticker_ids),
+                    ]
+                    if not delivery.ok:
+                        await _write_proactive_trace(
+                            reply_sent_flag=False,
+                            msg_db_id=None,
+                            error_text=delivery.error
+                            or "owner_channel_delivery_failed",
+                        )
+                        return False
+                    reply_db_id = delivery.message_db_id
+                    delivered_text = True
+                else:
+                    assert self._adapter is not None
+                    send_res = await send_reply_with_result(
+                        self._adapter,
+                        reply_text,
+                        stickers=outbound_stickers,
+                        group_id=None,
+                        user_id=uid,
+                    )
+                    sent_sticker_ids = list(send_res.sent_sticker_ids)
+                    failed_sticker_ids = [
+                        *sticker_load_failed_ids,
+                        *list(send_res.failed_sticker_ids),
+                    ]
+                    if not send_res.delivered:
+                        await _write_proactive_trace(
+                            reply_sent_flag=False,
+                            msg_db_id=None,
+                            error_text="adapter_delivery_failed",
+                        )
+                        return False
+                    reply_db_id = send_res.message_db_id
+                    delivered_text = bool(send_res.sent_text or send_res.delivered)
+                if not dry_run and sent_sticker_ids and self._sticker_store is not None:
+                    try:
+                        await self._sticker_store.record_used(sent_sticker_ids)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        logger.warning(
+                            "Failed to record sticker usage after proactive delivery.",
+                            exc_info=True,
+                        )
+                await self._session_store.record_proactive_turn(
+                    session_key,
+                    message_id=reply_db_id,
+                    now=now_ts,
+                    consolidator_enqueue=self._consolidator_enqueue,
+                )
+                reply_sent = True
+
+            await _write_proactive_trace(
+                reply_sent_flag=reply_sent,
+                msg_db_id=reply_db_id,
+            )
+            return reply_sent
+        except Exception as exc:
+            if not trace_written:
+                err_msg = f"{type(exc).__name__}: {exc}"
+                partial = bool(
+                    reply_sent
+                    or delivered_text
+                    or sent_sticker_ids
+                    or poke_sent_targets
+                    or getattr(exc, "partial_sent", False)
+                )
+                try:
+                    await _write_proactive_trace(
+                        reply_sent_flag=partial,
+                        msg_db_id=reply_db_id,
+                        error_text=err_msg,
+                    )
+                except Exception:
+                    logger.warning(
+                        "Failed to write error trace entry for proactive turn.",
+                        exc_info=True,
+                    )
+            raise
 
     def start(self) -> None:
         """Start the periodic background scheduling task if not already running."""

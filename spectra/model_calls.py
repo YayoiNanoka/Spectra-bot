@@ -60,7 +60,8 @@ _INSERT_AUTO_SQL = (
 )
 _DEFAULT_QUEUE_MAXSIZE = 2048
 _DEFAULT_BUSY_TIMEOUT_MS = 2000
-_DEFAULT_PROTECTED_MAX_ROWS = 1000
+_DEFAULT_PROTECTED_MAX_ROWS = 2000
+_DEFAULT_EMBEDDING_MAX_ROWS = 2000
 _CLOSE_JOIN_TIMEOUT_SEC = 5.0
 _FLUSH_TIMEOUT_SEC = 2.5
 _STOP_SENTINEL = object()
@@ -69,18 +70,40 @@ PROTECTED_BACKGROUND_SCENES: frozenset[str] = frozenset(
         "diary_session",
         "diary_summary",
         "jev_diary",
-        "jev_sticker_collect",
         "signature",
         "profile_observe",
         "profile_synthesis",
         "profile_compress",
         "memory_extract",
+        "critic_gate",
+        "owner_notify",
+        "bedtime_goodnight",
+        "proactive",
+        "jev_sticker",
+        "jev_sticker_collect",
         "sticker_ai_edit",
         "sticker_ai_edit_vision",
+        "vision_sticker",
+        "embedding_sticker",
+        "embedding_sticker_reembed",
+        "kb_web_distill",
+        "kb_public_ref_fallback",
+        "kb_same_referent",
+        "embedding_kb",
+        "detective_extract",
+        "detective_verify",
+        "preset_test",
     }
 )
+EMBEDDING_BUCKET_SCENES: frozenset[str] = frozenset({"embedding_memory"})
 _PROTECTED_SCENES_TUPLE: tuple[str, ...] = tuple(sorted(PROTECTED_BACKGROUND_SCENES))
 _PROTECTED_SCENES_PH: str = ",".join("?" for _ in _PROTECTED_SCENES_TUPLE)
+_EMBEDDING_SCENES_TUPLE: tuple[str, ...] = tuple(sorted(EMBEDDING_BUCKET_SCENES))
+_EMBEDDING_SCENES_PH: str = ",".join("?" for _ in _EMBEDDING_SCENES_TUPLE)
+_NON_NORMAL_SCENES_TUPLE: tuple[str, ...] = tuple(
+    sorted(PROTECTED_BACKGROUND_SCENES | EMBEDDING_BUCKET_SCENES)
+)
+_NON_NORMAL_SCENES_PH: str = ",".join("?" for _ in _NON_NORMAL_SCENES_TUPLE)
 _PROFILE_TRACE_SCENES: tuple[str, ...] = (
     "profile_synthesis",
     "profile_compress",
@@ -92,8 +115,13 @@ BACKGROUND_TRACE_PREFIXES: tuple[str, ...] = (
     "diary:",
     "profile:",
     "memory:",
-    "sticker_ai:",
+    "kb:",
+    "detective:",
+    "reembed:",
+    "sticker:",
     "sticker_collect:",
+    "sticker_ai:",
+    "preset_test:",
 )
 _LEGACY_DIARY_WINDOW_SEC = 600.0
 _CAPTURED_CALL_IDS_VAR: ContextVar[list[int] | None] = ContextVar(
@@ -213,8 +241,9 @@ class ModelCallStore:
         self,
         db_path: str | Path,
         *,
-        max_rows: int = 5000,
+        max_rows: int = 8000,
         protected_max_rows: int | None = None,
+        embedding_max_rows: int | None = None,
         prune_every: int = 50,
         queue_maxsize: int = _DEFAULT_QUEUE_MAXSIZE,
         busy_timeout_ms: int = _DEFAULT_BUSY_TIMEOUT_MS,
@@ -232,11 +261,15 @@ class ModelCallStore:
             else None
         )
         self._max_rows = int(max_rows)
-        self._protected_max_rows_explicit = protected_max_rows is not None
         self._protected_max_rows = (
             max(0, int(protected_max_rows))
             if protected_max_rows is not None
             else _DEFAULT_PROTECTED_MAX_ROWS
+        )
+        self._embedding_max_rows = (
+            max(0, int(embedding_max_rows))
+            if embedding_max_rows is not None
+            else _DEFAULT_EMBEDDING_MAX_ROWS
         )
         self._prune_every = max(1, int(prune_every))
         self._queue_maxsize = max(1, int(queue_maxsize))
@@ -534,7 +567,7 @@ class ModelCallStore:
             conn.commit()
 
     def _prune_rows(self, conn: sqlite3.Connection) -> None:
-        """Prune normal and protected background rows using dual-bucket retention."""
+        """Prune protected, embedding_memory, and normal rows in 3 buckets."""
         protected_cnt = int(
             conn.execute(
                 "SELECT COUNT(*) FROM model_calls "
@@ -542,18 +575,7 @@ class ModelCallStore:
                 _PROTECTED_SCENES_TUPLE,
             ).fetchone()[0]
         )
-        if (
-            self._protected_max_rows_explicit
-            or self._max_rows >= self._protected_max_rows
-        ):
-            protected_cap = self._protected_max_rows
-            normal_cap = self._max_rows
-        else:
-            protected_cap = self._max_rows
-            remaining_protected = min(protected_cnt, protected_cap)
-            normal_cap = max(0, self._max_rows - remaining_protected)
-
-        if (p_excess := protected_cnt - protected_cap) > 0:
+        if (p_excess := protected_cnt - self._protected_max_rows) > 0:
             conn.execute(
                 "DELETE FROM model_calls WHERE id IN ("
                 f"SELECT id FROM model_calls WHERE scene IN ({_PROTECTED_SCENES_PH}) "
@@ -561,20 +583,36 @@ class ModelCallStore:
                 (*_PROTECTED_SCENES_TUPLE, p_excess),
             )
 
-        normal_cnt = int(
+        embedding_cnt = int(
             conn.execute(
                 "SELECT COUNT(*) FROM model_calls "
-                f"WHERE scene NOT IN ({_PROTECTED_SCENES_PH})",
-                _PROTECTED_SCENES_TUPLE,
+                f"WHERE scene IN ({_EMBEDDING_SCENES_PH})",
+                _EMBEDDING_SCENES_TUPLE,
             ).fetchone()[0]
         )
-        if (n_excess := normal_cnt - normal_cap) > 0:
+        if (e_excess := embedding_cnt - self._embedding_max_rows) > 0:
             conn.execute(
                 "DELETE FROM model_calls WHERE id IN ("
                 "SELECT id FROM model_calls "
-                f"WHERE scene NOT IN ({_PROTECTED_SCENES_PH}) "
+                f"WHERE scene IN ({_EMBEDDING_SCENES_PH}) "
                 "ORDER BY id ASC LIMIT ?)",
-                (*_PROTECTED_SCENES_TUPLE, n_excess),
+                (*_EMBEDDING_SCENES_TUPLE, e_excess),
+            )
+
+        normal_cnt = int(
+            conn.execute(
+                "SELECT COUNT(*) FROM model_calls "
+                f"WHERE scene NOT IN ({_NON_NORMAL_SCENES_PH})",
+                _NON_NORMAL_SCENES_TUPLE,
+            ).fetchone()[0]
+        )
+        if (n_excess := normal_cnt - self._max_rows) > 0:
+            conn.execute(
+                "DELETE FROM model_calls WHERE id IN ("
+                "SELECT id FROM model_calls "
+                f"WHERE scene NOT IN ({_NON_NORMAL_SCENES_PH}) "
+                "ORDER BY id ASC LIMIT ?)",
+                (*_NON_NORMAL_SCENES_TUPLE, n_excess),
             )
 
     def _exec_attach(self, ids: list[int], tid: str, sk: str | None) -> int:
@@ -753,15 +791,12 @@ class ModelCallStore:
                 clauses.append(f"{col} = ?")
                 params.append(val.strip())
         if background_only:
-            like_clauses = " OR ".join(
-                r"trace_id LIKE ? ESCAPE '\'" for _ in BACKGROUND_TRACE_PREFIXES
+            prefix_clauses = " OR ".join(
+                "substr(trace_id, 1, ?) = ?" for _ in BACKGROUND_TRACE_PREFIXES
             )
-            clauses.append(f"(trace_id IS NULL OR trace_id = '' OR {like_clauses})")
+            clauses.append(f"(trace_id IS NULL OR trace_id = '' OR {prefix_clauses})")
             for prefix in BACKGROUND_TRACE_PREFIXES:
-                escaped = (
-                    prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-                )
-                params.append(f"{escaped}%")
+                params.extend((len(prefix), prefix))
         if errors_only:
             clauses.append("status != 'ok'")
         if before_id is not None:

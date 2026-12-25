@@ -8,6 +8,7 @@ import inspect
 import json
 import logging
 import re
+import threading
 import time
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -85,10 +86,6 @@ def _get(obj: Any, key: str) -> Any:
     return None
 
 
-def _first_int(*vals: Any) -> int:
-    return next((n for v in vals if (n := _non_neg_int(v)) is not None), 0)
-
-
 def _first_pos_int(*vals: Any) -> int:
     return next((n for v in vals if (n := _non_neg_int(v)) is not None and n > 0), 0)
 
@@ -106,10 +103,10 @@ def parse_token_usage(usage_obj: Any) -> TokenUsage:
     """Parse token usage from a provider dict or SDK/slotted usage object."""
     if usage_obj is None or isinstance(usage_obj, _PRIMITIVE_NON_USAGE):
         return TokenUsage()
-    in_tok = _first_int(
+    in_tok = _first_pos_int(
         _get(usage_obj, "input_tokens"), _get(usage_obj, "prompt_tokens")
     )
-    out_tok = _first_int(
+    out_tok = _first_pos_int(
         _get(usage_obj, "output_tokens"), _get(usage_obj, "completion_tokens")
     )
     ptd = _get(usage_obj, "prompt_tokens_details")
@@ -168,6 +165,60 @@ def sanitize_text_for_trace(
     if max_str_len > 0 and len(cleaned) > max_str_len:
         return f"{cleaned[:max_str_len]}... <truncated, original_len={len(cleaned)}>"
     return cleaned
+
+
+def collect_config_secrets(config: Any, *extra_clients: Any) -> tuple[str, ...]:
+    """Collect configured non-empty secret strings for error sanitization."""
+    secrets: list[str] = []
+    seen: set[str] = set()
+    secret_attrs = (
+        "api_key",
+        "detective_api_key",
+        "access_token",
+        "webui_token",
+        "auth_token",
+        "bot_token",
+        "telegram_bot_token",
+        "webhook_secret",
+        "secret",
+    )
+
+    def _add(val: Any) -> None:
+        if isinstance(val, str):
+            s = val.strip()
+            if s and s not in seen:
+                seen.add(s)
+                secrets.append(s)
+
+    def _scan_obj(obj: Any) -> None:
+        if obj is None:
+            return
+        for attr in secret_attrs:
+            _add(getattr(obj, attr, None))
+
+    if config is not None:
+        _scan_obj(config)
+        for sub_name in (
+            "llm",
+            "vision",
+            "embedding",
+            "jev",
+            "director",
+            "napcat",
+            "webui",
+            "owner_channel",
+        ):
+            sub = getattr(config, sub_name, None)
+            _scan_obj(sub)
+            presets = getattr(sub, "presets", None)
+            if isinstance(presets, Mapping):
+                for p in presets.values():
+                    _scan_obj(p)
+    for client in extra_clients:
+        if client is not None:
+            _scan_obj(getattr(client, "config", None))
+            _scan_obj(getattr(client, "_config", None))
+    return tuple(secrets)
 
 
 def sanitize_error_body(
@@ -318,12 +369,64 @@ def get_current_trace_id() -> str | None:
     return _TRACE_ID_VAR.get()
 
 
+_OBSERVER_LOCK = threading.Lock()
+_OBSERVER_STACK: list[tuple[int, ModelCallObserver]] = []
+_EXTERNAL_BASE_OBSERVER: ModelCallObserver | None = None
+_OBSERVER_NEXT_TOKEN = 0
+
+
 def set_global_model_call_observer(
     cb: ModelCallObserver | None,
 ) -> ModelCallObserver | None:
+    global _GLOBAL_OBSERVER, _EXTERNAL_BASE_OBSERVER
+    with _OBSERVER_LOCK:
+        prev = _GLOBAL_OBSERVER
+        _GLOBAL_OBSERVER = cb
+        if cb is None:
+            _EXTERNAL_BASE_OBSERVER = None
+            _OBSERVER_STACK.clear()
+        elif not _OBSERVER_STACK:
+            _EXTERNAL_BASE_OBSERVER = cb
+        return prev
+
+
+def register_global_model_call_observer(
+    cb: ModelCallObserver,
+    *,
+    only_if_empty: bool = False,
+) -> int | None:
+    """Register a global observer and return an ownership token for safe removal."""
+    global _GLOBAL_OBSERVER, _EXTERNAL_BASE_OBSERVER, _OBSERVER_NEXT_TOKEN
+    with _OBSERVER_LOCK:
+        if only_if_empty and _GLOBAL_OBSERVER is not None:
+            return None
+        if not _OBSERVER_STACK:
+            _EXTERNAL_BASE_OBSERVER = _GLOBAL_OBSERVER
+        _OBSERVER_NEXT_TOKEN += 1
+        token = _OBSERVER_NEXT_TOKEN
+        _OBSERVER_STACK.append((token, cb))
+        _GLOBAL_OBSERVER = cb
+        return token
+
+
+def unregister_global_model_call_observer(token: int | None) -> bool:
+    """Unregister a previously registered observer without restoring closed ones."""
     global _GLOBAL_OBSERVER
-    prev, _GLOBAL_OBSERVER = _GLOBAL_OBSERVER, cb
-    return prev
+    if token is None:
+        return False
+    with _OBSERVER_LOCK:
+        idx = next(
+            (i for i, (t, _) in enumerate(_OBSERVER_STACK) if t == token),
+            None,
+        )
+        if idx is None:
+            return False
+        _, removed_cb = _OBSERVER_STACK.pop(idx)
+        if _GLOBAL_OBSERVER is removed_cb:
+            _GLOBAL_OBSERVER = (
+                _OBSERVER_STACK[-1][1] if _OBSERVER_STACK else _EXTERNAL_BASE_OBSERVER
+            )
+        return True
 
 
 def get_global_model_call_observer() -> ModelCallObserver | None:
@@ -383,6 +486,15 @@ async def _dispatch_observer(observer: ModelCallSink, event: ModelCallEvent) -> 
         )
 
 
+def _observer_dedup_key(observer: ModelCallSink) -> Any:
+    """Return a hashable identity key for deduplicating equivalent sinks."""
+    self_obj = getattr(observer, "__self__", None)
+    func_obj = getattr(observer, "__func__", None)
+    if self_obj is not None and func_obj is not None:
+        return ("bound", id(self_obj), func_obj)
+    return ("obj", id(observer))
+
+
 async def emit_model_call(event: ModelCallEvent) -> None:
     tid = event.trace_id if event.trace_id is not None else _TRACE_ID_VAR.get()
     skey = (
@@ -393,10 +505,18 @@ async def emit_model_call(event: ModelCallEvent) -> None:
         if (tid != event.trace_id or skey != event.session_key)
         else event
     )
-    for sink in _EVENT_SINKS_VAR.get():
-        await _dispatch_observer(sink, ev)
-    if _GLOBAL_OBSERVER is not None:
-        await _dispatch_observer(_GLOBAL_OBSERVER, ev)
+    seen_keys: set[Any] = set()
+    targets: list[ModelCallSink] = []
+    for candidate in (*_EVENT_SINKS_VAR.get(), _GLOBAL_OBSERVER):
+        if candidate is None:
+            continue
+        key = _observer_dedup_key(candidate)
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        targets.append(candidate)
+    for target in targets:
+        await _dispatch_observer(target, ev)
 
 
 def build_httpx_timeout(timeout_sec: float) -> httpx.Timeout:
