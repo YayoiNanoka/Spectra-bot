@@ -326,7 +326,7 @@ export function chunkStickerAiIds(ids, vision = false) {
   if (Array.isArray(ids)) {
     for (const raw of ids) {
       const id = Number(raw);
-      if (!Number.isInteger(id) || id <= 0 || seen.has(id)) continue;
+      if (!Number.isSafeInteger(id) || id <= 0 || seen.has(id)) continue;
       seen.add(id);
       deduped.push(id);
     }
@@ -344,7 +344,7 @@ export function selectAllFilteredStickerIds(stickers) {
   const seen = new Set();
   for (const item of stickers) {
     const id = Number(item?.id);
-    if (!Number.isInteger(id) || id <= 0 || seen.has(id)) continue;
+    if (!Number.isSafeInteger(id) || id <= 0 || seen.has(id)) continue;
     seen.add(id);
     out.push(id);
   }
@@ -385,7 +385,7 @@ export function applyStickerAiUpdatesInPlace(
   const updatedById = new Map();
   if (Array.isArray(updatedStickers)) {
     for (const item of updatedStickers) {
-      if (item && Number.isInteger(item.id)) {
+      if (item && Number.isSafeInteger(item.id)) {
         updatedById.set(item.id, item);
       }
     }
@@ -440,15 +440,41 @@ export function buildSingleStickerUpdatePayload(origSnapshot, formValues) {
     payload.ocr_text = nextOcr;
     hasChanges = true;
   }
-  const nextTags = Array.isArray(form.emotion_tags) ? form.emotion_tags : [];
-  if (!_sameStrList(nextTags, orig.emotion_tags)) {
-    payload.emotion_tags = nextTags;
-    hasChanges = true;
+  const tagsTextChanged =
+    typeof form.emotion_tags_text !== "string" ||
+    typeof orig.origTagsText !== "string" ||
+    form.emotion_tags_text !== orig.origTagsText;
+  if (tagsTextChanged) {
+    const nextTags =
+      Array.isArray(orig.aiFilledTags) &&
+      typeof form.emotion_tags_text === "string" &&
+      form.emotion_tags_text === orig.aiFilledTagsText
+        ? orig.aiFilledTags.slice()
+        : Array.isArray(form.emotion_tags)
+          ? form.emotion_tags
+          : [];
+    if (!_sameStrList(nextTags, orig.emotion_tags)) {
+      payload.emotion_tags = nextTags;
+      hasChanges = true;
+    }
   }
-  const nextSc = Array.isArray(form.usage_scenarios) ? form.usage_scenarios : [];
-  if (!_sameStrList(nextSc, orig.usage_scenarios)) {
-    payload.usage_scenarios = nextSc;
-    hasChanges = true;
+  const scenariosTextChanged =
+    typeof form.usage_scenarios_text !== "string" ||
+    typeof orig.origScenariosText !== "string" ||
+    form.usage_scenarios_text !== orig.origScenariosText;
+  if (scenariosTextChanged) {
+    const nextSc =
+      Array.isArray(orig.aiFilledScenarios) &&
+      typeof form.usage_scenarios_text === "string" &&
+      form.usage_scenarios_text === orig.aiFilledScenariosText
+        ? orig.aiFilledScenarios.slice()
+        : Array.isArray(form.usage_scenarios)
+          ? form.usage_scenarios
+          : [];
+    if (!_sameStrList(nextSc, orig.usage_scenarios)) {
+      payload.usage_scenarios = nextSc;
+      hasChanges = true;
+    }
   }
   if (typeof form.enabled === "boolean" && form.enabled !== Boolean(orig.enabled)) {
     payload.enabled = form.enabled;
@@ -468,6 +494,32 @@ export function isStickerListSyncedWithFilter(
   loading = false
 ) {
   return Boolean(loaded) && !loading && String(lastFilterKey || "") === String(currentFilterKey || "");
+}
+
+export function mergeStickerAiFollowupBatch(prevItems, prevSelectedIds, batchItems) {
+  const nextItems = Array.isArray(prevItems) ? prevItems.slice() : [];
+  const nextSelected = new Set(prevSelectedIds instanceof Set ? prevSelectedIds : []);
+  const indexById = new Map();
+  for (let i = 0; i < nextItems.length; i += 1) {
+    indexById.set(nextItems[i].id, i);
+  }
+  if (Array.isArray(batchItems)) {
+    for (const item of batchItems) {
+      if (!item || !Number.isSafeInteger(item.id)) continue;
+      if (indexById.has(item.id)) {
+        nextItems[indexById.get(item.id)] = item;
+      } else {
+        indexById.set(item.id, nextItems.length);
+        nextItems.push(item);
+      }
+      if (item.unchanged) {
+        nextSelected.delete(item.id);
+      } else {
+        nextSelected.add(item.id);
+      }
+    }
+  }
+  return { items: nextItems, selectedIds: nextSelected };
 }
 
 const JARGON_KB_BASIS_LABELS = {
@@ -4972,6 +5024,7 @@ function getStickerFilterKey(snap = getStickerFilterSnapshot()) {
 
 function invalidateStickerLoads() {
   state.stickerLoadSeq += 1;
+  state.stickerListLoading = false;
   if (state.stickerListAbortController) {
     try {
       state.stickerListAbortController.abort();
@@ -4980,6 +5033,7 @@ function invalidateStickerLoads() {
     }
     state.stickerListAbortController = null;
   }
+  syncStickerFilterActionButtons();
 }
 
 function applyStickerCategoriesFromResponse(resCategories) {
@@ -5178,7 +5232,13 @@ function syncStickerBatchBarDom() {
     els.btnStickerSelectAllFiltered.textContent = `全选全部筛选结果（${state.stickers.length} 张）`;
   }
   if (els.btnStickerBatchAi) {
-    els.btnStickerBatchAi.disabled = selectedCount === 0;
+    const synced = isStickerListSyncedWithFilter(
+      state.stickersLoaded,
+      state.stickerLastFilterKey,
+      getStickerFilterKey(),
+      state.stickerListLoading
+    );
+    els.btnStickerBatchAi.disabled = selectedCount === 0 || !synced;
   }
   if (els.btnStickerBatchDelete) {
     els.btnStickerBatchDelete.disabled = selectedCount === 0;
@@ -5199,6 +5259,9 @@ function syncStickerFilterActionButtons() {
   }
   if (els.btnStickerAiAll) {
     els.btnStickerAiAll.disabled = !canUseFiltered;
+  }
+  if (els.btnStickerBatchAi) {
+    els.btnStickerBatchAi.disabled = state.stickerSelectedIds.size === 0 || !synced;
   }
 }
 
@@ -5476,6 +5539,18 @@ async function loadStickers({ silent = false, prefetchedRes = null } = {}) {
   const filterKey = getStickerFilterKey(filterSnap);
   const filterChanged = state.stickerLastFilterKey !== filterKey;
 
+  if (prefetchedRes) {
+    const prefetchFilterKey = prefetchedRes.__stickerFilterKey;
+    const prefetchLoadSeq = prefetchedRes.__stickerLoadSeq;
+    const filterMismatch =
+      typeof prefetchFilterKey === "string" && prefetchFilterKey !== filterKey;
+    const superseded =
+      typeof prefetchLoadSeq === "number" && prefetchLoadSeq !== state.stickerLoadSeq;
+    if (filterMismatch || superseded) {
+      return false;
+    }
+  }
+
   invalidateStickerLoads();
   const reqSeq = state.stickerLoadSeq;
   const listController =
@@ -5604,6 +5679,8 @@ function setStickerModalError(msg) {
 
 function openStickerModal(sticker) {
   if (!els.stickerModal) return;
+  const origTagsText = (sticker.emotion_tags || []).join("、");
+  const origScenariosText = (sticker.usage_scenarios || []).join("、");
   state.stickerModal = {
     id: sticker.id,
     saving: false,
@@ -5617,6 +5694,12 @@ function openStickerModal(sticker) {
       usage_scenarios: Array.isArray(sticker.usage_scenarios)
         ? sticker.usage_scenarios.slice()
         : [],
+      origTagsText,
+      origScenariosText,
+      aiFilledTags: null,
+      aiFilledTagsText: "",
+      aiFilledScenarios: null,
+      aiFilledScenariosText: "",
       enabled: Boolean(sticker.enabled),
       revision: String(sticker.revision || "").trim(),
     },
@@ -5629,8 +5712,8 @@ function openStickerModal(sticker) {
   els.stickerFieldDesc.value = sticker.description || "";
   els.stickerFieldCategory.value = sticker.category || "";
   els.stickerFieldOcr.value = sticker.ocr_text || "";
-  els.stickerFieldTags.value = (sticker.emotion_tags || []).join("、");
-  els.stickerFieldScenarios.value = (sticker.usage_scenarios || []).join("、");
+  els.stickerFieldTags.value = origTagsText;
+  els.stickerFieldScenarios.value = origScenariosText;
   els.stickerFieldEnabled.checked = Boolean(sticker.enabled);
   els.stickerModalSave.disabled = false;
   els.stickerModalSave.textContent = "保存并重算向量";
@@ -5662,7 +5745,9 @@ async function handleSaveSticker() {
     category: els.stickerFieldCategory.value.trim(),
     ocr_text: els.stickerFieldOcr.value.trim(),
     emotion_tags: splitStickerTags(els.stickerFieldTags.value),
+    emotion_tags_text: els.stickerFieldTags.value,
     usage_scenarios: splitStickerTags(els.stickerFieldScenarios.value),
+    usage_scenarios_text: els.stickerFieldScenarios.value,
     enabled: els.stickerFieldEnabled.checked,
   });
   if (!hasChanges) {
@@ -18809,11 +18894,25 @@ async function bootstrap() {
             __error: err,
           }))
         : null;
+    const stickersPrefetchFilterKey =
+      state.activePage === "stickers" &&
+      typeof getStickerFilterKey === "function"
+        ? getStickerFilterKey()
+        : "";
+    const stickersPrefetchLoadSeq = state.stickerLoadSeq || 0;
     const stickersPrefetchPromise =
       state.activePage === "stickers"
-        ? apiFetch("/api/stickers?include_disabled=true").catch((err) => ({
-            __error: err,
-          }))
+        ? apiFetch("/api/stickers?include_disabled=true")
+            .then((res) => ({
+              ...res,
+              __stickerFilterKey: stickersPrefetchFilterKey,
+              __stickerLoadSeq: stickersPrefetchLoadSeq,
+            }))
+            .catch((err) => ({
+              __error: err,
+              __stickerFilterKey: stickersPrefetchFilterKey,
+              __stickerLoadSeq: stickersPrefetchLoadSeq,
+            }))
         : null;
     const memoriesPrefetchPromise =
       state.activePage === "memories"
@@ -21578,6 +21677,11 @@ function _syncStickerAiButtons() {
       ? "正在应用并重算向量..."
       : `确认应用所选（${selectedChangedCount} 张）并重算向量`;
   }
+  if (ui.results && typeof ui.results.querySelectorAll === "function") {
+    for (const cb of ui.results.querySelectorAll(".sticker-ai-card-check")) {
+      cb.disabled = busy;
+    }
+  }
   if (ui.subtitle) {
     const countText = `本次目标 ${stickerAiState.targetIds.length} 张`;
     ui.subtitle.textContent =
@@ -21627,6 +21731,7 @@ function _buildStickerAiCardDom(item, byId) {
   checkbox.type = "checkbox";
   checkbox.className = "sticker-ai-card-check";
   checkbox.checked = checked;
+  checkbox.disabled = stickerAiState.running || stickerAiState.applying;
   checkbox.setAttribute("aria-label", `选择应用表情包 #${item.id}`);
   checkbox.addEventListener("change", () => {
     if (checkbox.checked) {
@@ -21812,7 +21917,7 @@ function openStickerAiModal(targetIds, { title = "AI 批量纠错" } = {}) {
     new Set(
       (Array.isArray(targetIds) ? targetIds : [])
         .map((x) => Number(x))
-        .filter((x) => Number.isInteger(x) && x > 0)
+        .filter((x) => Number.isSafeInteger(x) && x > 0)
     )
   );
   if (frozenIds.length === 0) {
@@ -21890,19 +21995,9 @@ async function runStickerAiPreview({ isFollowup = false } = {}) {
   }
 
   const vision = Boolean(ui.vision?.checked);
-  const prevSnapshot = isFollowup
-    ? {
-        items: stickerAiState.items.slice(),
-        errors: stickerAiState.errors.slice(),
-        selectedIds: new Set(stickerAiState.selectedIds),
-        visionUsed: stickerAiState.visionUsed,
-        lastInstruction: stickerAiState.lastInstruction,
-      }
-    : null;
-
   const prevPatchesById = {};
-  if (isFollowup && prevSnapshot) {
-    for (const it of prevSnapshot.items) {
+  if (isFollowup) {
+    for (const it of stickerAiState.items) {
       if (it && it.patch && Object.keys(it.patch).length > 0) {
         prevPatchesById[String(it.id)] = it.patch;
       }
@@ -21918,21 +22013,22 @@ async function runStickerAiPreview({ isFollowup = false } = {}) {
   _setStickerAiError("");
   _updateStickerAiProgress(0, totalCount, `已完成 0 / ${totalCount} 张`);
 
-  let replacedForThisRun = false;
   if (!isFollowup) {
     stickerAiState.items = [];
     stickerAiState.errors = [];
     stickerAiState.selectedIds = new Set();
     stickerAiState.visionUsed = vision;
     stickerAiState.lastInstruction = instruction;
-    replacedForThisRun = true;
     _renderStickerAiResults();
   } else {
+    stickerAiState.errors = [];
     _syncStickerAiButtons();
   }
 
   let doneCount = 0;
   let hadFailure = false;
+  let mergedIdsCount = 0;
+  let totalBatchErrors = 0;
   try {
     for (const chunk of chunks) {
       if (
@@ -21985,31 +22081,41 @@ async function runStickerAiPreview({ isFollowup = false } = {}) {
         break;
       }
 
-      if (!replacedForThisRun) {
-        stickerAiState.items = [];
-        stickerAiState.errors = [];
-        stickerAiState.selectedIds = new Set();
-        stickerAiState.visionUsed = vision;
-        stickerAiState.lastInstruction = instruction;
-        replacedForThisRun = true;
-        _renderStickerAiResults();
-      }
-
       const batchItems = Array.isArray(res.data.items) ? res.data.items : [];
       const batchErrors = Array.isArray(res.data.errors) ? res.data.errors : [];
-      for (const item of batchItems) {
-        stickerAiState.items.push(item);
-        if (!item.unchanged) {
-          stickerAiState.selectedIds.add(item.id);
-        }
-      }
+      totalBatchErrors += batchErrors.length;
       for (const err of batchErrors) {
         stickerAiState.errors.push(err);
       }
 
-      doneCount += chunk.length;
-      _updateStickerAiProgress(doneCount, totalCount);
-      _appendStickerAiBatchToDom(batchItems);
+      if (isFollowup) {
+        if (batchItems.length > 0) {
+          const merged = mergeStickerAiFollowupBatch(
+            stickerAiState.items,
+            stickerAiState.selectedIds,
+            batchItems
+          );
+          stickerAiState.items = merged.items;
+          stickerAiState.selectedIds = merged.selectedIds;
+          stickerAiState.visionUsed = vision;
+          stickerAiState.lastInstruction = instruction;
+          mergedIdsCount += batchItems.length;
+        }
+        doneCount += chunk.length;
+        _updateStickerAiProgress(doneCount, totalCount);
+        _renderStickerAiResults();
+      } else {
+        for (const item of batchItems) {
+          stickerAiState.items.push(item);
+          if (!item.unchanged) {
+            stickerAiState.selectedIds.add(item.id);
+          }
+        }
+        mergedIdsCount += batchItems.length;
+        doneCount += chunk.length;
+        _updateStickerAiProgress(doneCount, totalCount);
+        _appendStickerAiBatchToDom(batchItems);
+      }
     }
     if (myOpSeq !== stickerAiState.opSeq) return;
     if (stickerAiState.stopRequested) {
@@ -22019,7 +22125,13 @@ async function runStickerAiPreview({ isFollowup = false } = {}) {
         `已停止（已完成 ${doneCount} / ${totalCount} 张）`
       );
     }
-    if (isFollowup && !hadFailure && replacedForThisRun && ui.followupInput) {
+    if (
+      isFollowup &&
+      !hadFailure &&
+      totalBatchErrors === 0 &&
+      mergedIdsCount === totalCount &&
+      ui.followupInput
+    ) {
       ui.followupInput.value = "";
     }
   } catch (err) {
@@ -22038,13 +22150,6 @@ async function runStickerAiPreview({ isFollowup = false } = {}) {
     }
   } finally {
     if (myOpSeq === stickerAiState.opSeq) {
-      if (isFollowup && !replacedForThisRun && prevSnapshot) {
-        stickerAiState.items = prevSnapshot.items;
-        stickerAiState.errors = prevSnapshot.errors;
-        stickerAiState.selectedIds = prevSnapshot.selectedIds;
-        stickerAiState.visionUsed = prevSnapshot.visionUsed;
-        stickerAiState.lastInstruction = prevSnapshot.lastInstruction;
-      }
       stickerAiState.running = false;
       stickerAiState.abortController = null;
       _syncStickerAiButtons();
@@ -22176,6 +22281,9 @@ async function handleApplyStickerAiEdits() {
       stickerAiState.items = stickerAiState.items.filter(
         (it) => !settledIds.has(it.id)
       );
+      stickerAiState.targetIds = stickerAiState.targetIds.filter(
+        (id) => !settledIds.has(id)
+      );
       _renderStickerAiResults();
     }
 
@@ -22300,10 +22408,21 @@ function _renderSingleStickerAiPreview(item) {
       els.stickerFieldOcr.value = patch.ocr_text;
     }
     if (Array.isArray(patch.emotion_tags) && els.stickerFieldTags) {
-      els.stickerFieldTags.value = patch.emotion_tags.join("、");
+      const joined = patch.emotion_tags.join("、");
+      els.stickerFieldTags.value = joined;
+      if (state.stickerModal?.origSnapshot) {
+        state.stickerModal.origSnapshot.aiFilledTags = patch.emotion_tags.slice();
+        state.stickerModal.origSnapshot.aiFilledTagsText = joined;
+      }
     }
     if (Array.isArray(patch.usage_scenarios) && els.stickerFieldScenarios) {
-      els.stickerFieldScenarios.value = patch.usage_scenarios.join("、");
+      const joined = patch.usage_scenarios.join("、");
+      els.stickerFieldScenarios.value = joined;
+      if (state.stickerModal?.origSnapshot) {
+        state.stickerModal.origSnapshot.aiFilledScenarios =
+          patch.usage_scenarios.slice();
+        state.stickerModal.origSnapshot.aiFilledScenariosText = joined;
+      }
     }
     showToast("已将 AI 建议填入表单，核对后点击「保存并重算向量」即可。", "success");
   });
@@ -22436,6 +22555,17 @@ function bindStickerAiEvents() {
 
   if (els.btnStickerBatchAi) {
     els.btnStickerBatchAi.addEventListener("click", () => {
+      if (
+        !isStickerListSyncedWithFilter(
+          state.stickersLoaded,
+          state.stickerLastFilterKey,
+          getStickerFilterKey(),
+          state.stickerListLoading
+        )
+      ) {
+        showToast("筛选结果正在加载中，请稍候再试。", "warning");
+        return;
+      }
       const ids = Array.from(state.stickerSelectedIds);
       openStickerAiModal(ids, { title: "AI 批量纠错" });
     });

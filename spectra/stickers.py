@@ -1050,20 +1050,38 @@ class StickerStore:
 
         for pass_idx in range(max_passes):
             self._reembed_dirty = False
-            rows = await self._db.fetchall(
-                f"""
-                SELECT {_SELECT_COLS}
-                FROM stickers
-                WHERE enabled = 1
-                  AND (
-                      embedding IS NULL
-                      OR embedding_model IS NULL
-                      OR embedding_model != ?
-                  )
-                ORDER BY id ASC
-                """,
-                (resolved_tag,),
-            )
+            if pass_idx == 0:
+                rows = await self._db.fetchall(
+                    f"""
+                    SELECT {_SELECT_COLS}
+                    FROM stickers
+                    WHERE enabled = 1
+                      AND (
+                          embedding IS NULL
+                          OR embedding_model IS NULL
+                          OR embedding_model != ?
+                      )
+                    ORDER BY id ASC
+                    """,
+                    (resolved_tag,),
+                )
+            else:
+                # Compensation pass triggered by _reembed_dirty only fills rows
+                # still missing a vector; never hijacks another model's completed
+                # non-empty embedding.
+                rows = await self._db.fetchall(
+                    f"""
+                    SELECT {_SELECT_COLS}
+                    FROM stickers
+                    WHERE enabled = 1
+                      AND (
+                          embedding IS NULL
+                          OR embedding_model IS NULL
+                          OR embedding_model = ''
+                      )
+                    ORDER BY id ASC
+                    """
+                )
             if not rows:
                 break
 
@@ -1458,6 +1476,7 @@ class StickerStore:
         if need_embed:
             emb_blob, emb_model = await self._try_embed(target_retrieval)
             if emb_blob is not None:
+                committed_candidate: StickerRecord | None = None
                 try:
                     async with self._db.transaction() as tx:
                         latest_row = await tx.fetchone(
@@ -1481,11 +1500,13 @@ class StickerStore:
                                     (sid,),
                                 )
                                 if refreshed_row is not None:
-                                    updated = _row_to_record(refreshed_row)
+                                    committed_candidate = _row_to_record(refreshed_row)
                             else:
                                 # CAS missed (newer edit or newer model already wrote
                                 # a vector); return the fresh DB snapshot.
-                                updated = latest
+                                committed_candidate = latest
+                    if committed_candidate is not None:
+                        updated = committed_candidate
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
@@ -1495,6 +1516,19 @@ class StickerStore:
                         sid,
                         exc,
                     )
+                    try:
+                        refreshed = await self.get_sticker(sid)
+                        if refreshed is not None:
+                            updated = refreshed
+                    except Exception:
+                        pass
+            else:
+                try:
+                    refreshed = await self.get_sticker(sid)
+                    if refreshed is not None:
+                        updated = refreshed
+                except Exception:
+                    pass
 
         return updated, status
 

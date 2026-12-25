@@ -4662,6 +4662,14 @@ def create_webui_app(
 
         store = await _get_sticker_store()
         mc_store = await _get_model_call_store()
+        u_store = await _get_usage_store()
+        emb_cli = getattr(store, "_embedding_client", None)
+        if (
+            emb_cli is not None
+            and getattr(emb_cli, "_usage_callback", None) is None
+            and callable(getattr(emb_cli, "set_usage_callback", None))
+        ):
+            emb_cli.set_usage_callback(u_store.record)
         short_id = uuid.uuid4().hex[:12]
         scope_sink = (
             mc_store.record
@@ -4812,6 +4820,14 @@ def create_webui_app(
         store = await _get_sticker_store()
         mc_store = await _get_model_call_store()
         u_store = await _get_usage_store()
+        emb_cli = getattr(store, "_embedding_client", None)
+        if (
+            emb_cli is not None
+            and getattr(emb_cli, "_usage_callback", None) is None
+            and callable(getattr(emb_cli, "set_usage_callback", None))
+        ):
+            emb_cli.set_usage_callback(u_store.record)
+        u_store = await _get_usage_store()
         storage_dir = getattr(getattr(store, "_config", None), "storage_dir", None)
         standalone_cfg: AppConfig | None = None
         if storage_dir is None:
@@ -4823,23 +4839,36 @@ def create_webui_app(
             Path(storage_dir), resolved_config_path.parent
         )
         captioner = getattr(store, "_captioner", None) or owned_captioner
+        if (
+            captioner is not None
+            and getattr(captioner, "_usage_callback", None) is None
+            and callable(getattr(captioner, "set_usage_callback", None))
+        ):
+            captioner.set_usage_callback(u_store.record)
 
         active_llm: LLMClient | None = llm_client
         temp_llm: LLMClient | None = None
         try:
-            if not req_model.vision and active_llm is None:
-                if standalone_cfg is None:
-                    standalone_cfg = await asyncio.to_thread(
-                        _load_standalone_app_config, resolved_config_path
+            if not req_model.vision:
+                if active_llm is None:
+                    if standalone_cfg is None:
+                        standalone_cfg = await asyncio.to_thread(
+                            _load_standalone_app_config, resolved_config_path
+                        )
+                    if not standalone_cfg.llm.api_key.strip():
+                        return _json_err(
+                            503,
+                            "Service Unavailable",
+                            "主语言模型未配置 API Key，无法使用 AI 纠错。",
+                        )
+                    temp_llm = LLMClient(
+                        standalone_cfg.llm, usage_callback=u_store.record
                     )
-                if not standalone_cfg.llm.api_key.strip():
-                    return _json_err(
-                        503,
-                        "Service Unavailable",
-                        "主语言模型未配置 API Key，无法使用 AI 纠错。",
-                    )
-                temp_llm = LLMClient(standalone_cfg.llm, usage_callback=u_store.record)
-                active_llm = temp_llm
+                    active_llm = temp_llm
+                elif getattr(active_llm, "_usage_callback", None) is None and callable(
+                    getattr(active_llm, "set_usage_callback", None)
+                ):
+                    active_llm.set_usage_callback(u_store.record)
 
             editor = StickerAIEditor(
                 store,
@@ -4894,6 +4923,14 @@ def create_webui_app(
 
         store = await _get_sticker_store()
         mc_store = await _get_model_call_store()
+        u_store = await _get_usage_store()
+        emb_cli = getattr(store, "_embedding_client", None)
+        if (
+            emb_cli is not None
+            and getattr(emb_cli, "_usage_callback", None) is None
+            and callable(getattr(emb_cli, "set_usage_callback", None))
+        ):
+            emb_cli.set_usage_callback(u_store.record)
         applied: list[int] = []
         unchanged: list[int] = []
         conflicts: list[int] = []

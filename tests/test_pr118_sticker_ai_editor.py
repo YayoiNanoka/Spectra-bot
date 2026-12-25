@@ -14,20 +14,28 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import httpx
 import pytest
 from PIL import Image
 from pydantic import ValidationError
 
-from spectra.config import AppConfig, StickerConfig, VisionConfig, WebUIConfig
+from spectra.config import (
+    AppConfig,
+    EmbeddingConfig,
+    LLMConfig,
+    StickerConfig,
+    VisionConfig,
+    WebUIConfig,
+)
 from spectra.db import Database
-from spectra.embedding import EmbeddingResult
-from spectra.llm import LLMResponse
+from spectra.embedding import EmbeddingClient, EmbeddingResult
+from spectra.llm import LLMClient, LLMResponse
 from spectra.model_calls import (
     PROTECTED_BACKGROUND_SCENES,
     ModelCallStore,
     is_background_trace_id,
 )
-from spectra.model_transport import ModelCallEvent, TokenUsage, emit_model_call
+from spectra.model_transport import ModelCallEvent, TokenUsage
 from spectra.sticker_ai_editor import (
     StickerAIEditor,
     StickerAIEditorError,
@@ -37,7 +45,8 @@ from spectra.stickers import (
     StickerStore,
     compute_sticker_metadata_revision,
 )
-from spectra.usage import UsageRecord, UsageStore, resolve_usage_agent
+from spectra.usage import UsageStore, resolve_usage_agent
+from spectra.vision import ImageCaptioner
 from spectra.webui import create_webui_app
 
 
@@ -856,6 +865,12 @@ def test_pr118_webui_static_and_node_esm() -> None:
     ):
         assert dom_id in html_src, f"Missing {dom_id} in webui.html"
 
+    # Structural assertions for P1-1, P1-3, P2-3, P2-4
+    assert "__stickerFilterKey" in js_src
+    assert "state.stickerListLoading = false;" in js_src
+    assert "cb.disabled = busy;" in js_src
+    assert "stickerAiState.targetIds = stickerAiState.targetIds.filter(" in js_src
+
     node_bin = shutil.which("node")
     assert node_bin is not None, "node is required for WebUI ESM tests"
 
@@ -879,6 +894,7 @@ import {{
   applyStickerAiUpdatesInPlace,
   buildSingleStickerUpdatePayload,
   isStickerListSyncedWithFilter,
+  mergeStickerAiFollowupBatch,
   isBackgroundCall,
 }} from {json.dumps(webui_js.as_uri())};
 
@@ -976,10 +992,59 @@ assert.equal(
   false
 );
 
-// 7) P2-7 frontend background trace classification sync
+// 7) P2-7 frontend background trace classification sync & safe integer check
 assert.equal(isBackgroundCall({{ trace_id: "sticker_ai:abc123" }}), true);
 assert.equal(isBackgroundCall({{ trace_id: "sticker_collect:100:abc123" }}), true);
 assert.equal(isBackgroundCall({{ trace_id: "chat:100:abc123" }}), false);
+assert.deepEqual(
+  chunkStickerAiIds([Number.MAX_SAFE_INTEGER + 1, 1, 2], false),
+  [[1, 2]]
+);
+
+// 8) P2-6 single-modal unchanged array text does NOT split tags containing "、"
+const noSplit = buildSingleStickerUpdatePayload(
+  {{
+    description: "旧描述",
+    category: "catA",
+    ocr_text: "",
+    emotion_tags: ["开心、激动"],
+    usage_scenarios: ["打招呼"],
+    origTagsText: "开心、激动",
+    origScenariosText: "打招呼",
+    enabled: true,
+    revision: "rev1234567890abc",
+  }},
+  {{
+    description: "新描述",
+    category: "catA",
+    ocr_text: "",
+    emotion_tags: ["开心", "激动"],
+    emotion_tags_text: "开心、激动",
+    usage_scenarios: ["打招呼"],
+    usage_scenarios_text: "打招呼",
+    enabled: true,
+  }}
+);
+assert.equal(noSplit.hasChanges, true);
+assert.deepEqual(noSplit.payload, {{
+  description: "新描述",
+  expected_revision: "rev1234567890abc",
+}});
+
+// 9) P1-3 + P2-2 follow-up merge preserves untouched/failed items & selection
+const mergedFollowup = mergeStickerAiFollowupBatch(
+  [
+    {{ id: 1, patch: {{ description: "v1" }}, unchanged: false }},
+    {{ id: 2, patch: {{ description: "v2" }}, unchanged: false }},
+  ],
+  new Set([2]),
+  [{{ id: 1, patch: {{ description: "v1-refined" }}, unchanged: false }}]
+);
+assert.equal(mergedFollowup.items.length, 2);
+assert.equal(mergedFollowup.items[0].patch.description, "v1-refined");
+assert.equal(mergedFollowup.items[1].patch.description, "v2");
+assert.equal(mergedFollowup.selectedIds.has(1), true);
+assert.equal(mergedFollowup.selectedIds.has(2), true);
 
 console.log("PR118_ESM_OK");
 """
@@ -998,6 +1063,7 @@ console.log("PR118_ESM_OK");
 async def test_webui_ai_preview_records_model_calls_and_usage_trace(
     tmp_path: Path,
 ) -> None:
+    """Real client + mock HTTP test verifying ModelCallStore and UsageStore deltas."""
     assert is_background_trace_id("sticker_ai:abcdef123456") is True
     assert "sticker_ai_edit" in PROTECTED_BACKGROUND_SCENES
     assert "sticker_ai_edit_vision" in PROTECTED_BACKGROUND_SCENES
@@ -1008,53 +1074,91 @@ async def test_webui_ai_preview_records_model_calls_and_usage_trace(
     cfg = AppConfig()
     cfg_path.write_text(cfg.model_dump_json(indent=2), encoding="utf-8")
 
-    class _TracingFakeLLM(_FakeLLMClient):
-        async def complete(
-            self,
-            messages: list[dict[str, Any]],
-            *,
-            scene: str = "",
-            role_label: str = "",
-            temperature: float | None = None,
-            **kwargs: Any,
-        ) -> LLMResponse:
-            await emit_model_call(
-                ModelCallEvent(
-                    scene=scene,
-                    role_label=role_label or scene,
-                    protocol="openai_chat",
-                    provider_host="fake.local",
-                    endpoint_path="/v1/chat/completions",
-                    model="fake-llm",
-                    status="ok",
-                    http_status=200,
-                    started_at=1700000000.0,
-                    latency_ms=12.5,
-                    usage=TokenUsage(input_tokens=100, output_tokens=40),
-                    request_payload={"messages": messages},
-                    response_payload={"ok": True},
-                    reasoning_content="",
-                    output_text="ok",
-                    error_code="",
-                    error_body="",
+    def _make_fake_openai(content: str, model: str) -> Any:
+        parsed_obj = SimpleNamespace(
+            model=model,
+            usage=SimpleNamespace(
+                prompt_tokens=80,
+                completion_tokens=20,
+                total_tokens=100,
+            ),
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(
+                        content=content,
+                        tool_calls=None,
+                        reasoning_content=None,
+                    ),
+                    finish_reason="stop",
                 )
-            )
-            return await super().complete(
-                messages,
-                scene=scene,
-                role_label=role_label,
-                temperature=temperature,
-                **kwargs,
-            )
+            ],
+            model_dump=lambda mode="json": {
+                "model": model,
+                "choices": [{"message": {"content": content}}],
+                "usage": {"prompt_tokens": 80, "completion_tokens": 20},
+            },
+        )
+        raw_resp = SimpleNamespace(status_code=200, parse=lambda: parsed_obj)
+
+        async def _create(**_kwargs: Any) -> Any:
+            return parsed_obj
+
+        async def _create_raw(**_kwargs: Any) -> Any:
+            return raw_resp
+
+        completions = SimpleNamespace(
+            create=_create,
+            with_raw_response=SimpleNamespace(create=_create_raw),
+        )
+        return SimpleNamespace(
+            chat=SimpleNamespace(completions=completions),
+            base_url="https://fake.local/v1/",
+            close=lambda: asyncio.sleep(0),
+        )
+
+    def _emb_handler(request: httpx.Request) -> httpx.Response:
+        _ = request
+        return httpx.Response(
+            200,
+            json={
+                "model": "fake-emb",
+                "data": [{"index": 0, "embedding": [1.0, 0.0, 0.0, 0.0]}],
+                "usage": {"prompt_tokens": 12, "total_tokens": 12},
+            },
+        )
 
     mc_store = ModelCallStore(tmp_path / "mc.db")
+    emb_http = httpx.AsyncClient(transport=httpx.MockTransport(_emb_handler))
     try:
         async with Database(tmp_path / "trace_ai.db") as db:
             u_store = UsageStore(db)
             await u_store.init()
+            # Intentionally construct real clients WITHOUT pre-attached usage_callback
+            # to verify WebUI attaches u_store.record (P2-5).
+            vis_content = json.dumps(
+                {"patch": {"description": "看图新描述"}, "reason": "看图修正"},
+                ensure_ascii=False,
+            )
+            real_captioner = ImageCaptioner(
+                db,
+                VisionConfig(enabled=True, api_key="vis-key", model="fake-vis"),
+                openai_client=_make_fake_openai(vis_content, "fake-vis"),
+            )
+            await real_captioner.init()
+            real_emb = EmbeddingClient(
+                EmbeddingConfig(
+                    api_key="emb-key",
+                    base_url="https://fake.local/v1",
+                    model="fake-emb",
+                    dimensions=4,
+                ),
+                http_client=emb_http,
+            )
             store = StickerStore(
                 db,
                 StickerConfig(enabled=True, storage_dir=tmp_path / "stickers"),
+                captioner=real_captioner,
+                embedding_client=real_emb,
             )
             await store.init()
             r1, _ = await store.add_sticker_bytes(
@@ -1064,21 +1168,25 @@ async def test_webui_ai_preview_records_model_calls_and_usage_trace(
             )
             assert r1 is not None
 
-            llm = _TracingFakeLLM(
-                [
-                    json.dumps(
+            text_content = json.dumps(
+                {
+                    "items": [
                         {
-                            "items": [
-                                {
-                                    "id": r1.id,
-                                    "patch": {"description": "新描述"},
-                                    "reason": "测试追踪",
-                                }
-                            ]
-                        },
-                        ensure_ascii=False,
-                    )
-                ]
+                            "id": r1.id,
+                            "patch": {"description": "文本新描述"},
+                            "reason": "文本修正",
+                        }
+                    ]
+                },
+                ensure_ascii=False,
+            )
+            real_llm = LLMClient(
+                LLMConfig(
+                    api_key="llm-key",
+                    base_url="https://fake.local/v1",
+                    model="fake-llm",
+                ),
+                openai_client=_make_fake_openai(text_content, "fake-llm"),
             )
             app = create_webui_app(
                 WebUIConfig(auth_token="trace-token"),
@@ -1086,16 +1194,45 @@ async def test_webui_ai_preview_records_model_calls_and_usage_trace(
                 sticker_store=store,
                 model_call_store=mc_store,
                 usage_store=u_store,
-                llm_client=llm,
+                llm_client=real_llm,
             )
             async with app.test_app() as test_app:
                 client = test_app.test_client()
-                resp = await client.post(
+                headers = {"Authorization": "Bearer trace-token"}
+
+                # 1) Text preview -> records sticker_ai_edit in both stores
+                r_txt = await client.post(
                     "/api/stickers/ai/preview",
-                    headers={"Authorization": "Bearer trace-token"},
+                    headers=headers,
                     json={"ids": [r1.id], "instruction": "修改描述", "vision": False},
                 )
-                assert resp.status_code == 200
+                assert r_txt.status_code == 200
+                txt_data = await r_txt.get_json()
+
+                # 2) Vision preview -> records sticker_ai_edit_vision in both stores
+                r_vis = await client.post(
+                    "/api/stickers/ai/preview",
+                    headers=headers,
+                    json={"ids": [r1.id], "instruction": "看图修改", "vision": True},
+                )
+                assert r_vis.status_code == 200
+
+                # 3) Apply -> triggers embedding_sticker in UsageStore & ModelCallStore
+                r_app = await client.post(
+                    "/api/stickers/ai/apply",
+                    headers=headers,
+                    json={
+                        "items": [
+                            {
+                                "id": r1.id,
+                                "revision": txt_data["items"][0]["revision"],
+                                "patch": txt_data["items"][0]["patch"],
+                            }
+                        ]
+                    },
+                )
+                assert r_app.status_code == 200
+
             mc_store.flush()
             # Insert a non-matching trace with 'X' instead of '_' to verify LIKE escape
             mc_store.record(
@@ -1122,29 +1259,160 @@ async def test_webui_ai_preview_records_model_calls_and_usage_trace(
                 )
             )
             mc_store.flush()
-            rows = mc_store.list_calls(background_only=True, limit=10)
-            assert len(rows) == 1
-            assert rows[0]["scene"] == "sticker_ai_edit"
-            assert rows[0]["session_key"] == "stickers:ai_edit"
-            assert str(rows[0]["trace_id"]).startswith("sticker_ai:")
-            assert is_background_trace_id(rows[0]["trace_id"]) is True
+            rows = mc_store.list_calls(background_only=True, limit=20)
+            mc_scenes = {row["scene"] for row in rows}
+            assert "sticker_ai_edit" in mc_scenes
+            assert "sticker_ai_edit_vision" in mc_scenes
+            assert "embedding_sticker" in mc_scenes
+            assert all(row["trace_id"] != "stickerXai:fake1234" for row in rows)
+            assert all(str(row["trace_id"]).startswith("sticker_ai:") for row in rows)
 
-            # Verify UsageStore persists sticker_ai_edit under embedding_kb
-            await u_store.record(
-                UsageRecord(
-                    kind="llm",
-                    scene="sticker_ai_edit",
-                    model="fake-llm",
-                    input_tokens=100,
-                    output_tokens=40,
-                    ok=True,
-                )
-            )
+            # Real UsageStore deltas (NO manual u_store.record!)
             snap = await u_store.query_summary(window="all")
-            assert snap["totals"]["request_count"] >= 1
-            assert any(row["scene"] == "sticker_ai_edit" for row in snap["by_scene"])
+            by_scene = {row["scene"]: row["request_count"] for row in snap["by_scene"]}
+            assert by_scene.get("sticker_ai_edit", 0) == 1
+            assert by_scene.get("sticker_ai_edit_vision", 0) == 1
+            assert by_scene.get("embedding_sticker", 0) == 1
+
+            await real_llm.close()
+            await real_captioner.close()
+            await real_emb.close()
     finally:
+        await emb_http.aclose()
         mc_store.close()
+
+
+@pytest.mark.asyncio
+async def test_p1_2_reembed_dirty_second_pass_never_overwrites_v2_model(
+    tmp_path: Path,
+) -> None:
+    """Dual-store, dual-model, 2-pass _reembed_dirty regression test."""
+    pass0_started = asyncio.Event()
+    pass0_gate = asyncio.Event()
+
+    class _GatedBatchEmbedder(_FakeEmbeddingClient):
+        async def embed_texts(
+            self,
+            texts: list[str],
+            *,
+            scene: str = "",
+            text_type: str = "document",
+            dimensions: int | None = None,
+        ) -> list[EmbeddingResult | None]:
+            if any("第一张" in t for t in texts):
+                pass0_started.set()
+                await pass0_gate.wait()
+            return await super().embed_texts(
+                texts, scene=scene, text_type=text_type, dimensions=dimensions
+            )
+
+    emb_v1 = _GatedBatchEmbedder(model_tag="model-v1")
+    emb_v2 = _FakeEmbeddingClient(model_tag="model-v2")
+    async with Database(tmp_path / "dual_pass.db") as db:
+        cfg = StickerConfig(enabled=True, storage_dir=tmp_path / "stickers")
+        store_v1 = StickerStore(db, cfg, embedding_client=emb_v1)
+        store_v2 = StickerStore(db, cfg, embedding_client=emb_v2)
+        await store_v1.init()
+
+        r1, _ = await store_v1.add_sticker_bytes(
+            _make_png_bytes((10, 50, 90)), description="第一张旧向量", use_vlm=False
+        )
+        r2, _ = await store_v1.add_sticker_bytes(
+            _make_png_bytes((200, 10, 40)), description="第二张待补算", use_vlm=False
+        )
+        assert r1 is not None and r2 is not None
+        # Downgrade r1 to legacy model so store_v1 pass 0 picks it up
+        await db.execute(
+            "UPDATE stickers SET embedding_model = 'legacy-v0' WHERE id = ?",
+            (r1.id,),
+        )
+
+        # Start store_v1 background reembed task
+        task_v1 = store_v1.start_reembed_task(batch_size=10, max_concurrency=1)
+        assert task_v1 is not None
+        await pass0_started.wait()
+
+        # Concurrently: store_v2 updates r1 with model-v2:sticker-v2,
+        # AND r2 has its embedding invalidated (flagging store_v1._reembed_dirty=True)
+        v2_blob = _FakeEmbeddingClient._vec_for("r1-v2-vector")
+        await db.execute(
+            "UPDATE stickers SET embedding = ?, embedding_model = ? WHERE id = ?",
+            (v2_blob, "model-v2:sticker-v2", r1.id),
+        )
+        await db.execute(
+            "UPDATE stickers SET embedding = NULL, embedding_model = '' WHERE id = ?",
+            (r2.id,),
+        )
+        store_v1._reembed_dirty = True
+
+        pass0_gate.set()
+        await task_v1
+
+        final_r1 = await store_v2.get_sticker(r1.id)
+        final_r2 = await store_v2.get_sticker(r2.id)
+        assert final_r1 is not None and final_r2 is not None
+        # r1 MUST keep model-v2:sticker-v2 (never overwritten back to model-v1!)
+        assert final_r1.embedding == v2_blob
+        assert final_r1.embedding_model == "model-v2:sticker-v2"
+        # r2 (missing vector) WAS compensated in pass 1
+        assert final_r2.embedding is not None
+        assert final_r2.embedding_model == "model-v1:sticker-v2"
+
+
+@pytest.mark.asyncio
+async def test_p2_1_phase2_commit_failure_does_not_claim_has_embedding(
+    tmp_path: Path,
+) -> None:
+    emb = _FakeEmbeddingClient(model_tag="model-v1")
+    async with Database(tmp_path / "commit_fail.db") as db:
+        store = StickerStore(
+            db,
+            StickerConfig(enabled=True, storage_dir=tmp_path / "stickers"),
+            embedding_client=emb,
+        )
+        await store.init()
+        rec, _ = await store.add_sticker_bytes(
+            _make_png_bytes((33, 66, 99)), description="初始", use_vlm=False
+        )
+        assert rec is not None
+
+        orig_tx = db.transaction
+        tx_calls = 0
+
+        class _FailingSecondTx:
+            def __init__(self) -> None:
+                self._cm = orig_tx()
+
+            async def __aenter__(self) -> Any:
+                return await self._cm.__aenter__()
+
+            async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+                await self._cm.__aexit__(
+                    RuntimeError, RuntimeError("commit fail"), None
+                )
+                raise RuntimeError("simulated COMMIT failure")
+
+        def _patched_tx() -> Any:
+            nonlocal tx_calls
+            tx_calls += 1
+            if tx_calls == 2:
+                return _FailingSecondTx()
+            return orig_tx()
+
+        db.transaction = _patched_tx  # type: ignore[method-assign]
+        try:
+            updated, st = await store.apply_metadata_patch(
+                rec.id, patch={"description": "已提交元数据"}
+            )
+        finally:
+            db.transaction = orig_tx  # type: ignore[method-assign]
+
+        assert st == "applied"
+        assert updated is not None
+        assert updated.description == "已提交元数据"
+        # Because phase-2 COMMIT failed & rolled back, embedding MUST be None!
+        assert updated.embedding is None
+        assert updated.embedding_model == ""
 
 
 @pytest.mark.asyncio
