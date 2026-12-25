@@ -381,7 +381,7 @@ async def test_embedding_failure_leaves_pending_and_reembed_recovers(
         assert st == "applied" and updated is not None
         assert updated.description == "待补算描述"
         assert updated.embedding is None
-        assert updated.embedding_model == "fake-emb-v1:sticker-v2"
+        assert updated.embedding_model == ""
 
         # Recover embedding service and run reembed_stale_stickers
         emb.fail_texts.clear()
@@ -1449,53 +1449,252 @@ async def test_p2_1_phase2_commit_failure_does_not_claim_has_embedding(
         assert st == "applied"
         assert updated is not None
         assert updated.description == "已提交元数据"
-        # Because phase-2 COMMIT failed & rolled back, embedding MUST be None!
+        # Because phase-2 COMMIT failed & rolled back, embedding MUST be None
+        # and the pending lease must be released back to ""!
         assert updated.embedding is None
-        assert updated.embedding_model == "model-v1:sticker-v2"
+        assert updated.embedding_model == ""
 
 
 @pytest.mark.asyncio
 async def test_p1_1_reverse_order_v1_pass1_never_hijacks_inflight_v2(
     tmp_path: Path,
 ) -> None:
-    """Reverse order: v2 phase 1 claims row -> v1 Pass 1 runs -> v2 phase 2 writes."""
+    """Real 2-pass dirty trigger + dimensions_mode='never' (target_model=None)."""
+    v1_pass0_started = asyncio.Event()
+    v1_pass0_gate = asyncio.Event()
+    v2_started = asyncio.Event()
+    v2_gate = asyncio.Event()
+
+    class _GatedV1Embedder(_FakeEmbeddingClient):
+        async def embed_texts(
+            self,
+            texts: list[str],
+            *,
+            scene: str = "",
+            text_type: str = "document",
+            dimensions: int | None = None,
+        ) -> list[EmbeddingResult | None]:
+            if any("旧向量图" in t for t in texts):
+                v1_pass0_started.set()
+                await v1_pass0_gate.wait()
+            return await super().embed_texts(
+                texts, scene=scene, text_type=text_type, dimensions=dimensions
+            )
+
+    class _NeverDimV2Embedder(_FakeEmbeddingClient):
+        def resolve_target_model_tag(self, *, asymmetric: bool = True) -> str | None:  # type: ignore[override]
+            _ = asymmetric
+            return None
+
+    emb_v1 = _GatedV1Embedder(model_tag="model-v1")
+    emb_v2 = _NeverDimV2Embedder(
+        model_tag="model-v2-auto",
+        delay_by_substring={"V2在途新描述": v2_gate},
+        started_by_substring={"V2在途新描述": v2_started},
+    )
+    async with Database(tmp_path / "reverse_order_lease.db") as db:
+        cfg = StickerConfig(enabled=True, storage_dir=tmp_path / "stickers")
+        store_v1 = StickerStore(db, cfg, embedding_client=emb_v1)
+        store_v2 = StickerStore(db, cfg, embedding_client=emb_v2)
+        await store_v1.init()
+
+        r0, _ = await store_v1.add_sticker_bytes(
+            _make_png_bytes((5, 55, 105)), description="旧向量图", use_vlm=False
+        )
+        r1, _ = await store_v2.add_sticker_bytes(
+            _make_png_bytes((15, 75, 135)), description="初始描述", use_vlm=False
+        )
+        r2, _ = await store_v1.add_sticker_bytes(
+            _make_png_bytes((225, 25, 65)), description="待触发二轮", use_vlm=False
+        )
+        assert r0 is not None and r1 is not None and r2 is not None
+        await db.execute(
+            "UPDATE stickers SET embedding_model = 'legacy-v0' WHERE id = ?",
+            (r0.id,),
+        )
+
+        # Start store_v1 background reembed task (Pass 0 blocks on r0)
+        task_v1 = store_v1.start_reembed_task(batch_size=10, max_concurrency=1)
+        assert task_v1 is not None
+        await v1_pass0_started.wait()
+
+        # While v1 Pass 0 is blocked:
+        # 1) v2 (with resolve_target_model_tag() == None) claims r1 with active lease
+        task_v2 = asyncio.create_task(
+            store_v2.apply_metadata_patch(r1.id, patch={"description": "V2在途新描述"})
+        )
+        await v2_started.wait()
+
+        # 2) Concurrently invalidate r2 via store_v1 (sets _reembed_dirty=True)
+        emb_v1.fail_texts.add("二轮补算描述")
+        await store_v1.apply_metadata_patch(
+            r2.id, patch={"description": "二轮补算描述"}
+        )
+        emb_v1.fail_texts.clear()
+
+        # Release v1 Pass 0 -> v1 enters Pass 1 (compensation pass) while v2 is STILL
+        # in flight! Pass 1 MUST fill r2 and MUST NOT hijack r1's active lease!
+        v1_pass0_gate.set()
+        upd_v1, fail_v1 = await task_v1
+        assert fail_v1 == 0
+        assert upd_v1 == 2  # r0 in Pass 0 + r2 in Pass 1
+        assert len(emb_v1.batch_calls) == 2
+
+        # Release v2 Phase 2 -> r1 gets v2 vector cleanly!
+        v2_gate.set()
+        final_r1, st = await task_v2
+        assert st == "applied" and final_r1 is not None
+        assert final_r1.embedding == _FakeEmbeddingClient._vec_for("V2在途新描述")
+        assert final_r1.embedding_model == "model-v2-auto:sticker-v2"
+
+
+@pytest.mark.asyncio
+async def test_p2_1_category_put_does_not_hijack_other_models_active_lease(
+    tmp_path: Path,
+) -> None:
     v2_started = asyncio.Event()
     v2_gate = asyncio.Event()
     emb_v1 = _FakeEmbeddingClient(model_tag="model-v1")
     emb_v2 = _FakeEmbeddingClient(
         model_tag="model-v2",
-        delay_by_substring={"V2在途新描述": v2_gate},
-        started_by_substring={"V2在途新描述": v2_started},
+        delay_by_substring={"V2租约保护": v2_gate},
+        started_by_substring={"V2租约保护": v2_started},
     )
-    async with Database(tmp_path / "reverse_order.db") as db:
+    async with Database(tmp_path / "p2_1_lease.db") as db:
         cfg = StickerConfig(enabled=True, storage_dir=tmp_path / "stickers")
         store_v1 = StickerStore(db, cfg, embedding_client=emb_v1)
         store_v2 = StickerStore(db, cfg, embedding_client=emb_v2)
         await store_v1.init()
 
         r1, _ = await store_v2.add_sticker_bytes(
-            _make_png_bytes((15, 75, 135)), description="初始描述", use_vlm=False
+            _make_png_bytes((40, 120, 200)),
+            description="旧文",
+            category="old",
+            use_vlm=False,
         )
         assert r1 is not None
 
-        # v2 phase 1 commits embedding=NULL, embedding_model='model-v2:sticker-v2'
         task_v2 = asyncio.create_task(
-            store_v2.apply_metadata_patch(r1.id, patch={"description": "V2在途新描述"})
+            store_v2.apply_metadata_patch(r1.id, patch={"description": "V2租约保护"})
         )
         await v2_started.wait()
+        emb_v1.calls.clear()
 
-        # v1 runs reembed_stale_stickers (both pass 0 and dirty pass 1) while v2 is
-        # still in flight -> v1 MUST NOT hijack r1!
-        store_v1._reembed_dirty = True
-        upd_v1, fail_v1 = await store_v1.reembed_stale_stickers()
-        assert upd_v1 == 0 and fail_v1 == 0
+        # store_v1 edits ONLY category via update_sticker (reembed_if_missing=True):
+        # MUST NOT touch lease or call emb_v1!
+        cat_res = await store_v1.update_sticker(r1.id, category="new_cat")
+        assert cat_res is not None and cat_res.category == "new_cat"
+        assert emb_v1.calls == []
 
-        # Now let v2 finish phase 2 -> r1 gets v2 vector cleanly!
         v2_gate.set()
-        final_r1, st = await task_v2
-        assert st == "applied" and final_r1 is not None
-        assert final_r1.embedding == _FakeEmbeddingClient._vec_for("V2在途新描述")
+        final_r1, _ = await task_v2
+        assert final_r1 is not None
+        assert final_r1.category == "new_cat"
         assert final_r1.embedding_model == "model-v2:sticker-v2"
+
+
+@pytest.mark.asyncio
+async def test_p2_2_background_cas_bidirectional_nullness_prevents_aba(
+    tmp_path: Path,
+) -> None:
+    started = asyncio.Event()
+    gate = asyncio.Event()
+
+    class _GatedEmbed(_FakeEmbeddingClient):
+        async def embed_texts(
+            self,
+            texts: list[str],
+            *,
+            scene: str = "",
+            text_type: str = "document",
+            dimensions: int | None = None,
+        ) -> list[EmbeddingResult | None]:
+            started.set()
+            await gate.wait()
+            return await super().embed_texts(
+                texts, scene=scene, text_type=text_type, dimensions=dimensions
+            )
+
+    emb = _GatedEmbed(model_tag="model-v1")
+    async with Database(tmp_path / "p2_2_aba.db") as db:
+        store = StickerStore(
+            db,
+            StickerConfig(enabled=True, storage_dir=tmp_path / "stickers"),
+            embedding_client=emb,
+        )
+        await store.init()
+        r1, _ = await store.add_sticker_bytes(
+            _make_png_bytes((70, 140, 210)), description="ABA测试", use_vlm=False
+        )
+        assert r1 is not None
+        await db.execute(
+            "UPDATE stickers SET embedding_model = 'legacy-v0' WHERE id = ?",
+            (r1.id,),
+        )
+
+        task = asyncio.create_task(store.reembed_stale_stickers())
+        await started.wait()
+        # Flip embedding to NULL while keeping embedding_model == 'legacy-v0' (A->B->A)
+        await db.execute("UPDATE stickers SET embedding = NULL WHERE id = ?", (r1.id,))
+        gate.set()
+        upd, fail = await task
+        assert upd == 0 and fail == 0
+
+
+@pytest.mark.asyncio
+async def test_p2_3_failed_lease_released_for_v2_and_expired_lease_auto_recovers(
+    tmp_path: Path,
+) -> None:
+    now_box = [1000.0]
+    emb_v1 = _FakeEmbeddingClient(model_tag="model-v1", fail_texts={"失败释放测试"})
+    emb_v2 = _FakeEmbeddingClient(model_tag="model-v2")
+    async with Database(tmp_path / "p2_3_recover.db") as db:
+        cfg = StickerConfig(enabled=True, storage_dir=tmp_path / "stickers")
+        store_v1 = StickerStore(
+            db, cfg, embedding_client=emb_v1, time_fn=lambda: now_box[0]
+        )
+        store_v2 = StickerStore(
+            db, cfg, embedding_client=emb_v2, time_fn=lambda: now_box[0]
+        )
+        await store_v1.init()
+
+        r1, _ = await store_v1.add_sticker_bytes(
+            _make_png_bytes((11, 99, 188)), description="原1", use_vlm=False
+        )
+        r2, _ = await store_v1.add_sticker_bytes(
+            _make_png_bytes((188, 99, 11)), description="原2", use_vlm=False
+        )
+        assert r1 is not None and r2 is not None
+
+        # 1) v1 fails -> releases lease -> v2 recovers on first Pass 0 scan!
+        u1, st1 = await store_v1.apply_metadata_patch(
+            r1.id, patch={"description": "失败释放测试"}
+        )
+        assert st1 == "applied" and u1 is not None
+        assert u1.embedding is None and u1.embedding_model == ""
+
+        # 2) Simulate crashed process leaving an expired lease on r2
+        await db.execute(
+            "UPDATE stickers SET embedding = NULL, "
+            "embedding_model = '__pending__:crashed12345:1050' WHERE id = ?",
+            (r2.id,),
+        )
+        # Before expiry (t=1000), v2 skips r2 but recovers r1
+        upd_before, _ = await store_v2.reembed_stale_stickers()
+        assert upd_before == 1
+        rec1 = await store_v2.get_sticker(r1.id)
+        rec2_still = await store_v2.get_sticker(r2.id)
+        assert rec1 is not None and rec1.embedding_model == "model-v2:sticker-v2"
+        assert rec2_still is not None and rec2_still.embedding is None
+
+        # After expiry (t=1100 > 1050), v2 automatically takes over and recovers r2!
+        now_box[0] = 1100.0
+        upd_after, _ = await store_v2.reembed_stale_stickers()
+        assert upd_after == 1
+        rec2_fixed = await store_v2.get_sticker(r2.id)
+        assert rec2_fixed is not None
+        assert rec2_fixed.embedding is not None
+        assert rec2_fixed.embedding_model == "model-v2:sticker-v2"
 
 
 @pytest.mark.asyncio

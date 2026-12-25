@@ -4637,7 +4637,9 @@ def create_webui_app(
     def _is_sticker_embedding_pending(store: StickerStore, rec: StickerRecord) -> bool:
         if not build_sticker_retrieval_text(rec):
             return False
-        if rec.embedding is None:
+        if rec.embedding is None or (rec.embedding_model or "").startswith(
+            "__pending__:"
+        ):
             return True
         resolver = getattr(store, "_resolve_target_model_tag", None)
         target_model = resolver() if callable(resolver) else None

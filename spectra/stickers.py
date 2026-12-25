@@ -13,6 +13,7 @@ import re
 import tempfile
 import threading
 import time
+import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -116,6 +117,8 @@ _DEFAULT_REEMBED_BATCH_SIZE = 10
 _DEFAULT_REEMBED_CONCURRENCY = 2
 STICKER_FULL_JEV_THRESHOLD = 48
 STICKER_EMBEDDING_VERSION = "sticker-v2"
+_PENDING_LEASE_PREFIX = "__pending__:"
+_DEFAULT_EMBED_LEASE_TTL_SEC = 180
 PREVIEW_VERSION = 2
 _PREVIEW_DIR_NAME = ".thumbs"
 _PREVIEW_MAX_SIDE = 200
@@ -223,6 +226,31 @@ def sticker_embedding_model_tag(base_model_tag: str) -> str:
         return ""
     suffix = f":{STICKER_EMBEDDING_VERSION}"
     return tag if tag.endswith(suffix) else f"{tag}{suffix}"
+
+
+def _make_pending_lease_tag(
+    now_ts: int, ttl_sec: int = _DEFAULT_EMBED_LEASE_TTL_SEC
+) -> str:
+    """Build a unique time-bounded lease tag stored in ``embedding_model``."""
+    return (
+        f"{_PENDING_LEASE_PREFIX}{uuid.uuid4().hex[:12]}:"
+        f"{int(now_ts) + max(1, int(ttl_sec))}"
+    )
+
+
+def _is_active_pending_lease(embedding_model: str | None, now_ts: int) -> bool:
+    """Return True if ``embedding_model`` holds an unexpired foreground lease."""
+    raw = str(embedding_model or "").strip()
+    if not raw.startswith(_PENDING_LEASE_PREFIX):
+        return False
+    parts = raw.split(":")
+    if len(parts) != 3:
+        return False
+    try:
+        expire_ts = int(parts[2])
+    except ValueError:
+        return False
+    return int(now_ts) < expire_ts
 
 
 @dataclass(slots=True, frozen=True)
@@ -875,6 +903,7 @@ class StickerStore:
         self._time_fn = time_fn
         self._reembed_task: asyncio.Task[tuple[int, int]] | None = None
         self._reembed_dirty: bool = False
+        self._last_observed_model_tag: str | None = None
         self._prewarm_task: asyncio.Task[int] | None = None
         self._has_pinned_col: bool | None = None
 
@@ -896,7 +925,7 @@ class StickerStore:
             tag = resolver(asymmetric=True)
             if isinstance(tag, str) and tag:
                 return sticker_embedding_model_tag(tag)
-        return None
+        return self._last_observed_model_tag
 
     def _resolve_target_dimensions(self) -> int | None:
         client = self._embedding_client
@@ -1029,7 +1058,7 @@ class StickerStore:
                     if (
                         build_sticker_retrieval_text(latest) != text
                         or latest_model_cmp != old_model
-                        or (had_no_emb and latest.embedding is not None)
+                        or (had_no_emb != (latest.embedding is None))
                     ):
                         continue
                     res = await tx.execute(
@@ -1050,6 +1079,7 @@ class StickerStore:
 
         for pass_idx in range(max_passes):
             self._reembed_dirty = False
+            now_ts = int(self._time_fn())
             if pass_idx == 0:
                 rows = await self._db.fetchall(
                     f"""
@@ -1057,45 +1087,26 @@ class StickerStore:
                     FROM stickers
                     WHERE enabled = 1
                       AND (
-                          (
-                              embedding IS NULL
-                              AND (
-                                  embedding_model IS NULL
-                                  OR embedding_model = ''
-                                  OR embedding_model = ?
-                              )
-                          )
-                          OR (
-                              embedding IS NOT NULL
-                              AND (
-                                  embedding_model IS NULL
-                                  OR embedding_model != ?
-                              )
-                          )
+                          embedding IS NULL
+                          OR embedding_model IS NULL
+                          OR embedding_model != ?
                       )
                     ORDER BY id ASC
                     """,
-                    (resolved_tag, resolved_tag),
+                    (resolved_tag,),
                 )
             else:
                 # Compensation pass triggered by _reembed_dirty only fills rows
-                # still missing a vector that are unclaimed or owned by this
-                # model; never hijacks another model's in-flight or completed
-                # embedding.
+                # still missing a vector (skipping active leases below); never
+                # hijacks another model's in-flight or completed embedding.
                 rows = await self._db.fetchall(
                     f"""
                     SELECT {_SELECT_COLS}
                     FROM stickers
                     WHERE enabled = 1
                       AND embedding IS NULL
-                      AND (
-                          embedding_model IS NULL
-                          OR embedding_model = ''
-                          OR embedding_model = ?
-                      )
                     ORDER BY id ASC
-                    """,
-                    (resolved_tag,),
+                    """
                 )
             if not rows:
                 break
@@ -1104,6 +1115,10 @@ class StickerStore:
             current: list[tuple[int, str, bool, str | None]] = []
             for row in rows:
                 rec = _row_to_record(row)
+                if rec.embedding is None and _is_active_pending_lease(
+                    rec.embedding_model, now_ts
+                ):
+                    continue
                 retrieval_text = build_sticker_retrieval_text(rec)
                 if not retrieval_text:
                     continue
@@ -1239,11 +1254,12 @@ class StickerStore:
             text_type="document",
             dimensions=self._resolve_target_dimensions(),
         )
-        return (
-            (res.blob, sticker_embedding_model_tag(res.model_tag))
-            if res is not None
-            else (None, "")
-        )
+        if res is not None:
+            tagged = sticker_embedding_model_tag(res.model_tag)
+            if tagged:
+                self._last_observed_model_tag = tagged
+            return res.blob, tagged
+        return None, ""
 
     async def _try_embed(self, text: str) -> tuple[bytes | None, str]:
         try:
@@ -1389,11 +1405,11 @@ class StickerStore:
                 norm[key] = _parse_str_tuple(val)
 
         exp_rev = (expected_revision or "").strip() or None
-        target_model = self._resolve_target_model_tag() or ""
+        now_ts = int(self._time_fn())
         retrieval_changed = False
         need_embed = False
         target_retrieval = ""
-        expected_emb_model = ""
+        lease_tag = ""
         updated: StickerRecord | None = None
         status = "unchanged"
 
@@ -1441,25 +1457,58 @@ class StickerStore:
             old_retrieval = build_sticker_retrieval_text(cur)
             new_retrieval = _join_retrieval_text(new_desc, new_tags, new_sc, new_ocr)
             retrieval_changed = new_retrieval != old_retrieval
+            has_active_lease = cur.embedding is None and _is_active_pending_lease(
+                cur.embedding_model, now_ts
+            )
 
             if not set_clauses:
                 updated = cur
                 status = "unchanged"
                 target_retrieval = old_retrieval
-                expected_emb_model = cur.embedding_model or ""
-                need_embed = (
+                if (
                     reembed_if_missing
                     and cur.embedding is None
+                    and not has_active_lease
                     and bool(target_retrieval)
                     and self._embedding_client is not None
-                )
+                ):
+                    lease_tag = _make_pending_lease_tag(now_ts)
+                    await tx.execute(
+                        "UPDATE stickers SET embedding_model = ? "
+                        "WHERE id = ? AND embedding IS NULL",
+                        (lease_tag, sid),
+                    )
+                    after_row = await tx.fetchone(
+                        f"SELECT {_SELECT_COLS} FROM stickers WHERE id = ?", (sid,)
+                    )
+                    if after_row is not None:
+                        updated = _row_to_record(after_row)
+                    need_embed = True
             else:
                 if retrieval_changed:
+                    lease_tag = (
+                        _make_pending_lease_tag(now_ts)
+                        if (bool(new_retrieval) and self._embedding_client is not None)
+                        else ""
+                    )
                     set_clauses.append("embedding = NULL")
                     set_clauses.append("embedding_model = ?")
-                    params.append(target_model)
+                    params.append(lease_tag)
+                    need_embed = bool(lease_tag)
+                elif (
+                    reembed_if_missing
+                    and cur.embedding is None
+                    and not has_active_lease
+                    and bool(new_retrieval)
+                    and self._embedding_client is not None
+                ):
+                    lease_tag = _make_pending_lease_tag(now_ts)
+                    set_clauses.append("embedding_model = ?")
+                    params.append(lease_tag)
+                    need_embed = True
+
                 set_clauses.append("updated_at = ?")
-                params.append(int(self._time_fn()))
+                params.append(now_ts)
                 params.append(sid)
                 await tx.execute(
                     f"UPDATE stickers SET {', '.join(set_clauses)} WHERE id = ?",
@@ -1471,19 +1520,6 @@ class StickerStore:
                 updated = _row_to_record(after_row) if after_row is not None else cur
                 status = "applied"
                 target_retrieval = build_sticker_retrieval_text(updated)
-                expected_emb_model = (
-                    target_model
-                    if retrieval_changed
-                    else (updated.embedding_model or "")
-                )
-                need_embed = (
-                    bool(target_retrieval)
-                    and self._embedding_client is not None
-                    and (
-                        retrieval_changed
-                        or (reembed_if_missing and updated.embedding is None)
-                    )
-                )
 
         if (
             retrieval_changed
@@ -1492,64 +1528,75 @@ class StickerStore:
         ):
             self._reembed_dirty = True
 
-        if need_embed:
-            emb_blob, emb_model = await self._try_embed(target_retrieval)
-            if emb_blob is not None:
-                committed_candidate: StickerRecord | None = None
-                try:
-                    async with self._db.transaction() as tx:
-                        latest_row = await tx.fetchone(
-                            f"SELECT {_SELECT_COLS} FROM stickers WHERE id = ?", (sid,)
-                        )
-                        if latest_row is not None:
-                            latest = _row_to_record(latest_row)
-                            latest_model = latest.embedding_model or ""
-                            allowed_models = {expected_emb_model, "", emb_model}
+        if need_embed and lease_tag:
+            wrote_vector = False
+            try:
+                emb_blob, emb_model = await self._try_embed(target_retrieval)
+                if emb_blob is not None:
+                    committed_candidate: StickerRecord | None = None
+                    try:
+                        async with self._db.transaction() as tx:
+                            latest_row = await tx.fetchone(
+                                f"SELECT {_SELECT_COLS} FROM stickers WHERE id = ?",
+                                (sid,),
+                            )
+                            if latest_row is not None:
+                                latest = _row_to_record(latest_row)
+                                if (
+                                    latest.embedding is None
+                                    and (latest.embedding_model or "") == lease_tag
+                                    and build_sticker_retrieval_text(latest)
+                                    == target_retrieval
+                                ):
+                                    await tx.execute(
+                                        "UPDATE stickers SET embedding = ?, "
+                                        "embedding_model = ? WHERE id = ?",
+                                        (emb_blob, emb_model, sid),
+                                    )
+                                    refreshed_row = await tx.fetchone(
+                                        f"SELECT {_SELECT_COLS} FROM stickers "
+                                        "WHERE id = ?",
+                                        (sid,),
+                                    )
+                                    if refreshed_row is not None:
+                                        committed_candidate = _row_to_record(
+                                            refreshed_row
+                                        )
+                                else:
+                                    committed_candidate = latest
+                        if committed_candidate is not None:
+                            updated = committed_candidate
                             if (
-                                latest.embedding is None
-                                and latest_model in allowed_models
-                                and build_sticker_retrieval_text(latest)
-                                == target_retrieval
+                                updated.embedding is not None
+                                and updated.embedding_model == emb_model
                             ):
-                                await tx.execute(
-                                    "UPDATE stickers SET embedding = ?, "
-                                    "embedding_model = ? WHERE id = ?",
-                                    (emb_blob, emb_model, sid),
-                                )
-                                refreshed_row = await tx.fetchone(
-                                    f"SELECT {_SELECT_COLS} FROM stickers WHERE id = ?",
-                                    (sid,),
-                                )
-                                if refreshed_row is not None:
-                                    committed_candidate = _row_to_record(refreshed_row)
-                            else:
-                                # CAS missed (newer edit or newer model already wrote
-                                # a vector); return the fresh DB snapshot.
-                                committed_candidate = latest
-                    if committed_candidate is not None:
-                        updated = committed_candidate
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:
-                    logger.warning(
-                        "Sticker #%d vector CAS write-back failed after metadata "
-                        "commit; leaving embedding pending: %s",
-                        sid,
-                        exc,
-                    )
+                                wrote_vector = True
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        logger.warning(
+                            "Sticker #%d vector CAS write-back failed after metadata "
+                            "commit; releasing lease and leaving embedding pending: %s",
+                            sid,
+                            exc,
+                        )
+            finally:
+                if not wrote_vector:
+                    try:
+                        await self._db.execute(
+                            "UPDATE stickers SET embedding_model = '' "
+                            "WHERE id = ? AND embedding IS NULL "
+                            "AND embedding_model = ?",
+                            (sid, lease_tag),
+                        )
+                    except Exception:
+                        pass
                     try:
                         refreshed = await self.get_sticker(sid)
                         if refreshed is not None:
                             updated = refreshed
                     except Exception:
                         pass
-            else:
-                try:
-                    refreshed = await self.get_sticker(sid)
-                    if refreshed is not None:
-                        updated = refreshed
-                except Exception:
-                    pass
 
         return updated, status
 
