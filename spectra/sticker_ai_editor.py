@@ -137,9 +137,17 @@ def _ensure_strict_str(value: Any, *, field_name: str) -> str:
     return value.strip()
 
 
+_MAX_SQLITE_INT64 = (1 << 63) - 1
+
+
 def _ensure_strict_positive_int(value: Any, *, field_name: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
-        raise ValueError(f"{field_name} 必须是正整数。")
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int)
+        or value <= 0
+        or value > _MAX_SQLITE_INT64
+    ):
+        raise ValueError(f"{field_name} 必须是 1~2^63-1 范围内的正整数。")
     return value
 
 
@@ -600,7 +608,7 @@ class StickerAIEditor:
         except Exception as exc:
             logger.warning("Sticker AI text preview call failed: %s", exc)
             raise StickerAIEditorError(
-                f"AI 模型调用失败：{exc}", status_code=502
+                "AI 模型调用失败，请稍后重试或检查模型配置。", status_code=502
             ) from exc
 
         parsed = _parse_json_object(getattr(resp, "content", None))
@@ -650,27 +658,31 @@ class StickerAIEditor:
                 continue
             seen_ids.add(raw_id)
 
-            raw_patch = raw_item.get("patch")
-            if raw_patch is None:
-                raw_patch = {}
-            if not isinstance(raw_patch, Mapping):
+            if "patch" not in raw_item or not isinstance(
+                raw_item.get("patch"), Mapping
+            ):
                 errored_ids.add(raw_id)
                 errors.append(
                     StickerAIPreviewError(
-                        id=raw_id, detail="AI 返回的 patch 不是合法对象。"
+                        id=raw_id, detail="AI 返回的条目缺少合法的 patch 对象。"
                     )
                 )
                 continue
+            raw_patch = raw_item["patch"]
 
             try:
                 validated_patch = StickerMetadataPatch.model_validate(dict(raw_patch))
             except ValidationError as exc:
+                logger.warning(
+                    "Sticker AI text preview patch validation failed for #%d: %s",
+                    raw_id,
+                    exc,
+                )
                 errored_ids.add(raw_id)
-                first_msg = exc.errors()[0].get("msg", str(exc))
                 errors.append(
                     StickerAIPreviewError(
                         id=raw_id,
-                        detail=f"AI 返回的补丁包含非法字段或超出限制：{first_msg}",
+                        detail="AI 返回的补丁包含非法字段或超出长度限制，已拒绝。",
                     )
                 )
                 continue
@@ -698,14 +710,10 @@ class StickerAIEditor:
             if rec.id in results_by_id:
                 ordered_items.append(results_by_id[rec.id])
             else:
-                ordered_items.append(
-                    StickerAIPreviewItem(
+                errors.append(
+                    StickerAIPreviewError(
                         id=rec.id,
-                        revision=compute_sticker_metadata_revision(rec),
-                        before=before_by_id[rec.id],
-                        patch={},
-                        unchanged=True,
-                        reason="",
+                        detail="AI 响应遗漏了该表情包条目，请重试。",
                     )
                 )
 
@@ -744,8 +752,11 @@ class StickerAIEditor:
                 try:
                     raw_bytes = await asyncio.to_thread(path.read_bytes)
                 except OSError as exc:
+                    logger.warning(
+                        "Failed to read sticker #%d image file: %s", rec.id, exc
+                    )
                     return None, StickerAIPreviewError(
-                        id=rec.id, detail=f"读取表情包 #{rec.id} 图片失败：{exc}"
+                        id=rec.id, detail=f"读取表情包 #{rec.id} 图片失败。"
                     )
                 if not raw_bytes:
                     return None, StickerAIPreviewError(
@@ -784,7 +795,7 @@ class StickerAIEditor:
                         "Sticker AI vision preview failed for #%d: %s", rec.id, exc
                     )
                     return None, StickerAIPreviewError(
-                        id=rec.id, detail=f"看图模型调用失败：{exc}"
+                        id=rec.id, detail="看图模型调用失败，请稍后重试。"
                     )
 
                 parsed = _parse_json_object(raw_out)
@@ -810,23 +821,27 @@ class StickerAIEditor:
                         detail=f"看图模型返回了不匹配的 ID：{returned_id!r}。",
                     )
 
-                raw_patch = item_obj.get("patch")
-                if raw_patch is None:
-                    raw_patch = {}
-                if not isinstance(raw_patch, Mapping):
+                if "patch" not in item_obj or not isinstance(
+                    item_obj.get("patch"), Mapping
+                ):
                     return None, StickerAIPreviewError(
-                        id=rec.id, detail="看图模型返回的 patch 不是合法对象。"
+                        id=rec.id, detail="看图模型返回的条目缺少合法的 patch 对象。"
                     )
+                raw_patch = item_obj["patch"]
 
                 try:
                     validated_patch = StickerMetadataPatch.model_validate(
                         dict(raw_patch)
                     )
                 except ValidationError as exc:
-                    first_msg = exc.errors()[0].get("msg", str(exc))
+                    logger.warning(
+                        "Sticker AI vision preview patch validation failed for #%d: %s",
+                        rec.id,
+                        exc,
+                    )
                     return None, StickerAIPreviewError(
                         id=rec.id,
-                        detail=f"看图模型返回的补丁包含非法字段或超出限制：{first_msg}",
+                        detail="看图模型返回的补丁包含非法字段或超出长度限制，已拒绝。",
                     )
 
                 diff = compute_minimal_metadata_diff(before, validated_patch)

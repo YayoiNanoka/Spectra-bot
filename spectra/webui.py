@@ -4656,28 +4656,66 @@ def create_webui_app(
         enabled = payload.get("enabled")
         if enabled is not None and not isinstance(enabled, bool):
             return _invalid("enabled 必须是布尔值。")
+        expected_revision = payload.get("expected_revision")
+        if expected_revision is not None and not isinstance(expected_revision, str):
+            return _invalid("expected_revision 必须是字符串。")
 
         store = await _get_sticker_store()
-        updated = await store.update_sticker(
-            sticker_id,
-            description=desc,
-            emotion_tags=tags,
-            usage_scenarios=scenarios,
-            ocr_text=ocr,
-            category=category,
-            enabled=enabled,
+        mc_store = await _get_model_call_store()
+        short_id = uuid.uuid4().hex[:12]
+        scope_sink = (
+            mc_store.record
+            if mc_store is not None and get_global_model_call_observer() is None
+            else None
         )
-        if updated is None:
+        with model_call_scope(
+            trace_id=f"sticker_ai:{short_id}",
+            session_key="stickers:ai_edit",
+            sink=scope_sink,
+        ):
+            updated, update_status = await store.update_sticker_with_revision(
+                sticker_id,
+                description=desc,
+                emotion_tags=tags,
+                usage_scenarios=scenarios,
+                ocr_text=ocr,
+                category=category,
+                enabled=enabled,
+                expected_revision=expected_revision,
+            )
+        if update_status == "not_found" or updated is None:
             return (
                 jsonify(
                     {"error": "Not Found", "detail": f"表情包 #{sticker_id} 不存在。"}
                 ),
                 404,
             )
+        if update_status == "conflict":
+            return (
+                jsonify(
+                    {
+                        "error": "Conflict",
+                        "detail": (
+                            "该表情包在编辑期间已被其他操作修改，请刷新后重试。"
+                        ),
+                        "sticker": _serialize_sticker(updated),
+                    }
+                ),
+                409,
+            )
         all_records = await store.list_stickers(include_disabled=True)
         categories = sorted({r.category for r in all_records if r.category})
         return (
-            jsonify({"sticker": _serialize_sticker(updated), "categories": categories}),
+            jsonify(
+                {
+                    "sticker": _serialize_sticker(updated),
+                    "categories": categories,
+                    "embedding_pending": bool(
+                        updated.embedding is None
+                        and build_sticker_retrieval_text(updated)
+                    ),
+                }
+            ),
             200,
         )
 
@@ -4887,7 +4925,9 @@ def create_webui_app(
                         item.id,
                         exc,
                     )
-                    failed.append({"id": item.id, "detail": f"保存失败：{exc}"})
+                    failed.append(
+                        {"id": item.id, "detail": "保存表情包元数据失败，请稍后重试。"}
+                    )
                     continue
 
                 if status == "applied":

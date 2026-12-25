@@ -759,9 +759,7 @@ class ModelCallStore:
             clauses.append(f"(trace_id IS NULL OR trace_id = '' OR {like_clauses})")
             for prefix in BACKGROUND_TRACE_PREFIXES:
                 escaped = (
-                    prefix.replace("\\", "\\\\")
-                    .replace("%", "\\%")
-                    .replace("_", "\\_")
+                    prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
                 )
                 params.append(f"{escaped}%")
         if errors_only:

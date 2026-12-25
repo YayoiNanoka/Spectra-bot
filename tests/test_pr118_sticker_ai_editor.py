@@ -37,7 +37,7 @@ from spectra.stickers import (
     StickerStore,
     compute_sticker_metadata_revision,
 )
-from spectra.usage import UsageStore, resolve_usage_agent
+from spectra.usage import UsageRecord, UsageStore, resolve_usage_agent
 from spectra.webui import create_webui_app
 
 
@@ -637,145 +637,192 @@ async def test_webui_ai_endpoints_auth_csrf_replay_limits_and_roundtrip(
             sticker_store=store,
             llm_client=llm,
         )
-        client = app.test_client()
-        auth_headers = {"Authorization": "Bearer secret-token-118"}
+        async with app.test_app() as test_app:
+            client = test_app.test_client()
+            auth_headers = {"Authorization": "Bearer secret-token-118"}
 
-        # 1) Auth check (401)
-        r_unauth = await client.post(
-            "/api/stickers/ai/preview",
-            json={"ids": [r1.id], "instruction": "修改"},
-        )
-        assert r_unauth.status_code == 401
+            # 1) Auth check (401)
+            r_unauth = await client.post(
+                "/api/stickers/ai/preview",
+                json={"ids": [r1.id], "instruction": "修改"},
+            )
+            assert r_unauth.status_code == 401
 
-        # 2) CSRF cross-origin check (403)
-        r_csrf = await client.post(
-            "/api/stickers/ai/apply",
-            headers={**auth_headers, "Origin": "https://evil.example"},
-            json={"items": [{"id": r1.id, "revision": "abc", "patch": {}}]},
-        )
-        assert r_csrf.status_code == 403
+            # 2) CSRF cross-origin check (403)
+            r_csrf = await client.post(
+                "/api/stickers/ai/apply",
+                headers={**auth_headers, "Origin": "https://evil.example"},
+                json={"items": [{"id": r1.id, "revision": "abc", "patch": {}}]},
+            )
+            assert r_csrf.status_code == 403
 
-        # 3) Replay read-only guard (403)
-        r_replay = await client.post(
-            "/api/stickers/ai/preview?run_id=eval_20260101_000000_abcd",
-            headers=auth_headers,
-            json={"ids": [r1.id], "instruction": "修改"},
-        )
-        assert r_replay.status_code == 403
+            # 3) Replay read-only guard (403)
+            r_replay = await client.post(
+                "/api/stickers/ai/preview?run_id=eval_20260101_000000_abcd",
+                headers=auth_headers,
+                json={"ids": [r1.id], "instruction": "修改"},
+            )
+            assert r_replay.status_code == 403
 
-        r_replay_apply = await client.post(
-            "/api/stickers/ai/apply",
-            headers=auth_headers,
-            json={
-                "run_id": "eval_20260101_000000_abcd",
-                "items": [{"id": r1.id, "revision": "abc", "patch": {}}],
-            },
-        )
-        assert r_replay_apply.status_code == 403
+            r_replay_apply = await client.post(
+                "/api/stickers/ai/apply",
+                headers=auth_headers,
+                json={
+                    "run_id": "eval_20260101_000000_abcd",
+                    "items": [{"id": r1.id, "revision": "abc", "patch": {}}],
+                },
+            )
+            assert r_replay_apply.status_code == 403
 
-        # 4) Validation limits (422)
-        r_too_many_text = await client.post(
-            "/api/stickers/ai/preview",
-            headers=auth_headers,
-            json={"ids": list(range(1, 18)), "instruction": "修改", "vision": False},
-        )
-        assert r_too_many_text.status_code == 422
+            # 4) Validation limits (422) including int64 overflow (P2-6)
+            r_too_many_text = await client.post(
+                "/api/stickers/ai/preview",
+                headers=auth_headers,
+                json={
+                    "ids": list(range(1, 18)),
+                    "instruction": "修改",
+                    "vision": False,
+                },
+            )
+            assert r_too_many_text.status_code == 422
 
-        r_too_many_vis = await client.post(
-            "/api/stickers/ai/preview",
-            headers=auth_headers,
-            json={"ids": [1, 2, 3, 4, 5], "instruction": "修改", "vision": True},
-        )
-        assert r_too_many_vis.status_code == 422
+            r_too_many_vis = await client.post(
+                "/api/stickers/ai/preview",
+                headers=auth_headers,
+                json={"ids": [1, 2, 3, 4, 5], "instruction": "修改", "vision": True},
+            )
+            assert r_too_many_vis.status_code == 422
 
-        r_extra_field = await client.post(
-            "/api/stickers/ai/apply",
-            headers=auth_headers,
-            json={
-                "items": [
-                    {
-                        "id": r1.id,
-                        "revision": compute_sticker_metadata_revision(r1),
-                        "patch": {"enabled": False},
-                    }
-                ]
-            },
-        )
-        assert r_extra_field.status_code == 422
+            r_overflow_id = await client.post(
+                "/api/stickers/ai/preview",
+                headers=auth_headers,
+                json={"ids": [1 << 63], "instruction": "修改", "vision": False},
+            )
+            assert r_overflow_id.status_code == 422
 
-        # 5) GET /api/stickers exposes revision
-        r_list = await client.get("/api/stickers", headers=auth_headers)
-        assert r_list.status_code == 200
-        list_data = await r_list.get_json()
-        assert all(
-            "revision" in s and len(s["revision"]) == 16 for s in list_data["stickers"]
-        )
+            r_extra_field = await client.post(
+                "/api/stickers/ai/apply",
+                headers=auth_headers,
+                json={
+                    "items": [
+                        {
+                            "id": r1.id,
+                            "revision": compute_sticker_metadata_revision(r1),
+                            "patch": {"enabled": False},
+                        }
+                    ]
+                },
+            )
+            assert r_extra_field.status_code == 422
 
-        # 6) Full preview -> apply roundtrip (conflict + pending + not_found)
-        r_prev = await client.post(
-            "/api/stickers/ai/preview",
-            headers=auth_headers,
-            json={"ids": [r1.id, r2.id], "instruction": "润色描述", "vision": False},
-        )
-        assert r_prev.status_code == 200
-        prev_data = await r_prev.get_json()
-        assert len(prev_data["items"]) == 2
-        llm_calls_after_preview = len(llm.calls)
+            # 5) GET /api/stickers exposes revision
+            r_list = await client.get("/api/stickers", headers=auth_headers)
+            assert r_list.status_code == 200
+            list_data = await r_list.get_json()
+            assert all(
+                "revision" in s and len(s["revision"]) == 16
+                for s in list_data["stickers"]
+            )
 
-        # Make r2's embedding fail to verify embedding_pending reporting
-        emb.fail_texts.add("待补算失败向量")
+            # 6) Full preview -> apply roundtrip (conflict + pending + not_found)
+            r_prev = await client.post(
+                "/api/stickers/ai/preview",
+                headers=auth_headers,
+                json={
+                    "ids": [r1.id, r2.id],
+                    "instruction": "润色描述",
+                    "vision": False,
+                },
+            )
+            assert r_prev.status_code == 200
+            prev_data = await r_prev.get_json()
+            assert len(prev_data["items"]) == 2
+            llm_calls_after_preview = len(llm.calls)
 
-        r_apply = await client.post(
-            "/api/stickers/ai/apply",
-            headers=auth_headers,
-            json={
-                "items": [
-                    {
-                        "id": r1.id,
-                        "revision": prev_data["items"][0]["revision"],
-                        "patch": prev_data["items"][0]["patch"],
-                    },
-                    {
-                        "id": r2.id,
-                        "revision": prev_data["items"][1]["revision"],
-                        "patch": prev_data["items"][1]["patch"],
-                    },
-                    {
-                        "id": 99999,
-                        "revision": "deadbeef12345678",
-                        "patch": {"description": "不存在"},
-                    },
-                ]
-            },
-        )
-        assert r_apply.status_code == 200
-        apply_data = await r_apply.get_json()
-        # Apply must never call LLM
-        assert len(llm.calls) == llm_calls_after_preview
-        assert apply_data["applied"] == [r1.id, r2.id]
-        assert apply_data["embedding_pending"] == [r2.id]
-        assert apply_data["conflicts"] == []
-        assert len(apply_data["failed"]) == 1 and apply_data["failed"][0]["id"] == 99999
-        assert len(apply_data["stickers"]) == 2
+            # Make r2's embedding fail to verify embedding_pending reporting
+            emb.fail_texts.add("待补算失败向量")
 
-        # Re-applying with stale revision reports conflict
-        r_conflict = await client.post(
-            "/api/stickers/ai/apply",
-            headers=auth_headers,
-            json={
-                "items": [
-                    {
-                        "id": r1.id,
-                        "revision": prev_data["items"][0]["revision"],
-                        "patch": {"description": "再次覆盖"},
-                    }
-                ]
-            },
-        )
-        assert r_conflict.status_code == 200
-        conflict_data = await r_conflict.get_json()
-        assert conflict_data["conflicts"] == [r1.id]
-        assert conflict_data["applied"] == []
+            r_apply = await client.post(
+                "/api/stickers/ai/apply",
+                headers=auth_headers,
+                json={
+                    "items": [
+                        {
+                            "id": r1.id,
+                            "revision": prev_data["items"][0]["revision"],
+                            "patch": prev_data["items"][0]["patch"],
+                        },
+                        {
+                            "id": r2.id,
+                            "revision": prev_data["items"][1]["revision"],
+                            "patch": prev_data["items"][1]["patch"],
+                        },
+                        {
+                            "id": 99999,
+                            "revision": "deadbeef12345678",
+                            "patch": {"description": "不存在"},
+                        },
+                    ]
+                },
+            )
+            assert r_apply.status_code == 200
+            apply_data = await r_apply.get_json()
+            # Apply must never call LLM
+            assert len(llm.calls) == llm_calls_after_preview
+            assert apply_data["applied"] == [r1.id, r2.id]
+            assert apply_data["embedding_pending"] == [r2.id]
+            assert apply_data["conflicts"] == []
+            assert len(apply_data["failed"]) == 1
+            assert apply_data["failed"][0]["id"] == 99999
+            assert len(apply_data["stickers"]) == 2
+
+            # Re-applying with stale revision reports conflict
+            r_conflict = await client.post(
+                "/api/stickers/ai/apply",
+                headers=auth_headers,
+                json={
+                    "items": [
+                        {
+                            "id": r1.id,
+                            "revision": prev_data["items"][0]["revision"],
+                            "patch": {"description": "再次覆盖"},
+                        }
+                    ]
+                },
+            )
+            assert r_conflict.status_code == 200
+            conflict_data = await r_conflict.get_json()
+            assert conflict_data["conflicts"] == [r1.id]
+            assert conflict_data["applied"] == []
+
+            # 7) P1-1: Single PUT with expected_revision returns 409 on conflict
+            # and partial PUT preserves untouched enabled/category
+            r_put_conflict = await client.put(
+                f"/api/stickers/{r1.id}",
+                headers=auth_headers,
+                json={
+                    "description": "过期编辑",
+                    "expected_revision": prev_data["items"][0]["revision"],
+                },
+            )
+            assert r_put_conflict.status_code == 409
+
+            cur_r1 = await store.get_sticker(r1.id)
+            assert cur_r1 is not None
+            await store.update_sticker(r1.id, enabled=False)
+            r_put_partial = await client.put(
+                f"/api/stickers/{r1.id}",
+                headers=auth_headers,
+                json={
+                    "description": "部分更新描述",
+                    "expected_revision": compute_sticker_metadata_revision(cur_r1),
+                },
+            )
+            assert r_put_partial.status_code == 200
+            put_data = await r_put_partial.get_json()
+            assert put_data["sticker"]["description"] == "部分更新描述"
+            assert put_data["sticker"]["enabled"] is False
+            assert put_data["sticker"]["category"] == "daily"
 
 
 # ---------------------------------------------------------------------------
@@ -830,6 +877,9 @@ import {{
   selectAllFilteredStickerIds,
   buildStickerAiDiffEntries,
   applyStickerAiUpdatesInPlace,
+  buildSingleStickerUpdatePayload,
+  isStickerListSyncedWithFilter,
+  isBackgroundCall,
 }} from {json.dumps(webui_js.as_uri())};
 
 assert.equal(STICKER_AI_TEXT_BATCH_SIZE, 16);
@@ -885,6 +935,51 @@ assert.deepEqual(applied.updatedIds, [1]);
 assert.deepEqual(applied.removedIds, [2]);
 assert.deepEqual(applied.stickers.map((s) => s.id), [1, 3]);
 assert.equal(applied.stickers[0].description, "a-new");
+
+// 5) P1-1 single-modal diff payload omits untouched enabled/category and sends revision
+const singleDiff = buildSingleStickerUpdatePayload(
+  {{
+    description: "旧描述",
+    category: "catA",
+    ocr_text: "",
+    emotion_tags: ["无语"],
+    usage_scenarios: ["吐槽"],
+    enabled: true,
+    revision: "rev1234567890abc",
+  }},
+  {{
+    description: "新描述",
+    category: "catA",
+    ocr_text: "",
+    emotion_tags: ["无语"],
+    usage_scenarios: ["吐槽"],
+    enabled: true,
+  }}
+);
+assert.equal(singleDiff.hasChanges, true);
+assert.deepEqual(singleDiff.payload, {{
+  description: "新描述",
+  expected_revision: "rev1234567890abc",
+}});
+
+// 6) P1-2 filter sync guard rejects stale/loading lists
+assert.equal(
+  isStickerListSyncedWithFilter(true, '["a",""]', '["a",""]', false),
+  true
+);
+assert.equal(
+  isStickerListSyncedWithFilter(true, '["a",""]', '["b",""]', false),
+  false
+);
+assert.equal(
+  isStickerListSyncedWithFilter(true, '["a",""]', '["a",""]', true),
+  false
+);
+
+// 7) P2-7 frontend background trace classification sync
+assert.equal(isBackgroundCall({{ trace_id: "sticker_ai:abc123" }}), true);
+assert.equal(isBackgroundCall({{ trace_id: "sticker_collect:100:abc123" }}), true);
+assert.equal(isBackgroundCall({{ trace_id: "chat:100:abc123" }}), false);
 
 console.log("PR118_ESM_OK");
 """
@@ -993,13 +1088,39 @@ async def test_webui_ai_preview_records_model_calls_and_usage_trace(
                 usage_store=u_store,
                 llm_client=llm,
             )
-            client = app.test_client()
-            resp = await client.post(
-                "/api/stickers/ai/preview",
-                headers={"Authorization": "Bearer trace-token"},
-                json={"ids": [r1.id], "instruction": "修改描述", "vision": False},
+            async with app.test_app() as test_app:
+                client = test_app.test_client()
+                resp = await client.post(
+                    "/api/stickers/ai/preview",
+                    headers={"Authorization": "Bearer trace-token"},
+                    json={"ids": [r1.id], "instruction": "修改描述", "vision": False},
+                )
+                assert resp.status_code == 200
+            mc_store.flush()
+            # Insert a non-matching trace with 'X' instead of '_' to verify LIKE escape
+            mc_store.record(
+                ModelCallEvent(
+                    scene="chat_reply",
+                    role_label="chat_reply",
+                    protocol="openai_chat",
+                    provider_host="fake.local",
+                    endpoint_path="/v1/chat/completions",
+                    model="fake-llm",
+                    status="ok",
+                    http_status=200,
+                    started_at=1700000001.0,
+                    latency_ms=5.0,
+                    usage=TokenUsage(input_tokens=1, output_tokens=1),
+                    request_payload={},
+                    response_payload={},
+                    reasoning_content="",
+                    output_text="",
+                    error_code="",
+                    error_body="",
+                    trace_id="stickerXai:fake1234",
+                    session_key="group:1",
+                )
             )
-            assert resp.status_code == 200
             mc_store.flush()
             rows = mc_store.list_calls(background_only=True, limit=10)
             assert len(rows) == 1
@@ -1007,5 +1128,114 @@ async def test_webui_ai_preview_records_model_calls_and_usage_trace(
             assert rows[0]["session_key"] == "stickers:ai_edit"
             assert str(rows[0]["trace_id"]).startswith("sticker_ai:")
             assert is_background_trace_id(rows[0]["trace_id"]) is True
+
+            # Verify UsageStore persists sticker_ai_edit under embedding_kb
+            await u_store.record(
+                UsageRecord(
+                    kind="llm",
+                    scene="sticker_ai_edit",
+                    model="fake-llm",
+                    input_tokens=100,
+                    output_tokens=40,
+                    ok=True,
+                )
+            )
+            snap = await u_store.query_summary(window="all")
+            assert snap["totals"]["request_count"] >= 1
+            assert any(row["scene"] == "sticker_ai_edit" for row in snap["by_scene"])
     finally:
         mc_store.close()
+
+
+@pytest.mark.asyncio
+async def test_p1_3_foreground_cas_rejects_slow_v1_over_v2_and_allows_category_edit(
+    tmp_path: Path,
+) -> None:
+    started_v1 = asyncio.Event()
+    gate_v1 = asyncio.Event()
+    emb_v1 = _FakeEmbeddingClient(
+        model_tag="model-v1",
+        delay_by_substring={"共享描述": gate_v1},
+        started_by_substring={"共享描述": started_v1},
+    )
+    async with Database(tmp_path / "cas_v1_v2.db") as db:
+        store = StickerStore(
+            db,
+            StickerConfig(enabled=True, storage_dir=tmp_path / "stickers"),
+            embedding_client=emb_v1,
+        )
+        await store.init()
+        rec, _ = await store.add_sticker_bytes(
+            _make_png_bytes((20, 80, 140)),
+            description="旧描述",
+            category="old",
+            use_vlm=False,
+        )
+        assert rec is not None
+
+        # Start slow foreground edit with v1 embedder
+        task_v1 = asyncio.create_task(
+            store.apply_metadata_patch(rec.id, patch={"description": "共享描述"})
+        )
+        await started_v1.wait()
+
+        # Simulate another worker writing newer v2 vector while v1 is in flight
+        v2_blob = _FakeEmbeddingClient._vec_for("v2-vector")
+        await db.execute(
+            "UPDATE stickers SET embedding = ?, embedding_model = ? WHERE id = ?",
+            (v2_blob, "model-v2:sticker-v2", rec.id),
+        )
+        gate_v1.set()
+        returned_rec, st = await task_v1
+        assert st == "applied"
+        # CAS must reject stale v1 overwrite AND return fresh DB snapshot (v2)
+        assert returned_rec is not None
+        assert returned_rec.embedding == v2_blob
+        assert returned_rec.embedding_model == "model-v2:sticker-v2"
+
+        # Now test P2-1: concurrent category-only edit does NOT discard in-flight vector
+        started_cat = asyncio.Event()
+        gate_cat = asyncio.Event()
+        emb_v1.delay_by_substring = {"分类并发描述": gate_cat}
+        emb_v1.started_by_substring = {"分类并发描述": started_cat}
+        task_cat = asyncio.create_task(
+            store.apply_metadata_patch(rec.id, patch={"description": "分类并发描述"})
+        )
+        await started_cat.wait()
+        await store.apply_metadata_patch(rec.id, patch={"category": "new_cat"})
+        gate_cat.set()
+        res_cat, _ = await task_cat
+        assert res_cat is not None
+        assert res_cat.category == "new_cat"
+        assert res_cat.embedding == _FakeEmbeddingClient._vec_for("分类并发描述")
+
+
+@pytest.mark.asyncio
+async def test_p2_8_missing_id_or_missing_patch_is_error_not_unchanged(
+    tmp_path: Path,
+) -> None:
+    async with Database(tmp_path / "p2_8.db") as db:
+        store = StickerStore(
+            db,
+            StickerConfig(enabled=True, storage_dir=tmp_path / "stickers"),
+        )
+        await store.init()
+        r1, _ = await store.add_sticker_bytes(
+            _make_png_bytes((3, 9, 27)), description="图一", use_vlm=False
+        )
+        r2, _ = await store.add_sticker_bytes(
+            _make_png_bytes((90, 30, 10)), description="图二", use_vlm=False
+        )
+        assert r1 is not None and r2 is not None
+
+        # r1 missing "patch" key; r2 completely omitted by LLM
+        llm = _FakeLLMClient(
+            [json.dumps({"items": [{"id": r1.id, "reason": "缺patch"}]})]
+        )
+        editor = StickerAIEditor(store, llm_client=llm)
+        res = await editor.preview_edits(
+            ids=[r1.id, r2.id], instruction="测试缺失校验", vision=False
+        )
+        assert res.items == []
+        err_ids = {e.id for e in res.errors}
+        assert err_ids == {r1.id, r2.id}

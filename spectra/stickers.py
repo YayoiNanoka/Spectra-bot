@@ -978,7 +978,7 @@ class StickerStore:
         sem = asyncio.Semaphore(eff_conc)
 
         async def _process_batch(
-            batch: list[tuple[int, str, str, str | None]],
+            batch: list[tuple[int, str, bool, str | None]],
         ) -> tuple[int, int]:
             async with sem:
                 texts = [item[1] for item in batch]
@@ -999,22 +999,22 @@ class StickerStore:
                     )
                     return (0, len(batch))
 
-            to_write: list[tuple[int, str, str, str | None, EmbeddingResult]] = []
+            to_write: list[tuple[int, str, bool, str | None, EmbeddingResult]] = []
             batch_failed = 0
-            for (sticker_id, text, exp_rev, old_model), emb in zip(
+            for (sticker_id, text, had_no_emb, old_model), emb in zip(
                 batch, embeddings, strict=True
             ):
                 if emb is None:
                     batch_failed += 1
                     continue
-                to_write.append((sticker_id, text, exp_rev, old_model, emb))
+                to_write.append((sticker_id, text, had_no_emb, old_model, emb))
 
             if not to_write:
                 return (0, batch_failed)
 
             batch_updated = 0
             async with self._db.transaction() as tx:
-                for sticker_id, text, exp_rev, old_model, emb in to_write:
+                for sticker_id, text, had_no_emb, old_model, emb in to_write:
                     latest_row = await tx.fetchone(
                         f"SELECT {_SELECT_COLS} FROM stickers WHERE id = ?",
                         (sticker_id,),
@@ -1027,9 +1027,9 @@ class StickerStore:
                         str(latest_model) if latest_model is not None else None
                     )
                     if (
-                        compute_sticker_metadata_revision(latest) != exp_rev
-                        or build_sticker_retrieval_text(latest) != text
+                        build_sticker_retrieval_text(latest) != text
                         or latest_model_cmp != old_model
+                        or (had_no_emb and latest.embedding is not None)
                     ):
                         continue
                     res = await tx.execute(
@@ -1067,8 +1067,8 @@ class StickerStore:
             if not rows:
                 break
 
-            batches: list[list[tuple[int, str, str, str | None]]] = []
-            current: list[tuple[int, str, str, str | None]] = []
+            batches: list[list[tuple[int, str, bool, str | None]]] = []
+            current: list[tuple[int, str, bool, str | None]] = []
             for row in rows:
                 rec = _row_to_record(row)
                 retrieval_text = build_sticker_retrieval_text(rec)
@@ -1079,7 +1079,7 @@ class StickerStore:
                     (
                         rec.id,
                         retrieval_text,
-                        compute_sticker_metadata_revision(rec),
+                        rec.embedding is None,
                         str(old_model) if old_model is not None else None,
                     )
                 )
@@ -1358,8 +1358,8 @@ class StickerStore:
         exp_rev = (expected_revision or "").strip() or None
         retrieval_changed = False
         need_embed = False
-        target_revision = ""
         target_retrieval = ""
+        expected_emb_model = ""
         updated: StickerRecord | None = None
         status = "unchanged"
 
@@ -1411,8 +1411,8 @@ class StickerStore:
             if not set_clauses:
                 updated = cur
                 status = "unchanged"
-                target_revision = compute_sticker_metadata_revision(cur)
                 target_retrieval = old_retrieval
+                expected_emb_model = cur.embedding_model or ""
                 need_embed = (
                     reembed_if_missing
                     and cur.embedding is None
@@ -1435,8 +1435,10 @@ class StickerStore:
                 )
                 updated = _row_to_record(after_row) if after_row is not None else cur
                 status = "applied"
-                target_revision = compute_sticker_metadata_revision(updated)
                 target_retrieval = build_sticker_retrieval_text(updated)
+                expected_emb_model = (
+                    "" if retrieval_changed else (updated.embedding_model or "")
+                )
                 need_embed = (
                     bool(target_retrieval)
                     and self._embedding_client is not None
@@ -1456,27 +1458,43 @@ class StickerStore:
         if need_embed:
             emb_blob, emb_model = await self._try_embed(target_retrieval)
             if emb_blob is not None:
-                async with self._db.transaction() as tx:
-                    latest_row = await tx.fetchone(
-                        f"SELECT {_SELECT_COLS} FROM stickers WHERE id = ?", (sid,)
+                try:
+                    async with self._db.transaction() as tx:
+                        latest_row = await tx.fetchone(
+                            f"SELECT {_SELECT_COLS} FROM stickers WHERE id = ?", (sid,)
+                        )
+                        if latest_row is not None:
+                            latest = _row_to_record(latest_row)
+                            if (
+                                latest.embedding is None
+                                and (latest.embedding_model or "") == expected_emb_model
+                                and build_sticker_retrieval_text(latest)
+                                == target_retrieval
+                            ):
+                                await tx.execute(
+                                    "UPDATE stickers SET embedding = ?, "
+                                    "embedding_model = ? WHERE id = ?",
+                                    (emb_blob, emb_model, sid),
+                                )
+                                refreshed_row = await tx.fetchone(
+                                    f"SELECT {_SELECT_COLS} FROM stickers WHERE id = ?",
+                                    (sid,),
+                                )
+                                if refreshed_row is not None:
+                                    updated = _row_to_record(refreshed_row)
+                            else:
+                                # CAS missed (newer edit or newer model already wrote
+                                # a vector); return the fresh DB snapshot.
+                                updated = latest
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.warning(
+                        "Sticker #%d vector CAS write-back failed after metadata "
+                        "commit; leaving embedding pending: %s",
+                        sid,
+                        exc,
                     )
-                    if latest_row is not None:
-                        latest = _row_to_record(latest_row)
-                        if (
-                            compute_sticker_metadata_revision(latest) == target_revision
-                            and build_sticker_retrieval_text(latest) == target_retrieval
-                        ):
-                            await tx.execute(
-                                "UPDATE stickers SET embedding = ?, "
-                                "embedding_model = ? WHERE id = ?",
-                                (emb_blob, emb_model, sid),
-                            )
-                            refreshed_row = await tx.fetchone(
-                                f"SELECT {_SELECT_COLS} FROM stickers WHERE id = ?",
-                                (sid,),
-                            )
-                            if refreshed_row is not None:
-                                updated = _row_to_record(refreshed_row)
 
         return updated, status
 
@@ -1506,7 +1524,7 @@ class StickerStore:
             reembed_if_missing=False,
         )
 
-    async def update_sticker(
+    async def update_sticker_with_revision(
         self,
         sticker_id: int,
         *,
@@ -1516,8 +1534,9 @@ class StickerStore:
         ocr_text: str | None = None,
         category: str | None = None,
         enabled: bool | None = None,
-    ) -> StickerRecord | None:
-        """Update sticker metadata/enabled flag and recompute embedding on edits."""
+        expected_revision: str | None = None,
+    ) -> tuple[StickerRecord | None, str]:
+        """Update sticker fields with optional optimistic-lock ``expected_revision``."""
         patch: dict[str, Any] = {}
         if description is not None:
             patch["description"] = description
@@ -1530,12 +1549,35 @@ class StickerStore:
         if category is not None:
             patch["category"] = category
 
-        updated, status = await self._apply_sticker_patch_internal(
+        return await self._apply_sticker_patch_internal(
             sticker_id,
             patch=patch,
-            expected_revision=None,
+            expected_revision=expected_revision,
             enabled=enabled,
             reembed_if_missing=bool(patch),
+        )
+
+    async def update_sticker(
+        self,
+        sticker_id: int,
+        *,
+        description: str | None = None,
+        emotion_tags: Sequence[str] | None = None,
+        usage_scenarios: Sequence[str] | None = None,
+        ocr_text: str | None = None,
+        category: str | None = None,
+        enabled: bool | None = None,
+    ) -> StickerRecord | None:
+        """Update sticker metadata/enabled flag and recompute embedding on edits."""
+        updated, status = await self.update_sticker_with_revision(
+            sticker_id,
+            description=description,
+            emotion_tags=emotion_tags,
+            usage_scenarios=usage_scenarios,
+            ocr_text=ocr_text,
+            category=category,
+            enabled=enabled,
+            expected_revision=None,
         )
         return None if status == "not_found" else updated
 
