@@ -643,6 +643,185 @@ async def test_webui_api_usage_v3_sessions_funnel_and_latency_health(
         conn.close()
 
 
+async def test_webui_api_usage_v3_live_model_call_store_db_path(
+    tmp_path: Path,
+) -> None:
+    """Regression: live mode with ModelCallStore must populate latency & funnel."""
+    db_path = tmp_path / "webui_v3_live.db"
+    trace_path = tmp_path / "traces_live.jsonl"
+    cfg_path = tmp_path / "config_live.json"
+    save_config(
+        AppConfig(
+            db={"path": db_path},
+            webui={"enabled": True, "auth_token": "tok-v3-live"},
+            session={
+                "prompts_dir": tmp_path / "prompts",
+                "timezone": "Asia/Shanghai",
+                "default_persona_id": "persona_default",
+            },
+            trace={"enabled": True, "path": trace_path},
+        ),
+        cfg_path,
+    )
+
+    tz = ZoneInfo("Asia/Shanghai")
+    recent_ts = datetime.now(tz=tz).timestamp() - 30
+    iso_recent = datetime.fromtimestamp(recent_ts, tz=tz).isoformat()
+
+    async with Database(db_path) as db:
+        p_store = PersonaStore(db, prompts_dir=tmp_path / "prompts")
+        await p_store.init()
+        await p_store.create_persona(
+            persona_id="persona_default", system_prompt="default"
+        )
+
+        msg_store = MessageStore(db)
+        await msg_store.init()
+        sticker_reply_id = await msg_store.append_message(
+            group_id="100202",
+            user_id="900001",
+            sender_name="Spectra",
+            role="assistant",
+            content="收到啦",
+            created_at=recent_ts,
+            media=[{"kind": "sticker", "description": "开心"}],
+        )
+
+        u_store = UsageStore(db)
+        await u_store.init()
+        await u_store.record(
+            UsageRecord(
+                kind="llm",
+                scene="chat_reply",
+                model="gpt-5",
+                input_tokens=600,
+                cached_tokens=300,
+                output_tokens=120,
+                latency_ms=420.0,
+                timestamp=recent_ts,
+                persona_id="persona_default",
+                session_key="group:100202",
+            )
+        )
+
+        mc_store = ModelCallStore(db_path)
+        try:
+            assert mc_store.db_path == str(db_path)
+            for idx, (scene, model, status, lat, tid) in enumerate(
+                [
+                    ("director", "dir-live", "ok", 120.0, "tr_live_pass"),
+                    ("chat_reply", "gpt-5", "ok", 450.0, "tr_live_pass"),
+                    ("critic_gate", "dir-live", "ok", 180.0, "tr_live_pass"),
+                    ("chat_reply", "gpt-5", "error", 980.0, "tr_live_drop"),
+                    ("critic_gate", "dir-live", "ok", 210.0, "tr_live_drop"),
+                ]
+            ):
+                mc_store.record(
+                    ModelCallEvent(
+                        scene=scene,
+                        role_label=scene,
+                        protocol="openai",
+                        provider_host="example.test",
+                        endpoint_path="/v1/chat/completions",
+                        model=model,
+                        status=status,
+                        http_status=200 if status == "ok" else 500,
+                        started_at=recent_ts + idx,
+                        latency_ms=lat,
+                        usage=TokenUsage(
+                            input_tokens=100, cached_tokens=40, output_tokens=20
+                        ),
+                        request_payload={},
+                        response_payload={},
+                        reasoning_content="",
+                        output_text="",
+                        error_code="" if status == "ok" else "http_500",
+                        error_body="",
+                        trace_id=tid,
+                        session_key="group:100202",
+                    )
+                )
+
+            trace_lines = [
+                {
+                    "timestamp": iso_recent,
+                    "session_key": "group:100202",
+                    "group_id": "100202",
+                    "source": "director",
+                    "should_reply": True,
+                    "reason": "director_reply",
+                    "reply_chars": 12,
+                    "reply_sent": True,
+                    "trace_id": "tr_live_pass",
+                    "reply_db_id": sticker_reply_id,
+                },
+                {
+                    "timestamp": iso_recent,
+                    "session_key": "group:100202",
+                    "group_id": "100202",
+                    "source": "director",
+                    "should_reply": True,
+                    "reason": "cancelled_critic",
+                    "skip_reason": "cancelled_critic",
+                    "reply_chars": 15,
+                    "reply_sent": False,
+                    "trace_id": "tr_live_drop",
+                },
+            ]
+            trace_path.write_text(
+                "\n".join(json.dumps(item, ensure_ascii=False) for item in trace_lines)
+                + "\n",
+                encoding="utf-8",
+            )
+
+            app = create_webui_app(
+                WebUIConfig(auth_token="tok-v3-live"),
+                config_path=cfg_path,
+                bot_running=True,
+                usage_store=u_store,
+                persona_store=p_store,
+                message_store=msg_store,
+                model_call_store=mc_store,
+            )
+            headers = {"Authorization": "Bearer tok-v3-live"}
+            async with app.test_app():
+                c = app.test_client()
+                resp = await c.get("/api/usage?window=7d", headers=headers)
+                assert resp.status_code == 200
+                data = await resp.get_json()
+
+                lh = data["latency_health"]
+                assert lh["sample_count"] == 5
+                assert lh["overall"]["count"] == 5
+                assert lh["overall"]["p50_ms"] is not None
+                assert lh["overall"]["p95_ms"] is not None
+
+                by_agent = {item["agent"]: item for item in lh["by_agent"]}
+                assert "speaker" in by_agent
+                assert "director" in by_agent
+                assert by_agent["speaker"]["p50_ms"] is not None
+                assert by_agent["speaker"]["p95_ms"] is not None
+                assert by_agent["director"]["p50_ms"] is not None
+                assert by_agent["director"]["p95_ms"] is not None
+
+                by_model = {item["model"]: item for item in lh["by_model"]}
+                assert "gpt-5" in by_model
+                assert "dir-live" in by_model
+                assert by_model["gpt-5"]["p50_ms"] is not None
+                assert by_model["gpt-5"]["p95_ms"] is not None
+                assert by_model["dir-live"]["p50_ms"] is not None
+                assert by_model["dir-live"]["p95_ms"] is not None
+
+                funnel = data["funnel"]
+                assert funnel["critic_triggered"] == 2
+                assert funnel["critic_passed"] == 1
+                assert funnel["critic_dropped"] == 1
+                assert funnel["delivered"] == 1
+                assert funnel["sticker_delivered"] == 1
+        finally:
+            mc_store.close()
+
+
 @pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")
 def test_webui_js_usage_v3_runtime_in_node() -> None:
     js_path = Path(__file__).resolve().parent.parent / "spectra" / "static" / "webui.js"

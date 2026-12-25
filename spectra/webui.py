@@ -4645,15 +4645,18 @@ def create_webui_app(
             _enrich_session_item(item)
 
         # Compute P50/P95 latency health (model_calls) & funnel (traces.jsonl)
+        mc_db_path: Path | str | None = None
         if model_call_store is not None:
             await asyncio.to_thread(model_call_store.flush)
-            mc_db_path: Path | str | None = getattr(model_call_store, "db_path", None)
-        else:
+            mc_db_path = getattr(model_call_store, "db_path", None) or getattr(
+                model_call_store, "_db_path", None
+            )
+        if not mc_db_path or str(mc_db_path).strip() in ("", ":memory:"):
             mc_db_path = getattr(getattr(u_store, "_db", None), "db_path", None)
-            if not mc_db_path or str(mc_db_path) == ":memory:":
-                mc_db_path = _resolve_relative_path(
-                    cfg.db.path, resolved_config_path.parent
-                )
+        if not mc_db_path or str(mc_db_path).strip() in ("", ":memory:"):
+            mc_db_path = _resolve_relative_path(
+                cfg.db.path, resolved_config_path.parent
+            )
 
         norm_session_filter = str(summary.get("session") or "all")
         (

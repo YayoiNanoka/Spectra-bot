@@ -187,6 +187,11 @@ class ModelCallStore:
         self._writer_thread.start()
 
     @property
+    def db_path(self) -> str:
+        """Return the configured database path."""
+        return self._db_path
+
+    @property
     def read_only(self) -> bool:
         """Return whether this store is opened in read-only mode."""
         return self._read_only
