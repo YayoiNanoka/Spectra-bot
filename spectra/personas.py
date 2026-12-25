@@ -53,12 +53,16 @@ _MIGRATIONS: tuple[str, ...] = (
     );
     CREATE INDEX idx_persona_bindings_persona_id ON persona_bindings (persona_id);
     """,
+    """
+    ALTER TABLE personas ADD COLUMN director_persona_card TEXT NOT NULL DEFAULT '';
+    """,
 )
 
 _PERSONA_COLUMNS = (
     "persona_id, system_prompt, begin_dialogs, custom_error_message, "
     "created_at, updated_at"
 )
+_PERSONA_COLUMNS_WITH_DIRECTOR = f"{_PERSONA_COLUMNS}, director_persona_card"
 
 
 class PersonaExistsError(ValueError):
@@ -79,6 +83,7 @@ class PersonaRecord:
     custom_error_message: str
     created_at: int
     updated_at: int
+    director_persona_card: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize into a JSON-compatible dictionary."""
@@ -87,6 +92,7 @@ class PersonaRecord:
             "system_prompt": self.system_prompt,
             "begin_dialogs": list(self.begin_dialogs),
             "custom_error_message": self.custom_error_message,
+            "director_persona_card": self.director_persona_card,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
         }
@@ -121,6 +127,7 @@ class EffectivePersona:
     system_prompt: str
     begin_dialogs: tuple[str, ...] = ()
     custom_error_message: str = ""
+    director_persona_card: str = ""
 
 
 def _has_control_chars(text: str) -> bool:
@@ -260,6 +267,15 @@ def validate_custom_error_message(raw_message: Any) -> str:
     return raw_message.strip()
 
 
+def validate_director_persona_card(raw_card: Any) -> str:
+    """Validate and normalize optional ``director_persona_card`` text."""
+    if raw_card is None:
+        return ""
+    if not isinstance(raw_card, str):
+        raise ValueError("场控角色内核卡必须是字符串。")
+    return raw_card.strip()
+
+
 def validate_binding_scope(scope: Any) -> BindingScope:
     """Validate a session binding scope (``"group"`` or ``"private"``)."""
     if scope not in ("group", "private"):
@@ -301,6 +317,8 @@ def _parse_begin_dialogs_json(raw: Any) -> tuple[str, ...]:
 
 
 def _row_to_persona(row: aiosqlite.Row) -> PersonaRecord:
+    keys = row.keys()
+    raw_card = row["director_persona_card"] if "director_persona_card" in keys else ""
     return PersonaRecord(
         persona_id=str(row["persona_id"]),
         system_prompt=str(row["system_prompt"]),
@@ -308,6 +326,7 @@ def _row_to_persona(row: aiosqlite.Row) -> PersonaRecord:
         custom_error_message=str(row["custom_error_message"]),
         created_at=int(row["created_at"]),
         updated_at=int(row["updated_at"]),
+        director_persona_card=str(raw_card or ""),
     )
 
 
@@ -349,6 +368,25 @@ class PersonaStore:
             if prompt_loader is not None
             else PromptLoader(self._prompts_dir)
         )
+        self._has_director_card_col: bool | None = None
+
+    async def _has_director_persona_card_column(self) -> bool:
+        if self._has_director_card_col is None:
+            rows = await self._db.fetchall("PRAGMA table_info(personas)")
+            self._has_director_card_col = any(
+                str(r["name"]) == "director_persona_card" for r in rows
+            )
+        return self._has_director_card_col
+
+    async def _persona_columns(self, prefix: str = "") -> str:
+        cols = (
+            _PERSONA_COLUMNS_WITH_DIRECTOR
+            if await self._has_director_persona_card_column()
+            else _PERSONA_COLUMNS
+        )
+        if not prefix:
+            return cols
+        return ", ".join(f"{prefix}{c.strip()}" for c in cols.split(","))
 
     @property
     def prompts_dir(self) -> Path:
@@ -362,7 +400,11 @@ class PersonaStore:
 
     async def init(self) -> None:
         """Apply ``personas`` schema migrations and seed the ``default`` row."""
+        if self._db.read_only:
+            await self._has_director_persona_card_column()
+            return
         await self._db.migrate("personas", _MIGRATIONS)
+        self._has_director_card_col = None
         existing = await self.get_persona(SYSTEM_DEFAULT_PERSONA_ID)
         if existing is not None:
             return
@@ -372,9 +414,9 @@ class PersonaStore:
             """
             INSERT OR IGNORE INTO personas (
                 persona_id, system_prompt, begin_dialogs, custom_error_message,
-                created_at, updated_at
+                director_persona_card, created_at, updated_at
             )
-            VALUES (?, ?, '[]', '', ?, ?)
+            VALUES (?, ?, '[]', '', '', ?, ?)
             """,
             (SYSTEM_DEFAULT_PERSONA_ID, seed_prompt, now_ts, now_ts),
         )
@@ -384,17 +426,19 @@ class PersonaStore:
         pid = persona_id.strip()
         if not pid:
             return None
+        cols = await self._persona_columns()
         row = await self._db.fetchone(
-            f"SELECT {_PERSONA_COLUMNS} FROM personas WHERE persona_id = ?",
+            f"SELECT {cols} FROM personas WHERE persona_id = ?",
             (pid,),
         )
         return _row_to_persona(row) if row is not None else None
 
     async def list_personas(self) -> list[PersonaRecord]:
         """List all personas with ``default`` first, then sorted by ID."""
+        cols = await self._persona_columns()
         rows = await self._db.fetchall(
             f"""
-            SELECT {_PERSONA_COLUMNS}
+            SELECT {cols}
             FROM personas
             ORDER BY
                 CASE WHEN persona_id = ? THEN 0 ELSE 1 END,
@@ -411,6 +455,7 @@ class PersonaStore:
         system_prompt: str,
         begin_dialogs: Sequence[str] = (),
         custom_error_message: str = "",
+        director_persona_card: str = "",
         now: int | None = None,
     ) -> PersonaRecord:
         """Create and persist a new persona preset.
@@ -423,6 +468,7 @@ class PersonaStore:
         prompt = validate_system_prompt(system_prompt)
         dialogs = validate_begin_dialogs(begin_dialogs)
         error_msg = validate_custom_error_message(custom_error_message)
+        director_card = validate_director_persona_card(director_persona_card)
         ts = int(time.time()) if now is None else int(now)
         dialogs_json = json.dumps(list(dialogs), ensure_ascii=False)
 
@@ -431,11 +477,11 @@ class PersonaStore:
                 """
                 INSERT INTO personas (
                     persona_id, system_prompt, begin_dialogs, custom_error_message,
-                    created_at, updated_at
+                    director_persona_card, created_at, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
-                (pid, prompt, dialogs_json, error_msg, ts, ts),
+                (pid, prompt, dialogs_json, error_msg, director_card, ts, ts),
             )
         except sqlite3.IntegrityError as exc:
             raise PersonaExistsError(f"人格预设「{pid}」已存在。") from exc
@@ -447,6 +493,7 @@ class PersonaStore:
             custom_error_message=error_msg,
             created_at=ts,
             updated_at=ts,
+            director_persona_card=director_card,
         )
 
     async def update_persona(
@@ -456,6 +503,7 @@ class PersonaStore:
         system_prompt: str,
         begin_dialogs: Sequence[str] = (),
         custom_error_message: str = "",
+        director_persona_card: str = "",
         now: int | None = None,
     ) -> PersonaRecord:
         """Update an existing persona preset (including ``default``).
@@ -468,6 +516,7 @@ class PersonaStore:
         prompt = validate_system_prompt(system_prompt)
         dialogs = validate_begin_dialogs(begin_dialogs)
         error_msg = validate_custom_error_message(custom_error_message)
+        director_card = validate_director_persona_card(director_persona_card)
         ts = int(time.time()) if now is None else int(now)
         dialogs_json = json.dumps(list(dialogs), ensure_ascii=False)
 
@@ -477,10 +526,11 @@ class PersonaStore:
             SET system_prompt = ?,
                 begin_dialogs = ?,
                 custom_error_message = ?,
+                director_persona_card = ?,
                 updated_at = ?
             WHERE persona_id = ?
             """,
-            (prompt, dialogs_json, error_msg, ts, pid),
+            (prompt, dialogs_json, error_msg, director_card, ts, pid),
         )
         if res.rowcount == 0:
             raise PersonaNotFoundError(f"人格预设「{pid}」不存在。")
@@ -625,10 +675,10 @@ class PersonaStore:
         )
 
         # 1. Explicit DB binding (highest priority).
+        p_cols = await self._persona_columns("p.")
         bound_row = await self._db.fetchone(
-            """
-            SELECT p.persona_id, p.system_prompt, p.begin_dialogs,
-                   p.custom_error_message, p.created_at, p.updated_at
+            f"""
+            SELECT {p_cols}
             FROM persona_bindings b
             JOIN personas p ON p.persona_id = b.persona_id
             WHERE b.session_key = ?
@@ -642,6 +692,7 @@ class PersonaStore:
                 system_prompt=rec.system_prompt,
                 begin_dialogs=rec.begin_dialogs,
                 custom_error_message=rec.custom_error_message,
+                director_persona_card=rec.director_persona_card,
             )
 
         # 2. Local Markdown override file (group_{gid}.md / private_{uid}.md).
@@ -656,6 +707,7 @@ class PersonaStore:
                 system_prompt=override_text,
                 begin_dialogs=(),
                 custom_error_message="",
+                director_persona_card="",
             )
 
         # 3. Configured default_persona_id in personas table.
@@ -668,6 +720,7 @@ class PersonaStore:
                     system_prompt=configured.system_prompt,
                     begin_dialogs=configured.begin_dialogs,
                     custom_error_message=configured.custom_error_message,
+                    director_persona_card=configured.director_persona_card,
                 )
 
         # 4. System "default" row in personas table (or built-in prompt fallback).
@@ -678,6 +731,7 @@ class PersonaStore:
                 system_prompt=default_rec.system_prompt,
                 begin_dialogs=default_rec.begin_dialogs,
                 custom_error_message=default_rec.custom_error_message,
+                director_persona_card=default_rec.director_persona_card,
             )
 
         return EffectivePersona(
@@ -685,4 +739,5 @@ class PersonaStore:
             system_prompt=_DEFAULT_SYSTEM_PROMPT,
             begin_dialogs=(),
             custom_error_message="",
+            director_persona_card="",
         )

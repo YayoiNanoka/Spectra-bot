@@ -1149,6 +1149,19 @@
           </div>
 
           <div class="persona-form-field">
+            <label class="field-label" for="persona-field-director-card">场控角色内核卡（Director Persona Card，选填）</label>
+            <p class="field-desc">
+              选填：供群聊场控（Director）读空气与判断开口时机时读取的角色精简内核卡；留空则自动回退全局 Director 配置。
+            </p>
+            <textarea
+              id="persona-field-director-card"
+              class="textarea-input"
+              rows="5"
+              placeholder="可选：填写与该人格成对的场控角色内核卡（支持 {bot_name} / {bot_aliases} 占位符）；留空则回退全局配置。"
+            ></textarea>
+          </div>
+
+          <div class="persona-form-field">
             <label class="field-label" for="persona-field-error-msg">报错兜底回复（可选）</label>
             <textarea
               id="persona-field-error-msg"

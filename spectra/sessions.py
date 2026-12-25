@@ -633,7 +633,6 @@ def format_director_dynamic_reminder(
 ) -> str:
     """Assemble the Stage D dynamic ``<system-reminder>`` block for the last turn."""
     del reply_aspects  # Legacy parameter kept for call-site compatibility; never fed.
-    del target_seq  # Legacy parameter kept for call-site compatibility; never rendered.
     del target_identity_role  # Replaced by inline [主人]/[群主]/[管理员] badges.
     del active_other_bots  # Replaced by inline [bot] badges from frozen snapshot.
 
@@ -667,8 +666,26 @@ def format_director_dynamic_reminder(
     )
     brief_lines: list[str] = []
     t_sender = str(target_sender or "").strip()
+    valid_seq = (
+        int(target_seq)
+        if isinstance(target_seq, int)
+        and not isinstance(target_seq, bool)
+        and target_seq > 0
+        else None
+    )
     target_clause = ""
-    if t_sender:
+    if valid_seq is not None and t_sender:
+        if target_timestamp is not None and int(target_timestamp) > 0:
+            resolved_tz = tz if tz is not None else ZoneInfo(tz_name)
+            hh_mm = datetime.fromtimestamp(
+                int(target_timestamp), tz=resolved_tz
+            ).strftime("%H:%M")
+            target_clause = f"这句在接 #{valid_seq} {t_sender} ({hh_mm}) 的话"
+        else:
+            target_clause = f"这句在接 #{valid_seq} {t_sender} 的话"
+    elif valid_seq is not None:
+        target_clause = f"这句在接 #{valid_seq} 的话"
+    elif t_sender:
         if target_timestamp is not None and int(target_timestamp) > 0:
             resolved_tz = tz if tz is not None else ZoneInfo(tz_name)
             hh_mm = datetime.fromtimestamp(
@@ -678,13 +695,16 @@ def format_director_dynamic_reminder(
         else:
             target_clause = f"这句在接 {t_sender} 的话"
     b_intent = ""
+    b_focus = ""
     b_avoid = ""
     if reply_brief is not None:
         if isinstance(reply_brief, Mapping):
             b_intent = str(reply_brief.get("intent") or "").strip().lower()
+            b_focus = str(reply_brief.get("focus") or "").strip()
             b_avoid = str(reply_brief.get("avoid") or "").strip()
         else:
             b_intent = str(getattr(reply_brief, "intent", "") or "").strip().lower()
+            b_focus = str(getattr(reply_brief, "focus", "") or "").strip()
             b_avoid = str(getattr(reply_brief, "avoid", "") or "").strip()
         if b_intent == "engage":
             b_intent = "react"
@@ -695,6 +715,8 @@ def format_director_dynamic_reminder(
         brief_lines.append(f"{target_clause}。")
     elif zh_intent:
         brief_lines.append(f"回复方向：{zh_intent}。")
+    if b_focus:
+        brief_lines.append(f"- 切入焦点：{b_focus}")
     if b_avoid:
         brief_lines.append(f"- 注意避开：{b_avoid}")
     other_names = [s for raw in mentioned_other_names if (s := str(raw or "").strip())]
@@ -733,8 +755,8 @@ def format_director_dynamic_reminder(
                 budget_lines.append(
                     "保持你当前人设的自然口吻，通常 1 条气泡为主，"
                     "轻斗嘴或连击时最多 3 条，"
-                    "长度服从表达；说完就停，不主动追问（仅允许 1 句≤14字情绪反问，"
-                    "不带「你/吗/要不要/准备/打算」）。"
+                    "长度服从表达；说完就停，不向对方索取回答或查户口，"
+                    "允许自然的吐槽或反将式反问。"
                 )
             else:
                 budget_lines.append(
@@ -746,8 +768,8 @@ def format_director_dynamic_reminder(
             budget_lines.append("没什么特别想说的就直接只输出 [NO_REPLY]。")
     if sticker_nudge:
         budget_lines.append(
-            "情绪到位时可在末尾另起一行配一个 &&通用表情动作&&"
-            "（或只发一个 &&描述&&），不合适就不配。"
+            "这轮很适合配一个表情增强情绪：可在文字末尾另起一行加 &&通用画面动作&&"
+            "（或只发一个 &&描述&&），表情标记另起一行，不占文字气泡。"
         )
     if budget_lines:
         sections.append("\n".join(budget_lines))
@@ -762,6 +784,7 @@ def _row_to_message(row: aiosqlite.Row) -> MessageRecord:
     keys = row.keys()
     raw_media = row["media_json"] if "media_json" in keys else "[]"
     raw_recalled = row["recalled"] if "recalled" in keys else 0
+    raw_group_seq = row["group_seq"] if "group_seq" in keys else None
     raw_sender_role = row["sender_role"] if "sender_role" in keys else ""
     norm_role = str(raw_sender_role or "").strip().lower()
     if norm_role not in ("owner", "admin"):
@@ -777,6 +800,7 @@ def _row_to_message(row: aiosqlite.Row) -> MessageRecord:
         platform_message_id=row["platform_message_id"],
         reply_to_message_id=row["reply_to_message_id"],
         media=_parse_media_json(raw_media),
+        group_seq=int(raw_group_seq) if raw_group_seq is not None else None,
         recalled=bool(raw_recalled),
         sender_role=norm_role,
     )
@@ -803,22 +827,26 @@ class SessionStore:
         self._config = config
         self._tz = ZoneInfo(config.timezone)
         self._has_sender_role_col: bool | None = None
+        self._has_group_seq_col: bool | None = None
 
     async def _message_columns(self) -> str:
-        if self._has_sender_role_col is None:
-            has_fn = getattr(self._message_store, "_has_sender_role_column", None)
-            if callable(has_fn):
-                self._has_sender_role_col = bool(await has_fn())
-            else:
-                rows = await self._db.fetchall("PRAGMA table_info(messages)")
-                self._has_sender_role_col = any(
-                    str(r["name"]) == "sender_role" for r in rows
-                )
-        return (
-            _MESSAGE_COLUMNS_WITH_ROLE
-            if self._has_sender_role_col
-            else _MESSAGE_COLUMNS
-        )
+        if self._has_sender_role_col is None or self._has_group_seq_col is None:
+            rows = await self._db.fetchall("PRAGMA table_info(messages)")
+            col_names = {str(r["name"]) for r in rows}
+            if self._has_sender_role_col is None:
+                has_fn = getattr(self._message_store, "_has_sender_role_column", None)
+                if callable(has_fn):
+                    self._has_sender_role_col = bool(await has_fn())
+                else:
+                    self._has_sender_role_col = "sender_role" in col_names
+            if self._has_group_seq_col is None:
+                self._has_group_seq_col = "group_seq" in col_names
+        cols = _MESSAGE_COLUMNS
+        if self._has_group_seq_col:
+            cols = f"{cols}, group_seq"
+        if self._has_sender_role_col:
+            cols = f"{cols}, sender_role"
+        return cols
 
     async def init(self) -> None:
         """Apply schema migrations for the ``sessions`` module."""
@@ -2998,7 +3026,7 @@ class SessionStore:
         owner_ids: AbstractSet[str] = frozenset(),
         bot_user_ids: AbstractSet[str] = frozenset(),
     ) -> str:
-        """Format a group Speaker user message as ``[HH:MM] [身份] 昵称: 内容``."""
+        """Format a group Speaker user message as ``[HH:MM #seq] [身份] 昵称: 内容``."""
         content = rec.content
         if "[图片识别中]" in content:
             content = content.replace("[图片识别中]", "[图片]")
@@ -3011,6 +3039,11 @@ class SessionStore:
             seen_image_hashes=seen_image_hashes,
         )
         hh_mm = datetime.fromtimestamp(rec.created_at, tz=self._tz).strftime("%H:%M")
+        seq_part = (
+            f" #{rec.group_seq}"
+            if rec.group_seq is not None and rec.group_seq > 0
+            else ""
+        )
         label = speaker_tracker.resolve(rec.sender_name, rec.user_id)
         badge = resolve_sender_identity_badge(
             user_id=rec.user_id,
@@ -3020,8 +3053,8 @@ class SessionStore:
             is_group=True,
         )
         if badge:
-            return f"[{hh_mm}] {badge} {label}: {content}"
-        return f"[{hh_mm}] {label}: {content}"
+            return f"[{hh_mm}{seq_part}] {badge} {label}: {content}"
+        return f"[{hh_mm}{seq_part}] {label}: {content}"
 
     def _format_group_speaker_fallback_batch(
         self,
@@ -3040,6 +3073,14 @@ class SessionStore:
             hh_mm = datetime.fromtimestamp(int(msg.timestamp), tz=self._tz).strftime(
                 "%H:%M"
             )
+            raw_seq = getattr(msg, "group_seq", None)
+            seq_part = (
+                f" #{raw_seq}"
+                if isinstance(raw_seq, int)
+                and not isinstance(raw_seq, bool)
+                and raw_seq > 0
+                else ""
+            )
             uid = str(getattr(msg, "user_id", "") or "")
             label = speaker_tracker.resolve(
                 getattr(msg, "sender_name", ""),
@@ -3053,9 +3094,9 @@ class SessionStore:
                 is_group=True,
             )
             if badge:
-                lines.append(f"[{hh_mm}] {badge} {label}: {content}")
+                lines.append(f"[{hh_mm}{seq_part}] {badge} {label}: {content}")
             else:
-                lines.append(f"[{hh_mm}] {label}: {content}")
+                lines.append(f"[{hh_mm}{seq_part}] {label}: {content}")
         return "\n".join(lines)
 
     async def build_director_group_messages(

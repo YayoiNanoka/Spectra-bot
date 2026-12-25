@@ -248,11 +248,14 @@ def test_format_director_dynamic_reminder_identity_roles_and_bubble_cap() -> Non
     assert "身份确认" not in rem_owner
     assert (
         "保持你当前人设的自然口吻，通常 1 条气泡为主，轻斗嘴或连击时最多 3 条，"
-        "长度服从表达；说完就停，不主动追问（仅允许 1 句≤14字情绪反问，"
-        "不带「你/吗/要不要/准备/打算」）。" in rem_owner
+        "长度服从表达；说完就停，不向对方索取回答或查户口，"
+        "允许自然的吐槽或反将式反问。" in rem_owner
     )
     assert "没什么特别想说的就直接只输出 [NO_REPLY]。" in rem_owner
-    assert "情绪到位时可在末尾另起一行配一个 &&通用表情动作&&" in rem_owner
+    assert (
+        "这轮很适合配一个表情增强情绪：可在文字末尾另起一行加 &&通用画面动作&&"
+        in rem_owner
+    )
 
     rem_group_owner = format_director_dynamic_reminder(
         timestamp=ts,

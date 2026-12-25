@@ -798,6 +798,7 @@ export function validatePersonaDraft({
   system_prompt,
   pairs,
   custom_error_message,
+  director_persona_card,
   isEdit = false,
 }) {
   let pid = String(persona_id ?? "").trim();
@@ -823,6 +824,7 @@ export function validatePersonaDraft({
       system_prompt: prompt,
       begin_dialogs: dialogCheck.value,
       custom_error_message: String(custom_error_message ?? "").trim(),
+      director_persona_card: String(director_persona_card ?? "").trim(),
     },
   };
 }
@@ -835,6 +837,7 @@ export function serializePersonaExport(persona) {
       ? persona.begin_dialogs.map((item) => String(item))
       : [],
     custom_error_message: String(persona?.custom_error_message ?? ""),
+    director_persona_card: String(persona?.director_persona_card ?? ""),
   };
 }
 
@@ -887,6 +890,15 @@ export function parsePersonaImportJson(rawText) {
   if (customErr === null) {
     return { ok: false, error: "导入的 custom_error_message 必须是字符串。" };
   }
+  const directorCard =
+    parsed.director_persona_card === undefined || parsed.director_persona_card === null
+      ? ""
+      : typeof parsed.director_persona_card === "string"
+        ? parsed.director_persona_card.trim()
+        : null;
+  if (directorCard === null) {
+    return { ok: false, error: "导入的 director_persona_card 必须是字符串。" };
+  }
   return {
     ok: true,
     value: {
@@ -894,6 +906,7 @@ export function parsePersonaImportJson(rawText) {
       system_prompt: parsed.system_prompt.trim(),
       begin_dialogs: cleanedDialogs,
       custom_error_message: customErr,
+      director_persona_card: directorCard,
     },
   };
 }
@@ -1325,6 +1338,7 @@ function initElements() {
     personaFieldId: document.getElementById("persona-field-id"),
     personaFieldPrompt: document.getElementById("persona-field-prompt"),
     personaPromptCount: document.getElementById("persona-prompt-count"),
+    personaFieldDirectorCard: document.getElementById("persona-field-director-card"),
     personaFieldErrorMsg: document.getElementById("persona-field-error-msg"),
     btnAddDialogPair: document.getElementById("btn-add-dialog-pair"),
     personaDialogsList: document.getElementById("persona-dialogs-list"),
@@ -3706,6 +3720,9 @@ function openPersonaModal({ mode = "create", persona = null } = {}) {
   els.personaFieldId.value = persona?.persona_id || "";
   els.personaFieldId.disabled = isEdit;
   els.personaFieldPrompt.value = persona?.system_prompt || "";
+  if (els.personaFieldDirectorCard) {
+    els.personaFieldDirectorCard.value = persona?.director_persona_card || "";
+  }
   els.personaFieldErrorMsg.value = persona?.custom_error_message || "";
   els.personaModalSave.disabled = false;
   els.personaModalSave.textContent = "保存人格";
@@ -3735,6 +3752,7 @@ async function handleSavePersona() {
     system_prompt: els.personaFieldPrompt.value,
     pairs: state.personaModal.pairs,
     custom_error_message: els.personaFieldErrorMsg.value,
+    director_persona_card: els.personaFieldDirectorCard?.value || "",
     isEdit,
   });
 
@@ -3749,15 +3767,31 @@ async function handleSavePersona() {
   setPersonaModalError("");
 
   try {
-    const { persona_id, system_prompt, begin_dialogs, custom_error_message } =
-      validation.value;
+    const {
+      persona_id,
+      system_prompt,
+      begin_dialogs,
+      custom_error_message,
+      director_persona_card,
+    } = validation.value;
     const url = isEdit
       ? `/api/personas/${encodeURIComponent(persona_id)}`
       : "/api/personas";
     const method = isEdit ? "PUT" : "POST";
     const body = isEdit
-      ? { system_prompt, begin_dialogs, custom_error_message }
-      : { persona_id, system_prompt, begin_dialogs, custom_error_message };
+      ? {
+          system_prompt,
+          begin_dialogs,
+          custom_error_message,
+          director_persona_card,
+        }
+      : {
+          persona_id,
+          system_prompt,
+          begin_dialogs,
+          custom_error_message,
+          director_persona_card,
+        };
 
     const res = await apiFetch(url, {
       method,
@@ -4014,6 +4048,9 @@ function renderPersonasView() {
       const isDefaultActive = persona.persona_id === state.defaultPersonaId;
       const pairCount = Math.floor((persona.begin_dialogs || []).length / 2);
       const hasErrorMsg = Boolean(String(persona.custom_error_message || "").trim());
+      const hasDirectorCard = Boolean(
+        String(persona.director_persona_card || "").trim()
+      );
       const bindCount = bindingCounts.get(persona.persona_id) || 0;
 
       const card = document.createElement("article");
@@ -4048,6 +4085,12 @@ function renderPersonasView() {
         const b = document.createElement("span");
         b.className = "persona-badge persona-badge-accent";
         b.textContent = `预设对话 ${pairCount} 组`;
+        badges.appendChild(b);
+      }
+      if (hasDirectorCard) {
+        const b = document.createElement("span");
+        b.className = "persona-badge persona-badge-accent";
+        b.textContent = "成对场控卡";
         badges.appendChild(b);
       }
       if (hasErrorMsg) {
@@ -5897,6 +5940,7 @@ export const USAGE_SCENE_LABELS = {
   jev_still_fits: "Jev 发送前过时复核",
   jev_post_draft: "Jev 发前双检",
   director: "群聊场控 (Director)",
+  critic_gate: "发前品控闸 (Critic)",
   consolidate_topic: "话题沉淀",
   diary: "日记生成",
   embedding: "语义向量",
@@ -10434,6 +10478,11 @@ function getTracePillMeta(tr) {
     if (lat) parts.push(lat);
     return { label: parts.join(" · "), cls: "is-stale" };
   }
+  if (skipReason === "cancelled_critic" || reason === "cancelled_critic") {
+    const parts = ["品控闸拦截"];
+    if (lat) parts.push(lat);
+    return { label: parts.join(" · "), cls: "is-stale" };
+  }
   if (skipReason === "speaker_no_reply" || reason === "speaker_no_reply") {
     const parts = ["发言阶段主动弃权 [NO_REPLY]"];
     if (lat) parts.push(lat);
@@ -10463,6 +10512,7 @@ function getTracePillMeta(tr) {
     filtered_recent_share: "近期话语份额已满",
     cancelled_stale_deterministic: "发送前确定性过时取消",
     cancelled_recalled: "发送前目标消息已撤回取消",
+    cancelled_critic: "品控闸拦截",
     filtered_group_silent: "该群已设静默仅回@",
     filtered_at_other: "句首@他人拦截",
     filtered_at_other_followup: "跟进 @他人 对话拦截",
@@ -12813,6 +12863,7 @@ const TRACE_REASON_ZH = {
     "发送前确定性过时取消 (cancelled_stale_deterministic)",
   cancelled_recalled: "发送前目标消息已撤回取消 (cancelled_recalled)",
   cancelled_low_value: "发前质检拦截（空话/低价值） (cancelled_low_value)",
+  cancelled_critic: "发前品控闸拦截 (cancelled_critic)",
   speaker_no_reply: "发言阶段主动弃权 [NO_REPLY] (speaker_no_reply)",
   director_mentioned: "直接唤醒/场控回复 (director_mentioned)",
   director_degraded: "场控降级忽略 (director_degraded)",
@@ -14159,6 +14210,7 @@ function renderChatTraceDrawer(summary, payloadRecord, loading = false) {
   const isRecalledCancelled = delivSkipReason === "cancelled_recalled";
   const isStaleCancelled = delivSkipReason === "cancelled_stale";
   const isLowValueCancelled = delivSkipReason === "cancelled_low_value";
+  const isCriticCancelled = delivSkipReason === "cancelled_critic";
   const isSpeakerNoReply = delivSkipReason === "speaker_no_reply";
   const hasDeliv =
     Boolean(payload?.delivery) ||
@@ -14166,6 +14218,7 @@ function renderChatTraceDrawer(summary, payloadRecord, loading = false) {
     isRecalledCancelled ||
     isStaleCancelled ||
     isLowValueCancelled ||
+    isCriticCancelled ||
     isSpeakerNoReply;
   const stage4Badge = finalErr
     ? "异常"
@@ -14175,11 +14228,13 @@ function renderChatTraceDrawer(summary, payloadRecord, loading = false) {
         ? "过时取消"
         : isLowValueCancelled
           ? "低价值拦截"
-          : isSpeakerNoReply
-            ? "主动弃权"
-            : deliv.dry_run || sum.dry_run
-              ? "DRY-RUN"
-              : "";
+          : isCriticCancelled
+            ? "品控闸拦截"
+            : isSpeakerNoReply
+              ? "主动弃权"
+              : deliv.dry_run || sum.dry_run
+                ? "DRY-RUN"
+                : "";
   els.chatDrawerBody.appendChild(
     createTraceStage(
       "④ 表情包与出站结果（Sticker & Delivery）",
@@ -14299,6 +14354,43 @@ function renderChatTraceDrawer(summary, payloadRecord, loading = false) {
           }
           staleBox.appendChild(createTraceKvGrid(scKv));
           body.appendChild(staleBox);
+        }
+
+        if (deliv.critic_gate && typeof deliv.critic_gate === "object") {
+          const cg = deliv.critic_gate;
+          const criticBox = document.createElement("div");
+          criticBox.className = "trace-stale-box";
+          const cgTitle = document.createElement("div");
+          cgTitle.className = "trace-sub-label";
+          const verdict = String(cg.verdict || "").toUpperCase();
+          if (verdict === "DROP") {
+            cgTitle.textContent =
+              "发前品控闸（Critic Gate）· 已拦截 (DROP / cancelled_critic)";
+          } else if (cg.degraded) {
+            cgTitle.textContent = "发前品控闸（Critic Gate）· 降级放行 (Fail-Open)";
+          } else {
+            cgTitle.textContent = "发前品控闸（Critic Gate）· 审稿通过 (PASS)";
+          }
+          criticBox.appendChild(cgTitle);
+          const cgKv = [
+            ["判定结果", verdict || "—"],
+            ["判定理由", cg.reason || "—"],
+            [
+              "审稿耗时",
+              typeof cg.latency_ms === "number"
+                ? `${cg.latency_ms.toFixed(1)} ms`
+                : "—",
+            ],
+            ["是否降级", cg.degraded ? "是（Fail-Open）" : "否"],
+          ];
+          if (cg.error) {
+            cgKv.push(["检查错误", cg.error]);
+          }
+          if (cg.draft_preview) {
+            cgKv.push(["草稿预览", cg.draft_preview]);
+          }
+          criticBox.appendChild(createTraceKvGrid(cgKv));
+          body.appendChild(criticBox);
         }
 
         if (Array.isArray(deliv.stickers_sent) && deliv.stickers_sent.length > 0) {

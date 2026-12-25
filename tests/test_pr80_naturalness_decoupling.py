@@ -25,9 +25,10 @@ from spectra.sessions import (
 
 
 def test_director_schema_prompt_and_compat() -> None:
-    # Schema omits direction from reply_brief and retains intent + avoid.
+    # Schema omits direction from reply_brief and retains intent + focus + avoid.
     assert (
-        '"reply_brief":{"intent":"help|humor|care|react","avoid":""}' in _SCHEMA_BLOCK
+        '"reply_brief":{"intent":"help|humor|care|react","focus":"","avoid":""}'
+        in _SCHEMA_BLOCK
     )
     assert '"direction"' not in _SCHEMA_BLOCK
 
@@ -35,7 +36,7 @@ def test_director_schema_prompt_and_compat() -> None:
     assert "assistant" in DEFAULT_DIRECTOR_SYSTEM_PROMPT
     assert "严禁借用或认领其他群成员" in DEFAULT_DIRECTOR_SYSTEM_PROMPT
     assert "默认留空字符串" in DEFAULT_DIRECTOR_SYSTEM_PROMPT
-    assert "严禁代写回复内容" in DEFAULT_DIRECTOR_SYSTEM_PROMPT
+    assert "严禁代写台词或句式" in DEFAULT_DIRECTOR_SYSTEM_PROMPT
     assert re.search(r"\bbot\b", DEFAULT_DIRECTOR_SYSTEM_PROMPT, re.IGNORECASE) is None
 
     # Default Director max_tokens leaves room for reasoning tokens.
@@ -98,8 +99,7 @@ def test_dynamic_reminder_decoupling_and_no_ghostwriting() -> None:
     )
     assert "【本轮回复交接单】" not in rem
     assert "切入方向" not in rem
-    assert "这句在接 Alice 的话" in rem
-    assert "#17" not in rem
+    assert "这句在接 #17 Alice 的话" in rem
     assert "玩梗吐槽" in rem
     assert "(humor)" not in rem
     assert "注意避开" not in rem
@@ -108,9 +108,8 @@ def test_dynamic_reminder_decoupling_and_no_ghostwriting() -> None:
     assert "午饭吃啥" not in rem
     assert "绝对不能泄漏的摘要" not in rem
     assert "另一个摘要" not in rem
-    # Rhetorical question allowed for humor (PR #81 / #98: ≤14字情绪反问).
-    assert "情绪反问" in rem
-    assert "≤14字" in rem
+    # PR #109: natural rhetorical banter/teasing allowed without mechanical bans.
+    assert "允许自然的吐槽或反将式反问" in rem
     assert "[NO_REPLY]" in rem
 
     # 2. Legacy direction & reply_aspects are NEVER injected into Speaker reminder.
@@ -126,14 +125,13 @@ def test_dynamic_reminder_decoupling_and_no_ghostwriting() -> None:
     assert "不要输出的方面A" not in rem_legacy
     assert "场控回复方向指导" not in rem_legacy
 
-    # 3. reply_brief=None with reply_aspects does NOT fall back; #seq omitted.
+    # 3. reply_brief=None with reply_aspects does NOT fall back; #seq renders cleanly.
     rem_none = format_director_dynamic_reminder(
         reply_brief=None,
         reply_aspects=("旧回退",),
         target_seq=9,
     )
-    assert "这句在接" not in rem_none
-    assert "#9" not in rem_none
+    assert "这句在接 #9 的话。" in rem_none
     assert "旧回退" not in rem_none
 
     # 4. care / unsolicited help forbid trailing questions; solicited help allows 1.
@@ -235,6 +233,8 @@ def test_speaker_prompt_and_rhetorical_question_boundaries() -> None:
         "1血还贪？ &&震惊&&",
         "一二三四五六七八九十十一十二？",
         "是不是 bug？！",
+        "你是认真的？",
+        "真的吗？",
         "Really?~",
     ):
         assert is_allowed_rhetorical_question(ok), f"Expected allowed: {ok}"
@@ -243,9 +243,7 @@ def test_speaker_prompt_and_rhetorical_question_boundaries() -> None:
         "",
         "这也能赢",
         "？？？",
-        "一二三四五六七八九十一二三四五？",
-        "你是认真的？",
-        "真的吗？",
+        "一二三四五六七八九十一二三四五六七八九十一二三四五？",
         "要不要去？",
         "准备跑路？",
         "打算怎么打？",

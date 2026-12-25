@@ -1306,6 +1306,7 @@ const exported = serializePersonaExport({{
 assert.deepEqual(Object.keys(exported).sort(), [
   "begin_dialogs",
   "custom_error_message",
+  "director_persona_card",
   "persona_id",
   "system_prompt",
 ]);

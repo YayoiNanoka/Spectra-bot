@@ -310,7 +310,7 @@ async def test_director_full_pipeline_batch_quote_trace_archive(tmp_path: Path) 
         assert "空洞骑士好玩" in t1[1]["content"] and "也在等续作" in t1[1]["content"]
         # PR #80: legacy reply_aspects fallback is removed; target & topic title remain.
         assert "顺着聊丝之歌" not in t1[-1]["content"]
-        assert "这句在接 小明" in t1[-1]["content"]
+        assert "这句在接 #3 小明" in t1[-1]["content"]
 
         await _push(bot, "g1", "u2", "小红", "等等我刚想说", 1_700_000_004, "m4")
         await bot.wait_director_idle("g1")

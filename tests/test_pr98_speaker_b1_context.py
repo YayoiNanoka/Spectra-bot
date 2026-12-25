@@ -127,7 +127,7 @@ async def test_compacted_summary_in_system_no_fake_assistant_turn_and_prefix_sta
         )
         assert not any("已了解前情提要" in str(m.get("content", "")) for m in turn1)
         assert [m["role"] for m in turn1] == ["system", "user", "assistant", "user"]
-        assert turn1[3]["content"] == "[14:20] 阿哲: 刚泡了一杯手冲"
+        assert turn1[3]["content"] == "[14:20 #1] 阿哲: 刚泡了一杯手冲"
 
         # Turn 2 appends assistant + new user message -> prefix stays byte-identical.
         await msg_store.append_message(
@@ -155,7 +155,7 @@ async def test_compacted_summary_in_system_no_fake_assistant_turn_and_prefix_sta
         )
         assert turn2[:4] == turn1[:4]
         assert turn2[4] == {"role": "assistant", "content": "香不香"}
-        assert turn2[5] == {"role": "user", "content": "[14:21] 小周: 我也想喝"}
+        assert turn2[5] == {"role": "user", "content": "[14:21 #3] 小周: 我也想喝"}
     finally:
         await db.close()
 
@@ -268,14 +268,14 @@ async def test_group_speaker_name_format_and_collision_disambiguation(
         )
         lines = built[1]["content"].splitlines()
         assert lines == [
-            "[14:22] 独行侠: 大家好",
-            "[14:22] 小明: 我是11号小明",
-            "[14:22] 小明#22: 我是22号小明",
-            "[14:22] 小明#11: 我是11号小明再说一句",
-            "[14:22] 阿强: 后两位都是99之A",
-            "[14:22] 阿强#3499: 后两位都是99之B",
-            "[14:22] 阿强#1299: 后两位都是99之A再说一句",
-            "[14:22] 小陈#77: 群里还有另一个小陈在画像里",
+            "[14:22 #1] 独行侠: 大家好",
+            "[14:22 #2] 小明: 我是11号小明",
+            "[14:22 #3] 小明#22: 我是22号小明",
+            "[14:22 #4] 小明#11: 我是11号小明再说一句",
+            "[14:22 #5] 阿强: 后两位都是99之A",
+            "[14:22 #6] 阿强#3499: 后两位都是99之B",
+            "[14:22 #7] 阿强#1299: 后两位都是99之A再说一句",
+            "[14:22 #8] 小陈#77: 群里还有另一个小陈在画像里",
         ]
 
         # 2. Fallback batch uses the exact same Speaker format + collision suffix.
@@ -354,13 +354,12 @@ def test_dynamic_reminder_chinese_datetime_full_year_and_no_english_tags() -> No
     assert (
         "保持你当前人设的自然口吻，通常 1 条气泡为主，轻斗嘴或连击时最多 3 条，"
         "长度服从表达；"
-        "说完就停，不主动追问（仅允许 1 句≤14字情绪反问，"
-        "不带「你/吗/要不要/准备/打算」）。" in rem_plain
+        "说完就停，不向对方索取回答或查户口，允许自然的吐槽或反将式反问。" in rem_plain
     )
     assert "没什么特别想说的就直接只输出 [NO_REPLY]。" in rem_plain
     assert (
-        "情绪到位时可在末尾另起一行配一个 &&通用表情动作&&（或只发一个 &&描述&&），"
-        "不合适就不配。" in rem_plain
+        "这轮很适合配一个表情增强情绪：可在文字末尾另起一行加 &&通用画面动作&&"
+        "（或只发一个 &&描述&&），表情标记另起一行，不占文字气泡。" in rem_plain
     )
 
     # With active topic merged into datetime line

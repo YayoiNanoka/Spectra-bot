@@ -549,7 +549,7 @@ async def test_bot_director_v2_60_to_20_anchor_stage3_and_noreply_e2e(
         assert "<system_reminder>" not in spk_msgs[-1]["content"]
         assert "【本轮回复交接单】" not in spk_msgs[-1]["content"]
         assert "顺着细节聊一句" not in spk_msgs[-1]["content"]
-        assert "这句在接 小明" in spk_msgs[-1]["content"]
+        assert "这句在接 #3 小明" in spk_msgs[-1]["content"]
 
         # Verify trace recorded speaker_no_reply and DB has no assistant reply for m1.
         traces = [

@@ -3179,6 +3179,7 @@ def create_webui_app(
                 system_prompt=payload.get("system_prompt"),  # type: ignore[arg-type]
                 begin_dialogs=payload.get("begin_dialogs", []),
                 custom_error_message=payload.get("custom_error_message", ""),
+                director_persona_card=payload.get("director_persona_card", ""),
             )
         except PersonaExistsError as exc:
             return jsonify({"error": "Conflict", "detail": str(exc)}), 409
@@ -3207,6 +3208,7 @@ def create_webui_app(
                 system_prompt=payload.get("system_prompt"),  # type: ignore[arg-type]
                 begin_dialogs=payload.get("begin_dialogs", []),
                 custom_error_message=payload.get("custom_error_message", ""),
+                director_persona_card=payload.get("director_persona_card", ""),
             )
         except PersonaNotFoundError as exc:
             return jsonify({"error": "Not Found", "detail": str(exc)}), 404

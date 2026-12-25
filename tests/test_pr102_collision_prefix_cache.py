@@ -83,7 +83,7 @@ async def test_causal_collision_suffix_preserves_turn1_prefix_byte_for_byte(
             system_prompt="你是群聊助手。",
             up_to_id=m1,
         )
-        assert turn1[1] == {"role": "user", "content": "[09:48] 小云: 早上好呀"}
+        assert turn1[1] == {"role": "user", "content": "[09:48 #1] 小云: 早上好呀"}
 
         # Assistant replies, then Turn 2 adds colliding uid_b ("小云") + uid_a again.
         await msg_store.append_message(
@@ -122,7 +122,9 @@ async def test_causal_collision_suffix_preserves_turn1_prefix_byte_for_byte(
         assert turn2[2] == {"role": "assistant", "content": "早呀"}
         assert turn2[3] == {
             "role": "user",
-            "content": "[11:35] 小云#22: 我也来冒泡了\n[11:36] 小云#11: 居然撞名了",
+            "content": (
+                "[11:35 #3] 小云#22: 我也来冒泡了\n[11:36 #4] 小云#11: 居然撞名了"
+            ),
         }
     finally:
         await db.close()
@@ -176,7 +178,7 @@ async def test_snapshot_preexisting_collision_is_stable_from_first_message(
             system_prompt="人设",
             up_to_id=m1,
         )
-        assert turn1[1] == {"role": "user", "content": "[10:00] 小云#11: 第一句"}
+        assert turn1[1] == {"role": "user", "content": "[10:00 #1] 小云#11: 第一句"}
 
         await msg_store.append_message(
             group_id="g_snap",
@@ -201,7 +203,7 @@ async def test_snapshot_preexisting_collision_is_stable_from_first_message(
             up_to_id=m2,
         )
         assert turn2[:2] == turn1[:2]
-        assert turn2[3] == {"role": "user", "content": "[10:05] 小云#22: 第二句"}
+        assert turn2[3] == {"role": "user", "content": "[10:05 #3] 小云#22: 第二句"}
     finally:
         await db.close()
 
@@ -249,7 +251,7 @@ async def test_third_speaker_last2_and_last4_escalation_never_rewrites_history(
         turn1 = await sess_store.build_director_group_messages(
             session=session, group_id="g_esc", system_prompt="人设", up_to_id=m1
         )
-        assert turn1[1]["content"] == "[09:00] 小云: 我是A"
+        assert turn1[1]["content"] == "[09:00 #1] 小云: 我是A"
 
         # Turn 2: uid_b ("100222") arrives -> #last2 suffices (#22 / #11)
         await msg_store.append_message(
@@ -281,7 +283,7 @@ async def test_third_speaker_last2_and_last4_escalation_never_rewrites_history(
         )
         assert turn2[:2] == turn1[:2]
         assert turn2[3]["content"] == (
-            "[09:10] 小云#22: 我是B\n[09:11] 小云#11: A再说一句"
+            "[09:10 #3] 小云#22: 我是B\n[09:11 #4] 小云#11: A再说一句"
         )
 
         # Turn 3: uid_c ("100311") shares last2 "11" with uid_a -> escalates to #last4
@@ -315,7 +317,7 @@ async def test_third_speaker_last2_and_last4_escalation_never_rewrites_history(
         # All earlier turns (system + Turn 1 + assistant + Turn 2) stay byte-identical!
         assert turn3[:4] == turn2[:4]
         assert turn3[5]["content"] == (
-            "[09:20] 小云#0311: 我是C\n[09:21] 小云#0111: A又来了"
+            "[09:20 #6] 小云#0311: 我是C\n[09:21 #7] 小云#0111: A又来了"
         )
 
         # Turn 4: uid_d ("990111") shares last4 "0111" with uid_a -> full #uid
@@ -339,7 +341,7 @@ async def test_third_speaker_last2_and_last4_escalation_never_rewrites_history(
             session=session, group_id="g_esc", system_prompt="人设", up_to_id=m4
         )
         assert turn4[:6] == turn3[:6]
-        assert turn4[7]["content"] == "[09:30] 小云#990111: 我是D"
+        assert turn4[7]["content"] == "[09:30 #9] 小云#990111: 我是D"
     finally:
         await db.close()
 
@@ -526,29 +528,31 @@ async def test_bot_end_to_end_prefix_stability_and_target_sender_suffix(
 
         # Turn 1: uid_a ("100111", "小云") speaks alone -> no suffix
         ctx1 = await _trigger("100111", "小云", "早安", t1)
-        assert ctx1[1]["content"].startswith("[09:48] 小云: 早安\n\n<system-reminder>")
-        assert "这句在接 小云 (09:48) 的话" in ctx1[1]["content"]
+        assert ctx1[1]["content"].startswith(
+            "[09:48 #1] 小云: 早安\n\n<system-reminder>"
+        )
+        assert "这句在接 #1 小云 (09:48) 的话" in ctx1[1]["content"]
 
         # Turn 2: uid_b ("100222", "小云") joins -> Turn 1 history stays "小云",
         # Turn 2 user message & <system-reminder> both use "小云#22".
         ctx2 = await _trigger("100222", "小云", "我也来了", t2)
         assert ctx2[0] == ctx1[0]
-        assert ctx2[1] == {"role": "user", "content": "[09:48] 小云: 早安"}
+        assert ctx2[1] == {"role": "user", "content": "[09:48 #1] 小云: 早安"}
         assert ctx2[2] == {"role": "assistant", "content": "收到"}
         assert ctx2[3]["content"].startswith(
-            "[11:35] 小云#22: 我也来了\n\n<system-reminder>"
+            "[11:35 #3] 小云#22: 我也来了\n\n<system-reminder>"
         )
-        assert "这句在接 小云#22 (11:35) 的话" in ctx2[3]["content"]
+        assert "这句在接 #3 小云#22 (11:35) 的话" in ctx2[3]["content"]
 
         # Turn 3: uid_a ("100111", "小云") speaks again -> Turn 1 & Turn 2 history stay
         # byte-identical, Turn 3 user message & <system-reminder> both use "小云#11".
         ctx3 = await _trigger("100111", "小云", "撞名啦", t3)
         assert ctx3[:3] == ctx2[:3]
-        assert ctx3[3] == {"role": "user", "content": "[11:35] 小云#22: 我也来了"}
+        assert ctx3[3] == {"role": "user", "content": "[11:35 #3] 小云#22: 我也来了"}
         assert ctx3[4] == {"role": "assistant", "content": "收到"}
         assert ctx3[5]["content"].startswith(
-            "[11:36] 小云#11: 撞名啦\n\n<system-reminder>"
+            "[11:36 #5] 小云#11: 撞名啦\n\n<system-reminder>"
         )
-        assert "这句在接 小云#11 (11:36) 的话" in ctx3[5]["content"]
+        assert "这句在接 #5 小云#11 (11:36) 的话" in ctx3[5]["content"]
     finally:
         await bot.close()

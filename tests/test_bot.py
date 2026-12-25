@@ -388,11 +388,11 @@ async def test_bot_fullstack_e2e_group_mention_tool_loop_and_trace(
             assert first_req["messages"][1] == {
                 "role": "user",
                 "content": (
-                    "[10:30] 小明: @Spectra 帮我查下上海天气 "
+                    "[10:30 #1] 小明: @Spectra 帮我查下上海天气 "
                     "[图片: 晴朗蓝天白云]\n\n"
                     "<system-reminder>\n"
                     "现在是 2026-01-01 周四 10:30\n\n"
-                    "这句在接 小明 (10:30) 的话。\n\n"
+                    "这句在接 #1 小明 (10:30) 的话。\n\n"
                     "保持你当前人设的自然口吻，通常 1 条气泡为主，"
                     "轻斗嘴或连击时最多 3 条，"
                     "长度服从表达；说完就停，不提问、不以问句收尾。\n"
@@ -988,7 +988,7 @@ async def test_bot_fallback_user_turn_when_db_rows_missing(tmp_path: Path) -> No
                 "[10:30] 小明: @Spectra 测试兜底\n\n"
                 "<system-reminder>\n"
                 "现在是 2026-01-01 周四 10:30\n\n"
-                "这句在接 小明 (10:30) 的话。\n\n"
+                "这句在接 #1 小明 (10:30) 的话。\n\n"
                 "保持你当前人设的自然口吻，通常 1 条气泡为主，"
                 "轻斗嘴或连击时最多 3 条，长度服从表达；"
                 "说完就停，不提问、不以问句收尾。\n"

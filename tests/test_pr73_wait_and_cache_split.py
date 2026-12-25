@@ -580,6 +580,7 @@ async def test_director_and_speaker_split_opencode_session_header(
             assert captured_headers == [
                 ("director", "spectra:director:group:665360915"),
                 ("speaker", "group:665360915"),
+                ("speaker", "spectra:critic:group:665360915"),
             ]
 
             assert bot.model_call_store is not None

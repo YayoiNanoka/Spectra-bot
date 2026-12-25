@@ -787,14 +787,20 @@ def test_trace_entry_reason_alignment() -> None:
 def test_rhetorical_question_14chars_trailing_and_shadow_q() -> None:
     assert is_allowed_rhetorical_question("是不是又要维护了？！") is True
     assert is_allowed_rhetorical_question("这都能翻盘啊？！~ &&震惊&&") is True
+    assert is_allowed_rhetorical_question("一二三四五六七八九十十一十二？") is True
     assert (
-        is_allowed_rhetorical_question("一二三四五六七八九十十一十二？") is True
-    )  # 14 chars
+        is_allowed_rhetorical_question("你是不是又迟到了？") is True
+    )  # PR #109: natural banter allowed
     assert (
-        is_allowed_rhetorical_question("一二三四五六七八九十一二三四五？") is False
-    )  # 15 chars
-    assert is_allowed_rhetorical_question("你是不是又迟到了？") is False  # contains 你
-    assert is_allowed_rhetorical_question("真的吗？！") is False  # contains 吗
+        is_allowed_rhetorical_question("真的吗？！") is True
+    )  # PR #109: natural banter allowed
+    assert (
+        is_allowed_rhetorical_question(
+            "一二三四五六七八九十一二三四五六七八九十一二三四五？"
+        )
+        is False
+    )  # >24 chars
+    assert is_allowed_rhetorical_question("要不要一起去？") is False  # solicitation
 
     seg = SegmentedReplyConfig()
     out, trimmed, shadow_q = trim_initiation_tail_bubbles(
@@ -827,9 +833,8 @@ def test_dynamic_reminder_single_topic_and_sender_hhmm() -> None:
     )
     assert "现在是 2026-12-19 周六 14:35（聊着：新版本讨论）" in rem
     assert "无关话题" not in rem
-    assert "这句在接 Alice (14:35) 的话" in rem
-    assert "#42" not in rem
-    assert "≤14字情绪反问，不带「你/吗/要不要/准备/打算」" in rem
+    assert "这句在接 #42 Alice (14:35) 的话" in rem
+    assert "允许自然的吐槽或反将式反问" in rem
 
     # Unmatched / None target_topic_id omits active topics section entirely
     rem_no_topic = format_director_dynamic_reminder(
@@ -840,9 +845,8 @@ def test_dynamic_reminder_single_topic_and_sender_hhmm() -> None:
         target_timestamp=0,
     )
     assert "聊着：" not in rem_no_topic
-    assert "这句在接 Bob 的话" in rem_no_topic
+    assert "这句在接 #7 Bob 的话" in rem_no_topic
     assert "(08:00)" not in rem_no_topic
-    assert "#7" not in rem_no_topic
 
 
 @pytest.mark.asyncio

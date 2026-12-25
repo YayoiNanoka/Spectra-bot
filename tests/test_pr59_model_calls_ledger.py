@@ -378,11 +378,11 @@ async def test_inbound_vision_director_speaker_share_trace_and_bg_clears_trace(
         assert adapter.sent == ["好可爱的猫！"]
         calls = bot.model_call_store.list_calls(session_key="group:100", limit=10)
         tids = {c["trace_id"] for c in calls}
-        assert len(calls) == 3 and len(tids) == 1
+        assert len(calls) == 4 and len(tids) == 1
         tid = next(iter(tids))
         assert isinstance(tid, str)
         scenes = [c["scene"] for c in bot.model_call_store.get_calls_by_trace_id(tid)]
-        assert scenes == ["vision_inbound", "director", "chat_reply"]
+        assert scenes == ["vision_inbound", "director", "chat_reply", "critic_gate"]
         with model_call_scope(trace_id=tid, session_key="group:100"):
             with model_call_scope(trace_id=None, session_key="group:100"):
                 await llm.complete(

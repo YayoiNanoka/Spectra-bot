@@ -241,7 +241,8 @@ def test_persona_card_and_director_prompts_pr70() -> None:
     assert "大肥鱼" not in DEFAULT_DIRECTOR_PERSONA_CARD
     assert "{bot_name}" in DEFAULT_DIRECTOR_PERSONA_CARD
     assert "{bot_aliases}" in DEFAULT_DIRECTOR_PERSONA_CARD
-    assert "绝不第一人称自称“妈妈”" in DEFAULT_DIRECTOR_PERSONA_CARD
+    assert "妈妈" not in DEFAULT_DIRECTOR_PERSONA_CARD
+    assert "自然第一人称「我」" in DEFAULT_DIRECTOR_PERSONA_CARD
     assert "关怀雷达" in DEFAULT_DIRECTOR_PERSONA_CARD
 
     assert "妈妈雷达" not in DEFAULT_DIRECTOR_REPLY_CRITERIA_PROMPT

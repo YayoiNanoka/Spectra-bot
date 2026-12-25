@@ -20,6 +20,7 @@ from spectra.affinity import AffinitySnapshot, resolve_user_affinity
 from spectra.character_detective import CharacterDetective
 from spectra.character_kb import CharacterKB
 from spectra.config import (
+    DEFAULT_CRITIC_GATE_PROMPT,
     DEFAULT_DIRECTOR_PERSONA_CARD,
     DEFAULT_STICKER_USAGE_PROMPT,
     HOT_RELOAD_AFFINITY_FIELDS,
@@ -797,6 +798,56 @@ def _recall_hit_sort_key(
     )
 
 
+_CRITIC_CODE_FENCE_RE = re.compile(
+    r"```(?:json)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE
+)
+_CRITIC_VERDICT_FALLBACK_RE = re.compile(
+    r'"verdict"\s*:\s*"(PASS|DROP)"', re.IGNORECASE
+)
+_CRITIC_REASON_FALLBACK_RE = re.compile(r'"reason"\s*:\s*"([^"\r\n]{1,60})"', re.DOTALL)
+
+
+def _parse_critic_gate_verdict(raw_text: str) -> tuple[str | None, str]:
+    """Parse ``{"verdict": "PASS"|"DROP", "reason": "..."}`` from Critic output."""
+    cleaned = str(raw_text or "").strip()
+    if not cleaned:
+        return None, ""
+    candidates: list[str] = [cleaned]
+    for match in _CRITIC_CODE_FENCE_RE.finditer(cleaned):
+        inner = match.group(1).strip()
+        if inner:
+            candidates.append(inner)
+    decoder = json.JSONDecoder()
+    for cand in candidates:
+        try:
+            parsed = json.loads(cand)
+        except json.JSONDecodeError:
+            parsed = None
+            start = cand.find("{")
+            while start != -1:
+                try:
+                    obj, _ = decoder.raw_decode(cand, start)
+                    if isinstance(obj, dict):
+                        parsed = obj
+                        break
+                except json.JSONDecodeError:
+                    pass
+                start = cand.find("{", start + 1)
+        if isinstance(parsed, Mapping):
+            raw_v = str(parsed.get("verdict") or "").strip().upper()
+            if raw_v in {"PASS", "DROP"}:
+                reason = str(parsed.get("reason") or "").strip()[:60]
+                return raw_v, reason
+    m_v = _CRITIC_VERDICT_FALLBACK_RE.search(cleaned)
+    if m_v is not None:
+        m_r = _CRITIC_REASON_FALLBACK_RE.search(cleaned)
+        return m_v.group(1).upper(), (m_r.group(1).strip()[:60] if m_r else "")
+    head_upper = cleaned.splitlines()[0].strip().upper()
+    if head_upper in {"PASS", "DROP"}:
+        return head_upper, ""
+    return None, ""
+
+
 def _is_speaker_no_reply(text: str) -> bool:
     """Return True iff the speaker output is strictly a ``[NO_REPLY]`` abstention."""
     cleaned = text.strip().strip(_NO_REPLY_STRIP_CHARS).strip()
@@ -815,11 +866,14 @@ _EITHER_OR_TAIL_RE = re.compile(r"是[^，。！？?\n]{1,12}还是[^，。！�
 _SHADOW_TAIL_QUESTION_RE = re.compile(r"[？?][~～!！…\s]*$")
 _INLINE_STICKER_MARKER_RE = re.compile(r"&&[^&\r\n]{1,60}&&")
 _RHETORICAL_TRAIL_RE = re.compile(r"[~～!！…\s]+$")
-_FORBIDDEN_RHETORICAL_RE = re.compile(r"你|吗|要不要|准备|打算")
+_FORBIDDEN_RHETORICAL_RE = re.compile(
+    r"要不要|准备|打算|什么时候|哪里|哪个|哪种|怎么[做办搞弄]|几[点个天]|"
+    r"需要.{0,4}吗|愿意.{0,4}吗|方便.{0,4}吗|可以.{0,4}吗|有空吗|在干嘛|干嘛呢"
+)
 
 
 def is_allowed_rhetorical_question(text: str) -> bool:
-    """Return True iff ``text`` is a brief, non-interrogative rhetorical question."""
+    """Return True iff ``text`` is a natural rhetorical banter/teasing question."""
     if not text:
         return False
     cleaned = _INLINE_STICKER_MARKER_RE.sub("", text).strip()
@@ -827,7 +881,7 @@ def is_allowed_rhetorical_question(text: str) -> bool:
     if not cleaned or cleaned[-1] not in {"?", "？"}:
         return False
     body = cleaned.rstrip("?？").strip()
-    if not body or len(body) > 14:
+    if not body or len(body) > 24:
         return False
     return _FORBIDDEN_RHETORICAL_RE.search(body) is None
 
@@ -3286,6 +3340,7 @@ class SpectraBot:
         reply_db_id: int | None = None
         skip_reason: str | None = None
         stale_check_payload: dict[str, Any] | None = None
+        critic_gate_payload: dict[str, Any] | None = None
         dir_active_topics: list[Any] = []
         dir_target_topic_id: int | None = None
         dir_reset_reason: str | None = None
@@ -4425,6 +4480,53 @@ class SpectraBot:
                                 )
                             return False
 
+            if (
+                is_director
+                and reply_kind == "initiation"
+                and draft_for_check
+                and decision.group_id is not None
+                and self._config.director.critic_gate_enabled
+                and self._llm_client is not None
+            ):
+                critic_gate_payload = await self._run_pre_send_critic_gate(
+                    decision=decision,
+                    group_id=decision.group_id,
+                    up_to_id=up_to_id,
+                    session_dry_run=session_dry_run,
+                    target_msg=(
+                        director_ctx["target_msg"]
+                        if isinstance(director_ctx, Mapping)
+                        and "target_msg" in director_ctx
+                        else decision.messages[-1]
+                    ),
+                    draft_for_check=draft_for_check,
+                )
+                if critic_gate_payload.get("verdict") == "DROP":
+                    skip_reason = "cancelled_critic"
+                    reply_chars = len(reply_text)
+                    if poke_sent_targets:
+                        critic_gate_payload["poke_already_sent"] = True
+                        logger.warning(
+                            "Pre-send Critic Gate dropped initiation draft after "
+                            "send_poke (session=%s, group=%s, reason=%s, "
+                            "latency_ms=%s, poke_sent_targets=%s).",
+                            decision.session_key,
+                            decision.group_id,
+                            critic_gate_payload.get("reason", ""),
+                            critic_gate_payload.get("latency_ms", 0.0),
+                            poke_sent_targets,
+                        )
+                    else:
+                        logger.info(
+                            "Pre-send Critic Gate dropped initiation draft "
+                            "(session=%s, group=%s, reason=%s, latency_ms=%s).",
+                            decision.session_key,
+                            decision.group_id,
+                            critic_gate_payload.get("reason", ""),
+                            critic_gate_payload.get("latency_ms", 0.0),
+                        )
+                    return False
+
             outbound_stickers: list[OutboundSticker] = []
             if (
                 is_director
@@ -4836,6 +4938,7 @@ class SpectraBot:
                             "reply_db_id": reply_db_id,
                             "skip_reason": skip_reason,
                             "stale_check": stale_check_payload,
+                            "critic_gate": critic_gate_payload,
                             "sticker_nudge": sticker_nudge,
                             "turns_since_last_sticker": turns_since_last_sticker,
                             "sticker_queries": sticker_queries,
@@ -4866,6 +4969,175 @@ class SpectraBot:
                             decision.session_key,
                             exc_info=True,
                         )
+
+    async def _run_pre_send_critic_gate(
+        self,
+        *,
+        decision: GateDecision,
+        group_id: str,
+        up_to_id: int,
+        session_dry_run: bool,
+        target_msg: Any,
+        draft_for_check: str,
+    ) -> dict[str, Any]:
+        """Run the strict, persona-free LLM Critic Gate on an initiation draft.
+
+        Strictly fail-open on timeout, transport error, or unparseable output.
+        """
+        cfg = self._config.director
+        timeout_sec = float(cfg.critic_gate_timeout_sec)
+        tz = ZoneInfo(self._config.session.timezone)
+        recent_lines: list[str] = []
+        recent_rows: list[Any] = []
+        try:
+            if self._message_store is not None:
+                recent_rows = await self._message_store.get_group_messages(
+                    group_id,
+                    limit=10,
+                    before_id=up_to_id + 1,
+                    include_dry_run=session_dry_run,
+                )
+            for row in recent_rows:
+                raw_text = str(row.content or "").strip()
+                if not raw_text:
+                    continue
+                hh_mm = datetime.fromtimestamp(int(row.created_at), tz=tz).strftime(
+                    "%H:%M"
+                )
+                if row.role == "assistant":
+                    cleaned_asst = clean_assistant_text(raw_text)
+                    if cleaned_asst:
+                        recent_lines.append(f"[{hh_mm}] [我]: {cleaned_asst}")
+                else:
+                    seq_part = (
+                        f" #{row.group_seq}"
+                        if row.group_seq is not None and row.group_seq > 0
+                        else ""
+                    )
+                    sender = str(row.sender_name or "").strip() or "群友"
+                    recent_lines.append(f"[{hh_mm}{seq_part}] {sender}: {raw_text}")
+        except Exception:
+            logger.debug(
+                "Critic Gate failed to load recent group messages; "
+                "falling back to batch.",
+                exc_info=True,
+            )
+        if not recent_lines:
+            for m in decision.messages[-10:]:
+                text = str(getattr(m, "content", "") or "").strip()
+                if not text:
+                    continue
+                ts = int(getattr(m, "timestamp", 0) or 0)
+                hh_mm = (
+                    datetime.fromtimestamp(ts, tz=tz).strftime("%H:%M")
+                    if ts > 0
+                    else "--:--"
+                )
+                sender = str(getattr(m, "sender_name", "") or "").strip() or "群友"
+                recent_lines.append(f"[{hh_mm}] {sender}: {text}")
+
+        target_db_id = getattr(target_msg, "db_id", None)
+        hydrated_target = (
+            next((r for r in recent_rows if r.id == target_db_id), None)
+            if target_db_id is not None
+            else None
+        )
+        if hydrated_target is not None:
+            t_sender = str(hydrated_target.sender_name or "").strip() or "群友"
+            t_content = str(hydrated_target.content or "").strip()
+            t_seq = (
+                f"#{hydrated_target.group_seq} "
+                if hydrated_target.group_seq is not None
+                and hydrated_target.group_seq > 0
+                else ""
+            )
+            target_line = (
+                f"{t_seq}{t_sender}: {t_content}" if t_content else f"{t_seq}{t_sender}"
+            )
+        else:
+            t_sender = (
+                str(getattr(target_msg, "sender_name", "") or "").strip() or "群友"
+            )
+            t_content = str(getattr(target_msg, "content", "") or "").strip()
+            target_line = f"{t_sender}: {t_content}" if t_content else t_sender
+        recent_text = "\n".join(recent_lines) if recent_lines else "（无近期群聊记录）"
+        system_prompt = (cfg.critic_gate_prompt or "").strip() or (
+            DEFAULT_CRITIC_GATE_PROMPT
+        )
+        critic_messages = [
+            {"role": "system", "content": system_prompt},
+            {
+                "role": "user",
+                "content": (
+                    f"【最近群聊消息】\n{recent_text}\n\n"
+                    f"【目标消息】\n{target_line}\n\n"
+                    f"【准备发出的草稿】\n{draft_for_check}"
+                ),
+            },
+        ]
+
+        started = time.monotonic()
+        try:
+            complete_fn = getattr(self._llm_client, "complete", None)
+            if not callable(complete_fn):
+                raise RuntimeError("LLM client does not implement complete().")
+            coro = complete_fn(
+                critic_messages,
+                session_key=f"spectra:critic:{decision.session_key}",
+                scene="critic_gate",
+                role_label="critic_gate",
+                reasoning_effort_override=cfg.critic_gate_reasoning_effort,
+                timeout_sec=timeout_sec,
+                max_tokens=128,
+            )
+            resp = await asyncio.wait_for(coro, timeout=timeout_sec)
+            latency_ms = round(max(0.0, (time.monotonic() - started) * 1000.0), 1)
+            raw_out = str(getattr(resp, "content", "") or "").strip()
+            verdict, reason = _parse_critic_gate_verdict(raw_out)
+            if verdict is None:
+                logger.warning(
+                    "Pre-send Critic Gate unparseable output "
+                    "(fail-open, session=%s): %r",
+                    decision.session_key,
+                    raw_out[:120],
+                )
+                return {
+                    "triggered": True,
+                    "verdict": "PASS",
+                    "reason": "",
+                    "latency_ms": latency_ms,
+                    "draft_preview": draft_for_check[:200],
+                    "degraded": True,
+                    "error": "parse_error",
+                }
+            return {
+                "triggered": True,
+                "verdict": verdict,
+                "reason": reason,
+                "latency_ms": latency_ms,
+                "draft_preview": draft_for_check[:200],
+                "degraded": False,
+                "error": None,
+            }
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            latency_ms = round(max(0.0, (time.monotonic() - started) * 1000.0), 1)
+            logger.warning(
+                "Pre-send Critic Gate failed (fail-open, session=%s, %s: %s).",
+                decision.session_key,
+                type(exc).__name__,
+                exc,
+            )
+            return {
+                "triggered": True,
+                "verdict": "PASS",
+                "reason": "",
+                "latency_ms": latency_ms,
+                "draft_preview": draft_for_check[:200],
+                "degraded": True,
+                "error": f"{type(exc).__name__}: {exc}",
+            }
 
     def _dispatch_topic_consolidation(self, topic: ArchivedTopic) -> None:
         """Asynchronously dispatch an archived unconsolidated topic to hippocampus."""
@@ -5589,7 +5861,9 @@ class SpectraBot:
             default_persona_id=self._config.session.default_persona_id,
         )
         persona_card = self._render_identity_text(
-            cfg.persona_card.strip() or DEFAULT_DIRECTOR_PERSONA_CARD
+            persona.director_persona_card.strip()
+            or cfg.persona_card.strip()
+            or DEFAULT_DIRECTOR_PERSONA_CARD
         )
         group_profile = ""
         matched_jargon: list[dict[str, str]] = []

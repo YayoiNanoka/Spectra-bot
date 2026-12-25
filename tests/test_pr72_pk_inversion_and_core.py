@@ -936,7 +936,7 @@ def test_prompts_cover_honesty_fact_check_soft_style_and_stickers() -> None:
 
     # Item 6: PR #80 decoupling & soft prompt for screenshot reading / interrogation
     assert "just_sent_self_replies" in DEFAULT_DIRECTOR_SYSTEM_PROMPT
-    assert "严禁代写回复内容" in DEFAULT_DIRECTOR_SYSTEM_PROMPT
+    assert "严禁代写台词或句式" in DEFAULT_DIRECTOR_SYSTEM_PROMPT
     assert "默认留空字符串" in DEFAULT_DIRECTOR_SYSTEM_PROMPT
     assert "不凭截图念面板说明书" in _GROUP_SPEAKER_NO_EMPTY_TALK_PROMPT
     assert "换词复述" in _GROUP_SPEAKER_NO_EMPTY_TALK_PROMPT

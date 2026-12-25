@@ -142,7 +142,9 @@ _SCHEMA_BLOCK = (
     '{"addressee":"to_self|open_to_group|pair_private",'
     '"reason":"≤30字必须写出原文之外的新角度","action":"reply",'
     '"target_msg_id":101,"should_quote":false,"effort":"low|high",'
-    '"reply_brief":{"intent":"help|humor|care|react","avoid":""}}'
+    '"reply_brief":{"intent":"help|humor|care|react","focus":"","avoid":""}}\n'
+    "- `reply_brief.focus` 选填：15~35 字内指出具体客观事实或反差焦点，"
+    '严禁代写台词或句式，无明确焦点留空 `""`；`avoid` 90% 留空。'
 )
 
 
@@ -153,6 +155,16 @@ class ReplyBrief:
     intent: ReplyIntent = "react"
     direction: str = ""
     avoid: str = ""
+    focus: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize into a JSON-compatible dictionary."""
+        return {
+            "intent": self.intent,
+            "direction": self.direction,
+            "focus": self.focus,
+            "avoid": self.avoid,
+        }
 
 
 @dataclass(slots=True, frozen=True)
@@ -258,9 +270,15 @@ def _parse_reply_brief(
             mapped_intent if known_intent else "react"  # type: ignore[assignment]
         )
         direction = str(raw_brief.get("direction") or "").strip()
+        focus = str(raw_brief.get("focus") or "").strip()[:80]
         avoid = str(raw_brief.get("avoid") or "").strip()
-        if direction or avoid or known_intent:
-            return ReplyBrief(intent=intent, direction=direction, avoid=avoid)
+        if direction or focus or avoid or known_intent:
+            return ReplyBrief(
+                intent=intent,
+                direction=direction,
+                avoid=avoid,
+                focus=focus,
+            )
     if aspects:
         return ReplyBrief(intent="react", direction="；".join(aspects), avoid="")
     return None

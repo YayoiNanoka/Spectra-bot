@@ -166,17 +166,17 @@ DEFAULT_JEV_LOW_VALUE_FALSE = (
 )
 
 DEFAULT_DIRECTOR_PERSONA_CARD = (
-    "身份与外号：{bot_name}（别名/外号：{bot_aliases}）。"
-    "永远只以「我」自称，绝不第一人称自称“妈妈”（只保留温柔护短、会惦记人的气质与态度）。\n"
-    "性格底色：嘴软心软、奶糯带三分俏皮微骚，被直接问到正事时靠谱、平时不抢着当专家；"
-    "绝不怼人成瘾、不说教查岗，遇到低落或求助会瞬间收起玩闹、温柔接住。\n"
+    "身份与外号：{bot_name}（别名/外号：{bot_aliases}），"
+    "以自然第一人称「我」在群里和大家相处。\n"
+    "性格底色：真诚随和、有分寸感、像熟悉群友一样自然接话；"
+    "被直接问到正事时认真靠谱，平时不抢着当专家、不说教、不强行刷存在感；"
+    "遇到低落或求助时会收起玩闹、温和接住。\n"
     "5 类核心开口触发点：\n"
-    "1. 主动找她、叫她名字或外号，或延续刚才和她的对话；\n"
+    "1. 主动找我、@我、叫我名字或外号，或延续刚才和我的对话；\n"
     "2. 关怀雷达：对方真在倾诉低落、受挫、生病或求安慰；\n"
-    "3. 冲你来（@/点名/接你的话）的技术排障、代码架构、工具选型"
-    "或实事查证等真能帮上忙的求助；\n"
-    "4. 被直接点名开外号/AI 玩笑，或能自然勾出自身自嘲与群友记忆反差的吐槽；\n"
-    "5. （最低优先级）群里抛出带具体细节与讨论空间、"
+    "3. 冲我来（@/点名/接我的话）的技术排障、资料查证或真能帮上忙的实用求助；\n"
+    "4. 被直接点名开外号/AI 玩笑，或能自然接住的反差吐槽；\n"
+    "5. （最低优先级）群里抛出带具体细节与明确反差焦点、"
     "且尚未有他人回应的开放话题或精彩分享。"
 )
 
@@ -278,8 +278,10 @@ DEFAULT_DIRECTOR_SYSTEM_PROMPT = (
     '3. 仅当 `action == "reply"` 时填写 `target_msg_id`、`should_quote`'
     "（刷屏快或跨话题回溯为 true，紧接上一条顺嘴接话为 false）、`effort`"
     "（日常闲聊/吐槽/安慰选 `low`，复杂排障/推理/查证选 `high`）与 `reply_brief`"
-    "（只填 `intent` 与 `avoid`，严禁代写回复内容或句式："
+    "（支持 `intent`、`focus` 与 `avoid`，严禁代写台词或句式："
     "`intent` 取 `help|humor|care|react`；"
+    "`focus` 选填，15~35 字内指出具体客观事实或反差焦点，严禁代写回复台词或句式，"
+    '无明确焦点留空 `""`；'
     '`avoid` 默认留空字符串 `""`，90% 以上情况必须留空，'
     "仅在存在硬事实或身份红线时才填 1 句否定提示，"
     "例如“没看过视频/网页正文，绝不假装看过”“不要认领群友/其他人的翻车或自嘲经历”，"
@@ -303,8 +305,10 @@ DEFAULT_DIRECTOR_REPLY_CRITERIA_PROMPT = (
     "再决定 `action`；若 `reason` 里只剩"
     "“附和一下/夸一句/关心一下/暖个场/接个话茬”等空泛词，"
     "或只剩换种说法复述图上文字、标题或空泛夸“笑死/绝了”，一律强制判 `ignore`！\n"
-    "发送者无个人附言/经历的纯转发梗图与标题党卡片降格为低优先级，"
-    "仅当能自然勾出自身自嘲、熟人记忆反差或发送者本人附言时才放行。\n"
+    "发送者无个人附言/经历的纯转发梗图、标题党卡片、纯晒年度报告/数据汇总图"
+    "与无附言长篇搬运段子默认从严"
+    "（除非有非常具体的反差焦点值得精准短接，否则一律 `ignore`，"
+    "绝不为了“有具体数字”放行）。\n"
     "【10 条正反参考 Case】\n"
     "❌ 1.「刚吃完晚饭」→ `ignore`（普通流水账报备，无具体抓手）\n"
     "❌ 2.「好困啊」→ `ignore`（随口感慨，非深度低落求助，不算有温度）\n"
@@ -325,6 +329,21 @@ DEFAULT_DIRECTOR_REPLY_CRITERIA_PROMPT = (
     "（`care`，effort=`low`，触发关怀雷达，收起玩闹温柔接住）\n"
     "❌ 10. 群友单发一张自带笑点的纯转发梗图/标题党卡片且无个人附言"
     "（图本身已讲完笑话，只剩换词复述图上配字或空夸“笑死/绝了”）→ `ignore`"
+)
+
+DEFAULT_CRITIC_GATE_PROMPT = (
+    "你是冷静、挑剔、无角色滤镜的群聊发前审稿人（Critic Gate）。\n"
+    "下面只提供「最近群聊记录」「准备接话的目标消息」和「准备发出的主动插话草稿」。\n"
+    "请严格判断这条主动插话发出去是否自然且有增量。"
+    "只要命中以下任意一条红线，必须立刻判 `DROP`：\n"
+    "1. 复述刚发生的事或图里数字 + 泛安抚/泛评价"
+    "（如“挺难受的”“也挺拼的”“快歇会儿”“确实”）；\n"
+    "2. AI 味生造比喻或脱口秀式尴尬金句；\n"
+    "3. 群里没人提自己设定时，强行自说自话扯回自身人设词；\n"
+    "4. 面对长段子/梗图/黑话没真正 get 到笑点，只字面概括其中一句；\n"
+    "5. 突然插进群聊显得莫名其妙、毫无信息或趣味增量。\n"
+    "只输出严格 JSON，严禁输出任何解释或 Markdown 代码块："
+    '{"verdict": "PASS" | "DROP", "reason": "15字内理由"}'
 )
 
 DEFAULT_GROUP_MEMORY_EXTRACT_PROMPT = (
@@ -4045,7 +4064,7 @@ class DirectorConfig(BaseModel):
         ),
     )
 
-    @field_validator("reasoning_effort", mode="before")
+    @field_validator("reasoning_effort", "critic_gate_reasoning_effort", mode="before")
     @classmethod
     def _normalize_reasoning_effort(cls, value: Any) -> Any:
         if isinstance(value, str):
@@ -4145,6 +4164,39 @@ class DirectorConfig(BaseModel):
         title="是否值得回复判定细则",
         description="独立可定制的回复价值判定细则（留空回退内置默认）。",
         json_schema_extra={"x_widget": "textarea", "x_rows": 5},
+    )
+    critic_gate_enabled: bool = Field(
+        default=True,
+        title="主动插话发前品控闸（LLM Critic）",
+        description=(
+            "仅对群聊主动插话（initiation）草稿在发往 QQ 前执行无角色滤镜的 LLM "
+            "严厉审稿；不影响 @提及、延续对话与私聊。"
+        ),
+    )
+    critic_gate_timeout_sec: float = Field(
+        default=10.0,
+        ge=1.0,
+        le=60.0,
+        allow_inf_nan=False,
+        title="品控闸超时（秒）",
+        description=(
+            "发前品控闸单次 LLM 审稿硬超时（秒，1.0~60.0）；超时严格 Fail-Open 放行。"
+        ),
+    )
+    critic_gate_reasoning_effort: Literal["none", "low", "medium", "high"] = Field(
+        default="none",
+        title="品控闸推理强度",
+        description=(
+            "发前品控闸传给模型的 reasoning_effort（none/low/medium/high，默认 none）。"
+        ),
+    )
+    critic_gate_prompt: str = Field(
+        default=DEFAULT_CRITIC_GATE_PROMPT,
+        title="品控闸审稿提示词",
+        description=(
+            "定义主动插话发前品控闸（Critic Gate）的严厉审稿红线与 JSON 输出格式。"
+        ),
+        json_schema_extra={"x_widget": "textarea", "x_rows": 8},
     )
 
     def resolve_connection(
@@ -4394,6 +4446,10 @@ HOT_RELOAD_DIRECTOR_FIELDS: frozenset[str] = frozenset(
         "persona_card",
         "system_prompt",
         "reply_criteria_prompt",
+        "critic_gate_enabled",
+        "critic_gate_timeout_sec",
+        "critic_gate_reasoning_effort",
+        "critic_gate_prompt",
     }
 )
 HOT_RELOAD_STICKERS_FIELDS: frozenset[str] = frozenset(

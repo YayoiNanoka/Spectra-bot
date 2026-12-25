@@ -46,6 +46,7 @@ USAGE_AGENTS: tuple[str, ...] = (
 VALID_USAGE_AGENTS: frozenset[str] = frozenset(USAGE_AGENTS)
 _AGENT_ORDER: dict[str, int] = {name: idx for idx, name in enumerate(USAGE_AGENTS)}
 
+_DIRECTOR_SCENES: frozenset[str] = frozenset({"director", "critic_gate"})
 _SPEAKER_SCENES: frozenset[str] = frozenset(
     {
         "chat_reply",
@@ -109,7 +110,7 @@ def resolve_usage_agent(scene: str, kind: str = "") -> str:
     """Deterministically map ``(scene, kind)`` to one of the 8 standard agents."""
     norm_scene = (scene or "").strip().lower()
     norm_kind = (kind or "").strip().lower()
-    if norm_scene == "director":
+    if norm_scene in _DIRECTOR_SCENES:
         return "director"
     if norm_scene in _SPEAKER_SCENES:
         return "speaker"

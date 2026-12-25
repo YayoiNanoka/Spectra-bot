@@ -822,6 +822,7 @@ class LLMClient:
         scene: str = "llm",
         role_label: str = "",
         timeout_sec: float | None = None,
+        max_tokens: int | None = None,
     ) -> LLMResponse:
         resolved_timeout = (
             float(timeout_sec) if timeout_sec is not None else self._config.timeout_sec
@@ -835,6 +836,9 @@ class LLMClient:
             "model": model,
             "messages": sanitized_messages,
         }
+        if max_tokens is not None and int(max_tokens) > 0:
+            kwargs["max_tokens"] = int(max_tokens)
+            req_payload["max_tokens"] = int(max_tokens)
         if effort_value:
             kwargs["reasoning_effort"] = effort_value
             req_payload["reasoning_effort"] = effort_value
@@ -972,6 +976,7 @@ class LLMClient:
         role_label: str = "",
         reasoning_effort_override: str | None = None,
         timeout_sec: float | None = None,
+        max_tokens: int | None = None,
     ) -> LLMResponse:
         """Send a chat completion request with sanitization, retries, and fallback.
 
@@ -1025,6 +1030,7 @@ class LLMClient:
                 scene=resolved_scene,
                 role_label=base_role,
                 timeout_sec=timeout_sec,
+                max_tokens=max_tokens,
             )
         except openai.AuthenticationError:
             raise
@@ -1048,6 +1054,7 @@ class LLMClient:
                     scene=resolved_scene,
                     role_label=f"{base_role}:fallback",
                     timeout_sec=timeout_sec,
+                    max_tokens=max_tokens,
                 )
             raise
 

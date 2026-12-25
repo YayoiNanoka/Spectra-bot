@@ -230,7 +230,7 @@ def test_identity_config_hot_reload_and_zero_hardcoded_names() -> None:
     assert "D指导" not in DEFAULT_DIRECTOR_PERSONA_CARD
     assert "{bot_name}" in DEFAULT_DIRECTOR_PERSONA_CARD
     assert "{bot_aliases}" in DEFAULT_DIRECTOR_PERSONA_CARD
-    assert "被直接问到正事时靠谱" in DEFAULT_DIRECTOR_PERSONA_CARD
+    assert "被直接问到正事时认真靠谱" in DEFAULT_DIRECTOR_PERSONA_CARD
 
     # Honesty boundary for video & unfetched links in both Director and Speaker.
     assert (

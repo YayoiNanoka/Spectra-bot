@@ -22,13 +22,11 @@ def test_speaker_prompt_unshackled_and_has_logic_baselines() -> None:
         "听着就好困",
         "专属句尾口癖",
         "「喵」「捏」「的说」",
-        "❌",
-        "✅",
     ):
         assert removed not in prompt, f"Unexpected legacy phrase in prompt: {removed}"
 
     # Identity isolation and natural length guidance preserved/added.
-    assert "只有 `assistant` 轮次是你自己发过的话" in prompt
+    assert "只能依据真实的 `assistant` 发言" in prompt
     assert "绝不认领其身份、外号或经历" in prompt
     assert "像在聊天里随手发消息一样，通常一句话就够" in prompt
     assert "长度服从表达，绝不为凑短把语气、人设和笑点砍没了" in prompt
@@ -42,8 +40,8 @@ def test_speaker_prompt_unshackled_and_has_logic_baselines() -> None:
     assert "涉及数字、人物和因果关系时先核对清楚再开口，不看反、不胡说" in prompt
     assert "不熟悉的游戏或领域不装懂、不凭截图念面板说明书" in prompt
     assert "别人已经分析过的内容不再重复讲解" in prompt
-    assert "回复前先在心里想清（不要输出思考）" in prompt
-    assert "我这句比原话多出了什么新意" in prompt
+    assert "回复前先在心里核对数字、时间与主客体归属（不要输出思考）" in prompt
+    assert "五、常见 AI 味反例对照" in prompt
 
     # Capability & tone boundaries preserved.
     assert "只在群里文字聊天" in prompt
@@ -74,11 +72,13 @@ def test_system_reminder_unshackled_tone_anchor_and_external_bot_isolation() -> 
     assert (
         "保持你当前人设的自然口吻，通常 1 条气泡为主，轻斗嘴或连击时最多 3 条，"
         "长度服从表达；"
-        "说完就停，不主动追问（仅允许 1 句≤14字情绪反问，"
-        "不带「你/吗/要不要/准备/打算」）。" in rem_humor
+        "说完就停，不向对方索取回答或查户口，允许自然的吐槽或反将式反问。" in rem_humor
     )
     assert "没什么特别想说的就直接只输出 [NO_REPLY]。" in rem_humor
-    assert "情绪到位时可在末尾另起一行配一个 &&通用表情动作&&" in rem_humor
+    assert (
+        "这轮很适合配一个表情增强情绪：可在文字末尾另起一行加 &&通用画面动作&&"
+        in rem_humor
+    )
 
     # Else branch (e.g. care or initiation + help)
     rem_care = format_director_dynamic_reminder(
