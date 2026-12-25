@@ -60,12 +60,81 @@ _INSERT_AUTO_SQL = (
 )
 _DEFAULT_QUEUE_MAXSIZE = 2048
 _DEFAULT_BUSY_TIMEOUT_MS = 2000
+_DEFAULT_PROTECTED_MAX_ROWS = 1000
 _CLOSE_JOIN_TIMEOUT_SEC = 5.0
 _FLUSH_TIMEOUT_SEC = 2.5
 _STOP_SENTINEL = object()
+PROTECTED_BACKGROUND_SCENES: frozenset[str] = frozenset(
+    {
+        "diary_session",
+        "diary_summary",
+        "jev_diary",
+        "signature",
+        "profile_observe",
+        "profile_synthesis",
+        "profile_compress",
+        "memory_extract",
+    }
+)
+_PROTECTED_SCENES_TUPLE: tuple[str, ...] = tuple(sorted(PROTECTED_BACKGROUND_SCENES))
+_PROTECTED_SCENES_PH: str = ",".join("?" for _ in _PROTECTED_SCENES_TUPLE)
+_PROFILE_TRACE_SCENES: tuple[str, ...] = (
+    "profile_synthesis",
+    "profile_compress",
+    "profile_observe",
+    "memory_extract",
+)
+_PROFILE_TRACE_SCENES_PH: str = ",".join("?" for _ in _PROFILE_TRACE_SCENES)
+BACKGROUND_TRACE_PREFIXES: tuple[str, ...] = ("diary:", "profile:", "memory:")
+_LEGACY_DIARY_WINDOW_SEC = 600.0
 _CAPTURED_CALL_IDS_VAR: ContextVar[list[int] | None] = ContextVar(
     "spectra_captured_model_call_ids", default=None
 )
+
+
+def is_background_trace_id(trace_id: str | None) -> bool:
+    """Return True if ``trace_id`` is a legacy or structured background trace."""
+    tid = (trace_id or "").strip()
+    return (not tid) or tid.startswith(BACKGROUND_TRACE_PREFIXES)
+
+
+def _summarize_trace_run(
+    trace_id: str,
+    calls: list[dict[str, Any]],
+    *,
+    legacy: bool = False,
+) -> dict[str, Any]:
+    ordered = sorted(calls, key=lambda c: int(c.get("id") or 0))
+    started_at = min((float(c.get("started_at") or 0.0) for c in ordered), default=0.0)
+    ended_at = max(
+        (
+            float(c.get("started_at") or 0.0)
+            + float(c.get("latency_ms") or 0.0) / 1000.0
+            for c in ordered
+        ),
+        default=started_at,
+    )
+    return {
+        "trace_id": trace_id,
+        "legacy": bool(legacy),
+        "started_at": started_at,
+        "ended_at": ended_at,
+        "call_count": len(ordered),
+        "total_latency_ms": round(
+            sum(float(c.get("latency_ms") or 0.0) for c in ordered), 3
+        ),
+        "total_input_tokens": sum(int(c.get("input_tokens") or 0) for c in ordered),
+        "total_cached_tokens": sum(int(c.get("cached_tokens") or 0) for c in ordered),
+        "total_output_tokens": sum(int(c.get("output_tokens") or 0) for c in ordered),
+        "total_reasoning_tokens": sum(
+            int(c.get("reasoning_tokens") or 0) for c in ordered
+        ),
+        "error_count": sum(1 for c in ordered if str(c.get("status") or "") != "ok"),
+        "stages": list(
+            dict.fromkeys(str(c.get("scene") or "unknown") for c in ordered)
+        ),
+        "calls": ordered,
+    }
 
 
 def _in_running_event_loop() -> bool:
@@ -136,6 +205,7 @@ class ModelCallStore:
         db_path: str | Path,
         *,
         max_rows: int = 5000,
+        protected_max_rows: int | None = None,
         prune_every: int = 50,
         queue_maxsize: int = _DEFAULT_QUEUE_MAXSIZE,
         busy_timeout_ms: int = _DEFAULT_BUSY_TIMEOUT_MS,
@@ -153,6 +223,12 @@ class ModelCallStore:
             else None
         )
         self._max_rows = int(max_rows)
+        self._protected_max_rows_explicit = protected_max_rows is not None
+        self._protected_max_rows = (
+            max(0, int(protected_max_rows))
+            if protected_max_rows is not None
+            else _DEFAULT_PROTECTED_MAX_ROWS
+        )
         self._prune_every = max(1, int(prune_every))
         self._queue_maxsize = max(1, int(queue_maxsize))
         self._busy_timeout_ms = max(
@@ -445,14 +521,52 @@ class ModelCallStore:
                         self._next_id = max(self._next_id, int(cur.lastrowid))
             self._write_count += 1
             if self._max_rows > 0 and self._write_count % self._prune_every == 0:
-                cnt = conn.execute("SELECT COUNT(*) FROM model_calls").fetchone()[0]
-                if (excess := int(cnt) - self._max_rows) > 0:
-                    conn.execute(
-                        "DELETE FROM model_calls WHERE id IN ("
-                        "SELECT id FROM model_calls ORDER BY id ASC LIMIT ?)",
-                        (excess,),
-                    )
+                self._prune_rows(conn)
             conn.commit()
+
+    def _prune_rows(self, conn: sqlite3.Connection) -> None:
+        """Prune normal and protected background rows using dual-bucket retention."""
+        protected_cnt = int(
+            conn.execute(
+                "SELECT COUNT(*) FROM model_calls "
+                f"WHERE scene IN ({_PROTECTED_SCENES_PH})",
+                _PROTECTED_SCENES_TUPLE,
+            ).fetchone()[0]
+        )
+        if (
+            self._protected_max_rows_explicit
+            or self._max_rows >= self._protected_max_rows
+        ):
+            protected_cap = self._protected_max_rows
+            normal_cap = self._max_rows
+        else:
+            protected_cap = self._max_rows
+            remaining_protected = min(protected_cnt, protected_cap)
+            normal_cap = max(0, self._max_rows - remaining_protected)
+
+        if (p_excess := protected_cnt - protected_cap) > 0:
+            conn.execute(
+                "DELETE FROM model_calls WHERE id IN ("
+                f"SELECT id FROM model_calls WHERE scene IN ({_PROTECTED_SCENES_PH}) "
+                "ORDER BY id ASC LIMIT ?)",
+                (*_PROTECTED_SCENES_TUPLE, p_excess),
+            )
+
+        normal_cnt = int(
+            conn.execute(
+                "SELECT COUNT(*) FROM model_calls "
+                f"WHERE scene NOT IN ({_PROTECTED_SCENES_PH})",
+                _PROTECTED_SCENES_TUPLE,
+            ).fetchone()[0]
+        )
+        if (n_excess := normal_cnt - normal_cap) > 0:
+            conn.execute(
+                "DELETE FROM model_calls WHERE id IN ("
+                "SELECT id FROM model_calls "
+                f"WHERE scene NOT IN ({_PROTECTED_SCENES_PH}) "
+                "ORDER BY id ASC LIMIT ?)",
+                (*_PROTECTED_SCENES_TUPLE, n_excess),
+            )
 
     def _exec_attach(self, ids: list[int], tid: str, sk: str | None) -> int:
         updated = 0
@@ -630,7 +744,12 @@ class ModelCallStore:
                 clauses.append(f"{col} = ?")
                 params.append(val.strip())
         if background_only:
-            clauses.append("(trace_id IS NULL OR trace_id = '')")
+            clauses.append(
+                "(trace_id IS NULL OR trace_id = '' "
+                "OR trace_id LIKE 'diary:%' "
+                "OR trace_id LIKE 'profile:%' "
+                "OR trace_id LIKE 'memory:%')"
+            )
         if errors_only:
             clauses.append("status != 'ok'")
         if before_id is not None:
@@ -649,6 +768,133 @@ class ModelCallStore:
             return [_row_to_meta(r) for r in rows]
         except Exception:
             return []
+
+    def list_diary_trace_runs(self, diary_date: str) -> list[dict[str, Any]]:
+        """Group model calls for ``diary_date`` into chronological pipeline runs.
+
+        Supports both unified ``diary:<date>:<hex>`` trace runs and legacy
+        ``trace_id IS NULL`` diary runs (merging ``diary_session`` calls within
+        ±10 minutes of legacy ``diary:<date>`` / ``signature:<date>`` anchors).
+        """
+        target = (diary_date or "").strip()
+        if not target:
+            return []
+        self.flush()
+        try:
+            with self._lock, self._connection() as conn:
+                modern_rows = conn.execute(
+                    f"SELECT {_META_COLS} FROM model_calls "
+                    "WHERE trace_id LIKE ? ORDER BY id ASC",
+                    (f"diary:{target}:%",),
+                ).fetchall()
+                legacy_anchors = conn.execute(
+                    f"SELECT {_META_COLS} FROM model_calls "
+                    "WHERE (trace_id IS NULL OR trace_id = '') "
+                    "AND session_key IN (?, ?) ORDER BY id ASC",
+                    (f"diary:{target}", f"signature:{target}"),
+                ).fetchall()
+                legacy_sessions: list[sqlite3.Row] = []
+                if legacy_anchors:
+                    min_ts = (
+                        min(float(r["started_at"] or 0.0) for r in legacy_anchors)
+                        - _LEGACY_DIARY_WINDOW_SEC
+                    )
+                    max_ts = (
+                        max(float(r["started_at"] or 0.0) for r in legacy_anchors)
+                        + _LEGACY_DIARY_WINDOW_SEC
+                    )
+                    legacy_sessions = conn.execute(
+                        f"SELECT {_META_COLS} FROM model_calls "
+                        "WHERE (trace_id IS NULL OR trace_id = '') "
+                        "AND scene = 'diary_session' "
+                        "AND started_at >= ? AND started_at <= ? "
+                        "ORDER BY id ASC",
+                        (min_ts, max_ts),
+                    ).fetchall()
+        except Exception:
+            return []
+
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        for row in modern_rows:
+            meta = _row_to_meta(row)
+            tid = str(meta.get("trace_id") or "").strip()
+            if tid:
+                grouped.setdefault(tid, []).append(meta)
+
+        runs: list[dict[str, Any]] = [
+            _summarize_trace_run(tid, calls, legacy=False)
+            for tid, calls in grouped.items()
+        ]
+
+        if legacy_anchors:
+            by_id: dict[int, dict[str, Any]] = {}
+            for row in (*legacy_anchors, *legacy_sessions):
+                meta = _row_to_meta(row)
+                by_id[int(meta["id"])] = meta
+            if by_id:
+                runs.append(
+                    _summarize_trace_run(
+                        f"legacy:diary:{target}",
+                        list(by_id.values()),
+                        legacy=True,
+                    )
+                )
+
+        runs.sort(
+            key=lambda r: (
+                float(r["started_at"]),
+                max((int(c["id"]) for c in r["calls"]), default=0),
+            ),
+            reverse=True,
+        )
+        return runs
+
+    def list_profile_trace_runs(
+        self, session_key: str, *, limit: int = 40
+    ) -> list[dict[str, Any]]:
+        """List recent profile synthesis / observation / memory extraction runs."""
+        sk = (session_key or "").strip()
+        if not sk:
+            return []
+        cap = max(1, min(100, int(limit)))
+        self.flush()
+        try:
+            with self._lock, self._connection() as conn:
+                rows = conn.execute(
+                    f"SELECT {_META_COLS} FROM model_calls "
+                    f"WHERE session_key = ? AND scene IN ({_PROFILE_TRACE_SCENES_PH}) "
+                    "ORDER BY id DESC LIMIT ?",
+                    (sk, *_PROFILE_TRACE_SCENES, cap),
+                ).fetchall()
+        except Exception:
+            return []
+
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        runs: list[dict[str, Any]] = []
+        for row in rows:
+            meta = _row_to_meta(row)
+            tid = str(meta.get("trace_id") or "").strip()
+            if tid:
+                grouped.setdefault(tid, []).append(meta)
+            else:
+                runs.append(
+                    _summarize_trace_run(
+                        f"legacy:call:{meta['id']}",
+                        [meta],
+                        legacy=True,
+                    )
+                )
+        for tid, calls in grouped.items():
+            runs.append(_summarize_trace_run(tid, calls, legacy=False))
+
+        runs.sort(
+            key=lambda r: (
+                float(r["started_at"]),
+                max((int(c["id"]) for c in r["calls"]), default=0),
+            ),
+            reverse=True,
+        )
+        return runs
 
     def get_call_detail(self, call_id: int) -> dict[str, Any] | None:
         self.flush()

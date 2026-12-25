@@ -5947,6 +5947,14 @@ function renderDiaryDetail() {
     const badges = document.createElement("div");
     badges.className = "diary-meta-row";
     const tierInfo = DIARY_TIER_META[diary.tier] || DIARY_TIER_META.normal;
+    const btnDiaryTrace = document.createElement("button");
+    btnDiaryTrace.type = "button";
+    btnDiaryTrace.className = "btn btn-secondary btn-sm bg-trace-trigger-btn";
+    btnDiaryTrace.dataset.bgTraceDiary = diary.diary_date;
+    btnDiaryTrace.textContent = "查看生成 Trace";
+    btnDiaryTrace.addEventListener("click", () => {
+      void openDiaryTraceModal(diary.diary_date);
+    });
     badges.append(
       makeDiaryBadge(diary.diary_date, "pill mono"),
       makeDiaryBadge(`心情：${diary.mood || "平静"}`, "pill"),
@@ -5956,7 +5964,8 @@ function renderDiaryDetail() {
         diary.brief_pushed_at > 0
           ? "persona-badge persona-badge-default"
           : "persona-badge"
-      )
+      ),
+      btnDiaryTrace
     );
     head.append(h3, badges);
     banner.appendChild(head);
@@ -6012,6 +6021,17 @@ function renderDiaryDetail() {
       );
       const right = document.createElement("div");
       right.className = "diary-meta-row";
+      const btnSubTrace = document.createElement("button");
+      btnSubTrace.type = "button";
+      btnSubTrace.className = "btn btn-secondary btn-xs bg-trace-trigger-btn";
+      btnSubTrace.dataset.bgTraceSession = s.session_key || "";
+      btnSubTrace.textContent = "Trace";
+      btnSubTrace.addEventListener("click", () => {
+        const targetDate = diary?.diary_date || state.selectedDiaryDate || "";
+        void openDiaryTraceModal(targetDate, {
+          highlightSessionKey: s.session_key || "",
+        });
+      });
       right.append(
         makeDiaryBadge(`权重 ${Number(s.weight || 0).toFixed(2)}`, "pill mono"),
         makeDiaryBadge(`Jev 价值 ${Number(s.worth_score || 0).toFixed(2)}`, "pill mono"),
@@ -6019,7 +6039,8 @@ function renderDiaryDetail() {
           `消息 ${s.user_msg_count || 0}/${s.bot_msg_count || 0}`,
           "pill mono"
         ),
-        makeDiaryBadge(`心情：${s.mood || "平静"}`, "pill")
+        makeDiaryBadge(`心情：${s.mood || "平静"}`, "pill"),
+        btnSubTrace
       );
       top.append(left, right);
       sc.appendChild(top);
@@ -10404,10 +10425,23 @@ function renderMemories() {
       const head = document.createElement("div");
       head.className = "diary-meta-row";
       const left = buildMemoryGroupIdentity(g.group_id, g.group_name);
+      const headRight = document.createElement("div");
+      headRight.className = "diary-meta-row";
       const ts = document.createElement("span");
       ts.className = "diary-item-meta mono";
       ts.textContent = `更新于 ${formatBindingTimestamp(g.updated_at)}`;
-      head.append(left, ts);
+      const btnProfileTrace = document.createElement("button");
+      btnProfileTrace.type = "button";
+      btnProfileTrace.className = "btn btn-secondary btn-xs bg-trace-trigger-btn";
+      btnProfileTrace.dataset.bgTraceProfile = `group:${g.group_id}`;
+      btnProfileTrace.textContent = "画像 Trace";
+      btnProfileTrace.addEventListener("click", () => {
+        void openProfileTraceModal(`group:${g.group_id}`, {
+          label: g.group_name ? `${g.group_name} (${g.group_id})` : `群 ${g.group_id}`,
+        });
+      });
+      headRight.append(ts, btnProfileTrace);
+      head.append(left, headRight);
 
       const summaryText =
         g.summary && String(g.summary).trim() ? String(g.summary).trim() : "";
@@ -10441,6 +10475,17 @@ function renderMemories() {
         const head = document.createElement("div");
         head.className = "diary-meta-row";
         head.appendChild(buildMemoryGroupIdentity(selectedGid));
+        const btnEmptyProfileTrace = document.createElement("button");
+        btnEmptyProfileTrace.type = "button";
+        btnEmptyProfileTrace.className = "btn btn-secondary btn-xs bg-trace-trigger-btn";
+        btnEmptyProfileTrace.dataset.bgTraceProfile = `group:${selectedGid}`;
+        btnEmptyProfileTrace.textContent = "画像 Trace";
+        btnEmptyProfileTrace.addEventListener("click", () => {
+          void openProfileTraceModal(`group:${selectedGid}`, {
+            label: `群 ${selectedGid}`,
+          });
+        });
+        head.appendChild(btnEmptyProfileTrace);
         const hint = document.createElement("div");
         hint.className = "profile-empty-hint";
         hint.textContent = "该群暂未沉淀群聊画像（消息较少或尚未到 04:00 合成）。";
@@ -14841,7 +14886,7 @@ function syncMcModalWithActiveTrace(payloadRecord) {
   renderMcModal();
 }
 
-async function openModelCallDetailModal(callId, { title = "" } = {}) {
+async function openModelCallDetailModal(callId, { title = "", runId = "" } = {}) {
   if (!callId) return;
   const reqSeq = ++state.mcModalReqSeq;
   state.mcModalOpen = true;
@@ -14852,10 +14897,12 @@ async function openModelCallDetailModal(callId, { title = "" } = {}) {
   state.mcModalLoading = true;
   renderMcModal();
   try {
-    const detailUrl =
-      state.activePage === "chats"
-        ? withReplayRunIdUrl(`/api/model-calls/${encodeURIComponent(callId)}`)
-        : `/api/model-calls/${encodeURIComponent(callId)}`;
+    const baseDetailUrl = `/api/model-calls/${encodeURIComponent(callId)}`;
+    const detailUrl = runId
+      ? `${baseDetailUrl}?run_id=${encodeURIComponent(runId)}`
+      : state.activePage === "chats"
+        ? withReplayRunIdUrl(baseDetailUrl)
+        : baseDetailUrl;
     const res = await apiFetch(detailUrl);
     if (reqSeq !== state.mcModalReqSeq || !state.mcModalOpen) return;
     if (res.status === 401) {
@@ -15049,7 +15096,7 @@ function renderModelCallsPage() {
     const tr = mkMcEl("tr", stMeta.isError ? "is-error" : "");
     const tdScene = document.createElement("td");
     tdScene.appendChild(mkMcEl("span", `chat-call-badge ${scMeta.cls}`, `${scMeta.icon} ${scMeta.label}`));
-    if (!c.trace_id) tdScene.append(document.createTextNode(" "), makeChatBadge("后台", "is-source"));
+    if (isBackgroundCall(c)) tdScene.append(document.createTextNode(" "), makeChatBadge("后台", "is-source"));
     const tdStatus = document.createElement("td");
     tdStatus.appendChild(mkMcEl("span", `mc-status-badge ${stMeta.cls}`, stMeta.label));
     tr.append(
@@ -17769,6 +17816,11 @@ function bindEvents() {
       closeMcModal();
       return;
     }
+    if (ev.key === "Escape" && bgTraceState.open) {
+      ev.preventDefault();
+      closeBgTraceModal();
+      return;
+    }
     if (
       ev.key === "Escape" &&
       els.chatMediaLightbox &&
@@ -18879,6 +18931,340 @@ async function loadEvalReplayPage() {
     renderEvalComparePanel();
     renderEvalRunsList();
   }
+}
+
+// ---------------------------------------------------------------------------
+// PR #113: Unified Background Trace Modal (Diary & Profile Synthesis / Memory)
+// ---------------------------------------------------------------------------
+
+const BG_TRACE_PREFIXES = ["diary:", "profile:", "memory:"];
+
+const BG_TRACE_STAGE_META = {
+  jev_diary: { icon: "①", label: "Jev 价值评分", cls: "is-jev" },
+  diary_session: { icon: "②", label: "分身笔记", cls: "is-llm" },
+  diary_summary: { icon: "③", label: "主笔汇总日记", cls: "is-llm" },
+  signature: { icon: "④", label: "自动个性签名", cls: "is-tool" },
+  profile_synthesis: { icon: "🧩", label: "画像合成", cls: "is-llm" },
+  profile_compress: { icon: "✂️", label: "长度压缩", cls: "is-tool" },
+  profile_observe: { icon: "👁️", label: "话题观察", cls: "is-jev" },
+  memory_extract: { icon: "🧠", label: "记忆提取", cls: "is-llm" },
+};
+
+const bgTraceState = {
+  open: false,
+  loading: false,
+  reqSeq: 0,
+  mode: "",
+  title: "",
+  subtitle: "",
+  runs: [],
+  expandedTraceIds: new Set(),
+  highlightSessionKey: "",
+  runId: "",
+  error: "",
+  bound: false,
+};
+
+export function isBackgroundTraceId(traceId) {
+  const tid = String(traceId || "").trim();
+  if (!tid) return true;
+  return BG_TRACE_PREFIXES.some((prefix) => tid.startsWith(prefix));
+}
+
+export function isBackgroundCall(call) {
+  if (!call || typeof call !== "object") return false;
+  return isBackgroundTraceId(call.trace_id);
+}
+
+export function getBgTraceStageMeta(scene, roleLabel = "") {
+  const key = String(scene || "").trim();
+  if (BG_TRACE_STAGE_META[key]) {
+    return BG_TRACE_STAGE_META[key];
+  }
+  return getModelCallSceneMeta(key, roleLabel);
+}
+
+function _getBgTraceEls() {
+  if (typeof document === "undefined") return {};
+  return {
+    modal: document.getElementById("bg-trace-modal"),
+    title: document.getElementById("bg-trace-modal-title"),
+    subtitle: document.getElementById("bg-trace-modal-subtitle"),
+    close: document.getElementById("bg-trace-modal-close"),
+    body: document.getElementById("bg-trace-modal-body"),
+  };
+}
+
+function _ensureBgTraceModalBound() {
+  if (bgTraceState.bound || typeof document === "undefined") return;
+  const dom = _getBgTraceEls();
+  if (!dom.modal) return;
+  bgTraceState.bound = true;
+  if (dom.close) {
+    dom.close.addEventListener("click", () => closeBgTraceModal());
+  }
+  dom.modal.addEventListener("click", (ev) => {
+    if (ev.target === dom.modal) closeBgTraceModal();
+  });
+}
+
+function _formatBgTraceTokens(run) {
+  const inp = Number(run?.total_input_tokens ?? run?.input_tokens ?? 0);
+  const cached = Number(run?.total_cached_tokens ?? run?.cached_tokens ?? 0);
+  const out = Number(run?.total_output_tokens ?? run?.output_tokens ?? 0);
+  const cachePct = inp > 0 ? Math.round((cached / inp) * 100) : 0;
+  return `入 ${inp.toLocaleString()} (缓 ${cachePct}%) · 出 ${out.toLocaleString()}`;
+}
+
+export function closeBgTraceModal() {
+  bgTraceState.open = false;
+  bgTraceState.loading = false;
+  bgTraceState.reqSeq += 1;
+  const dom = _getBgTraceEls();
+  if (dom.modal) dom.modal.classList.add("hidden");
+}
+
+export function renderBgTraceModal() {
+  _ensureBgTraceModalBound();
+  const dom = _getBgTraceEls();
+  if (!dom.modal || !dom.body) return;
+  dom.modal.classList.toggle("hidden", !bgTraceState.open);
+  if (!bgTraceState.open) return;
+
+  if (dom.title) dom.title.textContent = bgTraceState.title || "后台任务 Trace 透视";
+  if (dom.subtitle) dom.subtitle.textContent = bgTraceState.subtitle || "";
+  dom.body.textContent = "";
+
+  if (bgTraceState.loading) {
+    const ld = document.createElement("div");
+    ld.className = "loading-state";
+    ld.textContent = "正在加载后台模型调用 Trace...";
+    dom.body.appendChild(ld);
+    return;
+  }
+
+  if (bgTraceState.error) {
+    const errBox = document.createElement("div");
+    errBox.className = "bg-trace-empty";
+    errBox.textContent = bgTraceState.error;
+    dom.body.appendChild(errBox);
+    return;
+  }
+
+  const runs = Array.isArray(bgTraceState.runs) ? bgTraceState.runs : [];
+  if (runs.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "bg-trace-empty";
+    empty.textContent = "暂无对应的后台模型调用记录（可能尚未执行或早于流水采集启用）。";
+    dom.body.appendChild(empty);
+    return;
+  }
+
+  const frag = document.createDocumentFragment();
+  runs.forEach((run, idx) => {
+    const traceId = String(run.trace_id || `run-${idx}`);
+    const expanded = bgTraceState.expandedTraceIds.has(traceId);
+    const card = document.createElement("section");
+    card.className = "bg-trace-run-card";
+    card.dataset.traceId = traceId;
+
+    const headBtn = document.createElement("button");
+    headBtn.type = "button";
+    headBtn.className = "bg-trace-run-head";
+    headBtn.setAttribute("aria-expanded", String(expanded));
+
+    const left = document.createElement("div");
+    left.className = "bg-trace-run-head-left";
+    const chev = document.createElement("span");
+    chev.className = "bg-trace-run-chevron";
+    chev.textContent = expanded ? "▾" : "▸";
+    const timeEl = document.createElement("span");
+    timeEl.className = "bg-trace-run-time mono";
+    timeEl.textContent = formatChatTime(run.started_at, false);
+    left.append(chev, timeEl);
+    if (idx === 0 && runs.length > 1) {
+      left.appendChild(makeDiaryBadge("最新", "persona-badge persona-badge-accent"));
+    }
+    if (run.legacy) {
+      left.appendChild(makeDiaryBadge("历史归并", "pill"));
+    }
+
+    const right = document.createElement("div");
+    right.className = "bg-trace-run-head-right";
+    right.append(
+      makeDiaryBadge(`${Number(run.call_count || 0)} 步`, "pill mono"),
+      makeDiaryBadge(formatLatencyShort(run.total_latency_ms) || "0ms", "pill mono"),
+      makeDiaryBadge(_formatBgTraceTokens(run), "pill mono")
+    );
+    const errCnt = Number(run.error_count || 0);
+    right.appendChild(
+      makeDiaryBadge(
+        errCnt > 0 ? `${errCnt} 失败` : "全部成功",
+        errCnt > 0 ? "mc-status-badge is-err" : "mc-status-badge is-ok"
+      )
+    );
+
+    headBtn.append(left, right);
+    headBtn.addEventListener("click", () => {
+      if (bgTraceState.expandedTraceIds.has(traceId)) {
+        bgTraceState.expandedTraceIds.delete(traceId);
+      } else {
+        bgTraceState.expandedTraceIds.add(traceId);
+      }
+      renderBgTraceModal();
+    });
+    card.appendChild(headBtn);
+
+    const stepsWrap = document.createElement("div");
+    stepsWrap.className = expanded ? "bg-trace-run-steps" : "bg-trace-run-steps hidden";
+    const calls = Array.isArray(run.calls) ? run.calls : [];
+    for (const c of calls) {
+      const stage = getBgTraceStageMeta(c.scene, c.role_label);
+      const stMeta = formatModelCallStatus(c);
+      const isHighlighted =
+        Boolean(bgTraceState.highlightSessionKey) &&
+        String(c.session_key || "") === bgTraceState.highlightSessionKey;
+      const rowBtn = document.createElement("button");
+      rowBtn.type = "button";
+      rowBtn.className = [
+        "bg-trace-step-row",
+        isHighlighted ? "is-highlighted" : "",
+        stMeta.isError ? "is-error" : "",
+      ]
+        .filter(Boolean)
+        .join(" ");
+      rowBtn.dataset.callId = String(c.id || "");
+      rowBtn.dataset.sessionKey = String(c.session_key || "");
+
+      const stepLeft = document.createElement("div");
+      stepLeft.className = "bg-trace-step-left";
+      const badge = document.createElement("span");
+      badge.className = `chat-call-badge ${stage.cls || "is-llm"} bg-trace-step-stage`;
+      badge.textContent = `${stage.icon} ${stage.label}`;
+      stepLeft.appendChild(badge);
+      if (c.session_key) {
+        const skSpan = document.createElement("span");
+        skSpan.className = "bg-trace-step-session mono";
+        skSpan.textContent = c.session_key;
+        stepLeft.appendChild(skSpan);
+      }
+
+      const stepRight = document.createElement("div");
+      stepRight.className = "bg-trace-step-right";
+      const modelSpan = document.createElement("span");
+      modelSpan.className = "bg-trace-step-meta mono";
+      modelSpan.textContent = c.model || "—";
+      const latSpan = document.createElement("span");
+      latSpan.className = "bg-trace-step-meta mono";
+      latSpan.textContent = formatLatencyShort(c.latency_ms) || "0ms";
+      const tokSpan = document.createElement("span");
+      tokSpan.className = "bg-trace-step-meta mono";
+      tokSpan.textContent = formatModelCallTokensSummary(c);
+      const stBadge = document.createElement("span");
+      stBadge.className = `mc-status-badge ${stMeta.cls}`;
+      stBadge.textContent = stMeta.label;
+      stepRight.append(modelSpan, latSpan, tokSpan, stBadge);
+
+      rowBtn.append(stepLeft, stepRight);
+      rowBtn.addEventListener("click", () => {
+        void openModelCallDetailModal(c.id, {
+          title: `${stage.icon} ${stage.label} · #${c.id}`,
+          runId: bgTraceState.runId,
+        });
+      });
+      stepsWrap.appendChild(rowBtn);
+    }
+    card.appendChild(stepsWrap);
+    frag.appendChild(card);
+  });
+
+  dom.body.appendChild(frag);
+}
+
+async function _loadBgTraceModal({ url, title, subtitle, mode, highlightSessionKey = "", runId = "" }) {
+  _ensureBgTraceModalBound();
+  const reqSeq = ++bgTraceState.reqSeq;
+  bgTraceState.open = true;
+  bgTraceState.loading = true;
+  bgTraceState.mode = mode;
+  bgTraceState.title = title;
+  bgTraceState.subtitle = subtitle;
+  bgTraceState.runs = [];
+  bgTraceState.expandedTraceIds = new Set();
+  bgTraceState.highlightSessionKey = String(highlightSessionKey || "").trim();
+  bgTraceState.runId = String(runId || "").trim();
+  bgTraceState.error = "";
+  renderBgTraceModal();
+
+  try {
+    const finalUrl = bgTraceState.runId
+      ? `${url}${url.includes("?") ? "&" : "?"}run_id=${encodeURIComponent(bgTraceState.runId)}`
+      : url;
+    const res = await apiFetch(finalUrl);
+    if (reqSeq !== bgTraceState.reqSeq || !bgTraceState.open) return;
+    if (res.status === 401) {
+      closeBgTraceModal();
+      openAuthModal("访问令牌无效或已过期，请重新验证。");
+      return;
+    }
+    if (!res.ok) {
+      bgTraceState.error = res.data?.detail || "加载后台 Trace 失败。";
+      bgTraceState.loading = false;
+      renderBgTraceModal();
+      return;
+    }
+    const runs = Array.isArray(res.data?.runs) ? res.data.runs : [];
+    bgTraceState.runs = runs;
+    if (runs.length > 0) {
+      bgTraceState.expandedTraceIds.add(String(runs[0].trace_id || "run-0"));
+    }
+    bgTraceState.loading = false;
+    renderBgTraceModal();
+  } catch (err) {
+    if (reqSeq !== bgTraceState.reqSeq || !bgTraceState.open) return;
+    bgTraceState.error = `加载后台 Trace 失败：${err instanceof Error ? err.message : String(err)}`;
+    bgTraceState.loading = false;
+    renderBgTraceModal();
+  }
+}
+
+export async function openDiaryTraceModal(
+  diaryDate,
+  { highlightSessionKey = "", runId = "" } = {}
+) {
+  const target = String(diaryDate || "").trim();
+  if (!target) return;
+  const sub = highlightSessionKey
+    ? `日期 ${target} · 高亮会话 ${highlightSessionKey}`
+    : `日期 ${target} · 点击任意步骤查看完整 Prompt 与原始输出`;
+  await _loadBgTraceModal({
+    url: `/api/diaries/${encodeURIComponent(target)}/traces`,
+    title: `${target} 日记生成 Trace`,
+    subtitle: sub,
+    mode: "diary",
+    highlightSessionKey,
+    runId,
+  });
+}
+
+export async function openProfileTraceModal(
+  sessionKey,
+  { label = "", limit = 40, runId = "" } = {}
+) {
+  const sk = String(sessionKey || "").trim();
+  if (!sk) return;
+  const params = new URLSearchParams({
+    session_key: sk,
+    limit: String(limit),
+  });
+  await _loadBgTraceModal({
+    url: `/api/profiles/traces?${params.toString()}`,
+    title: "群画像与记忆巩固 Trace",
+    subtitle: `${label ? `${label} · ` : ""}${sk} · 点击任意步骤查看完整 Prompt 与原始输出`,
+    mode: "profile",
+    highlightSessionKey: "",
+    runId,
+  });
 }
 
 if (typeof document !== "undefined" && typeof window !== "undefined") {

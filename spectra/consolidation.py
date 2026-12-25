@@ -19,6 +19,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Self
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from spectra.config import (
@@ -686,7 +687,10 @@ class MemoryConsolidator:
         lock = self._acquire_session_lock_entry(episode.session_key)
         try:
             async with lock:
-                with model_call_scope(trace_id=None, session_key=episode.session_key):
+                run_tid = f"memory:{episode.session_key}:{uuid4().hex[:8]}"
+                with model_call_scope(
+                    trace_id=run_tid, session_key=episode.session_key
+                ):
                     return await self._consolidate_episode_unlocked(episode)
         finally:
             self._release_session_lock_entry(episode.session_key)
@@ -719,7 +723,8 @@ class MemoryConsolidator:
         lock = self._acquire_session_lock_entry(sk)
         try:
             async with lock:
-                with model_call_scope(trace_id=None, session_key=sk):
+                run_tid = f"memory:{sk}:{uuid4().hex[:8]}"
+                with model_call_scope(trace_id=run_tid, session_key=sk):
                     res = await self._consolidate_records_unlocked(
                         synth,
                         list(records),

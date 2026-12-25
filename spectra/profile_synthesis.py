@@ -11,6 +11,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from typing import Any, Self
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from spectra.affinity import parse_affinity_delta, resolve_user_affinity
@@ -395,7 +396,8 @@ class ProfileSynthesisManager:
             .replace("{group_max_chars}", str(gl))
             .replace("{brief_max_chars}", str(bl))
         )
-        with model_call_scope(trace_id=None, session_key=f"group:{gid}"):
+        run_tid = f"profile:group:{gid}:{uuid4().hex[:8]}"
+        with model_call_scope(trace_id=run_tid, session_key=f"group:{gid}"):
             parsed = await self._call_json(
                 sys_p, payload, f"spectra:profile_synth:g:{gid}"
             )
@@ -404,7 +406,7 @@ class ProfileSynthesisManager:
         raw_gp = parsed.get("group_profile")
         has_gp = isinstance(raw_gp, str) and bool(raw_gp.strip())
         if has_gp:
-            with model_call_scope(trace_id=None, session_key=f"group:{gid}"):
+            with model_call_scope(trace_id=run_tid, session_key=f"group:{gid}"):
                 fitted_gp = await self._fit_profile_text(
                     raw_gp,
                     gl,
@@ -427,7 +429,7 @@ class ProfileSynthesisManager:
             if isinstance(uid, str) and isinstance(brief, str) and brief.strip():
                 nuid = uid.strip()
                 if nuid in sel_uids:
-                    with model_call_scope(trace_id=None, session_key=f"group:{gid}"):
+                    with model_call_scope(trace_id=run_tid, session_key=f"group:{gid}"):
                         bt = await self._fit_profile_text(
                             brief,
                             bl,
@@ -501,7 +503,8 @@ class ProfileSynthesisManager:
             str(getattr(self._cfg.napcat, "bot_name", "") or "").strip() or "Spectra"
         )
         tpl = m.prompts.private_profile_synthesis_prompt.strip() or _DEF_PRIV
-        with model_call_scope(trace_id=None, session_key=f"private:{uid}"):
+        run_tid = f"profile:private:{uid}:{uuid4().hex[:8]}"
+        with model_call_scope(trace_id=run_tid, session_key=f"private:{uid}"):
             parsed = await self._call_json(
                 tpl.replace("{persona_name}", persona_name).replace(
                     "{detailed_max_chars}", str(dl)
@@ -512,7 +515,7 @@ class ProfileSynthesisManager:
         raw_det = parsed.get("detailed_profile") if parsed else None
         if not isinstance(raw_det, str) or not raw_det.strip():
             return False, 0
-        with model_call_scope(trace_id=None, session_key=f"private:{uid}"):
+        with model_call_scope(trace_id=run_tid, session_key=f"private:{uid}"):
             fitted_det = await self._fit_profile_text(
                 raw_det,
                 dl,

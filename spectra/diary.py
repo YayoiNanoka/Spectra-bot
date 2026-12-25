@@ -13,6 +13,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from typing import Any, Literal
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 import aiosqlite
@@ -722,8 +723,12 @@ class DiaryManager:
         worth_score: float,
         weight: float,
         sem: asyncio.Semaphore,
+        trace_id: str | None = None,
     ) -> SessionDiaryRecord | None:
-        with model_call_scope(trace_id=None, session_key=cand["session_key"]):
+        scope_kw: dict[str, Any] = {"session_key": cand["session_key"]}
+        if trace_id is not None:
+            scope_kw["trace_id"] = trace_id
+        with model_call_scope(**scope_kw):
             return await self._run_subagent_body(
                 diary_date, cand, worth_score=worth_score, weight=weight, sem=sem
             )
@@ -987,87 +992,104 @@ class DiaryManager:
             if not candidates:
                 return None, True
 
-            worth_scores: dict[int, float] | None = None
-            if self._jev_client is not None:
-                p = cfg.prompts
-                worth_scores = await self._jev_client.evaluate_diary_worth(
-                    [
-                        {
-                            "session_key": c["session_key"],
-                            "is_private": c["group_id"] is None,
-                            "user_msgs": c["user_msgs"],
-                            "bot_msgs": c["bot_msgs"],
-                            "digest": c["digest"][:1200],
-                        }
-                        for c in candidates
-                    ],
-                    instructions=(
-                        p.jev_worth_instructions.strip()
-                        or DEFAULT_DIARY_JEV_WORTH_INSTRUCTIONS
-                    ),
-                    true_desc=p.jev_worth_true.strip() or DEFAULT_DIARY_JEV_WORTH_TRUE,
-                    false_desc=p.jev_worth_false.strip()
-                    or DEFAULT_DIARY_JEV_WORTH_FALSE,
-                )
-
-            weighted: list[tuple[float, float, dict[str, Any]]] = []
-            for idx, c in enumerate(candidates):
-                score = (
-                    float(worth_scores[idx])
-                    if worth_scores is not None and idx in worth_scores
-                    else min(1.0, 0.35 + 0.05 * c["user_msgs"] + 0.08 * c["bot_msgs"])
-                )
-                if not c["is_owner_dm"] and score < cfg.jev_worth_threshold:
-                    continue
-                w = round(
-                    score
-                    + min(0.30, math.log1p(c["bot_msgs"]) * 0.10)
-                    + (cfg.owner_weight_bonus if c["has_owner"] else 0.0)
-                    + (cfg.private_weight_bonus if c["group_id"] is None else 0.0),
-                    3,
-                )
-                weighted.append((w, score, c))
-            if not weighted:
-                return None, True
-
-            weighted.sort(
-                key=lambda it: (it[0], it[1], it[2]["user_msgs"]), reverse=True
-            )
-            sem = asyncio.Semaphore(cfg.subagent_concurrency)
-            results = await asyncio.gather(
-                *(
-                    self._run_subagent(diary_date, c, worth_score=s, weight=w, sem=sem)
-                    for w, s, c in weighted[: cfg.max_sessions_per_day]
-                ),
-                return_exceptions=True,
-            )
-            notes: list[SessionDiaryRecord] = []
-            for item in results:
-                if isinstance(item, asyncio.CancelledError):
-                    raise item
-                if isinstance(item, BaseException):
-                    logger.warning("Diary subagent failed for %s: %s", diary_date, item)
-                elif item is not None:
-                    notes.append(item)
-            if not notes:
-                logger.warning(
-                    "All diary subagents failed for %s; skipping empty-date mark.",
-                    diary_date,
-                )
-                return None, False
-
-            notes.sort(key=lambda n: n.weight, reverse=True)
-            daily = await self._run_supervisor(diary_date, notes)
-            if self._on_daily_diary_created is not None:
-                try:
-                    await self._on_daily_diary_created(daily)
-                except asyncio.CancelledError:
-                    raise
-                except Exception:
-                    logger.exception(
-                        "Unhandled error in on_daily_diary_created (%s).", diary_date
+            run_trace_id = f"diary:{diary_date}:{uuid4().hex[:8]}"
+            with model_call_scope(
+                trace_id=run_trace_id, session_key=f"diary:{diary_date}"
+            ):
+                worth_scores: dict[int, float] | None = None
+                if self._jev_client is not None:
+                    p = cfg.prompts
+                    worth_scores = await self._jev_client.evaluate_diary_worth(
+                        [
+                            {
+                                "session_key": c["session_key"],
+                                "is_private": c["group_id"] is None,
+                                "user_msgs": c["user_msgs"],
+                                "bot_msgs": c["bot_msgs"],
+                                "digest": c["digest"][:1200],
+                            }
+                            for c in candidates
+                        ],
+                        instructions=(
+                            p.jev_worth_instructions.strip()
+                            or DEFAULT_DIARY_JEV_WORTH_INSTRUCTIONS
+                        ),
+                        true_desc=p.jev_worth_true.strip()
+                        or DEFAULT_DIARY_JEV_WORTH_TRUE,
+                        false_desc=p.jev_worth_false.strip()
+                        or DEFAULT_DIARY_JEV_WORTH_FALSE,
                     )
-            return daily, False
+
+                weighted: list[tuple[float, float, dict[str, Any]]] = []
+                for idx, c in enumerate(candidates):
+                    score = (
+                        float(worth_scores[idx])
+                        if worth_scores is not None and idx in worth_scores
+                        else min(
+                            1.0, 0.35 + 0.05 * c["user_msgs"] + 0.08 * c["bot_msgs"]
+                        )
+                    )
+                    if not c["is_owner_dm"] and score < cfg.jev_worth_threshold:
+                        continue
+                    w = round(
+                        score
+                        + min(0.30, math.log1p(c["bot_msgs"]) * 0.10)
+                        + (cfg.owner_weight_bonus if c["has_owner"] else 0.0)
+                        + (cfg.private_weight_bonus if c["group_id"] is None else 0.0),
+                        3,
+                    )
+                    weighted.append((w, score, c))
+                if not weighted:
+                    return None, True
+
+                weighted.sort(
+                    key=lambda it: (it[0], it[1], it[2]["user_msgs"]), reverse=True
+                )
+                sem = asyncio.Semaphore(cfg.subagent_concurrency)
+                results = await asyncio.gather(
+                    *(
+                        self._run_subagent(
+                            diary_date,
+                            c,
+                            worth_score=s,
+                            weight=w,
+                            sem=sem,
+                            trace_id=run_trace_id,
+                        )
+                        for w, s, c in weighted[: cfg.max_sessions_per_day]
+                    ),
+                    return_exceptions=True,
+                )
+                notes: list[SessionDiaryRecord] = []
+                for item in results:
+                    if isinstance(item, asyncio.CancelledError):
+                        raise item
+                    if isinstance(item, BaseException):
+                        logger.warning(
+                            "Diary subagent failed for %s: %s", diary_date, item
+                        )
+                    elif item is not None:
+                        notes.append(item)
+                if not notes:
+                    logger.warning(
+                        "All diary subagents failed for %s; skipping empty-date mark.",
+                        diary_date,
+                    )
+                    return None, False
+
+                notes.sort(key=lambda n: n.weight, reverse=True)
+                daily = await self._run_supervisor(diary_date, notes)
+                if self._on_daily_diary_created is not None:
+                    try:
+                        await self._on_daily_diary_created(daily)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        logger.exception(
+                            "Unhandled error in on_daily_diary_created (%s).",
+                            diary_date,
+                        )
+                return daily, False
 
     async def run_once(self, *, now_ts: int | None = None) -> list[DailyDiaryRecord]:
         """Run one settle + catch-up + owner-brief tick."""

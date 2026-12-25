@@ -154,7 +154,12 @@ class SignatureManager:
             )
         return cleaned
 
-    async def update_from_diary(self, diary: DailyDiaryRecord) -> str | None:
+    async def update_from_diary(
+        self,
+        diary: DailyDiaryRecord,
+        *,
+        trace_id: str | None = None,
+    ) -> str | None:
         """Distill ``diary``'s public fields into a new QQ personal signature."""
         cfg = self._config.signature
         if not cfg.enabled or not cfg.update_after_diary or self._adapter is None:
@@ -191,11 +196,13 @@ class SignatureManager:
             f"公开日记：\n{diary.public_diary}"
         )
         try:
-            with model_call_scope(
-                trace_id=None,
-                session_key=f"signature:{diary.diary_date}",
-                persona_id=persona.persona_id,
-            ):
+            scope_kw: dict[str, Any] = {
+                "session_key": f"signature:{diary.diary_date}",
+                "persona_id": persona.persona_id,
+            }
+            if trace_id is not None:
+                scope_kw["trace_id"] = trace_id.strip() or None
+            with model_call_scope(**scope_kw):
                 resp = await self._llm_client.complete(
                     [
                         {"role": "system", "content": system_content},

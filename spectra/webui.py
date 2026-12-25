@@ -6128,6 +6128,64 @@ def create_webui_app(
         known_dialogs = await _get_known_begin_dialogs(replay_handle)
         return jsonify(_enrich_model_call_begin_dialogs(detail, known_dialogs)), 200
 
+    @app.get("/api/diaries/<diary_date>/traces")
+    async def _get_diary_traces(diary_date: str) -> Response | tuple[Response, int]:
+        if (denied := _check_auth()) is not None:
+            return denied
+        target = str(diary_date or "").strip()
+        if not _is_valid_diary_date(target):
+            return _json_err(400, "Bad Request", "日记日期格式必须为 YYYY-MM-DD。")
+        replay_handle, replay_err = await _resolve_replay_handle()
+        if replay_err is not None:
+            return replay_err
+        mc_store = (
+            replay_handle.model_call_store
+            if replay_handle is not None
+            else await _get_model_call_store()
+        )
+        runs = await asyncio.to_thread(mc_store.list_diary_trace_runs, target)
+        resp_body: dict[str, Any] = {
+            "diary_date": target,
+            "runs": runs,
+        }
+        if replay_handle is not None:
+            resp_body["read_only"] = True
+            resp_body["run_id"] = replay_handle.run_id
+        return jsonify(resp_body), 200
+
+    @app.get("/api/profiles/traces")
+    async def _get_profile_traces() -> Response | tuple[Response, int]:
+        if (denied := _check_auth()) is not None:
+            return denied
+        session_key = request.args.get("session_key", "").strip()
+        if not session_key:
+            return _json_err(400, "Bad Request", "缺少 session_key 参数。")
+        try:
+            limit = max(1, min(100, int(request.args.get("limit", "40"))))
+        except ValueError:
+            limit = 40
+        replay_handle, replay_err = await _resolve_replay_handle()
+        if replay_err is not None:
+            return replay_err
+        mc_store = (
+            replay_handle.model_call_store
+            if replay_handle is not None
+            else await _get_model_call_store()
+        )
+        runs = await asyncio.to_thread(
+            mc_store.list_profile_trace_runs,
+            session_key,
+            limit=limit,
+        )
+        resp_body: dict[str, Any] = {
+            "session_key": session_key,
+            "runs": runs,
+        }
+        if replay_handle is not None:
+            resp_body["read_only"] = True
+            resp_body["run_id"] = replay_handle.run_id
+        return jsonify(resp_body), 200
+
     @app.get("/api/eval/datasets")
     async def _list_eval_datasets() -> Response | tuple[Response, int]:
         if (denied := _check_auth()) is not None:
