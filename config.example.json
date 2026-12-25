@@ -96,6 +96,8 @@
   },
   "llm": {
     "base_url": "https://api.openai.com/v1",
+    "api_format": "openai",
+    "prompt_cache": true,
     "api_key": "",
     "model": "gpt-4o",
     "fallback_model": "",

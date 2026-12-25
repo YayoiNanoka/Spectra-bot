@@ -167,12 +167,12 @@ async def test_usage_store_idempotent_upsert_cache_hit_and_windows() -> None:
         assert totals["success_count"] == 3
         assert totals["error_count"] == 1
         assert totals["local_cache_hits"] == 3
-        assert totals["input_tokens"] == 1480
-        assert totals["cached_tokens"] == 500
+        assert totals["input_tokens"] == 1980
+        assert totals["cached_tokens"] == 900
         assert totals["output_tokens"] == 250
         assert totals["reasoning_tokens"] == 50
-        assert totals["total_tokens"] == 1730
-        assert totals["cache_hit_rate"] == round(500 / 1480, 4)
+        assert totals["total_tokens"] == 2230
+        assert totals["cache_hit_rate"] == round(900 / 1980, 4)
         assert totals["avg_latency_ms"] == round((800 + 400 + 500 + 50) / 4, 1)
 
         vis = await store.query_summary(

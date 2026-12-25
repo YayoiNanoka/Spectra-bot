@@ -70,7 +70,7 @@ from spectra.diary import (
 )
 from spectra.embedding import EmbeddingClient
 from spectra.kb import VALID_BASES, KnowledgeBase
-from spectra.llm import LLMClient
+from spectra.llm import LLMClient, ToolSpec
 from spectra.log_system import RingBufferLogHandler, read_log_file_tail, redact_secrets
 from spectra.memory import MemoryStore
 from spectra.messages import MessageStore
@@ -4026,6 +4026,8 @@ def create_webui_app(
             "id": "default",
             "name": "全局默认（llm 配置）",
             "base_url": llm_cfg.base_url,
+            "api_format": llm_cfg.api_format,
+            "prompt_cache": llm_cfg.prompt_cache,
             "has_api_key": bool(llm_cfg.api_key.strip()),
             "model": llm_cfg.model,
             "fallback_model": llm_cfg.fallback_model,
@@ -4050,12 +4052,16 @@ def create_webui_app(
         has_own_key = bool(preset.api_key.strip())
         has_own_url = bool(preset.base_url.strip())
         has_own_model = bool(preset.model.strip())
+        has_own_format = bool(preset.api_format)
         return {
             "id": preset_id,
             "name": preset.name,
             "base_url": preset.base_url,
             "effective_base_url": resolved.base_url,
             "inherits_base_url": not has_own_url,
+            "api_format": preset.api_format,
+            "effective_api_format": resolved.api_format,
+            "inherits_api_format": not has_own_format,
             "api_key": SECRET_MASK if has_own_key else "",
             "has_api_key": has_own_key,
             "inherits_api_key": not has_own_key,
@@ -4104,6 +4110,7 @@ def create_webui_app(
         return {
             "name": str(payload.get("name") or ""),
             "base_url": str(payload.get("base_url") or ""),
+            "api_format": str(payload.get("api_format") or "").strip(),
             "api_key": resolved_key,
             "model": str(payload.get("model") or ""),
             "fallback_model": str(payload.get("fallback_model") or ""),
@@ -4593,6 +4600,15 @@ def create_webui_app(
         u_store = await _get_usage_store()
         client = LLMClient(test_cfg, usage_callback=u_store.record_safe)
         started = time.monotonic()
+        is_anthropic = test_cfg.api_format == "anthropic"
+        text_max_tokens = 64 if is_anthropic else 8
+        tools_max_tokens = 64 if is_anthropic else 16
+        dummy_tool = ToolSpec(
+            name="ping_check",
+            description="No-op connectivity probe",
+            parameters={"type": "object", "properties": {}},
+            handler=lambda: "ok",
+        )
         try:
             with _scoped_model_call(
                 mc_store,
@@ -4602,10 +4618,44 @@ def create_webui_app(
                 resp = await client.complete(
                     [{"role": "user", "content": "Reply with OK"}],
                     effort="default",
-                    max_tokens=8,
+                    max_tokens=text_max_tokens,
                     scene="preset_test",
                     role_label="preset_test",
                 )
+                tools_ok = False
+                tools_error = ""
+                tools_hint = ""
+                try:
+                    await client.complete(
+                        [{"role": "user", "content": "Reply with OK"}],
+                        effort="default",
+                        reasoning_effort_override="none",
+                        tools=[dummy_tool],
+                        max_tokens=tools_max_tokens,
+                        scene="preset_test",
+                        role_label="preset_test:tools",
+                    )
+                    tools_ok = True
+                except Exception as tool_exc:
+                    tools_err_raw = redact_secrets(str(tool_exc))
+                    if test_cfg.api_key.strip():
+                        tools_err_raw = tools_err_raw.replace(
+                            test_cfg.api_key.strip(), SECRET_MASK
+                        )
+                    tools_error = tools_err_raw
+                    low_err = tools_err_raw.lower()
+                    if test_cfg.api_format == "openai" and (
+                        "input tag 'function'" in low_err
+                        or (
+                            "tool_choice" in low_err
+                            and "input should be an object" in low_err
+                        )
+                    ):
+                        tools_hint = (
+                            "检测到该接口在 OpenAI 协议下拒绝 function 工具格式，"
+                            "建议将该预设的接口协议切换为"
+                            "「Anthropic 原生 (/v1/messages)」后重试。"
+                        )
             latency_ms = round(max(0.0, (time.monotonic() - started) * 1000.0), 1)
             return (
                 jsonify(
@@ -4613,10 +4663,14 @@ def create_webui_app(
                         "ok": True,
                         "preset_id": resolved_id,
                         "model": resp.model or test_cfg.model,
+                        "api_format": test_cfg.api_format,
                         "base_url": test_cfg.base_url,
                         "latency_ms": latency_ms,
                         "reply_preview": str(resp.content or "").strip()[:80],
                         "error": "",
+                        "tools_ok": tools_ok,
+                        "tools_error": tools_error,
+                        "tools_hint": tools_hint,
                     }
                 ),
                 200,
@@ -4632,10 +4686,14 @@ def create_webui_app(
                         "ok": False,
                         "preset_id": resolved_id,
                         "model": test_cfg.model,
+                        "api_format": test_cfg.api_format,
                         "base_url": test_cfg.base_url,
                         "latency_ms": latency_ms,
                         "reply_preview": "",
                         "error": err_text,
+                        "tools_ok": False,
+                        "tools_error": "",
+                        "tools_hint": "",
                     }
                 ),
                 200,
@@ -4863,6 +4921,8 @@ def create_webui_app(
         return (
             cfg.api_key.strip(),
             cfg.base_url.strip().rstrip("/"),
+            cfg.api_format,
+            bool(cfg.prompt_cache),
             cfg.model.strip(),
             cfg.fallback_model.strip(),
             float(cfg.timeout_sec),

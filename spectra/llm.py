@@ -30,11 +30,26 @@ from tenacity import (
 )
 from tenacity.wait import wait_base
 
+from spectra.anthropic_messages import (
+    ANTHROPIC_API_VERSION,
+    build_anthropic_request,
+    is_anthropic_error_body,
+    is_thinking_unsupported_error,
+    parse_anthropic_response,
+    parse_anthropic_usage,
+    resolve_anthropic_messages_url,
+)
 from spectra.config import LLMConfig
+from spectra.model_transport import (
+    ModelHttpTransport,
+    RetryPolicy,
+    emit_openai_sdk_call,
+    parse_token_usage,
+)
 from spectra.model_transport import TokenUsage as TransportTokenUsage
-from spectra.model_transport import emit_openai_sdk_call, parse_token_usage
 from spectra.providers import (
     OpenAICompatProfile,
+    build_provider_headers,
     resolve_openai_compat,
     should_omit_empty_tool_parameters,
 )
@@ -64,8 +79,29 @@ class MaxToolStepsExceededError(LLMError):
     """Raised when ``run_tool_loop`` exhausts ``max_steps`` without finishing."""
 
 
+class AnthropicHTTPError(LLMError):
+    """Raised when an Anthropic ``/v1/messages`` call returns an HTTP or API error."""
+
+    def __init__(
+        self,
+        message: str = "",
+        *,
+        status_code: int | None = None,
+        error_body: str = "",
+        error_code: str = "",
+    ) -> None:
+        self.status_code = status_code
+        self.error_body = error_body
+        self.error_code = error_code
+        detail = message or error_body or error_code or "Anthropic API error"
+        if status_code is not None and not detail.startswith(f"HTTP {status_code}"):
+            detail = f"HTTP {status_code}: {detail}"
+        super().__init__(detail)
+
+
 _FALLBACK_EXCEPTIONS = (
     openai.APIError,
+    AnthropicHTTPError,
     httpx.HTTPError,
     TimeoutError,
     ConnectionError,
@@ -123,6 +159,7 @@ class LLMResponse:
     model: str = ""
     finish_reason: str | None = None
     usage: TokenUsage = field(default_factory=TokenUsage)
+    raw_blocks: list[dict[str, Any]] = field(default_factory=list)
 
     def to_assistant_message(
         self,
@@ -150,6 +187,8 @@ class LLMResponse:
                 }
                 for tc in self.tool_calls
             ]
+        if self.raw_blocks:
+            msg["_anthropic_content"] = copy.deepcopy(self.raw_blocks)
         return msg
 
 
@@ -242,8 +281,10 @@ def _finalize_assistant_without_tool_calls(
     """Apply empty-assistant normalization when no valid tool_calls remain."""
     content = msg.get("content")
     reasoning_content = msg.get(reasoning_key)
+    raw_anthropic = msg.get("_anthropic_content")
+    has_raw_anthropic = isinstance(raw_anthropic, list) and bool(raw_anthropic)
     if _is_empty_content(content):
-        if not reasoning_content:
+        if not reasoning_content and not has_raw_anthropic:
             logger.debug("Dropping empty assistant message at index %d.", idx)
             return None
         msg["content"] = ""
@@ -254,6 +295,7 @@ def sanitize_messages(
     messages: Sequence[Mapping[str, Any]],
     *,
     reasoning_key: str = "reasoning_content",
+    strip_internal_keys: bool = True,
 ) -> list[dict[str, Any]]:
     """Return a sanitized deep copy of chat messages without mutating inputs.
 
@@ -277,6 +319,9 @@ def sanitize_messages(
     cleaned: list[dict[str, Any]] = []
     for idx, raw_msg in enumerate(messages):
         msg = copy.deepcopy(dict(raw_msg))
+        if strip_internal_keys:
+            for k in [key for key in msg if str(key).startswith("_")]:
+                msg.pop(k, None)
         if msg.get("role") != "assistant":
             cleaned.append(msg)
             continue
@@ -367,8 +412,13 @@ def sanitize_messages(
 def _extract_usage(usage: Any) -> TokenUsage:
     """Extract :class:`TokenUsage` via unified ``model_transport.parse_token_usage``."""
     parsed = parse_token_usage(usage)
+    total_input = (
+        parsed.input_tokens + parsed.cached_tokens
+        if parsed.cached_tokens > parsed.input_tokens
+        else parsed.input_tokens
+    )
     return TokenUsage(
-        input_other=max(0, parsed.input_tokens - parsed.cached_tokens),
+        input_other=max(0, total_input - parsed.cached_tokens),
         input_cached=parsed.cached_tokens,
         output=parsed.output_tokens,
         reasoning=parsed.reasoning_tokens,
@@ -722,6 +772,7 @@ class LLMClient:
         config: LLMConfig,
         openai_client: AsyncOpenAI | None = None,
         *,
+        http_transport: ModelHttpTransport | None = None,
         retry_wait: wait_base | None = None,
         usage_callback: UsageCallback | None = None,
     ) -> None:
@@ -734,6 +785,9 @@ class LLMClient:
         )
         self._openai_client = openai_client
         self._owns_client = openai_client is None
+        self._http_transport = http_transport
+        self._owns_transport = http_transport is None
+        self._anthropic_thinking_unsupported = False
         self._closed = False
         self._usage_callback = usage_callback
         self._retry_wait = retry_wait or wait_exponential(
@@ -768,12 +822,43 @@ class LLMClient:
         await self.close()
 
     async def close(self) -> None:
-        """Close the underlying OpenAI client if owned by this instance."""
+        """Close the underlying OpenAI client and HTTP transport if owned."""
         self._closed = True
         if self._owns_client and self._openai_client is not None:
             client = self._openai_client
             self._openai_client = None
             await client.close()
+        if self._owns_transport and self._http_transport is not None:
+            transport = self._http_transport
+            self._http_transport = None
+            await transport.aclose()
+
+    def _get_http_transport(self) -> ModelHttpTransport:
+        if self._closed:
+            raise LLMError("LLMClient has been closed.")
+        if self._http_transport is None:
+            self._http_transport = ModelHttpTransport(
+                default_timeout_sec=self._config.timeout_sec
+            )
+            self._owns_transport = True
+        return self._http_transport
+
+    def _build_anthropic_headers(self) -> dict[str, str]:
+        api_key = self._config.api_key.strip()
+        if not api_key and self._owns_transport:
+            raise LLMError(
+                "LLM api_key must be configured for Anthropic messages requests."
+            )
+        gateway_headers: dict[str, str] = {
+            "anthropic-version": ANTHROPIC_API_VERSION,
+            "Content-Type": "application/json",
+        }
+        if api_key:
+            gateway_headers["x-api-key"] = api_key
+        return build_provider_headers(
+            self._config.custom_headers,
+            gateway_headers=gateway_headers,
+        )
 
     def _get_openai_client(self) -> AsyncOpenAI:
         if self._closed:
@@ -815,9 +900,196 @@ class LLMClient:
             error,
         )
 
+    async def _complete_anthropic(
+        self,
+        model: str,
+        sanitized_messages: list[dict[str, Any]],
+        *,
+        effort_value: str,
+        tools: Sequence[ToolSpec],
+        scene: str = "llm",
+        role_label: str = "",
+        timeout_sec: float | None = None,
+        max_tokens: int | None = None,
+        temperature: float | None = None,
+    ) -> LLMResponse:
+        resolved_timeout = (
+            float(timeout_sec) if timeout_sec is not None else self._config.timeout_sec
+        )
+        resolved_max_tokens = (
+            max_tokens if max_tokens is not None else self._config.default_max_tokens
+        )
+        resolved_temperature = (
+            temperature if temperature is not None else self._config.default_temperature
+        )
+        endpoint_url = resolve_anthropic_messages_url(self._config.base_url)
+        if not endpoint_url:
+            raise LLMError("LLM base_url must be configured for Anthropic requests.")
+        headers = self._build_anthropic_headers()
+        transport = self._get_http_transport()
+        secrets = (self._config.api_key,) if self._config.api_key.strip() else ()
+        eff_role = role_label or scene
+
+        retrying = AsyncRetrying(
+            retry=retry_if_exception(_is_retryable_error),
+            stop=stop_after_attempt(self._config.max_retries),
+            wait=self._retry_wait,
+            before_sleep=lambda state: self._log_retry(model, state),
+            reraise=True,
+        )
+
+        started = time.monotonic()
+        try:
+            async for attempt in retrying:
+                with attempt:
+                    payload = build_anthropic_request(
+                        model=model,
+                        messages=sanitized_messages,
+                        tools=tools,
+                        max_tokens=resolved_max_tokens,
+                        temperature=resolved_temperature,
+                        reasoning_effort=effort_value,
+                        extra_body=self._config.extra_body,
+                        prompt_cache=self._config.prompt_cache,
+                        disable_thinking=self._anthropic_thinking_unsupported,
+                    )
+                    tr = await transport.post_json(
+                        endpoint_url,
+                        payload,
+                        headers,
+                        timeout_sec=resolved_timeout,
+                        retry_policy=RetryPolicy(max_retries=0),
+                        scene=scene,
+                        role_label=eff_role,
+                        protocol="anthropic_messages",
+                        model=model,
+                        usage_kind=None,
+                        usage_extractor=parse_anthropic_usage,
+                        secrets=secrets,
+                    )
+                    if (
+                        not tr.ok
+                        and not self._anthropic_thinking_unsupported
+                        and ("thinking" in payload or "output_config" in payload)
+                        and is_thinking_unsupported_error(tr.http_status, tr.error_body)
+                    ):
+                        logger.warning(
+                            "Anthropic endpoint rejected thinking parameters "
+                            "(model=%r, status=400); retrying once without thinking.",
+                            model,
+                        )
+                        self._anthropic_thinking_unsupported = True
+                        fallback_payload = build_anthropic_request(
+                            model=model,
+                            messages=sanitized_messages,
+                            tools=tools,
+                            max_tokens=resolved_max_tokens,
+                            temperature=resolved_temperature,
+                            reasoning_effort=effort_value,
+                            extra_body=self._config.extra_body,
+                            prompt_cache=self._config.prompt_cache,
+                            disable_thinking=True,
+                        )
+                        tr = await transport.post_json(
+                            endpoint_url,
+                            fallback_payload,
+                            headers,
+                            timeout_sec=resolved_timeout,
+                            retry_policy=RetryPolicy(max_retries=0),
+                            scene=scene,
+                            role_label=eff_role,
+                            protocol="anthropic_messages",
+                            model=model,
+                            usage_kind=None,
+                            usage_extractor=parse_anthropic_usage,
+                            secrets=secrets,
+                        )
+
+                    if not tr.ok:
+                        if tr.status == "timeout":
+                            raise httpx.ReadTimeout(tr.error_body or tr.error_code)
+                        if (
+                            tr.status == "request_error"
+                            and tr.http_status is None
+                            and tr.error_code.startswith("request_error:")
+                        ):
+                            raise httpx.ConnectError(tr.error_body or tr.error_code)
+                        raise AnthropicHTTPError(
+                            status_code=tr.http_status,
+                            error_body=tr.error_body,
+                            error_code=tr.error_code,
+                        )
+
+                    data = tr.data or {}
+                    is_err, err_msg = is_anthropic_error_body(data)
+                    if is_err:
+                        raise AnthropicHTTPError(
+                            status_code=tr.http_status or 200,
+                            error_body=err_msg,
+                            error_code="anthropic_error",
+                        )
+
+                    parsed = parse_anthropic_response(data, requested_model=model)
+                    content = (
+                        clean_assistant_text(parsed.content) if parsed.content else ""
+                    )
+                    usage = TokenUsage(
+                        input_other=max(
+                            0, parsed.usage.input_tokens - parsed.usage.cached_tokens
+                        ),
+                        input_cached=parsed.usage.cached_tokens,
+                        output=parsed.usage.output_tokens,
+                        reasoning=parsed.usage.reasoning_tokens,
+                    )
+                    resp = LLMResponse(
+                        content=content,
+                        tool_calls=tuple(
+                            ToolCall(id=tc.id, name=tc.name, arguments=tc.arguments)
+                            for tc in parsed.tool_calls
+                        ),
+                        reasoning_content=parsed.reasoning_content,
+                        model=parsed.model or model,
+                        finish_reason=parsed.finish_reason,
+                        usage=usage,
+                        raw_blocks=parsed.raw_blocks,
+                    )
+                    latency_ms = max(0.0, (time.monotonic() - started) * 1000.0)
+                    await emit_usage(
+                        self._usage_callback,
+                        UsageRecord(
+                            kind="llm",
+                            scene=scene,
+                            model=resp.model or model,
+                            ok=True,
+                            input_tokens=resp.usage.total_input,
+                            cached_tokens=resp.usage.input_cached,
+                            output_tokens=resp.usage.output,
+                            reasoning_tokens=resp.usage.reasoning,
+                            latency_ms=latency_ms,
+                        ),
+                    )
+                    return resp
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            latency_ms = max(0.0, (time.monotonic() - started) * 1000.0)
+            await emit_usage(
+                self._usage_callback,
+                UsageRecord(
+                    kind="llm",
+                    scene=scene,
+                    model=model,
+                    ok=False,
+                    latency_ms=latency_ms,
+                ),
+            )
+            raise
+
+        raise LLMError("Anthropic LLM retry loop exited unexpectedly.")
+
     async def _complete_with_model(
         self,
-        client: AsyncOpenAI,
+        client: AsyncOpenAI | None,
         model: str,
         sanitized_messages: list[dict[str, Any]],
         *,
@@ -830,6 +1102,19 @@ class LLMClient:
         max_tokens: int | None = None,
         temperature: float | None = None,
     ) -> LLMResponse:
+        if self._config.api_format == "anthropic":
+            return await self._complete_anthropic(
+                model,
+                sanitized_messages,
+                effort_value=effort_value,
+                tools=tools,
+                scene=scene,
+                role_label=role_label,
+                timeout_sec=timeout_sec,
+                max_tokens=max_tokens,
+                temperature=temperature,
+            )
+        assert client is not None
         resolved_timeout = (
             float(timeout_sec) if timeout_sec is not None else self._config.timeout_sec
         )
@@ -1027,10 +1312,16 @@ class LLMClient:
         primary_model = self._config.model.strip()
         if not primary_model:
             raise LLMError("LLM model must be a non-empty string.")
-        client = self._get_openai_client()
+        is_anthropic = self._config.api_format == "anthropic"
+        client: AsyncOpenAI | None = None if is_anthropic else self._get_openai_client()
+        if is_anthropic:
+            # Validate closed / api_key upfront before entering retry/fallback.
+            self._build_anthropic_headers()
+            self._get_http_transport()
         sanitized_messages = sanitize_messages(
             messages,
             reasoning_key=self._compat.reasoning_key,
+            strip_internal_keys=not is_anthropic,
         )
         resolved_scene = _infer_llm_scene(scene, session_key)
         base_role = role_label or resolved_scene
@@ -1050,6 +1341,32 @@ class LLMClient:
                 temperature=temperature,
             )
         except openai.AuthenticationError:
+            raise
+        except AnthropicHTTPError as primary_exc:
+            if primary_exc.status_code in (401, 403):
+                raise
+            fallback_model = self._config.fallback_model.strip()
+            if fallback_model and fallback_model != primary_model:
+                logger.warning(
+                    "Primary model %r failed (%s: %s); falling back to %r.",
+                    primary_model,
+                    type(primary_exc).__name__,
+                    primary_exc,
+                    fallback_model,
+                )
+                return await self._complete_with_model(
+                    client,
+                    fallback_model,
+                    sanitized_messages,
+                    effort_value=effort_value,
+                    tools=tools,
+                    session_key=session_key,
+                    scene=resolved_scene,
+                    role_label=f"{base_role}:fallback",
+                    timeout_sec=timeout_sec,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                )
             raise
         except _FALLBACK_EXCEPTIONS as primary_exc:
             fallback_model = self._config.fallback_model.strip()
@@ -1173,6 +1490,8 @@ def _llm_config_signature(cfg: LLMConfig) -> tuple[Any, ...]:
     """Return a hashable signature identifying an effective :class:`LLMConfig`."""
     return (
         cfg.base_url.strip(),
+        cfg.api_format,
+        bool(cfg.prompt_cache),
         cfg.api_key,
         cfg.model.strip(),
         cfg.fallback_model.strip(),

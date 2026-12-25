@@ -133,7 +133,13 @@ def test_llm_config_resolve_effective_preset_inheritance_and_priority() -> None:
 def test_hot_reload_llm_fields_no_restart() -> None:
     assert HOT_RELOAD_FIELDS_BY_SECTION["llm"] == HOT_RELOAD_LLM_FIELDS
     assert HOT_RELOAD_LLM_FIELDS == frozenset(
-        {"presets", "default_preset_id", "session_preset_overrides"}
+        {
+            "api_format",
+            "prompt_cache",
+            "presets",
+            "default_preset_id",
+            "session_preset_overrides",
+        }
     )
 
     before = AppConfig()

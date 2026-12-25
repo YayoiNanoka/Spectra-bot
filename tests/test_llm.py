@@ -175,13 +175,13 @@ async def test_token_usage_cached_parsing_clamping_and_addition() -> None:
         assert r1.usage.total_input == 100
         assert r1.usage.total == 125
 
-        assert r2.usage == TokenUsage(input_other=0, input_cached=50, output=10)
+        assert r2.usage == TokenUsage(input_other=20, input_cached=50, output=10)
         assert r3.usage == TokenUsage(input_other=0, input_cached=0, output=0)
 
         combined = r1.usage + r2.usage + r3.usage
-        assert combined == TokenUsage(input_other=60, input_cached=90, output=35)
-        assert combined.total_input == 150
-        assert combined.total == 185
+        assert combined == TokenUsage(input_other=80, input_cached=90, output=35)
+        assert combined.total_input == 170
+        assert combined.total == 205
         assert TokenUsage().__add__("bad") is NotImplemented  # type: ignore[arg-type]
     finally:
         await http_client.aclose()

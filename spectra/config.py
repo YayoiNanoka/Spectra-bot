@@ -7,6 +7,7 @@ panel without duplicating schema definitions.
 
 from __future__ import annotations
 
+import copy
 import inspect
 import json
 import logging
@@ -1494,7 +1495,15 @@ class ModelPresetConfig(BaseModel):
     base_url: str = Field(
         default="",
         title="接口地址（留空继承全局）",
-        description="OpenAI 兼容接口 Base URL；留空时自动继承全局 llm.base_url。",
+        description="模型接口 Base URL；留空时自动继承全局 llm.base_url。",
+    )
+    api_format: Literal["", "openai", "anthropic"] = Field(
+        default="",
+        title="接口协议（留空继承全局）",
+        description=(
+            "该预设使用的接口协议：openai（/v1/chat/completions）、"
+            "anthropic（原生 /v1/messages）；留空表示继承全局 llm.api_format。"
+        ),
     )
     api_key: str = Field(
         default="",
@@ -1555,6 +1564,7 @@ class ModelPresetConfig(BaseModel):
     @field_validator(
         "name",
         "base_url",
+        "api_format",
         "model",
         "fallback_model",
         "default_effort",
@@ -1582,7 +1592,23 @@ class LLMConfig(BaseModel):
     base_url: str = Field(
         default="https://api.openai.com/v1",
         title="模型接口地址",
-        description="OpenAI 兼容对话补全接口的 Base URL。",
+        description="对话补全接口的 Base URL。",
+    )
+    api_format: Literal["openai", "anthropic"] = Field(
+        default="openai",
+        title="模型接口协议",
+        description=(
+            "主对话模型接口协议：openai（OpenAI 兼容 /v1/chat/completions）或 "
+            "anthropic（Anthropic 原生 /v1/messages）。"
+        ),
+    )
+    prompt_cache: bool = Field(
+        default=True,
+        title="启用 Prompt Cache 缓存断点",
+        description=(
+            "使用 Anthropic 原生协议时，是否在系统提示词与稳定历史消息上自动注入"
+            "双断点 ephemeral cache_control 以降低输入成本。"
+        ),
     )
     api_key: str = Field(
         default="",
@@ -1741,14 +1767,26 @@ class LLMConfig(BaseModel):
             if preset_high_effort
             else (self.high_effort if preset_default_effort else "")
         )
+        resolved_api_format: Literal["openai", "anthropic"] = (
+            preset.api_format if preset.api_format else self.api_format
+        )
+        # Guardrail: never inherit global extra_body when switching wire protocol
+        # (e.g. OpenAI-specific fields would trigger HTTP 400 on Anthropic).
+        resolved_extra_body = (
+            copy.deepcopy(self.extra_body)
+            if resolved_api_format == self.api_format
+            else {}
+        )
         return self.model_copy(
             update={
                 "base_url": preset.base_url.strip() or self.base_url,
+                "api_format": resolved_api_format,
                 "api_key": preset.api_key if preset.api_key.strip() else self.api_key,
                 "model": preset.model.strip() or self.model,
                 "fallback_model": preset.fallback_model.strip(),
                 "default_effort": preset_default_effort,
                 "high_effort": resolved_high_effort,
+                "extra_body": resolved_extra_body,
                 "timeout_sec": (
                     preset.timeout_sec
                     if preset.timeout_sec is not None
@@ -4997,6 +5035,8 @@ HOT_RELOAD_STICKERS_FIELDS: frozenset[str] = frozenset(
 )
 HOT_RELOAD_LLM_FIELDS: frozenset[str] = frozenset(
     {
+        "api_format",
+        "prompt_cache",
         "presets",
         "default_preset_id",
         "session_preset_overrides",

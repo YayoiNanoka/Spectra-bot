@@ -273,8 +273,42 @@ def sanitize_payload_for_trace(
 
 
 def _extract_chat_output(
-    data: Mapping[str, Any], *, reasoning_key: str = "reasoning_content"
+    data: Mapping[str, Any],
+    *,
+    reasoning_key: str = "reasoning_content",
+    protocol: str = "openai_chat",
 ) -> tuple[str, str, str]:
+    if protocol == "anthropic_messages":
+        raw_content = data.get("content")
+        text_parts: list[str] = []
+        thinking_parts: list[str] = []
+        if isinstance(raw_content, list):
+            for block in raw_content:
+                if not isinstance(block, Mapping):
+                    continue
+                btype = block.get("type")
+                if btype == "text" and isinstance(block.get("text"), str):
+                    text_parts.append(block["text"])
+                elif (
+                    btype == "thinking"
+                    and isinstance(block.get("thinking"), str)
+                    and block["thinking"]
+                ):
+                    thinking_parts.append(block["thinking"])
+        raw_stop = data.get("stop_reason")
+        stop_map = {
+            "end_turn": "stop",
+            "stop_sequence": "stop",
+            "tool_use": "tool_calls",
+            "max_tokens": "length",
+        }
+        finish_reason = (
+            stop_map.get(raw_stop.strip(), raw_stop.strip())
+            if isinstance(raw_stop, str) and raw_stop.strip()
+            else ""
+        )
+        return "".join(text_parts), "\n".join(thinking_parts), finish_reason
+
     choices = data.get("choices")
     if (
         not isinstance(choices, list)
@@ -307,6 +341,50 @@ def _extract_chat_output(
         "",
     )
     return text, reasoning, finish_reason
+
+
+def _extract_chat_tool_calls(
+    data: Mapping[str, Any],
+    *,
+    protocol: str = "openai_chat",
+) -> list[dict[str, Any]] | None:
+    if protocol == "anthropic_messages":
+        raw_content = data.get("content")
+        if not isinstance(raw_content, list):
+            return None
+        out: list[dict[str, Any]] = []
+        for block in raw_content:
+            if not isinstance(block, Mapping) or block.get("type") != "tool_use":
+                continue
+            raw_input = block.get("input")
+            args = (
+                json.dumps(raw_input, ensure_ascii=False, default=str)
+                if not isinstance(raw_input, str)
+                else raw_input
+            )
+            out.append(
+                {
+                    "id": str(block.get("id") or ""),
+                    "type": "function",
+                    "function": {
+                        "name": str(block.get("name") or ""),
+                        "arguments": args,
+                    },
+                }
+            )
+        return out or None
+
+    choices = data.get("choices")
+    if (
+        isinstance(choices, list)
+        and choices
+        and isinstance(choices[0], Mapping)
+        and isinstance(msg := choices[0].get("message"), Mapping)
+        and isinstance(tcs := msg.get("tool_calls"), list)
+        and tcs
+    ):
+        return tcs
+    return None
 
 
 @dataclass(slots=True, frozen=True)
@@ -813,6 +891,7 @@ class ModelHttpTransport:
             output_text: str = "",
             reasoning_content: str = "",
             finish_reason: str = "",
+            tool_calls: Any = None,
         ) -> TransportResponse:
             ms = max(0.0, (time.monotonic() - started_mono) * 1000.0)
             if usage_callback is not None and usage_kind:
@@ -854,6 +933,7 @@ class ModelHttpTransport:
                     sanitize_text_for_trace(output_text, secrets=eff_secrets),
                     error_code,
                     error_body,
+                    tool_calls=tool_calls,
                 )
             )
             return TransportResponse(
@@ -1054,6 +1134,23 @@ class ModelHttpTransport:
         else:
             if isinstance(parsed, Mapping):
                 data = dict(parsed)
+                if protocol == "anthropic_messages" and data.get("type") == "error":
+                    err_obj = data.get("error")
+                    if isinstance(err_obj, Mapping):
+                        et = str(err_obj.get("type") or "error")
+                        em = str(err_obj.get("message") or "")
+                        err_msg = f"{et}: {em}" if em else et
+                    else:
+                        err_msg = raw_text
+                    return await _finish(
+                        False,
+                        "http_error",
+                        http_status=response.status_code,
+                        data=data,
+                        raw_text=raw_text,
+                        error_code="anthropic_error",
+                        error_body=sanitize_error_body(err_msg, secrets=eff_secrets),
+                    )
                 rm = data.get("model")
                 actual = rm.strip() if isinstance(rm, str) and rm.strip() else model
                 usage = (
@@ -1062,8 +1159,9 @@ class ModelHttpTransport:
                     else parse_token_usage(data.get("usage"))
                 )
                 out_txt, reasoning, finish_reason = _extract_chat_output(
-                    data, reasoning_key=reasoning_key
+                    data, reasoning_key=reasoning_key, protocol=protocol
                 )
+                extracted_tc = _extract_chat_tool_calls(data, protocol=protocol)
                 return await _finish(
                     True,
                     "ok",
@@ -1075,6 +1173,7 @@ class ModelHttpTransport:
                     output_text=out_txt,
                     reasoning_content=reasoning,
                     finish_reason=finish_reason,
+                    tool_calls=extracted_tc,
                 )
             err_code = "non_object_http_json"
             err_body = f"Non-object JSON root: {type(parsed).__name__}"

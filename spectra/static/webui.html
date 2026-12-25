@@ -1828,15 +1828,25 @@
             </div>
           </div>
 
-          <div class="persona-form-field">
-            <label class="field-label" for="mp-field-base-url">接口地址 Base URL（留空继承全局）</label>
-            <input
-              id="mp-field-base-url"
-              class="text-input mono"
-              type="text"
-              autocomplete="off"
-              placeholder="留空自动继承全局 llm.base_url"
-            />
+          <div class="mp-modal-row-2">
+            <div class="persona-form-field">
+              <label class="field-label" for="mp-field-base-url">接口地址 Base URL（留空继承全局）</label>
+              <input
+                id="mp-field-base-url"
+                class="text-input mono"
+                type="text"
+                autocomplete="off"
+                placeholder="留空自动继承全局 llm.base_url"
+              />
+            </div>
+            <div class="persona-form-field">
+              <label class="field-label" for="mp-field-api-format">接口协议（留空继承全局）</label>
+              <select id="mp-field-api-format" class="select-input">
+                <option value="">继承全局默认</option>
+                <option value="openai">OpenAI 兼容 (/v1/chat/completions)</option>
+                <option value="anthropic">Anthropic 原生 (/v1/messages)</option>
+              </select>
+            </div>
           </div>
 
           <div class="persona-form-field">

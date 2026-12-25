@@ -516,6 +516,9 @@ class UsageStore:
             )
         else:
             in_tok = _non_neg_int(rec.input_tokens)
+            cached_tok = _non_neg_int(rec.cached_tokens)
+            if cached_tok > in_tok:
+                in_tok = in_tok + cached_tok
             params = (
                 hour_bucket,
                 norm_kind,
@@ -527,7 +530,7 @@ class UsageStore:
                 0 if rec.ok else 1,
                 0,
                 in_tok,
-                min(in_tok, _non_neg_int(rec.cached_tokens)),
+                min(in_tok, cached_tok),
                 _non_neg_int(rec.output_tokens),
                 _non_neg_int(rec.reasoning_tokens),
                 _non_neg_float(rec.latency_ms),

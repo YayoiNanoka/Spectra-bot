@@ -128,6 +128,9 @@ const ENUM_LABELS = {
   system_one: "System One 决策协议 (system_one)",
   openai_decision: "OpenAI 决策协议 (openai_decision)",
   openai_chat: "通用 OpenAI 兼容 LLM（如 DeepSeek）(openai_chat)",
+  openai: "OpenAI 兼容 (/v1/chat/completions)",
+  anthropic: "Anthropic 原生 (/v1/messages)",
+  anthropic_messages: "Anthropic Messages (/v1/messages)",
   random: "随机区间 (random)",
   log: "对数延迟 (log)",
   regex: "正则表达式 (regex)",
@@ -15752,9 +15755,16 @@ function renderModelCallInspector(call, { wide = false } = {}) {
 
   if (reqObj && Array.isArray(reqObj.messages)) {
     const list = mkMcEl("div", "mc-msg-list");
+    const hasTopLevelSystem =
+      reqObj.system != null &&
+      ((typeof reqObj.system === "string" && reqObj.system.trim().length > 0) ||
+        (Array.isArray(reqObj.system) && reqObj.system.length > 0));
+    const displayMessages = hasTopLevelSystem
+      ? [{ role: "system", content: reqObj.system }, ...reqObj.messages]
+      : reqObj.messages;
     const rawBdc = Number(call.begin_dialogs_count || 0);
     const bdCount =
-      Number.isInteger(rawBdc) && rawBdc > 0 && reqObj.messages.length > rawBdc
+      Number.isInteger(rawBdc) && rawBdc > 0 && displayMessages.length > rawBdc
         ? rawBdc
         : 0;
     const buildMcMsgCard = (m, idx, { isBeginDialog = false } = {}) => {
@@ -15781,7 +15791,7 @@ function renderModelCallInspector(call, { wide = false } = {}) {
     };
 
     if (bdCount > 0) {
-      list.appendChild(buildMcMsgCard(reqObj.messages[0], 0));
+      list.appendChild(buildMcMsgCard(displayMessages[0], 0));
       const group = mkMcEl("details", "mc-begin-dialogs-group");
       const summary = mkMcEl("summary", "mc-begin-dialogs-head");
       const pairs = Math.floor(bdCount / 2);
@@ -15796,16 +15806,16 @@ function renderModelCallInspector(call, { wide = false } = {}) {
       const groupBody = mkMcEl("div", "mc-begin-dialogs-body");
       for (let i = 1; i <= bdCount; i += 1) {
         groupBody.appendChild(
-          buildMcMsgCard(reqObj.messages[i], i, { isBeginDialog: true })
+          buildMcMsgCard(displayMessages[i], i, { isBeginDialog: true })
         );
       }
       group.append(summary, groupBody);
       list.appendChild(group);
-      for (let i = bdCount + 1; i < reqObj.messages.length; i += 1) {
-        list.appendChild(buildMcMsgCard(reqObj.messages[i], i));
+      for (let i = bdCount + 1; i < displayMessages.length; i += 1) {
+        list.appendChild(buildMcMsgCard(displayMessages[i], i));
       }
     } else {
-      reqObj.messages.forEach((m, idx) => {
+      displayMessages.forEach((m, idx) => {
         list.appendChild(buildMcMsgCard(m, idx));
       });
     }
@@ -15853,7 +15863,14 @@ function renderModelCallInspector(call, { wide = false } = {}) {
 
   const rawOut =
     call.output_text ||
-    (typeof resObj?.choices?.[0]?.message?.content === "string" ? resObj.choices[0].message.content : "");
+    (typeof resObj?.choices?.[0]?.message?.content === "string"
+      ? resObj.choices[0].message.content
+      : Array.isArray(resObj?.content)
+        ? resObj.content
+            .filter((b) => b && b.type === "text" && typeof b.text === "string")
+            .map((b) => b.text)
+            .join("")
+        : "");
   if (rawOut) {
     outPane.append(
       mkMcEl("div", "trace-sub-label", "模型输出 (Content)"),
@@ -15889,7 +15906,7 @@ function renderModelCallInspector(call, { wide = false } = {}) {
   paramsPane.appendChild(
     createTraceKvGrid([
       ["Endpoint", [call.provider_host, call.endpoint_path].filter(Boolean).join("") || "—"],
-      ["Model / Protocol", `${call.model || "—"} (${call.protocol || "—"})`],
+      ["Model / Protocol", `${call.model || "—"} (${call.protocol ? formatEnumLabel(call.protocol) : "—"})`],
       ["Temperature / MaxTokens", `${reqObj?.temperature ?? "—"} / ${reqObj?.max_tokens ?? reqObj?.max_completion_tokens ?? "—"}`],
       ["ReasoningEffort / Format", `${reqObj?.reasoning_effort ?? reqObj?.reasoning?.effort ?? "—"} / ${rfText}`],
       ["输入 / 缓存命中", `${inp} / ${cached} (${hitPct})`],
@@ -21182,6 +21199,7 @@ function _getMpEls() {
     fieldModel: document.getElementById("mp-field-model"),
     fieldFallback: document.getElementById("mp-field-fallback-model"),
     fieldBaseUrl: document.getElementById("mp-field-base-url"),
+    fieldApiFormat: document.getElementById("mp-field-api-format"),
     fieldApiKey: document.getElementById("mp-field-api-key"),
     fieldDefaultEffort: document.getElementById("mp-field-default-effort"),
     fieldHighEffort: document.getElementById("mp-field-high-effort"),
@@ -21223,12 +21241,17 @@ export function buildModelPresetSelectOptions(
 
 export function formatModelPresetMetaRows(preset, { isBuiltin = false } = {}) {
   if (!preset) return [];
+  const formatApiLabel = (fmt) =>
+    fmt === "anthropic"
+      ? "Anthropic 原生 (/v1/messages)"
+      : "OpenAI 兼容 (/v1/chat/completions)";
   const rows = [];
   if (isBuiltin) {
     rows.push(["主对话模型", preset.model || "—"]);
     if (preset.fallback_model) {
       rows.push(["备用降级", preset.fallback_model]);
     }
+    rows.push(["接口协议", formatApiLabel(preset.api_format || "openai")]);
     rows.push(["接口地址", preset.base_url || "—"]);
     rows.push(["API 密钥", preset.has_api_key ? "已配置（全局）" : "未配置"]);
     rows.push([
@@ -21246,6 +21269,13 @@ export function formatModelPresetMetaRows(preset, { isBuiltin = false } = {}) {
   if (preset.fallback_model) {
     rows.push(["备用降级", preset.fallback_model]);
   }
+  const effFmt = preset.effective_api_format || preset.api_format || "openai";
+  rows.push([
+    "接口协议",
+    preset.inherits_api_format
+      ? `继承全局（${formatApiLabel(effFmt)}）`
+      : formatApiLabel(effFmt),
+  ]);
   rows.push([
     "接口地址",
     preset.inherits_base_url
@@ -21340,6 +21370,8 @@ export function openModelPresetModal(preset = null) {
     mpEls.fieldFallback.value = isEdit ? String(preset.fallback_model || "") : "";
   if (mpEls.fieldBaseUrl)
     mpEls.fieldBaseUrl.value = isEdit ? String(preset.base_url || "") : "";
+  if (mpEls.fieldApiFormat)
+    mpEls.fieldApiFormat.value = isEdit ? String(preset.api_format || "") : "";
   if (mpEls.fieldApiKey)
     mpEls.fieldApiKey.value = isEdit ? String(preset.api_key || "") : "";
   if (mpEls.fieldDefaultEffort)
@@ -21494,9 +21526,15 @@ async function testModelPresetConnection(presetId) {
     }
     const data = res.data || {};
     if (res.ok && data.ok) {
+      const toolsPart =
+        data.tools_ok === true
+          ? " · 工具自检通过"
+          : data.tools_ok === false
+            ? ` · 工具自检失败${data.tools_hint ? `（${data.tools_hint}）` : data.tools_error ? `（${data.tools_error}）` : ""}`
+            : "";
       modelPresetsState.testResults.set(key, {
-        ok: true,
-        text: `连通成功 · ${data.model || ""} · ${data.latency_ms ?? 0}ms${data.reply_preview ? ` · 「${data.reply_preview}」` : ""}`,
+        ok: data.tools_ok !== false,
+        text: `连通成功 · ${data.model || ""} · ${data.latency_ms ?? 0}ms${data.reply_preview ? ` · 「${data.reply_preview}」` : ""}${toolsPart}`,
       });
     } else {
       modelPresetsState.testResults.set(key, {
@@ -21582,6 +21620,14 @@ function _buildModelPresetCard(preset, { isBuiltin = false } = {}) {
     b.textContent = "当前主 Agent 默认";
     badges.appendChild(b);
   }
+  const effProto = isBuiltin
+    ? preset.api_format || "openai"
+    : preset.effective_api_format || preset.api_format || "openai";
+  const protoBadge = document.createElement("span");
+  protoBadge.className = "mp-badge";
+  protoBadge.textContent =
+    effProto === "anthropic" ? "Anthropic 原生" : "OpenAI 兼容";
+  badges.appendChild(protoBadge);
   if (!isBuiltin && Number(preset.bound_count || 0) > 0) {
     const b = document.createElement("span");
     b.className = "mp-badge";
@@ -21816,6 +21862,7 @@ async function handleModelPresetFormSubmit(ev) {
     model: String(mpEls.fieldModel?.value || "").trim(),
     fallback_model: String(mpEls.fieldFallback?.value || "").trim(),
     base_url: String(mpEls.fieldBaseUrl?.value || "").trim(),
+    api_format: String(mpEls.fieldApiFormat?.value || "").trim(),
     api_key: String(mpEls.fieldApiKey?.value || ""),
     default_effort: String(mpEls.fieldDefaultEffort?.value || "").trim(),
     high_effort: String(mpEls.fieldHighEffort?.value || "").trim(),
