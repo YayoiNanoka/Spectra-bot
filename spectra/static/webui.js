@@ -211,6 +211,21 @@ export function formatStickerSourceLabel(source) {
   return STICKER_SOURCE_LABELS[key] || key || "手工";
 }
 
+export function formatStickerDailyQuotaLabel(used, limit) {
+  const safeUsed = Math.max(
+    0,
+    Number.isFinite(Number(used)) ? Math.trunc(Number(used)) : 0
+  );
+  const safeLimit = Math.max(
+    0,
+    Number.isFinite(Number(limit)) ? Math.trunc(Number(limit)) : 0
+  );
+  if (safeLimit <= 0) {
+    return `今日自动收图 ${safeUsed}（不限）`;
+  }
+  return `今日自动收图 ${safeUsed}/${safeLimit}`;
+}
+
 export function matchesStickerFilter(
   item,
   { category = "", source = "", q = "", includeDisabled = true } = {}
@@ -1560,6 +1575,8 @@ const state = {
   stickers: [],
   stickersLoaded: false,
   stickerVisionAvailable: null,
+  stickerAutoCollectDailyUsed: null,
+  stickerAutoCollectDailyLimit: null,
   stickerCategories: [],
   stickerCategory: "",
   stickerSource: "",
@@ -1989,6 +2006,7 @@ function initElements() {
     personaModalCancel: document.getElementById("persona-modal-cancel"),
     personaModalSave: document.getElementById("persona-modal-save"),
     stickerCountBadge: document.getElementById("sticker-count-badge"),
+    stickerDailyQuotaBadge: document.getElementById("sticker-daily-quota-badge"),
     stickerCategoryFilter: document.getElementById("sticker-category-filter"),
     stickerSourceFilter: document.getElementById("sticker-source-filter"),
     stickerSearchInput: document.getElementById("sticker-search-input"),
@@ -5421,6 +5439,27 @@ function updateStickerCountBadge() {
   if (els.stickerCountBadge) {
     els.stickerCountBadge.textContent = `共 ${total} 张 · 已启用 ${enabledCount} 张`;
   }
+  if (els.stickerDailyQuotaBadge) {
+    const hasQuota =
+      Number.isFinite(state.stickerAutoCollectDailyUsed) &&
+      Number.isFinite(state.stickerAutoCollectDailyLimit);
+    els.stickerDailyQuotaBadge.classList.toggle("hidden", !hasQuota);
+    if (hasQuota) {
+      const used = Math.max(0, Math.trunc(state.stickerAutoCollectDailyUsed));
+      const limit = Math.max(0, Math.trunc(state.stickerAutoCollectDailyLimit));
+      const reached = limit > 0 && used >= limit;
+      els.stickerDailyQuotaBadge.textContent = formatStickerDailyQuotaLabel(
+        used,
+        limit
+      );
+      els.stickerDailyQuotaBadge.classList.toggle("persona-badge-warning", reached);
+      els.stickerDailyQuotaBadge.classList.toggle("persona-badge-default", !reached);
+      els.stickerDailyQuotaBadge.title =
+        limit > 0
+          ? "今日已自动新增表情包数 / 每日上限（按本地 00:00 重置，当天删除不退还额度）"
+          : "今日已自动新增表情包数（当前不限每日上限）";
+    }
+  }
 }
 
 function syncStickerBatchBarDom() {
@@ -5828,6 +5867,18 @@ async function loadStickers({ silent = false, prefetchedRes = null } = {}) {
     state.stickersLoaded = true;
     if (typeof res.data.vision_available === "boolean") {
       state.stickerVisionAvailable = res.data.vision_available;
+    }
+    if (
+      typeof res.data.auto_collect_daily_used === "number" &&
+      Number.isFinite(res.data.auto_collect_daily_used)
+    ) {
+      state.stickerAutoCollectDailyUsed = res.data.auto_collect_daily_used;
+    }
+    if (
+      typeof res.data.auto_collect_daily_limit === "number" &&
+      Number.isFinite(res.data.auto_collect_daily_limit)
+    ) {
+      state.stickerAutoCollectDailyLimit = res.data.auto_collect_daily_limit;
     }
     state.stickerLastFilterKey = filterKey;
     state.stickerCategories = Array.isArray(res.data.categories)

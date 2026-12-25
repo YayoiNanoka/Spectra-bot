@@ -3601,11 +3601,25 @@ class StickerConfig(BaseModel):
         description="新自动收藏的表情在该天数内免受自动淘汰保护，默认 7 天。",
     )
     auto_collect_cooldown_seconds: int = Field(
-        default=300,
+        default=1800,
         ge=0,
         le=86400,
         title="自动收藏冷却时间（秒）",
-        description="主动收集与高频收集的冷却节流间隔秒数，0 表示不限冷却。",
+        description=(
+            "主动收集与高频收集的冷却节流间隔秒数，默认 1800 秒（30 分钟），"
+            "0 表示不限冷却。"
+        ),
+    )
+    auto_collect_daily_limit: int = Field(
+        default=10,
+        ge=0,
+        le=100,
+        title="每日自动新增表情包上限",
+        description=(
+            "每天（按本地自然日 00:00 重置）最多自动新增的表情包总数"
+            "（AI 主动收藏与群友高频共识共享额度）；当天手动删除不退还当日额度，"
+            "0 表示不限制（0~100）。"
+        ),
     )
     dhash_hamming_threshold: int = Field(
         default=6,
@@ -4978,6 +4992,7 @@ HOT_RELOAD_STICKERS_FIELDS: frozenset[str] = frozenset(
         "max_auto_stickers",
         "auto_collect_evict_grace_days",
         "auto_collect_cooldown_seconds",
+        "auto_collect_daily_limit",
     }
 )
 HOT_RELOAD_LLM_FIELDS: frozenset[str] = frozenset(

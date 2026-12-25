@@ -1485,7 +1485,11 @@ class ReplayRunRegistry:
                 mem_store = MemoryStore(db, app_config.memory)
                 kb_store = KnowledgeBase(db, app_config.kb)
                 diary_store = DiaryStore(db, app_config)
-                sticker_store = StickerStore(db, app_config.stickers)
+                sticker_store = StickerStore(
+                    db,
+                    app_config.stickers,
+                    timezone_name=app_config.session.timezone,
+                )
             except BaseException:
                 await db.close()
                 raise
@@ -2651,6 +2655,7 @@ def create_webui_app(
                     sticker_cfg,
                     captioner=captioner,
                     embedding_client=embedding_client,
+                    timezone_name=cfg.session.timezone,
                 )
                 await store.init()
                 store.start_prewarm_task()
@@ -4594,6 +4599,9 @@ def create_webui_app(
         denied = _check_auth()
         if denied is not None:
             return denied
+        replay_handle, replay_err = await _resolve_replay_handle()
+        if replay_err is not None:
+            return replay_err
         category = request.args.get("category", "").strip()
         source = request.args.get("source", "").strip()
         if source.lower() == "all":
@@ -4601,7 +4609,11 @@ def create_webui_app(
         q = request.args.get("q", "").strip()
         inc_raw = request.args.get("include_disabled", "true").strip().lower()
         include_disabled = inc_raw not in {"false", "0", "no"}
-        store = await _get_sticker_store()
+        store = (
+            replay_handle.sticker_store
+            if replay_handle is not None
+            else await _get_sticker_store()
+        )
         records = await store.list_stickers(
             category=category or None,
             source=source or None,
@@ -4614,13 +4626,24 @@ def create_webui_app(
             all_records = records
         categories = sorted({r.category for r in all_records if r.category})
         latest_cfg: AppConfig | None = None
-        try:
-            latest_cfg = await asyncio.to_thread(
-                _load_standalone_app_config, resolved_config_path
-            )
-        except Exception:
-            latest_cfg = None
-        vision_available = _is_sticker_vision_available(store, latest_cfg)
+        if replay_handle is None:
+            try:
+                latest_cfg = await asyncio.to_thread(
+                    _load_standalone_app_config, resolved_config_path
+                )
+            except Exception:
+                latest_cfg = None
+        vision_available = (
+            False
+            if replay_handle is not None
+            else _is_sticker_vision_available(store, latest_cfg)
+        )
+        daily_used = await store.count_auto_collected_today()
+        daily_limit = (
+            int(latest_cfg.stickers.auto_collect_daily_limit)
+            if latest_cfg is not None
+            else int(store._config.auto_collect_daily_limit)
+        )
         return (
             jsonify(
                 {
@@ -4628,6 +4651,8 @@ def create_webui_app(
                     "categories": categories,
                     "import_job": dict(import_job),
                     "vision_available": vision_available,
+                    "auto_collect_daily_used": daily_used,
+                    "auto_collect_daily_limit": daily_limit,
                 }
             ),
             200,

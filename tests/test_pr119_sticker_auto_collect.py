@@ -107,7 +107,8 @@ def test_config_defaults_hot_reload_and_example() -> None:
     assert cfg.auto_collect_max_bytes == 3 * 1024 * 1024
     assert cfg.max_auto_stickers == 100
     assert cfg.auto_collect_evict_grace_days == 7
-    assert cfg.auto_collect_cooldown_seconds == 300
+    assert cfg.auto_collect_cooldown_seconds == 1800
+    assert cfg.auto_collect_daily_limit == 10
 
     expected_fields = {
         "allow_collect_tool",

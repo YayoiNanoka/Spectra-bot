@@ -17,9 +17,11 @@ import uuid
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 import httpx
 from PIL import Image, ImageOps
@@ -94,6 +96,35 @@ _MIGRATIONS: tuple[str, ...] = (
     CREATE INDEX IF NOT EXISTS idx_sticker_rejected_expires
         ON sticker_rejected(expires_at);
     """,
+    """
+    CREATE TABLE IF NOT EXISTS sticker_auto_collect_log (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        sha256 TEXT NOT NULL,
+        source TEXT NOT NULL,
+        group_id TEXT NOT NULL DEFAULT '',
+        created_at REAL NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_sticker_auto_collect_log_created_at
+        ON sticker_auto_collect_log(created_at);
+    INSERT INTO sticker_auto_collect_log (sha256, source, group_id, created_at)
+    SELECT
+        s.sha256,
+        s.source,
+        CASE
+            WHEN s.scope LIKE 'group:%' THEN substr(s.scope, 7)
+            ELSE ''
+        END,
+        CAST(s.created_at AS REAL)
+    FROM stickers s
+    WHERE s.source IN ('auto_tool', 'auto_popular')
+      AND NOT EXISTS (
+          SELECT 1
+          FROM sticker_auto_collect_log l
+          WHERE l.sha256 = s.sha256
+            AND l.source = s.source
+            AND l.created_at = CAST(s.created_at AS REAL)
+      );
+    """,
 )
 
 _IMAGE_EXTS = frozenset({".gif", ".png", ".jpg", ".jpeg", ".webp"})
@@ -146,6 +177,23 @@ AUTO_STICKER_SOURCES: frozenset[str] = frozenset({"auto_tool", "auto_popular"})
 MANUAL_STICKER_SOURCES: frozenset[str] = frozenset(
     {"manual", "meme_pack", "qq_favorite"}
 )
+_DEFAULT_TIMEZONE_NAME = "Asia/Shanghai"
+
+
+def _resolve_tz(tz_name: str | None) -> ZoneInfo:
+    cleaned = (tz_name or "").strip() or _DEFAULT_TIMEZONE_NAME
+    try:
+        return ZoneInfo(cleaned)
+    except Exception:
+        return ZoneInfo(_DEFAULT_TIMEZONE_NAME)
+
+
+def _local_day_bounds(now_ts: float, tz: ZoneInfo) -> tuple[float, float]:
+    """Return ``[start_ts, next_day_start_ts)`` for the local calendar day."""
+    local_dt = datetime.fromtimestamp(float(now_ts), tz=tz)
+    start_dt = local_dt.replace(hour=0, minute=0, second=0, microsecond=0)
+    end_dt = start_dt + timedelta(days=1)
+    return start_dt.timestamp(), end_dt.timestamp()
 
 
 def _dumps_list(items: Sequence[str]) -> str:
@@ -898,17 +946,22 @@ class StickerStore:
         captioner: ImageCaptioner | None = None,
         embedding_client: EmbeddingClient | None = None,
         time_fn: Callable[[], float] = time.time,
+        timezone_name: str = _DEFAULT_TIMEZONE_NAME,
+        timezone_getter: Callable[[], str] | None = None,
     ) -> None:
         self._db = db
         self._config = config
         self._captioner = captioner
         self._embedding_client = embedding_client
         self._time_fn = time_fn
+        self._timezone_name = timezone_name
+        self._timezone_getter = timezone_getter
         self._reembed_task: asyncio.Task[tuple[int, int]] | None = None
         self._reembed_dirty: bool = False
         self._last_observed_model_tag: str | None = None
         self._prewarm_task: asyncio.Task[int] | None = None
         self._has_pinned_col: bool | None = None
+        self._has_auto_collect_log_table: bool | None = None
 
     async def close(self) -> None:
         """Cancel and await any running background sticker tasks."""
@@ -1170,6 +1223,56 @@ class StickerStore:
         """Apply SQLite migrations for the ``stickers`` table."""
         await self._db.migrate("stickers", _MIGRATIONS)
         self._has_pinned_col = True
+        self._has_auto_collect_log_table = True
+
+    def _resolve_timezone(self) -> ZoneInfo:
+        if self._timezone_getter is not None:
+            try:
+                return _resolve_tz(self._timezone_getter())
+            except Exception:
+                return _resolve_tz(self._timezone_name)
+        return _resolve_tz(self._timezone_name)
+
+    async def _has_auto_collect_log(self) -> bool:
+        """Return whether ``sticker_auto_collect_log`` exists (read-only safe)."""
+        if self._has_auto_collect_log_table is None:
+            try:
+                row = await self._db.fetchone(
+                    "SELECT 1 FROM sqlite_master "
+                    "WHERE type = 'table' AND name = 'sticker_auto_collect_log' LIMIT 1"
+                )
+                self._has_auto_collect_log_table = row is not None
+            except Exception:
+                self._has_auto_collect_log_table = False
+        return bool(self._has_auto_collect_log_table)
+
+    async def count_auto_collected_today(self, *, now: float | None = None) -> int:
+        """Count auto-collected stickers logged in the current local calendar day.
+
+        Reads from the append-only ``sticker_auto_collect_log`` table so manual
+        deletions or evictions never refund today's quota. On older read-only
+        replay databases lacking that table, gracefully falls back to counting
+        auto-sourced rows in ``stickers`` (or ``0``) without writing.
+        """
+        now_ts = float(now if now is not None else self._time_fn())
+        day_start, day_end = _local_day_bounds(now_ts, self._resolve_timezone())
+        if await self._has_auto_collect_log():
+            row = await self._db.fetchone(
+                "SELECT COUNT(*) AS cnt FROM sticker_auto_collect_log "
+                "WHERE created_at >= ? AND created_at < ?",
+                (day_start, day_end),
+            )
+            return int(row["cnt"] or 0) if row is not None else 0
+        try:
+            row = await self._db.fetchone(
+                "SELECT COUNT(*) AS cnt FROM stickers "
+                "WHERE source IN ('auto_tool', 'auto_popular') "
+                "AND created_at >= ? AND created_at < ?",
+                (day_start, day_end),
+            )
+            return int(row["cnt"] or 0) if row is not None else 0
+        except Exception:
+            return 0
 
     async def _select_cols(self) -> str:
         """Return SELECT columns compatible with older read-only replay DBs."""
@@ -1298,10 +1401,25 @@ class StickerStore:
         trusted: bool = False,
         enabled: bool = True,
         now: int | None = None,
+        group_id: str | None = None,
+        daily_limit: int | None = None,
     ) -> tuple[StickerRecord | None, str]:
         """Ingest image bytes with SHA-256 + static dHash dedup, VLM, and embedding."""
         if not raw_bytes:
             return None, "failed"
+        is_auto = source in AUTO_STICKER_SOURCES
+        eff_daily_limit = (
+            max(0, int(daily_limit))
+            if daily_limit is not None
+            else max(0, int(self._config.auto_collect_daily_limit))
+        )
+        ts_f = float(now if now is not None else self._time_fn())
+        ts = int(ts_f)
+        if is_auto and eff_daily_limit > 0:
+            used_today = await self.count_auto_collected_today(now=ts_f)
+            if used_today >= eff_daily_limit:
+                return None, "daily_limit_reached"
+
         digest = hashlib.sha256(raw_bytes).hexdigest()
         if await self._db.fetchone(
             "SELECT 1 FROM stickers WHERE sha256 = ? AND scope = ?", (digest, scope)
@@ -1354,47 +1472,71 @@ class StickerStore:
             if not desc and hint.strip():
                 desc = hint.strip()[:60]
 
-            file_path = self._config.storage_dir / f"{digest}{ext}"
-            await asyncio.to_thread(_write_file_atomic, file_path, raw_bytes)
             emb_blob, emb_model = await self._embed(
                 _join_retrieval_text(desc, tags, scenarios, ocr)
             )
-        ts = int(now if now is not None else self._time_fn())
-        res = await self._db.execute(
-            "INSERT OR IGNORE INTO stickers ("
-            "sha256, dhash, scope, enabled, pack_id, category, file_path, mime_type, "
-            "is_animated, source, qq_res_id, qq_md5, description, emotion_tags, "
-            "usage_scenarios, ocr_text, embedding, embedding_model, use_count, "
-            "last_used_at, created_at, updated_at"
-            ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,0,?,?)",
-            (
-                digest,
-                dhash,
-                scope,
-                int(bool(enabled)),
-                pack_id,
-                category,
-                str(file_path),
-                mime,
-                int(is_anim),
-                source,
-                qq_res_id,
-                qq_md5,
-                desc,
-                _dumps_list(tags),
-                _dumps_list(scenarios),
-                ocr,
-                emb_blob,
-                emb_model,
-                ts,
-                ts,
-            ),
-        )
-        if res.rowcount == 0 or res.lastrowid is None:
-            return None, "skipped"
+
+        file_path = self._config.storage_dir / f"{digest}{ext}"
+        inserted_id: int | None = None
+        async with self._db.transaction() as tx:
+            if is_auto and eff_daily_limit > 0:
+                day_start, day_end = _local_day_bounds(ts_f, self._resolve_timezone())
+                quota_row = await tx.fetchone(
+                    "SELECT COUNT(*) AS cnt FROM sticker_auto_collect_log "
+                    "WHERE created_at >= ? AND created_at < ?",
+                    (day_start, day_end),
+                )
+                used_in_tx = int(quota_row["cnt"] or 0) if quota_row is not None else 0
+                if used_in_tx >= eff_daily_limit:
+                    return None, "daily_limit_reached"
+
+            res = await tx.execute(
+                "INSERT OR IGNORE INTO stickers ("
+                "sha256, dhash, scope, enabled, pack_id, category, file_path, "
+                "mime_type, is_animated, source, qq_res_id, qq_md5, description, "
+                "emotion_tags, usage_scenarios, ocr_text, embedding, embedding_model, "
+                "use_count, last_used_at, created_at, updated_at"
+                ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,0,?,?)",
+                (
+                    digest,
+                    dhash,
+                    scope,
+                    int(bool(enabled)),
+                    pack_id,
+                    category,
+                    str(file_path),
+                    mime,
+                    int(is_anim),
+                    source,
+                    qq_res_id,
+                    qq_md5,
+                    desc,
+                    _dumps_list(tags),
+                    _dumps_list(scenarios),
+                    ocr,
+                    emb_blob,
+                    emb_model,
+                    ts,
+                    ts,
+                ),
+            )
+            if res.rowcount == 0 or res.lastrowid is None:
+                return None, "skipped"
+            inserted_id = int(res.lastrowid)
+            if is_auto:
+                log_gid = str(group_id or "").strip()
+                if not log_gid and scope.startswith("group:"):
+                    log_gid = scope[6:]
+                await tx.execute(
+                    "INSERT INTO sticker_auto_collect_log "
+                    "(sha256, source, group_id, created_at) VALUES (?, ?, ?, ?)",
+                    (digest, source, log_gid, ts_f),
+                )
+            await asyncio.to_thread(_write_file_atomic, file_path, raw_bytes)
+
         if source in MANUAL_STICKER_SOURCES:
             await self.unreject_candidate(digest)
-        return await self.get_sticker(int(res.lastrowid)), "added"
+        return await self.get_sticker(inserted_id), "added"
 
     async def _apply_sticker_patch_internal(
         self,

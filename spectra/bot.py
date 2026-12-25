@@ -2010,6 +2010,7 @@ class SpectraBot:
                     captioner=self._captioner,
                     embedding_client=self._embedding_client,
                     time_fn=self._wall_clock_fn,
+                    timezone_getter=lambda: self._config.session.timezone,
                 )
             await self._sticker_store.init()
             if self._sticker_collector is None:

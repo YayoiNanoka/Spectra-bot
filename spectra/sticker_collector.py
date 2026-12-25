@@ -30,6 +30,7 @@ from spectra.llm import ToolSpec
 from spectra.model_transport import get_current_trace_id, model_call_scope
 from spectra.stickers import (
     _FORMAT_MIME_EXT,
+    AUTO_STICKER_SOURCES,
     StickerRecord,
     StickerStore,
     _compute_dhash64,
@@ -55,6 +56,8 @@ class StickerCollectOutcome:
     sticker: StickerRecord | None = None
     sha256: str = ""
     evicted_ids: tuple[int, ...] = ()
+    daily_used: int | None = None
+    daily_limit: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -72,6 +75,10 @@ class StickerCollectOutcome:
             payload["description"] = self.sticker.description
         if self.evicted_ids:
             payload["evicted_ids"] = list(self.evicted_ids)
+        if self.daily_used is not None:
+            payload["daily_used"] = self.daily_used
+        if self.daily_limit is not None:
+            payload["daily_limit"] = self.daily_limit
         return payload
 
 
@@ -198,6 +205,30 @@ class StickerCollector:
             )
             self._last_collect_ts.pop(oldest_key, None)
 
+    async def _check_daily_limit(self, now_ts: float) -> tuple[bool, int, int]:
+        """Return ``(reached, used_today, daily_limit)`` for shared quota."""
+        limit = max(0, int(self.config.auto_collect_daily_limit))
+        if limit <= 0:
+            return False, 0, 0
+        used = await self._store.count_auto_collected_today(now=now_ts)
+        return used >= limit, used, limit
+
+    @staticmethod
+    def _build_daily_limit_outcome(
+        used: int,
+        limit: int,
+        *,
+        sha256: str = "",
+    ) -> StickerCollectOutcome:
+        return StickerCollectOutcome(
+            ok=False,
+            status="daily_limit_reached",
+            reason=f"今日自动新增表情包已达上限（{used}/{limit}），今天不再新增",
+            sha256=sha256,
+            daily_used=used,
+            daily_limit=limit,
+        )
+
     async def _validate_bytes_and_dedup(
         self,
         raw_bytes: bytes,
@@ -284,6 +315,19 @@ class StickerCollector:
             )
 
         now_ts = int(now if now is not None else self._time_fn())
+        if source in AUTO_STICKER_SOURCES:
+            reached, used, limit = await self._check_daily_limit(float(now_ts))
+            if reached:
+                logger.info(
+                    "Sticker auto-collect blocked by daily_limit_reached "
+                    "(track=%s, group=%s, used=%d, limit=%d)",
+                    source,
+                    group_id or "",
+                    used,
+                    limit,
+                )
+                return self._build_daily_limit_outcome(used, limit)
+
         scope = self._resolve_scope(group_id)
         err, digest, dhash = await self._validate_bytes_and_dedup(
             raw_bytes, scope=scope, now_ts=now_ts
@@ -299,6 +343,7 @@ class StickerCollector:
         enabled = not bool(self.config.auto_collect_require_review)
         hint_parts = [p.strip() for p in (caption, ocr_text, hint) if p and p.strip()]
         merged_hint = " / ".join(dict.fromkeys(hint_parts))
+        daily_limit = max(0, int(self.config.auto_collect_daily_limit))
         rec, status = await self._store.add_sticker_bytes(
             raw_bytes,
             scope=scope,
@@ -309,7 +354,21 @@ class StickerCollector:
             trusted=False,
             enabled=enabled,
             now=now_ts,
+            group_id=group_id,
+            daily_limit=daily_limit,
         )
+        if status == "daily_limit_reached":
+            used_now = await self._store.count_auto_collected_today(now=float(now_ts))
+            logger.info(
+                "Sticker auto-collect blocked by daily_limit_reached "
+                "(atomic_recheck, track=%s, group=%s, sha256=%s, used=%d, limit=%d)",
+                source,
+                group_id or "",
+                digest[:12],
+                used_now,
+                daily_limit,
+            )
+            return self._build_daily_limit_outcome(used_now, daily_limit, sha256=digest)
         if status == "rejected":
             await self._store.record_rejected_candidate(
                 digest,
@@ -446,6 +505,16 @@ class StickerCollector:
         scope_key = (
             f"group:{group_id}" if group_id is not None else f"private:{user_id}"
         )
+        reached, used, limit = await self._check_daily_limit(now_f)
+        if reached:
+            logger.info(
+                "Sticker auto-collect blocked by daily_limit_reached "
+                "(track=auto_tool, scope=%s, used=%d, limit=%d)",
+                scope_key,
+                used,
+                limit,
+            )
+            return self._build_daily_limit_outcome(used, limit)
         if self._check_cooldown("tool", scope_key, now_f):
             return StickerCollectOutcome(
                 ok=False, status="cooldown", reason="刚刚才收藏过表情包，先冷静一会儿"
@@ -558,6 +627,17 @@ class StickerCollector:
             return StickerCollectOutcome(ok=False, status="inflight", sha256=digest)
         self._inflight_shas.add(digest)
         try:
+            reached, used, limit = await self._check_daily_limit(now_f)
+            if reached:
+                logger.info(
+                    "Sticker auto-collect blocked by daily_limit_reached "
+                    "(track=auto_popular, group=%s, sha256=%s, used=%d, limit=%d)",
+                    gid,
+                    digest[:12],
+                    used,
+                    limit,
+                )
+                return self._build_daily_limit_outcome(used, limit, sha256=digest)
             if self._check_cooldown("popular", f"group:{gid}", now_f):
                 return StickerCollectOutcome(ok=False, status="cooldown", sha256=digest)
 
@@ -654,7 +734,8 @@ class StickerCollector:
                     ocr_text=eff_ocr,
                     now=now_ts,
                 )
-            await self._store.mark_observation_promoted(gid, digest, now=now_ts)
+            if outcome.status != "daily_limit_reached":
+                await self._store.mark_observation_promoted(gid, digest, now=now_ts)
             if outcome.ok:
                 self._mark_cooldown("popular", f"group:{gid}", now_f)
             return outcome
