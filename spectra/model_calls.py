@@ -69,6 +69,7 @@ PROTECTED_BACKGROUND_SCENES: frozenset[str] = frozenset(
         "diary_session",
         "diary_summary",
         "jev_diary",
+        "jev_sticker_collect",
         "signature",
         "profile_observe",
         "profile_synthesis",
@@ -92,6 +93,7 @@ BACKGROUND_TRACE_PREFIXES: tuple[str, ...] = (
     "profile:",
     "memory:",
     "sticker_ai:",
+    "sticker_collect:",
 )
 _LEGACY_DIARY_WINDOW_SEC = 600.0
 _CAPTURED_CALL_IDS_VAR: ContextVar[list[int] | None] = ContextVar(
@@ -752,9 +754,16 @@ class ModelCallStore:
                 params.append(val.strip())
         if background_only:
             like_clauses = " OR ".join(
-                f"trace_id LIKE '{prefix}%'" for prefix in BACKGROUND_TRACE_PREFIXES
+                r"trace_id LIKE ? ESCAPE '\'" for _ in BACKGROUND_TRACE_PREFIXES
             )
             clauses.append(f"(trace_id IS NULL OR trace_id = '' OR {like_clauses})")
+            for prefix in BACKGROUND_TRACE_PREFIXES:
+                escaped = (
+                    prefix.replace("\\", "\\\\")
+                    .replace("%", "\\%")
+                    .replace("_", "\\_")
+                )
+                params.append(f"{escaped}%")
         if errors_only:
             clauses.append("status != 'ok'")
         if before_id is not None:

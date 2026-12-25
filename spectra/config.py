@@ -3522,9 +3522,82 @@ class StickerConfig(BaseModel):
         description="单次从 NapCat 拉取 QQ 收藏表情的最大数量（1~500）。",
     )
     allow_collect_tool: bool = Field(
+        default=True,
+        title="启用主动心动收藏表情工具",
+        description=(
+            "是否向对话模型暴露 collect_sticker 工具，"
+            "允许 Bot 主动收藏戳中笑点或贴合人设的表情包。"
+        ),
+    )
+    auto_collect_popular_enabled: bool = Field(
+        default=True,
+        title="启用群聊高频共识自动收藏",
+        description=(
+            "开启后，群聊中多人或多次重复出现的表情包将在触发门槛后"
+            "由 Jev 轻量审核并自动收藏。"
+        ),
+    )
+    auto_collect_popular_min_speakers: int = Field(
+        default=2,
+        ge=1,
+        le=50,
+        title="高频收藏不同发言人门槛",
+        description="同一张表情在群内被至少多少位不同群友发送后触发收藏审核（≥1）。",
+    )
+    auto_collect_popular_min_count: int = Field(
+        default=3,
+        ge=1,
+        le=100,
+        title="高频收藏总出现次数门槛",
+        description="同一张表情在群内累计出现至少多少次后触发收藏审核（≥1）。",
+    )
+    auto_collect_allow_meme: bool = Field(
         default=False,
-        title="启用收集表情工具接口（预留）",
-        description="是否向对话模型暴露预留的 collect_sticker 工具接口（默认关闭）。",
+        title="自动收藏允许梗图（meme）",
+        description=(
+            "默认仅收藏 sticker 类别表情包；开启后允许一并收藏视觉分类为 meme 的梗图。"
+        ),
+    )
+    auto_collect_require_review: bool = Field(
+        default=False,
+        title="自动收藏入库需人工审核",
+        description=(
+            "默认关闭（收藏后立即启用，不喜欢在 WebUI 删除即永久拉黑）；"
+            "开启后入库先置为禁用待审。"
+        ),
+    )
+    auto_collect_scope: Literal["global", "group"] = Field(
+        default="global",
+        title="自动收藏归属范围",
+        description="自动收藏的表情默认进入全局库（global，全群通用），也可切换为仅当前群可见（group）。",
+    )
+    auto_collect_max_bytes: int = Field(
+        default=3 * 1024 * 1024,
+        ge=1024,
+        le=20 * 1024 * 1024,
+        title="自动收藏单图大小上限（字节）",
+        description="自动收藏允许的单张图片最大字节数，默认 3 MiB。",
+    )
+    max_auto_stickers: int = Field(
+        default=100,
+        ge=1,
+        le=5000,
+        title="自动收藏池容量上限",
+        description="自动收藏表情包（未锁定）的最大保留数量，超出后按活跃分确定性淘汰旧图。",
+    )
+    auto_collect_evict_grace_days: int = Field(
+        default=7,
+        ge=0,
+        le=365,
+        title="自动收藏淘汰宽限期（天）",
+        description="新自动收藏的表情在该天数内免受自动淘汰保护，默认 7 天。",
+    )
+    auto_collect_cooldown_seconds: int = Field(
+        default=300,
+        ge=0,
+        le=86400,
+        title="自动收藏冷却时间（秒）",
+        description="主动收集与高频收集的冷却节流间隔秒数，0 表示不限冷却。",
     )
     dhash_hamming_threshold: int = Field(
         default=6,
@@ -4883,6 +4956,17 @@ HOT_RELOAD_STICKERS_FIELDS: frozenset[str] = frozenset(
         "prompt_nudge_enabled",
         "prompt_nudge_cooldown_turns",
         "prompt_nudge_probability",
+        "allow_collect_tool",
+        "auto_collect_popular_enabled",
+        "auto_collect_popular_min_speakers",
+        "auto_collect_popular_min_count",
+        "auto_collect_allow_meme",
+        "auto_collect_require_review",
+        "auto_collect_scope",
+        "auto_collect_max_bytes",
+        "max_auto_stickers",
+        "auto_collect_evict_grace_days",
+        "auto_collect_cooldown_seconds",
     }
 )
 HOT_RELOAD_LLM_FIELDS: frozenset[str] = frozenset(

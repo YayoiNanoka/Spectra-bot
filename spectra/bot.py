@@ -123,6 +123,7 @@ from spectra.sessions import (
     format_director_dynamic_reminder,
 )
 from spectra.signature import SignatureManager, build_set_signature_tool
+from spectra.sticker_collector import StickerCollector
 from spectra.stickers import (
     StickerRecord,
     StickerStore,
@@ -145,7 +146,7 @@ from spectra.usage import (
     is_global_usage_scene,
     normalize_usage_session_key,
 )
-from spectra.vision import ImageCaptioner
+from spectra.vision import ImageCaptioner, resolve_media_cache_dir
 from spectra.wd_tagger import WdTaggerEngine
 from spectra.web_search import (
     WebSearchContext,
@@ -1123,6 +1124,7 @@ class SpectraBot:
         self._kb_distiller: KBWebDistiller | None = None
         self._persona_store = persona_store
         self._sticker_store = sticker_store
+        self._sticker_collector: StickerCollector | None = None
         self._poke_manager = poke_manager
         self._proactive_scheduler = proactive_scheduler
         self._diary_store = diary_store
@@ -1458,6 +1460,33 @@ class SpectraBot:
     def sticker_store(self) -> StickerStore | None:
         """Return the active :class:`StickerStore`, if initialized."""
         return self._sticker_store
+
+    @property
+    def sticker_collector(self) -> StickerCollector | None:
+        """Return the active :class:`StickerCollector`, if initialized."""
+        return self._sticker_collector
+
+    async def _get_active_persona_style_hint(
+        self, group_id: str | None, user_id: str
+    ) -> str:
+        """Return a short persona name/style summary for sticker collect evaluation."""
+        if self._persona_store is None:
+            return ""
+        try:
+            eff = await self._persona_store.resolve_effective_persona(
+                group_id=group_id,
+                user_id=user_id,
+                default_persona_id=self._config.session.default_persona_id,
+            )
+            name = (getattr(eff, "name", "") or "").strip()
+            desc = (getattr(eff, "description", "") or "").strip()
+            prompt = (getattr(eff, "system_prompt", "") or "").strip()
+            parts = [p for p in (name, desc) if p]
+            if parts:
+                return " - ".join(parts)[:240]
+            return prompt[:240]
+        except Exception:
+            return ""
 
     @property
     def poke_manager(self) -> PokeManager | None:
@@ -1949,6 +1978,20 @@ class SpectraBot:
                     time_fn=self._wall_clock_fn,
                 )
             await self._sticker_store.init()
+            if self._sticker_collector is None:
+                media_cache_dir = getattr(
+                    self._captioner, "_media_cache_dir", None
+                ) or resolve_media_cache_dir(self._db.db_path)
+                self._sticker_collector = StickerCollector(
+                    self._sticker_store,
+                    db=self._db,
+                    config_getter=lambda: self._config.stickers,
+                    jev_client_getter=lambda: self._jev_client,
+                    media_cache_dir=media_cache_dir,
+                    message_store=self._message_store,
+                    persona_style_getter=self._get_active_persona_style_hint,
+                    time_fn=self._wall_clock_fn,
+                )
             if (
                 not self._disable_background_schedulers
                 and self._config.stickers.enabled
@@ -3520,6 +3563,7 @@ class SpectraBot:
         sticker_nudge = False
         turns_since_last_sticker: int | None = None
         poke_sent_targets: list[str] = []
+        collected_stickers: list[dict[str, Any]] = []
         reply_db_id: int | None = None
         skip_reason: str | None = None
         stale_check_payload: dict[str, Any] | None = None
@@ -3861,11 +3905,14 @@ class SpectraBot:
                 self._config.stickers.enabled
                 and self._config.stickers.allow_collect_tool
                 and self._sticker_store is not None
+                and self._sticker_collector is not None
             ):
                 collect_tool = build_collect_sticker_tool(
                     self._sticker_store,
                     group_id=decision.group_id,
                     user_id=decision.user_id,
+                    collector=self._sticker_collector,
+                    on_result=collected_stickers.append,
                 )
                 turn_tools = _merge_tools(turn_tools, (collect_tool,))
             if (
@@ -5196,6 +5243,7 @@ class SpectraBot:
                                 for r in resolved_stickers
                                 if r.id in failed_sticker_ids
                             ],
+                            "stickers_collected": collected_stickers,
                             "poke_sent_targets": poke_sent_targets,
                             "trimmed_tail": trimmed_tail,
                             "shadow_tail_question": shadow_tail_question,
@@ -5692,19 +5740,28 @@ class SpectraBot:
                     state.max_deadline = None
 
                     wait_context: str | None = None
+                    fresh_observe_ids: set[int]
                     if state.held_batch:
                         self._cancel_director_wait_timer(group_id, clear_held=False)
                         held = state.held_batch
                         state.held_batch = ()
+                        held_ids = {int(m.db_id) for m in held}
+                        fresh_observe_ids = {
+                            int(m.db_id)
+                            for m in incoming
+                            if int(m.db_id) not in held_ids
+                        }
                         batch = _merge_director_batches(held, incoming)
                         wait_context = "resumed"
                     else:
                         batch = incoming
+                        fresh_observe_ids = {int(m.db_id) for m in incoming}
                 elif state.wait_timeout_due and state.held_batch:
                     batch = state.held_batch
                     state.held_batch = ()
                     state.wait_timeout_due = False
                     wait_context = "timeout"
+                    fresh_observe_ids = set()
                 else:
                     return
 
@@ -5721,6 +5778,14 @@ class SpectraBot:
                     if not kept_batch:
                         continue
                     batch = tuple(kept_batch)
+                    if fresh_observe_ids:
+                        observe_batch = tuple(
+                            m for m in batch if int(m.db_id) in fresh_observe_ids
+                        )
+                        if observe_batch:
+                            self._schedule_inbound_sticker_observations(
+                                group_id, observe_batch
+                            )
                     async with self.get_session_lock(f"group:{group_id}"):
                         should_hold = await self._process_director_batch(
                             group_id,
@@ -5741,6 +5806,81 @@ class SpectraBot:
             if not self._director_queues.get(group_id):
                 self._director_queues.pop(group_id, None)
             self._cleanup_director_state_if_idle(group_id)
+
+    def _schedule_inbound_sticker_observations(
+        self,
+        group_id: str,
+        batch: tuple[InboundMessage, ...],
+    ) -> None:
+        """Fire-and-forget Track 2 social-consensus observation for group stickers."""
+        if (
+            self._closed
+            or self._sticker_collector is None
+            or self._message_store is None
+            or not batch
+            or not self._config.stickers.enabled
+            or not self._config.stickers.auto_collect_popular_enabled
+        ):
+            return
+        gid = str(group_id or "").strip()
+        if not gid or not self._config.access.is_session_allowed(f"group:{gid}"):
+            return
+
+        async def _observe() -> None:
+            if self._sticker_collector is None or self._message_store is None:
+                return
+            try:
+                rows_by_id = await self._message_store.get_messages_by_ids(
+                    [int(m.db_id) for m in batch]
+                )
+                candidate_uids = list(
+                    dict.fromkeys(
+                        str(m.user_id or "").strip()
+                        for m in batch
+                        if str(m.user_id or "").strip()
+                    )
+                )
+                bot_flags: dict[str, bool] = {}
+                if candidate_uids and self._memory_store is not None:
+                    bot_flags = await self._memory_store.get_user_bot_flags(
+                        candidate_uids
+                    )
+                for msg in batch:
+                    uid = str(msg.user_id or "").strip()
+                    sid = str(msg.self_id or "").strip()
+                    if not uid or (sid and uid == sid) or bot_flags.get(uid, False):
+                        continue
+                    row = rows_by_id.get(int(msg.db_id))
+                    if row is None or getattr(row, "recalled", False):
+                        continue
+                    for item in getattr(row, "media", None) or ():
+                        if not isinstance(item, Mapping):
+                            continue
+                        sha = str(item.get("sha256") or "").strip().lower()
+                        if len(sha) != 64:
+                            continue
+                        await self._sticker_collector.observe_inbound_sticker(
+                            group_id=gid,
+                            speaker_id=uid,
+                            sha256=sha,
+                            kind=str(item.get("kind") or ""),
+                            category=str(item.get("category") or ""),
+                            caption=str(item.get("caption") or ""),
+                            ocr_text=str(item.get("ocr_text") or ""),
+                            now=int(msg.timestamp) if msg.timestamp else None,
+                        )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug(
+                    "Background sticker observation failed (group=%s): %s",
+                    gid,
+                    exc,
+                )
+
+        task = asyncio.create_task(_observe(), name=f"spectra-sticker-observe-{gid}")
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
 
     async def _wait_and_refresh_batch_vision(
         self,

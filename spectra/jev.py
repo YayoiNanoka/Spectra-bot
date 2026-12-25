@@ -74,6 +74,7 @@ _JEV_OPERATION_SCENES: dict[str, str] = {
     "evaluate_continuity": "jev_continuity",
     "rerank_memories": "jev_rerank",
     "select_sticker": "jev_sticker",
+    "evaluate_sticker_collect": "jev_sticker_collect",
     "evaluate_diary_worth": "jev_diary",
     "still_fits": "jev_still_fits",
     "post_draft": "jev_post_draft",
@@ -578,6 +579,17 @@ _STICKER_RECENT_MSG_MAX_CHARS = 120
 _STICKER_RECENT_MSG_LIMIT = 6
 _STICKER_REPLY_MAX_CHARS = 300
 _STICKER_QUERY_MAX_CHARS = 80
+
+
+@dataclass(slots=True, frozen=True)
+class JevStickerCollectResult:
+    """Outcome of a single-shot Jev ``noul`` check for auto-collecting a sticker."""
+
+    should_collect: bool
+    probability: float | None = None
+    model: str = ""
+    input_tokens: int = 0
+    degraded: bool = False
 
 
 def _degraded_sticker_select() -> JevStickerSelectResult:
@@ -1445,6 +1457,94 @@ class JevClient:
         return JevStickerSelectResult(
             selected_index=selected_idx,
             selected_key=chosen_key,
+            probability=prob,
+            model=normalized.model,
+            input_tokens=normalized.input_tokens,
+            degraded=False,
+        )
+
+    async def evaluate_sticker_collect(
+        self,
+        *,
+        caption: str,
+        ocr_text: str = "",
+        category: str = "sticker",
+        persona_style: str = "",
+        speaker_count: int = 1,
+        seen_count: int = 1,
+        threshold: float = 0.55,
+        debug_out: dict[str, Any] | None = None,
+    ) -> JevStickerCollectResult:
+        """Judge via pure-text Jev ``noul`` whether a group sticker is worth saving.
+
+        Fails closed (``should_collect=False, degraded=True``) whenever Jev is
+        unconfigured or degraded so spam is never collected blindly.
+        """
+        cap = (caption or "").strip()
+        ocr = (ocr_text or "").strip()
+        if not self.is_configured or (not cap and not ocr):
+            return JevStickerCollectResult(should_collect=False, degraded=True)
+
+        state: dict[str, Any] = {
+            "category": (category or "sticker").strip(),
+            "caption": cap,
+            "ocr_text": ocr,
+            "speaker_count": max(1, int(speaker_count)),
+            "seen_count": max(1, int(seen_count)),
+        }
+        if persona_style and persona_style.strip():
+            state["persona_style"] = persona_style.strip()[:300]
+
+        questions = {
+            "collect": {
+                "type": "noul",
+                "instructions": (
+                    "判断这张在群聊中多次出现的表情包是否值得被 Bot 自动收藏"
+                    "进常用表情库。优先收藏情绪清晰、有趣/实用、能自然用于"
+                    "日常聊天回应且符合角色调性的通用表情包；拒绝无意义截图、"
+                    "广告水印、低俗擦边、纯文字文档、特定人名隐私或几乎无法"
+                    "复用的图片。"
+                ),
+                "criteria": {
+                    "true": (
+                        "画面和情绪鲜明、好玩或实用，适合 Bot 日常在群聊中复用回应，"
+                        "且与角色风格不违和。"
+                    ),
+                    "false": (
+                        "普通截图/照片、广告或水印严重、低俗/不适内容、含义模糊、"
+                        "仅针对特定人名或无法在日常对话中复用。"
+                    ),
+                },
+            }
+        }
+        try:
+            normalized = await self._post_decision(
+                state=state,
+                questions=questions,
+                operation="evaluate_sticker_collect",
+                debug_out=debug_out,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning(
+                "Jev evaluate_sticker_collect failed (%s); failing closed.",
+                exc,
+            )
+            return JevStickerCollectResult(should_collect=False, degraded=True)
+
+        if normalized is None or "collect" not in normalized.answers:
+            return JevStickerCollectResult(should_collect=False, degraded=True)
+
+        prob = _parse_predicate_answer(
+            normalized.answers["collect"],
+            protocol=self._profile.protocol,
+        )
+        if prob is None:
+            return JevStickerCollectResult(should_collect=False, degraded=True)
+
+        return JevStickerCollectResult(
+            should_collect=prob >= threshold,
             probability=prob,
             model=normalized.model,
             input_tokens=normalized.input_tokens,

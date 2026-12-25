@@ -1197,6 +1197,7 @@ async def test_bot_wires_web_search_tools_deduplicates_and_manages_lifecycle(
                 "tavily_extract_web_page",
                 "web_search_tavily",
                 "send_poke",
+                "collect_sticker",
                 "read_diary",
                 "set_signature",
                 "recall_memory",

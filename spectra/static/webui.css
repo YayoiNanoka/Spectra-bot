@@ -2308,6 +2308,10 @@ details.nested-collapsible[open] > .nested-summary .collapse-chevron {
   width: 170px;
 }
 
+.sticker-source-select {
+  width: 150px;
+}
+
 .sticker-search-input,
 .sticker-pack-input {
   flex: 1;
@@ -2375,6 +2379,20 @@ details.nested-collapsible[open] > .nested-summary .collapse-chevron {
 
 .sticker-card.is-disabled {
   opacity: 0.56;
+}
+
+.sticker-card.is-pinned {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
+}
+
+.sticker-source-badge.is-auto {
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  color: var(--accent);
+}
+
+.sticker-pin-btn.is-pinned {
+  border-color: var(--accent);
+  color: var(--accent);
 }
 
 .sticker-grid.is-batch-mode .sticker-card {

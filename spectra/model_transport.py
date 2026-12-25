@@ -313,6 +313,11 @@ def get_current_session_key() -> str | None:
     return _SESSION_KEY_VAR.get()
 
 
+def get_current_trace_id() -> str | None:
+    """Return the active ``trace_id`` bound in :func:`model_call_scope`, if any."""
+    return _TRACE_ID_VAR.get()
+
+
 def set_global_model_call_observer(
     cb: ModelCallObserver | None,
 ) -> ModelCallObserver | None:

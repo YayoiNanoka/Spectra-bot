@@ -72,6 +72,7 @@ _JEV_SCENES: frozenset[str] = frozenset(
         "jev_continuity",
         "jev_rerank",
         "jev_sticker",
+        "jev_sticker_collect",
         "jev_diary",
         "jev_still_fits",
         "jev_post_draft",
