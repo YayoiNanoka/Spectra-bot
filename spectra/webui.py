@@ -4629,7 +4629,7 @@ def create_webui_app(
                     await client.complete(
                         [{"role": "user", "content": "Reply with OK"}],
                         effort="default",
-                        reasoning_effort_override="none",
+                        reasoning_effort_override="none" if is_anthropic else "",
                         tools=[dummy_tool],
                         max_tokens=tools_max_tokens,
                         scene="preset_test",

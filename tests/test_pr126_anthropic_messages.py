@@ -867,3 +867,142 @@ async def test_webui_model_presets_api_format_crud_and_two_step_test(
         assert hint_data["ok"] is True
         assert hint_data["tools_ok"] is False
         assert "Anthropic 原生" in hint_data["tools_hint"]
+        # P1-1: OpenAI preset step 2 passes "" (not "none") to avoid 400 on
+        # OpenAI-compatible gateways that reject reasoning_effort="none".
+        openai_step2_kwargs = mock_complete_fail_tools.await_args_list[1].kwargs
+        assert openai_step2_kwargs["reasoning_effort_override"] == ""
+
+
+@pytest.mark.asyncio
+async def test_anthropic_duplicate_or_empty_tool_use_ids_roundtrip() -> None:
+    """P1-2: Synthesized unique IDs are written back to raw_blocks for replay."""
+    seen_bodies: list[dict[str, Any]] = []
+    turn = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal turn
+        turn += 1
+        body = json.loads(request.content.decode("utf-8"))
+        seen_bodies.append(body)
+        if turn == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "model": "claude-relay",
+                    "content": [
+                        {"type": "tool_use", "id": "", "name": "ping", "input": {}},
+                        {
+                            "type": "tool_use",
+                            "id": "dup_id",
+                            "name": "ping",
+                            "input": {},
+                        },
+                        {
+                            "type": "tool_use",
+                            "id": "dup_id",
+                            "name": "ping",
+                            "input": {},
+                        },
+                    ],
+                    "stop_reason": "tool_use",
+                    "usage": {"input_tokens": 10, "output_tokens": 10},
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "model": "claude-relay",
+                "content": [{"type": "text", "text": "all 3 done"}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 20, "output_tokens": 5},
+            },
+        )
+
+    mock_http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    transport = ModelHttpTransport(http_client=mock_http)
+    cfg = LLMConfig(
+        base_url="https://relay.example.com/v1",
+        api_key="sk-test",
+        model="claude-relay",
+        api_format="anthropic",
+        max_retries=1,
+    )
+    client = LLMClient(cfg, http_transport=transport)
+    tool = ToolSpec(name="ping", description="p", parameters={}, handler=lambda: "ok")
+    try:
+        res = await client.run_tool_loop(
+            [{"role": "user", "content": "ping thrice"}],
+            tools=[tool],
+        )
+    finally:
+        await client.close()
+        await mock_http.aclose()
+
+    assert res.content == "all 3 done"
+    assert len(seen_bodies) == 2
+    assistant_tool_ids = [
+        b["id"]
+        for b in seen_bodies[1]["messages"][1]["content"]
+        if b["type"] == "tool_use"
+    ]
+    user_result_ids = [
+        b["tool_use_id"]
+        for b in seen_bodies[1]["messages"][2]["content"]
+        if b["type"] == "tool_result"
+    ]
+    assert len(assistant_tool_ids) == 3
+    assert len(set(assistant_tool_ids)) == 3
+    assert assistant_tool_ids == user_result_ids
+
+
+@pytest.mark.asyncio
+async def test_anthropic_400_temperature_only_fallback() -> None:
+    """P1-3: default_effort='' with temperature=0.7 strips temperature on 400."""
+    bodies: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        bodies.append(body)
+        if "temperature" in body:
+            return httpx.Response(
+                400,
+                json={
+                    "type": "error",
+                    "error": {
+                        "type": "invalid_request_error",
+                        "message": (
+                            "temperature may not be set when thinking is enabled"
+                        ),
+                    },
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "model": "claude-relay",
+                "content": [{"type": "text", "text": "OK"}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 10, "output_tokens": 2},
+            },
+        )
+
+    mock_http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    transport = ModelHttpTransport(http_client=mock_http)
+    cfg = LLMConfig(
+        base_url="https://relay.example.com/v1",
+        api_key="sk-test",
+        model="claude-relay",
+        api_format="anthropic",
+        default_effort="",
+        default_temperature=0.7,
+        max_retries=1,
+    )
+    client = LLMClient(cfg, http_transport=transport)
+    try:
+        r1 = await client.complete([{"role": "user", "content": "hi"}])
+        assert r1.content == "OK"
+        assert bodies[0].get("temperature") == 0.7
+        assert "temperature" not in bodies[1]
+    finally:
+        await client.close()
+        await mock_http.aclose()

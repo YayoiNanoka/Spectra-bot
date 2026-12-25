@@ -709,6 +709,7 @@ def parse_anthropic_response(
                         tc_id = candidate
                         break
             seen_ids.add(tc_id)
+            block["id"] = tc_id
             tc_name = str(block.get("name") or "")
             raw_input = block.get("input")
             if isinstance(raw_input, Mapping):

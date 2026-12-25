@@ -967,15 +967,37 @@ class LLMClient:
                         usage_extractor=parse_anthropic_usage,
                         secrets=secrets,
                     )
-                    if (
+                    has_thinking_param = any(
+                        k in payload
+                        for k in (
+                            "thinking",
+                            "output_config",
+                            "reasoning_effort",
+                            "reasoning",
+                        )
+                    )
+                    should_strip_thinking = (
                         not tr.ok
                         and not self._anthropic_thinking_unsupported
-                        and ("thinking" in payload or "output_config" in payload)
-                        and is_thinking_unsupported_error(tr.http_status, tr.error_body)
-                    ):
+                        and (
+                            (
+                                has_thinking_param
+                                and is_thinking_unsupported_error(
+                                    tr.http_status, tr.error_body
+                                )
+                            )
+                            or (
+                                not has_thinking_param
+                                and "temperature" in payload
+                                and tr.http_status == 400
+                                and "temperature" in (tr.error_body or "").lower()
+                            )
+                        )
+                    )
+                    if should_strip_thinking:
                         logger.warning(
-                            "Anthropic endpoint rejected thinking parameters "
-                            "(model=%r, status=400); retrying once without thinking.",
+                            "Anthropic endpoint rejected thinking/temperature params "
+                            "(model=%r, status=400); retrying once without them.",
                             model,
                         )
                         self._anthropic_thinking_unsupported = True

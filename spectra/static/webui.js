@@ -15355,6 +15355,46 @@ function createTraceStage(title, badgeText, open, buildBodyFn) {
 function formatMessageContentText(content) {
   if (content == null) return "";
   if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    const parts = [];
+    let handledAll = content.length > 0;
+    for (const item of content) {
+      if (typeof item === "string") {
+        if (item) parts.push(item);
+      } else if (item && typeof item === "object") {
+        const t = item.type;
+        if (t === "text" && typeof item.text === "string") {
+          parts.push(item.text);
+        } else if (t === "thinking") {
+          const th = typeof item.thinking === "string" ? item.thinking : "";
+          parts.push(th ? `[thinking]\n${th}` : "[thinking]");
+        } else if (t === "redacted_thinking") {
+          parts.push("[redacted_thinking]");
+        } else if (t === "tool_use") {
+          const inp =
+            typeof item.input === "string"
+              ? item.input
+              : JSON.stringify(item.input ?? {});
+          parts.push(`[tool_use ${item.name || "tool"}] ${inp}`);
+        } else if (t === "tool_result") {
+          const body =
+            typeof item.content === "string"
+              ? item.content
+              : formatMessageContentText(item.content);
+          parts.push(`[tool_result ${item.tool_use_id || ""}] ${body}`.trim());
+        } else if (t === "image" || t === "image_url") {
+          parts.push("[image]");
+        } else {
+          handledAll = false;
+          break;
+        }
+      } else {
+        handledAll = false;
+        break;
+      }
+    }
+    if (handledAll) return parts.join("\n\n");
+  }
   try {
     return JSON.stringify(content, null, 2);
   } catch {
@@ -15908,7 +15948,18 @@ function renderModelCallInspector(call, { wide = false } = {}) {
       ["Endpoint", [call.provider_host, call.endpoint_path].filter(Boolean).join("") || "—"],
       ["Model / Protocol", `${call.model || "—"} (${call.protocol ? formatEnumLabel(call.protocol) : "—"})`],
       ["Temperature / MaxTokens", `${reqObj?.temperature ?? "—"} / ${reqObj?.max_tokens ?? reqObj?.max_completion_tokens ?? "—"}`],
-      ["ReasoningEffort / Format", `${reqObj?.reasoning_effort ?? reqObj?.reasoning?.effort ?? "—"} / ${rfText}`],
+      [
+        "ReasoningEffort / Format",
+        `${
+          reqObj?.reasoning_effort ??
+          reqObj?.reasoning?.effort ??
+          (reqObj?.thinking && typeof reqObj.thinking === "object"
+            ? reqObj.thinking.type === "enabled"
+              ? `thinking:enabled(${reqObj.thinking.budget_tokens ?? ""})`
+              : `thinking:${reqObj.thinking.type || "unknown"}`
+            : "—")
+        } / ${rfText}`,
+      ],
       ["输入 / 缓存命中", `${inp} / ${cached} (${hitPct})`],
       ["输出 / 思考 / 耗时", `${call.output_tokens ?? 0} / ${call.reasoning_tokens ?? 0} / ${formatLatencyShort(call.latency_ms) || "0ms"}`],
     ])
