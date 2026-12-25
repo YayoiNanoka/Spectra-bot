@@ -3126,19 +3126,72 @@ class MemoryStore:
             jrg_sql += " ORDER BY updated_at DESC LIMIT ?"
             jrg_params.append(norm_limit)
             jrg_rows = await self._db.fetchall(jrg_sql, tuple(jrg_params))
-            jargon = [
-                {
-                    "id": int(r["id"]),
-                    "group_id": str(r["scope"]),
-                    "term": str(r["name"]),
-                    "meaning": str(r["card"]),
-                    "basis": str(r["basis"]),
-                    "confidence": 1.0 if r["verified_at"] is not None else 0.0,
-                    "evidence_count": 1,
-                    "updated_at": int(r["updated_at"]),
-                }
-                for r in jrg_rows
-            ]
+
+            ev_stats: dict[int, tuple[int, int]] = {}
+            if jrg_rows and await self._table_exists("kb_evidence"):
+                entity_ids = [int(r["id"]) for r in jrg_rows]
+                placeholders = ",".join("?" for _ in entity_ids)
+                if await self._table_exists("kb_alias"):
+                    ev_sql = (
+                        "SELECT e.id AS entity_id, "
+                        "COUNT(DISTINCT ev.id) AS evidence_count, "
+                        "COUNT(DISTINCT CASE WHEN ev.user_id != '' "
+                        "THEN ev.user_id END) AS distinct_speakers "
+                        "FROM kb_entity e "
+                        "LEFT JOIN kb_alias a ON a.entity_id = e.id "
+                        "JOIN kb_evidence ev "
+                        "  ON (ev.term_norm = a.alias_norm "
+                        "      OR ev.term_norm = LOWER(TRIM(e.name))) "
+                        " AND (ev.group_id = e.scope OR e.scope = 'global') "
+                        " AND ev.kind NOT IN ('veto', 'shadow') "
+                        f"WHERE e.id IN ({placeholders}) "
+                        "GROUP BY e.id"
+                    )
+                else:
+                    ev_sql = (
+                        "SELECT e.id AS entity_id, "
+                        "COUNT(DISTINCT ev.id) AS evidence_count, "
+                        "COUNT(DISTINCT CASE WHEN ev.user_id != '' "
+                        "THEN ev.user_id END) AS distinct_speakers "
+                        "FROM kb_entity e "
+                        "JOIN kb_evidence ev "
+                        "  ON ev.term_norm = LOWER(TRIM(e.name)) "
+                        " AND (ev.group_id = e.scope OR e.scope = 'global') "
+                        " AND ev.kind NOT IN ('veto', 'shadow') "
+                        f"WHERE e.id IN ({placeholders}) "
+                        "GROUP BY e.id"
+                    )
+                ev_rows = await self._db.fetchall(ev_sql, tuple(entity_ids))
+                for er in ev_rows:
+                    ev_stats[int(er["entity_id"])] = (
+                        int(er["evidence_count"] or 0),
+                        int(er["distinct_speakers"] or 0),
+                    )
+
+            jargon = []
+            for r in jrg_rows:
+                eid = int(r["id"])
+                ev_cnt, spk_cnt = ev_stats.get(eid, (0, 0))
+                verified_at = (
+                    int(r["verified_at"]) if r["verified_at"] is not None else None
+                )
+                verified = verified_at is not None
+                jargon.append(
+                    {
+                        "id": eid,
+                        "group_id": str(r["scope"]),
+                        "term": str(r["name"]),
+                        "meaning": str(r["card"]),
+                        "basis": str(r["basis"]),
+                        "verified": verified,
+                        "verified_at": verified_at,
+                        "confidence": 1.0 if verified else 0.0,
+                        "evidence_count": ev_cnt,
+                        "distinct_speakers": spk_cnt,
+                        "source": "kb",
+                        "updated_at": int(r["updated_at"]),
+                    }
+                )
 
         # 4. user_profiles (or group-scoped human speakers when group_id is provided)
         users: list[dict[str, Any]] = []

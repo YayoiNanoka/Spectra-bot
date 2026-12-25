@@ -175,6 +175,55 @@ export function splitStickerTags(raw) {
   );
 }
 
+export function buildStickerImageUrl(
+  stickerId,
+  { preview = false, imageV = "" } = {}
+) {
+  const base = `/api/stickers/${encodeURIComponent(String(stickerId))}/image`;
+  const params = new URLSearchParams();
+  if (preview) params.set("preview", "1");
+  const ver = String(imageV || "").trim();
+  if (ver) params.set("v", ver);
+  const qs = params.toString();
+  return qs ? `${base}?${qs}` : base;
+}
+
+const JARGON_KB_BASIS_LABELS = {
+  usage: "群内复用",
+  anchor: "原话锚点",
+  web: "联网查证",
+  manual: "手动录入",
+};
+
+export function formatJargonBadges(item) {
+  const j = item || {};
+  const isKb = j.source === "kb" || typeof j.verified === "boolean";
+  if (isKb) {
+    const badges = [
+      j.verified
+        ? { text: "已核实", cls: "persona-badge badge-success" }
+        : { text: "候选中", cls: "pill" },
+    ];
+    const basisKey = String(j.basis || "").trim().toLowerCase();
+    if (basisKey && Object.prototype.hasOwnProperty.call(JARGON_KB_BASIS_LABELS, basisKey)) {
+      badges.push({ text: JARGON_KB_BASIS_LABELS[basisKey], cls: "pill" });
+    }
+    const evCount = Math.max(0, Number(j.evidence_count ?? 0) || 0);
+    const speakers = Math.max(0, Number(j.distinct_speakers ?? 0) || 0);
+    const evText =
+      speakers > 0 ? `证据 ×${evCount} · ${speakers} 人提及` : `证据 ×${evCount}`;
+    badges.push({ text: evText, cls: "pill mono" });
+    return badges;
+  }
+  return [
+    {
+      text: `置信度 ${Math.round(Number(j.confidence || 0) * 100)}%`,
+      cls: "pill mono",
+    },
+    { text: `证据 ×${j.evidence_count ?? 1}`, cls: "pill mono" },
+  ];
+}
+
 export function localizeValidationError(err) {
   const rawMsg = String(err?.msg ?? "").trim();
   const errType = String(err?.type ?? "");
@@ -958,6 +1007,7 @@ const state = {
     path: "",
   },
   stickers: [],
+  stickersLoaded: false,
   stickerCategories: [],
   stickerCategory: "",
   stickerSearch: "",
@@ -969,13 +1019,23 @@ const state = {
   stickerModal: null, // { id, saving }
   stickerImageCache: new Map(),
   stickerImageInflight: new Map(),
+  stickerImageAbortController: null,
+  stickerRenderedCount: 0,
+  stickerLoadMoreObserver: null,
+  stickerBatchMode: false,
+  stickerSelectedIds: new Set(),
   diaries: [],
+  diariesLoaded: false,
+  diariesReqSeq: 0,
   diaryCanGenerate: false,
   selectedDiaryDate: "",
   selectedDiaryDetail: null,
   selectedDiarySessions: [],
+  diaryDetailCache: new Map(),
+  diaryDetailReqSeq: 0,
   diaryGenerating: false,
   overviewData: null,
+  overviewLoaded: false,
   usageWindow: "today", // "today" | "7d" | "30d" | "all"
   usageKind: "all", // "all" | "llm" | "vision" | "embedding" | "jev" | "director"
   usageAgent: "all", // "all" | 8 standard agents
@@ -985,6 +1045,7 @@ const state = {
   usageChartMode: "tokens", // "tokens" | "cache" | "requests"
   usageExpandedAgents: new Set(),
   usageData: null,
+  usageLoaded: false,
   usageLoading: false,
   usageReqSeq: 0,
   napcatStatus: null,
@@ -1004,6 +1065,7 @@ const state = {
   dryRunPending: false,
   memoriesSubTab: "items", // "items" | "groups" | "jargon" | "users"
   memoriesData: null,
+  memoriesLoaded: false,
   memoriesReqSeq: 0,
   memoriesFilterTimer: null,
   memoriesGroupOnlyProfiled: true,
@@ -1369,6 +1431,13 @@ function initElements() {
     stickerCategoryFilter: document.getElementById("sticker-category-filter"),
     stickerSearchInput: document.getElementById("sticker-search-input"),
     stickerIncludeDisabled: document.getElementById("sticker-include-disabled"),
+    btnStickerBatchMode: document.getElementById("btn-sticker-batch-mode"),
+    stickerBatchBar: document.getElementById("sticker-batch-bar"),
+    stickerBatchCount: document.getElementById("sticker-batch-count"),
+    btnStickerSelectAll: document.getElementById("btn-sticker-select-all"),
+    btnStickerDeselectAll: document.getElementById("btn-sticker-deselect-all"),
+    btnStickerBatchDelete: document.getElementById("btn-sticker-batch-delete"),
+    btnStickerBatchCancel: document.getElementById("btn-sticker-batch-cancel"),
     stickerPackDir: document.getElementById("sticker-pack-dir"),
     btnStickerImport: document.getElementById("btn-sticker-import"),
     btnStickerSyncQq: document.getElementById("btn-sticker-sync-qq"),
@@ -1377,6 +1446,8 @@ function initElements() {
     stickerImportPct: document.getElementById("sticker-import-pct"),
     stickerImportBar: document.getElementById("sticker-import-bar"),
     stickerGrid: document.getElementById("sticker-grid"),
+    stickerLoadMoreWrap: document.getElementById("sticker-load-more-wrap"),
+    btnStickerLoadMore: document.getElementById("btn-sticker-load-more"),
     stickerModal: document.getElementById("sticker-modal"),
     stickerModalPreview: document.getElementById("sticker-modal-preview"),
     stickerModalTitle: document.getElementById("sticker-modal-title"),
@@ -1522,9 +1593,19 @@ function setAuthToken(token) {
     clearAvatarCache();
     clearMediaCache();
     clearStickerImageCache();
+    clearPageSwrCaches();
     revokeNapcatQrBlob();
     closeChatMediaLightbox();
   }
+}
+
+function clearPageSwrCaches() {
+  state.diaryDetailCache.clear();
+  state.diariesLoaded = false;
+  state.stickersLoaded = false;
+  state.memoriesLoaded = false;
+  state.usageLoaded = false;
+  state.overviewLoaded = false;
 }
 
 function stopAllPolling() {
@@ -3412,10 +3493,11 @@ async function loadPageData(
     forceConfig = false,
     prefetchedChatsRes = null,
     prefetchedDryRunRes = null,
+    prefetchedRes = null,
   } = {}
 ) {
   if (page === "overview") {
-    return loadOverview();
+    return loadOverview({ prefetchedRes });
   }
   if (page === "settings") {
     if (forceConfig || !state.schemaConfigLoaded || !state.schema) {
@@ -3478,13 +3560,13 @@ async function loadPageData(
     return loadPersonas();
   }
   if (page === "stickers") {
-    return loadStickers();
+    return loadStickers({ prefetchedRes });
   }
   if (page === "diaries") {
-    return loadDiaries();
+    return loadDiaries("", { prefetchedRes });
   }
   if (page === "memories") {
-    return loadMemories();
+    return loadMemories({ prefetchedRes });
   }
   if (page === "logs") {
     const res = await refreshActiveLogsView();
@@ -3494,7 +3576,7 @@ async function loadPageData(
     return res;
   }
   if (page === "usage") {
-    return loadUsage();
+    return loadUsage({ prefetchedRes });
   }
   if (page === "model-calls") {
     return loadModelCallsPage({ reset: true });
@@ -3533,12 +3615,18 @@ function switchPage(targetPage, { updateHash = true, replaceHash = false } = {})
     if (state.chatReplayRunId) {
       state.chatReplayRunId = null;
       state.chatReplayRunMeta = null;
+      if (typeof clearPageSwrCaches === "function") {
+        clearPageSwrCaches();
+      }
       resetChatroomStateForModeSwitch();
       syncChatReplayBannerDom();
     }
   }
   if (prevPage === "stickers" && nextPage !== "stickers") {
     stopStickerPolling();
+    if (typeof releasePendingStickerImages === "function") {
+      releasePendingStickerImages();
+    }
   }
   if (prevPage === "logs" && nextPage !== "logs") {
     stopLogsPolling();
@@ -4494,6 +4582,8 @@ function scheduleStickerPolling() {
 }
 
 const STICKER_IMAGE_CACHE_MAX_SIZE = 256;
+const STICKER_RENDER_BATCH_SIZE = 36;
+const STICKER_BATCH_DELETE_CHUNK_SIZE = 200;
 
 function clearStickerImageCache() {
   for (const objUrl of state.stickerImageCache.values()) {
@@ -4503,36 +4593,83 @@ function clearStickerImageCache() {
   state.stickerImageInflight.clear();
 }
 
-function bindStickerImageSrc(imgEl, stickerId) {
-  const url = `/api/stickers/${encodeURIComponent(String(stickerId))}/image`;
+function revokeStickerImageCacheById(stickerId) {
+  const prefix = `${stickerId}:`;
+  for (const [key, objUrl] of Array.from(state.stickerImageCache.entries())) {
+    if (key === stickerId || String(key).startsWith(prefix)) {
+      URL.revokeObjectURL(objUrl);
+      state.stickerImageCache.delete(key);
+    }
+  }
+}
+
+function releasePendingStickerImages() {
+  if (state.stickerImageAbortController) {
+    try {
+      state.stickerImageAbortController.abort();
+    } catch {
+      // ignore abort errors
+    }
+    state.stickerImageAbortController = null;
+  }
+  state.stickerImageInflight.clear();
+  if (state.stickerLoadMoreObserver) {
+    try {
+      state.stickerLoadMoreObserver.disconnect();
+    } catch {
+      // ignore observer errors
+    }
+    state.stickerLoadMoreObserver = null;
+  }
+  if (els.stickerGrid && typeof els.stickerGrid.querySelectorAll === "function") {
+    for (const img of els.stickerGrid.querySelectorAll("img.sticker-thumb")) {
+      if (!img.complete || img.naturalWidth === 0) {
+        img.dataset.stickerId = "";
+        img.dataset.stickerCacheKey = "";
+        img.removeAttribute("src");
+      }
+    }
+  }
+}
+
+function bindStickerImageSrc(
+  imgEl,
+  stickerId,
+  { preview = true, imageV = "", signal = null } = {}
+) {
+  const url = buildStickerImageUrl(stickerId, { preview, imageV });
+  const cacheKey = `${stickerId}:${preview ? "p" : "o"}:${imageV || ""}`;
   const token = getAuthToken();
   imgEl.dataset.stickerId = String(stickerId);
+  imgEl.dataset.stickerCacheKey = cacheKey;
   if (!token) {
     imgEl.src = url;
     return;
   }
-  const cached = state.stickerImageCache.get(stickerId);
+  const cached = state.stickerImageCache.get(cacheKey);
   if (cached) {
-    state.stickerImageCache.delete(stickerId);
-    state.stickerImageCache.set(stickerId, cached);
+    state.stickerImageCache.delete(cacheKey);
+    state.stickerImageCache.set(cacheKey, cached);
     imgEl.src = cached;
     return;
   }
-  let inflight = state.stickerImageInflight.get(stickerId);
+  let inflight = state.stickerImageInflight.get(cacheKey);
   if (!inflight) {
     const authSnapshot = token;
-    inflight = fetch(url, { headers: { Authorization: `Bearer ${authSnapshot}` } })
+    const fetchOpts = { headers: { Authorization: `Bearer ${authSnapshot}` } };
+    if (signal) fetchOpts.signal = signal;
+    inflight = fetch(url, fetchOpts)
       .then((resp) => (resp.ok ? resp.blob() : null))
       .then((blob) => {
         if (!blob || getAuthToken() !== authSnapshot) return null;
-        const existing = state.stickerImageCache.get(stickerId);
+        const existing = state.stickerImageCache.get(cacheKey);
         if (existing) {
-          state.stickerImageCache.delete(stickerId);
-          state.stickerImageCache.set(stickerId, existing);
+          state.stickerImageCache.delete(cacheKey);
+          state.stickerImageCache.set(cacheKey, existing);
           return existing;
         }
         const objUrl = URL.createObjectURL(blob);
-        state.stickerImageCache.set(stickerId, objUrl);
+        state.stickerImageCache.set(cacheKey, objUrl);
         while (state.stickerImageCache.size > STICKER_IMAGE_CACHE_MAX_SIZE) {
           const oldestKey = state.stickerImageCache.keys().next().value;
           const oldestUrl = state.stickerImageCache.get(oldestKey);
@@ -4543,14 +4680,14 @@ function bindStickerImageSrc(imgEl, stickerId) {
       })
       .catch(() => null)
       .finally(() => {
-        if (state.stickerImageInflight.get(stickerId) === inflight) {
-          state.stickerImageInflight.delete(stickerId);
+        if (state.stickerImageInflight.get(cacheKey) === inflight) {
+          state.stickerImageInflight.delete(cacheKey);
         }
       });
-    state.stickerImageInflight.set(stickerId, inflight);
+    state.stickerImageInflight.set(cacheKey, inflight);
   }
   inflight.then((objUrl) => {
-    if (!objUrl || imgEl.dataset.stickerId !== String(stickerId)) return;
+    if (!objUrl || imgEl.dataset.stickerCacheKey !== cacheKey) return;
     imgEl.src = objUrl;
   });
 }
@@ -4599,125 +4736,318 @@ function renderStickerCategories() {
   els.stickerCategoryFilter.value = state.stickerCategories.includes(prev) ? prev : "";
 }
 
-function renderStickersView() {
-  if (!els.stickerGrid) return;
-  renderStickerCategories();
-  renderStickerImportJob();
-
+function updateStickerCountBadge() {
   const total = state.stickers.length;
   const enabledCount = state.stickers.filter((s) => s.enabled).length;
   if (els.stickerCountBadge) {
     els.stickerCountBadge.textContent = `共 ${total} 张 · 已启用 ${enabledCount} 张`;
   }
+}
 
+function syncStickerBatchBarDom() {
+  const validIds = new Set(state.stickers.map((s) => s.id));
+  for (const id of Array.from(state.stickerSelectedIds)) {
+    if (!validIds.has(id)) state.stickerSelectedIds.delete(id);
+  }
+  const selectedCount = state.stickerSelectedIds.size;
+  if (els.stickerGrid) {
+    els.stickerGrid.classList.toggle("is-batch-mode", state.stickerBatchMode);
+  }
+  if (els.btnStickerBatchMode) {
+    els.btnStickerBatchMode.textContent = state.stickerBatchMode
+      ? "退出批量管理"
+      : "批量管理";
+    els.btnStickerBatchMode.classList.toggle("active", state.stickerBatchMode);
+  }
+  if (els.stickerBatchBar) {
+    els.stickerBatchBar.classList.toggle("hidden", !state.stickerBatchMode);
+  }
+  if (els.stickerBatchCount) {
+    els.stickerBatchCount.textContent = `已选 ${selectedCount} 张`;
+  }
+  if (els.btnStickerBatchDelete) {
+    els.btnStickerBatchDelete.disabled = selectedCount === 0;
+  }
+}
+
+function setStickerBatchMode(enabled) {
+  state.stickerBatchMode = Boolean(enabled);
+  if (!state.stickerBatchMode) {
+    state.stickerSelectedIds.clear();
+    if (els.stickerGrid && typeof els.stickerGrid.querySelectorAll === "function") {
+      for (const card of els.stickerGrid.querySelectorAll(".sticker-card.is-selected")) {
+        card.classList.remove("is-selected");
+      }
+    }
+  }
+  syncStickerBatchBarDom();
+}
+
+function toggleStickerSelected(stickerId, cardEl = null) {
+  if (state.stickerSelectedIds.has(stickerId)) {
+    state.stickerSelectedIds.delete(stickerId);
+  } else {
+    state.stickerSelectedIds.add(stickerId);
+  }
+  const selected = state.stickerSelectedIds.has(stickerId);
+  const targetCard =
+    cardEl ||
+    els.stickerGrid?.querySelector(
+      `.sticker-card[data-sticker-id="${String(stickerId)}"]`
+    );
+  if (targetCard) {
+    targetCard.classList.toggle("is-selected", selected);
+  }
+  syncStickerBatchBarDom();
+}
+
+function syncStickerLoadMoreDom() {
+  const remaining = Math.max(0, state.stickers.length - state.stickerRenderedCount);
+  if (els.stickerLoadMoreWrap) {
+    els.stickerLoadMoreWrap.classList.toggle("hidden", remaining === 0);
+  }
+  if (els.btnStickerLoadMore && remaining > 0) {
+    els.btnStickerLoadMore.textContent = `加载更多（剩余 ${remaining} 张）`;
+  }
+  if (remaining === 0 && state.stickerLoadMoreObserver) {
+    try {
+      state.stickerLoadMoreObserver.disconnect();
+    } catch {
+      // ignore
+    }
+    state.stickerLoadMoreObserver = null;
+  }
+}
+
+function buildStickerCard(item, { imageSignal = null } = {}) {
+  const card = document.createElement("article");
+  const isSelected = state.stickerSelectedIds.has(item.id);
+  card.className = `sticker-card${item.enabled ? "" : " is-disabled"}${
+    isSelected ? " is-selected" : ""
+  }`;
+  card.dataset.stickerId = String(item.id);
+
+  const selectBadge = document.createElement("span");
+  selectBadge.className = "sticker-select-badge";
+  selectBadge.textContent = "✓";
+  selectBadge.setAttribute("aria-hidden", "true");
+  card.appendChild(selectBadge);
+
+  card.addEventListener("click", (ev) => {
+    if (!state.stickerBatchMode) return;
+    if (ev.target && typeof ev.target.closest === "function" && ev.target.closest("button")) {
+      return;
+    }
+    toggleStickerSelected(item.id, card);
+  });
+
+  const thumbWrap = document.createElement("div");
+  thumbWrap.className = "sticker-thumb-wrap";
+  const img = document.createElement("img");
+  img.className = "sticker-thumb";
+  img.loading = "lazy";
+  img.alt = item.description || `表情包 #${item.id}`;
+  bindStickerImageSrc(img, item.id, {
+    preview: true,
+    imageV: item.image_v || "",
+    signal: imageSignal,
+  });
+  thumbWrap.appendChild(img);
+
+  const metaRow = document.createElement("div");
+  metaRow.className = "sticker-meta-row";
+  const catPill = document.createElement("span");
+  catPill.className = "persona-badge";
+  catPill.textContent = item.category || "未分类";
+  const vecPill = document.createElement("span");
+  vecPill.className = item.has_embedding
+    ? "persona-badge persona-badge-default"
+    : "persona-badge persona-badge-warning";
+  vecPill.textContent = item.has_embedding ? "已向量化" : "仅词法";
+  metaRow.append(catPill, vecPill);
+
+  const desc = document.createElement("p");
+  desc.className = "sticker-desc";
+  desc.textContent = item.description || "（暂无描述）";
+  desc.title = item.description || "";
+
+  card.append(thumbWrap, metaRow, desc);
+
+  if (item.ocr_text) {
+    const ocr = document.createElement("div");
+    ocr.className = "sticker-ocr";
+    ocr.textContent = `配字：${item.ocr_text}`;
+    card.appendChild(ocr);
+  }
+
+  if (Array.isArray(item.emotion_tags) && item.emotion_tags.length > 0) {
+    const chips = document.createElement("div");
+    chips.className = "sticker-chips";
+    for (const tag of item.emotion_tags) {
+      const chip = document.createElement("span");
+      chip.className = "sticker-chip";
+      chip.textContent = tag;
+      chips.appendChild(chip);
+    }
+    card.appendChild(chips);
+  }
+
+  const foot = document.createElement("div");
+  foot.className = "sticker-foot";
+  const count = document.createElement("span");
+  count.className = "sticker-use-count";
+  count.textContent = `使用 ${item.use_count || 0} 次`;
+
+  const actions = document.createElement("div");
+  actions.className = "sticker-actions";
+
+  const toggleBtn = document.createElement("button");
+  toggleBtn.type = "button";
+  toggleBtn.className = "btn btn-secondary btn-sm";
+  toggleBtn.dataset.stickerAction = "toggle";
+  toggleBtn.textContent = item.enabled ? "禁用" : "启用";
+  toggleBtn.addEventListener("click", () => {
+    void handleToggleStickerEnabled(item);
+  });
+
+  const editBtn = document.createElement("button");
+  editBtn.type = "button";
+  editBtn.className = "btn btn-secondary btn-sm";
+  editBtn.dataset.stickerAction = "edit";
+  editBtn.textContent = "编辑";
+  editBtn.addEventListener("click", () => {
+    openStickerModal(item);
+  });
+
+  const delBtn = document.createElement("button");
+  delBtn.type = "button";
+  delBtn.className = "btn btn-danger-ghost btn-sm";
+  delBtn.dataset.stickerAction = "delete";
+  delBtn.textContent = "删除";
+  delBtn.addEventListener("click", () => {
+    void handleDeleteSticker(item);
+  });
+
+  actions.append(toggleBtn, editBtn, delBtn);
+  foot.append(count, actions);
+  card.appendChild(foot);
+  return card;
+}
+
+function appendMoreStickers() {
+  if (!els.stickerGrid) return;
+  const total = state.stickers.length;
+  if (state.stickerRenderedCount >= total) {
+    syncStickerLoadMoreDom();
+    return;
+  }
+  const nextEnd = Math.min(total, state.stickerRenderedCount + STICKER_RENDER_BATCH_SIZE);
+  const signal = state.stickerImageAbortController?.signal || null;
+  const frag = document.createDocumentFragment();
+  for (let i = state.stickerRenderedCount; i < nextEnd; i += 1) {
+    frag.appendChild(buildStickerCard(state.stickers[i], { imageSignal: signal }));
+  }
+  els.stickerGrid.appendChild(frag);
+  state.stickerRenderedCount = nextEnd;
+  syncStickerLoadMoreDom();
+}
+
+function setupStickerLoadMoreObserver() {
+  if (state.stickerLoadMoreObserver) {
+    try {
+      state.stickerLoadMoreObserver.disconnect();
+    } catch {
+      // ignore
+    }
+    state.stickerLoadMoreObserver = null;
+  }
+  if (
+    typeof IntersectionObserver === "undefined" ||
+    !els.stickerLoadMoreWrap ||
+    state.stickerRenderedCount >= state.stickers.length
+  ) {
+    return;
+  }
+  const observer = new IntersectionObserver(
+    (entries) => {
+      if (state.activePage !== "stickers") return;
+      if (entries.some((e) => e.isIntersecting)) {
+        appendMoreStickers();
+      }
+    },
+    { rootMargin: "240px 0px" }
+  );
+  observer.observe(els.stickerLoadMoreWrap);
+  state.stickerLoadMoreObserver = observer;
+}
+
+function renderStickersView({ keepRenderedCount = false } = {}) {
+  if (!els.stickerGrid) return;
+  renderStickerCategories();
+  renderStickerImportJob();
+  updateStickerCountBadge();
+  syncStickerBatchBarDom();
+
+  releasePendingStickerImages();
+  const total = state.stickers.length;
   els.stickerGrid.textContent = "";
   if (total === 0) {
+    state.stickerRenderedCount = 0;
     const empty = document.createElement("div");
     empty.className = "empty-search";
     empty.textContent = "暂无符合条件的表情包，可在上方输入表情包目录导入或同步 QQ 收藏。";
     els.stickerGrid.appendChild(empty);
+    syncStickerLoadMoreDom();
     return;
   }
 
-  for (const item of state.stickers) {
-    const card = document.createElement("article");
-    card.className = `sticker-card${item.enabled ? "" : " is-disabled"}`;
-
-    const thumbWrap = document.createElement("div");
-    thumbWrap.className = "sticker-thumb-wrap";
-    const img = document.createElement("img");
-    img.className = "sticker-thumb";
-    img.loading = "lazy";
-    img.alt = item.description || `表情包 #${item.id}`;
-    bindStickerImageSrc(img, item.id);
-    thumbWrap.appendChild(img);
-
-    const metaRow = document.createElement("div");
-    metaRow.className = "sticker-meta-row";
-    const catPill = document.createElement("span");
-    catPill.className = "persona-badge";
-    catPill.textContent = item.category || "未分类";
-    const vecPill = document.createElement("span");
-    vecPill.className = item.has_embedding
-      ? "persona-badge persona-badge-default"
-      : "persona-badge persona-badge-warning";
-    vecPill.textContent = item.has_embedding ? "已向量化" : "仅词法";
-    metaRow.append(catPill, vecPill);
-
-    const desc = document.createElement("p");
-    desc.className = "sticker-desc";
-    desc.textContent = item.description || "（暂无描述）";
-    desc.title = item.description || "";
-
-    card.append(thumbWrap, metaRow, desc);
-
-    if (item.ocr_text) {
-      const ocr = document.createElement("div");
-      ocr.className = "sticker-ocr";
-      ocr.textContent = `配字：${item.ocr_text}`;
-      card.appendChild(ocr);
-    }
-
-    if (Array.isArray(item.emotion_tags) && item.emotion_tags.length > 0) {
-      const chips = document.createElement("div");
-      chips.className = "sticker-chips";
-      for (const tag of item.emotion_tags) {
-        const chip = document.createElement("span");
-        chip.className = "sticker-chip";
-        chip.textContent = tag;
-        chips.appendChild(chip);
-      }
-      card.appendChild(chips);
-    }
-
-    const foot = document.createElement("div");
-    foot.className = "sticker-foot";
-    const count = document.createElement("span");
-    count.className = "sticker-use-count";
-    count.textContent = `使用 ${item.use_count || 0} 次`;
-
-    const actions = document.createElement("div");
-    actions.className = "sticker-actions";
-
-    const toggleBtn = document.createElement("button");
-    toggleBtn.type = "button";
-    toggleBtn.className = "btn btn-secondary btn-sm";
-    toggleBtn.textContent = item.enabled ? "禁用" : "启用";
-    toggleBtn.addEventListener("click", () => {
-      void handleToggleStickerEnabled(item);
-    });
-
-    const editBtn = document.createElement("button");
-    editBtn.type = "button";
-    editBtn.className = "btn btn-secondary btn-sm";
-    editBtn.textContent = "编辑";
-    editBtn.addEventListener("click", () => {
-      openStickerModal(item);
-    });
-
-    const delBtn = document.createElement("button");
-    delBtn.type = "button";
-    delBtn.className = "btn btn-danger-ghost btn-sm";
-    delBtn.textContent = "删除";
-    delBtn.addEventListener("click", () => {
-      void handleDeleteSticker(item);
-    });
-
-    actions.append(toggleBtn, editBtn, delBtn);
-    foot.append(count, actions);
-    card.appendChild(foot);
-    els.stickerGrid.appendChild(card);
+  state.stickerImageAbortController =
+    typeof AbortController !== "undefined" ? new AbortController() : null;
+  const signal = state.stickerImageAbortController?.signal || null;
+  const targetCount = keepRenderedCount
+    ? Math.min(total, Math.max(STICKER_RENDER_BATCH_SIZE, state.stickerRenderedCount))
+    : Math.min(total, STICKER_RENDER_BATCH_SIZE);
+  const frag = document.createDocumentFragment();
+  for (let i = 0; i < targetCount; i += 1) {
+    frag.appendChild(buildStickerCard(state.stickers[i], { imageSignal: signal }));
   }
+  els.stickerGrid.appendChild(frag);
+  state.stickerRenderedCount = targetCount;
+  syncStickerLoadMoreDom();
+  setupStickerLoadMoreObserver();
 }
 
-async function loadStickers({ silent = false } = {}) {
+async function loadStickers({ silent = false, prefetchedRes = null } = {}) {
   const params = new URLSearchParams();
   if (state.stickerCategory) params.set("category", state.stickerCategory);
   if (state.stickerSearch) params.set("q", state.stickerSearch);
   params.set("include_disabled", state.stickerIncludeDisabled ? "true" : "false");
 
+  if (!state.stickersLoaded && state.stickers.length === 0 && els.stickerGrid && !prefetchedRes) {
+    els.stickerGrid.textContent = "";
+    const loading = document.createElement("div");
+    loading.className = "loading-state";
+    loading.textContent = "正在加载表情包图库...";
+    els.stickerGrid.appendChild(loading);
+  } else if (state.stickersLoaded && state.stickers.length > 0 && els.stickerGrid) {
+    // Re-attach any pending images that were released when navigating away
+    const released = els.stickerGrid.querySelectorAll(
+      "img.sticker-thumb:not([src])"
+    );
+    if (released && released.length > 0) {
+      renderStickersView({ keepRenderedCount: true });
+    }
+  }
+
   try {
-    const res = await apiFetch(`/api/stickers?${params.toString()}`);
+    let res;
+    if (prefetchedRes && !prefetchedRes.__error) {
+      res = prefetchedRes;
+    } else if (prefetchedRes && prefetchedRes.__error) {
+      throw prefetchedRes.__error;
+    } else {
+      res = await apiFetch(`/api/stickers?${params.toString()}`);
+    }
     if (res.status === 401) {
       stopStickerPolling();
       openAuthModal(getAuthToken() ? "令牌无效或已过期，请重试。" : "");
@@ -4728,6 +5058,7 @@ async function loadStickers({ silent = false } = {}) {
       return false;
     }
     state.stickers = Array.isArray(res.data.stickers) ? res.data.stickers : [];
+    state.stickersLoaded = true;
     state.stickerCategories = Array.isArray(res.data.categories)
       ? res.data.categories
       : [];
@@ -4774,7 +5105,10 @@ function openStickerModal(sticker) {
   if (!els.stickerModal) return;
   state.stickerModal = { id: sticker.id, saving: false };
   els.stickerModalTitle.textContent = `编辑表情包 #${sticker.id}`;
-  bindStickerImageSrc(els.stickerModalPreview, sticker.id);
+  bindStickerImageSrc(els.stickerModalPreview, sticker.id, {
+    preview: false,
+    imageV: sticker.image_v || "",
+  });
   els.stickerFieldDesc.value = sticker.description || "";
   els.stickerFieldCategory.value = sticker.category || "";
   els.stickerFieldOcr.value = sticker.ocr_text || "";
@@ -4823,7 +5157,30 @@ async function handleSaveSticker() {
       return;
     }
     closeStickerModal();
-    await loadStickers();
+    const updated = res.data?.sticker;
+    if (updated && typeof updated.id === "number") {
+      const idx = state.stickers.findIndex((s) => s.id === updated.id);
+      if (idx >= 0) {
+        state.stickers[idx] = updated;
+      }
+      if (updated.category && !state.stickerCategories.includes(updated.category)) {
+        state.stickerCategories = [...state.stickerCategories, updated.category].sort();
+        renderStickerCategories();
+      }
+      const existingCard = els.stickerGrid?.querySelector(
+        `.sticker-card[data-sticker-id="${String(updated.id)}"]`
+      );
+      if (existingCard && typeof existingCard.replaceWith === "function") {
+        existingCard.replaceWith(
+          buildStickerCard(updated, {
+            imageSignal: state.stickerImageAbortController?.signal || null,
+          })
+        );
+      }
+      updateStickerCountBadge();
+    } else {
+      await loadStickers({ silent: true });
+    }
     showToast("已保存描述并重算向量", "success");
   } catch (err) {
     setStickerModalError(
@@ -4837,49 +5194,241 @@ async function handleSaveSticker() {
 }
 
 async function handleToggleStickerEnabled(sticker) {
-  const nextEnabled = !sticker.enabled;
-  const res = await apiFetch(
-    `/api/stickers/${encodeURIComponent(String(sticker.id))}`,
-    {
-      method: "PUT",
-      body: JSON.stringify({ enabled: nextEnabled }),
-    }
+  const prevEnabled = Boolean(sticker.enabled);
+  const nextEnabled = !prevEnabled;
+  const prevStickers = state.stickers.slice();
+  const prevRenderedCount = state.stickerRenderedCount;
+
+  // Optimistic in-place update
+  sticker.enabled = nextEnabled;
+  const card = els.stickerGrid?.querySelector(
+    `.sticker-card[data-sticker-id="${String(sticker.id)}"]`
   );
-  if (res.status === 401) {
-    openAuthModal("需要身份验证。");
-    return;
+  if (!state.stickerIncludeDisabled && !nextEnabled) {
+    state.stickers = state.stickers.filter((s) => s.id !== sticker.id);
+    if (card) {
+      card.remove();
+      state.stickerRenderedCount = Math.max(0, state.stickerRenderedCount - 1);
+    }
+    if (state.stickers.length === 0) {
+      renderStickersView();
+    } else if (state.stickerRenderedCount === 0) {
+      appendMoreStickers();
+    }
+  } else if (card) {
+    card.classList.toggle("is-disabled", !nextEnabled);
+    const toggleBtn = card.querySelector('[data-sticker-action="toggle"]');
+    if (toggleBtn) toggleBtn.textContent = nextEnabled ? "禁用" : "启用";
   }
-  if (!res.ok) {
-    showToast(res.data?.detail || "更新表情包状态失败。", "danger");
-    return;
+  updateStickerCountBadge();
+  syncStickerLoadMoreDom();
+
+  const rollback = () => {
+    sticker.enabled = prevEnabled;
+    state.stickers = prevStickers;
+    state.stickerRenderedCount = prevRenderedCount;
+    const curCard = els.stickerGrid?.querySelector(
+      `.sticker-card[data-sticker-id="${String(sticker.id)}"]`
+    );
+    if (curCard) {
+      curCard.classList.toggle("is-disabled", !prevEnabled);
+      const toggleBtn = curCard.querySelector('[data-sticker-action="toggle"]');
+      if (toggleBtn) toggleBtn.textContent = prevEnabled ? "禁用" : "启用";
+      updateStickerCountBadge();
+    } else {
+      renderStickersView({ keepRenderedCount: true });
+    }
+  };
+
+  try {
+    const res = await apiFetch(
+      `/api/stickers/${encodeURIComponent(String(sticker.id))}`,
+      {
+        method: "PUT",
+        body: JSON.stringify({ enabled: nextEnabled }),
+      }
+    );
+    if (res.status === 401) {
+      rollback();
+      openAuthModal("需要身份验证。");
+      return;
+    }
+    if (!res.ok) {
+      rollback();
+      showToast(res.data?.detail || "更新表情包状态失败。", "danger");
+      return;
+    }
+    if (res.data?.sticker) {
+      const idx = state.stickers.findIndex((s) => s.id === sticker.id);
+      if (idx >= 0) state.stickers[idx] = res.data.sticker;
+    }
+    updateStickerCountBadge();
+    showToast(nextEnabled ? "已启用该表情包。" : "已禁用该表情包。", "info");
+  } catch (err) {
+    rollback();
+    showToast(
+      `更新表情包状态失败：${err instanceof Error ? err.message : String(err)}`,
+      "danger"
+    );
   }
-  await loadStickers({ silent: true });
-  showToast(nextEnabled ? "已启用该表情包。" : "已禁用该表情包。", "info");
 }
 
 async function handleDeleteSticker(sticker) {
   if (!window.confirm(`确定要删除表情包 #${sticker.id} 吗？此操作不可撤销。`)) {
     return;
   }
-  const res = await apiFetch(
-    `/api/stickers/${encodeURIComponent(String(sticker.id))}`,
-    { method: "DELETE" }
+  const prevStickers = state.stickers.slice();
+  const prevSelected = new Set(state.stickerSelectedIds);
+  const prevRenderedCount = state.stickerRenderedCount;
+
+  // Optimistic removal from state & DOM (no full list reload!)
+  state.stickers = state.stickers.filter((s) => s.id !== sticker.id);
+  state.stickerSelectedIds.delete(sticker.id);
+  const card = els.stickerGrid?.querySelector(
+    `.sticker-card[data-sticker-id="${String(sticker.id)}"]`
   );
-  if (res.status === 401) {
-    openAuthModal("需要身份验证。");
+  if (card) {
+    card.remove();
+    state.stickerRenderedCount = Math.max(0, state.stickerRenderedCount - 1);
+  }
+  if (state.stickers.length === 0) {
+    renderStickersView();
+  } else {
+    if (state.stickerRenderedCount === 0) {
+      appendMoreStickers();
+    }
+    updateStickerCountBadge();
+    syncStickerBatchBarDom();
+    syncStickerLoadMoreDom();
+  }
+
+  const rollback = () => {
+    state.stickers = prevStickers;
+    state.stickerSelectedIds = prevSelected;
+    state.stickerRenderedCount = prevRenderedCount;
+    renderStickersView({ keepRenderedCount: true });
+  };
+
+  try {
+    const res = await apiFetch(
+      `/api/stickers/${encodeURIComponent(String(sticker.id))}`,
+      { method: "DELETE" }
+    );
+    if (res.status === 401) {
+      rollback();
+      openAuthModal("需要身份验证。");
+      return;
+    }
+    if (!res.ok) {
+      rollback();
+      showToast(res.data?.detail || "删除表情包失败。", "danger");
+      return;
+    }
+    revokeStickerImageCacheById(sticker.id);
+    showToast(`已删除表情包 #${sticker.id}。`, "success");
+  } catch (err) {
+    rollback();
+    showToast(
+      `删除表情包失败：${err instanceof Error ? err.message : String(err)}`,
+      "danger"
+    );
+  }
+}
+
+async function handleBatchDeleteStickers() {
+  const ids = Array.from(state.stickerSelectedIds);
+  if (ids.length === 0) return;
+  if (
+    !window.confirm(
+      `确定要批量删除已选的 ${ids.length} 张表情包吗？此操作不可撤销。`
+    )
+  ) {
     return;
   }
-  if (!res.ok) {
-    showToast(res.data?.detail || "删除表情包失败。", "danger");
-    return;
+
+  const idSet = new Set(ids);
+  const prevStickers = state.stickers.slice();
+  const prevSelected = new Set(state.stickerSelectedIds);
+  const prevRenderedCount = state.stickerRenderedCount;
+
+  // Optimistic batch removal
+  state.stickers = state.stickers.filter((s) => !idSet.has(s.id));
+  state.stickerSelectedIds.clear();
+  if (els.stickerGrid) {
+    for (const id of ids) {
+      const card = els.stickerGrid.querySelector(
+        `.sticker-card[data-sticker-id="${String(id)}"]`
+      );
+      if (card) {
+        card.remove();
+        state.stickerRenderedCount = Math.max(0, state.stickerRenderedCount - 1);
+      }
+    }
   }
-  const cachedUrl = state.stickerImageCache.get(sticker.id);
-  if (cachedUrl) {
-    URL.revokeObjectURL(cachedUrl);
-    state.stickerImageCache.delete(sticker.id);
+  if (state.stickers.length === 0) {
+    renderStickersView();
+  } else {
+    if (state.stickerRenderedCount === 0) {
+      appendMoreStickers();
+    }
+    updateStickerCountBadge();
+    syncStickerBatchBarDom();
+    syncStickerLoadMoreDom();
   }
-  await loadStickers({ silent: true });
-  showToast(`已删除表情包 #${sticker.id}。`, "success");
+
+  const deletedIdsSet = new Set();
+  const rollbackRemaining = () => {
+    state.stickers = prevStickers.filter((s) => !deletedIdsSet.has(s.id));
+    state.stickerSelectedIds = new Set(
+      Array.from(prevSelected).filter((id) => !deletedIdsSet.has(id))
+    );
+    state.stickerRenderedCount = Math.min(
+      state.stickers.length,
+      Math.max(STICKER_RENDER_BATCH_SIZE, prevRenderedCount - deletedIdsSet.size)
+    );
+    renderStickersView({ keepRenderedCount: true });
+  };
+
+  try {
+    for (let i = 0; i < ids.length; i += STICKER_BATCH_DELETE_CHUNK_SIZE) {
+      const chunk = ids.slice(i, i + STICKER_BATCH_DELETE_CHUNK_SIZE);
+      const res = await apiFetch("/api/stickers/batch-delete", {
+        method: "POST",
+        body: JSON.stringify({ ids: chunk }),
+      });
+      if (res.status === 401) {
+        rollbackRemaining();
+        openAuthModal("需要身份验证。");
+        return;
+      }
+      if (!res.ok) {
+        rollbackRemaining();
+        const partialNote =
+          deletedIdsSet.size > 0
+            ? `（此前已删除 ${deletedIdsSet.size} 张，剩余项已恢复）`
+            : "";
+        showToast(
+          `${res.data?.detail || "批量删除表情包失败。"}${partialNote}`,
+          "danger"
+        );
+        return;
+      }
+      const chunkDeleted = Array.isArray(res.data?.deleted_ids)
+        ? res.data.deleted_ids
+        : chunk;
+      for (const did of chunkDeleted) {
+        deletedIdsSet.add(did);
+        revokeStickerImageCacheById(did);
+      }
+    }
+    showToast(`已批量删除 ${deletedIdsSet.size} 张表情包。`, "success");
+  } catch (err) {
+    rollbackRemaining();
+    showToast(
+      `批量删除表情包失败：${err instanceof Error ? err.message : String(err)}`,
+      "danger"
+    );
+  }
 }
 
 async function handleImportStickerPack() {
@@ -5511,43 +6060,91 @@ function renderDiaryDetail() {
 
 async function loadDiaryDetail(diaryDate) {
   if (!diaryDate) return;
+  const reqSeq = ++state.diaryDetailReqSeq;
   state.selectedDiaryDate = diaryDate;
   renderDiaryList();
+
+  const cached = state.diaryDetailCache.get(diaryDate);
+  if (cached) {
+    state.selectedDiaryDetail = cached.diary;
+    state.selectedDiarySessions = cached.sessions;
+    renderDiaryDetail();
+  } else if (els.diaryDetail) {
+    els.diaryDetail.textContent = "";
+    const loading = document.createElement("div");
+    loading.className = "loading-state";
+    loading.textContent = `正在加载 ${diaryDate} 日记详情...`;
+    els.diaryDetail.appendChild(loading);
+  }
+
   try {
     const res = await apiFetch(`/api/diaries/${encodeURIComponent(diaryDate)}`);
+    if (reqSeq !== state.diaryDetailReqSeq) return;
     const data = res.data || {};
     if (res.status === 401) {
       openAuthModal("请输入访问令牌以查看日记。");
       return;
     }
     if (!res.ok) {
-      showToast(data.detail || "加载日记详情失败。", "danger");
+      if (!cached) {
+        showToast(data.detail || "加载日记详情失败。", "danger");
+      }
       return;
     }
-    state.selectedDiaryDetail = data.diary || null;
-    state.selectedDiarySessions = Array.isArray(data.sessions) ? data.sessions : [];
+    const diary = data.diary || null;
+    const sessions = Array.isArray(data.sessions) ? data.sessions : [];
+    state.diaryDetailCache.set(diaryDate, { diary, sessions });
+    state.selectedDiaryDetail = diary;
+    state.selectedDiarySessions = sessions;
     renderDiaryDetail();
   } catch (err) {
-    showToast(
-      `加载日记详情失败：${err instanceof Error ? err.message : String(err)}`,
-      "danger"
-    );
+    if (reqSeq !== state.diaryDetailReqSeq) return;
+    if (!cached) {
+      showToast(
+        `加载日记详情失败：${err instanceof Error ? err.message : String(err)}`,
+        "danger"
+      );
+    }
   }
 }
 
-async function loadDiaries(preferredDate = "") {
+async function loadDiaries(
+  preferredDate = "",
+  { prefetchedRes = null, silent = false } = {}
+) {
+  const reqSeq = ++state.diariesReqSeq;
+  if (!state.diariesLoaded && state.diaries.length === 0 && !prefetchedRes) {
+    if (els.diaryList) {
+      els.diaryList.textContent = "";
+      const loading = document.createElement("div");
+      loading.className = "loading-state";
+      loading.textContent = "正在加载日记列表...";
+      els.diaryList.appendChild(loading);
+    }
+  }
+  const params = new URLSearchParams({ limit: "30", include_latest: "1" });
+  if (preferredDate) params.set("preferred_date", preferredDate);
   try {
-    const res = await apiFetch("/api/diaries?limit=30");
+    let res;
+    if (prefetchedRes && !prefetchedRes.__error) {
+      res = prefetchedRes;
+    } else if (prefetchedRes && prefetchedRes.__error) {
+      throw prefetchedRes.__error;
+    } else {
+      res = await apiFetch(`/api/diaries?${params.toString()}`);
+    }
+    if (reqSeq !== state.diariesReqSeq) return false;
     const data = res.data || {};
     if (res.status === 401) {
       openAuthModal("请输入访问令牌以查看日记。");
-      return;
+      return false;
     }
     if (!res.ok) {
-      showToast(data.detail || "加载日记列表失败。", "danger");
-      return;
+      if (!silent) showToast(data.detail || "加载日记列表失败。", "danger");
+      return false;
     }
     state.diaries = Array.isArray(data.diaries) ? data.diaries : [];
+    state.diariesLoaded = true;
     state.diaryCanGenerate = Boolean(data.can_generate);
     if (els.btnDiaryGenerate) {
       els.btnDiaryGenerate.disabled = !state.diaryCanGenerate || state.diaryGenerating;
@@ -5555,21 +6152,45 @@ async function loadDiaries(preferredDate = "") {
     const target =
       preferredDate && state.diaries.some((d) => d.diary_date === preferredDate)
         ? preferredDate
-        : state.diaries[0]?.diary_date || "";
+        : state.selectedDiaryDate &&
+            state.diaries.some((d) => d.diary_date === state.selectedDiaryDate)
+          ? state.selectedDiaryDate
+          : state.diaries[0]?.diary_date || "";
     state.selectedDiaryDate = target;
     renderDiaryList();
-    if (target) {
+
+    const hasInlineLatest =
+      Boolean(target) &&
+      data.latest_date === target &&
+      (Object.prototype.hasOwnProperty.call(data, "latest_diary") ||
+        Object.prototype.hasOwnProperty.call(data, "latest_sessions"));
+
+    if (hasInlineLatest) {
+      const diary = data.latest_diary || null;
+      const sessions = Array.isArray(data.latest_sessions)
+        ? data.latest_sessions
+        : [];
+      state.diaryDetailCache.set(target, { diary, sessions });
+      state.selectedDiaryDetail = diary;
+      state.selectedDiarySessions = sessions;
+      renderDiaryDetail();
+    } else if (target) {
       await loadDiaryDetail(target);
     } else {
       state.selectedDiaryDetail = null;
       state.selectedDiarySessions = [];
       renderDiaryDetail();
     }
+    return true;
   } catch (err) {
-    showToast(
-      `加载日记列表失败：${err instanceof Error ? err.message : String(err)}`,
-      "danger"
-    );
+    if (reqSeq !== state.diariesReqSeq) return false;
+    if (!silent) {
+      showToast(
+        `加载日记列表失败：${err instanceof Error ? err.message : String(err)}`,
+        "danger"
+      );
+    }
+    return false;
   }
 }
 
@@ -5598,6 +6219,7 @@ async function handleGenerateDiary() {
       return;
     }
     if (data.generated) {
+      state.diaryDetailCache.clear();
       showToast(`已生成 ${data.diary_date} 的日记。`, "success");
       await loadDiaries(data.diary_date);
     } else {
@@ -7442,6 +8064,7 @@ function applyOverviewResponse(res, { silentAuth = false } = {}) {
     return false;
   }
   state.overviewData = data;
+  state.overviewLoaded = true;
   if (typeof data.dry_run === "boolean") {
     syncDryRunState(
       data.dry_run,
@@ -7456,9 +8079,17 @@ function applyOverviewResponse(res, { silentAuth = false } = {}) {
   return true;
 }
 
-async function loadOverview() {
+async function loadOverview(opts) {
+  const prefetchedRes = opts?.prefetchedRes ?? null;
   try {
-    const res = await apiFetch("/api/overview");
+    let res;
+    if (prefetchedRes && !prefetchedRes.__error) {
+      res = prefetchedRes;
+    } else if (prefetchedRes && prefetchedRes.__error) {
+      throw prefetchedRes.__error;
+    } else {
+      res = await apiFetch("/api/overview");
+    }
     applyOverviewResponse(res);
   } catch (err) {
     showToast(
@@ -8917,7 +9548,8 @@ function renderUsage() {
   }
 }
 
-async function loadUsage() {
+async function loadUsage(opts) {
+  const prefetchedRes = opts?.prefetchedRes ?? null;
   const reqSeq = ++state.usageReqSeq;
   state.usageLoading = true;
   syncUsageFilterTabsDom();
@@ -8932,7 +9564,14 @@ async function loadUsage() {
   params.set("persona", state.usagePersona || "all");
   params.set("session", state.usageSession || "all");
   try {
-    const res = await apiFetch(`/api/usage?${params.toString()}`);
+    let res;
+    if (prefetchedRes && !prefetchedRes.__error) {
+      res = prefetchedRes;
+    } else if (prefetchedRes && prefetchedRes.__error) {
+      throw prefetchedRes.__error;
+    } else {
+      res = await apiFetch(`/api/usage?${params.toString()}`);
+    }
     if (reqSeq !== state.usageReqSeq) return;
     const data = res.data || {};
     if (res.status === 401) {
@@ -8944,6 +9583,7 @@ async function loadUsage() {
       return;
     }
     state.usageData = data;
+    state.usageLoaded = true;
     renderUsage();
   } catch (err) {
     if (reqSeq !== state.usageReqSeq) return;
@@ -9909,11 +10549,29 @@ function renderMemories() {
     }
   } else if (tab === "jargon") {
     const jargon = Array.isArray(data.jargon) ? data.jargon : [];
+    const buildKbBanner = () => {
+      const kbBanner = document.createElement("div");
+      kbBanner.className = "jargon-kb-banner";
+      const kbHint = document.createElement("span");
+      kbHint.textContent =
+        "群黑话词条由知识库（KB）统一核实与维护，可前往知识库页面查看证据详情或手工编辑。";
+      const kbJumpBtn = document.createElement("button");
+      kbJumpBtn.type = "button";
+      kbJumpBtn.className = "btn btn-secondary btn-sm";
+      kbJumpBtn.textContent = "前往知识库管理";
+      kbJumpBtn.addEventListener("click", () => {
+        if (typeof switchPage === "function") switchPage("kb");
+      });
+      kbBanner.append(kbHint, kbJumpBtn);
+      return kbBanner;
+    };
+
     if (jargon.length === 0) {
       const empty = document.createElement("div");
       empty.className = "loading-state";
       empty.textContent = "暂无匹配的群黑话词条。";
-      els.memoriesList.appendChild(empty);
+      frag.append(empty, buildKbBanner());
+      els.memoriesList.appendChild(frag);
       return;
     }
     for (const j of jargon) {
@@ -9928,14 +10586,32 @@ function renderMemories() {
       left.append(termEl, makeMemoryGroupBadge(j.group_id));
       const right = document.createElement("div");
       right.className = "diary-meta-row";
-      right.append(
-        makeDiaryBadge(
-          `置信度 ${Math.round(Number(j.confidence || 0) * 100)}%`,
-          "pill mono"
-        ),
-        makeDiaryBadge(`证据 ×${j.evidence_count ?? 1}`, "pill mono"),
+      const badges =
+        typeof formatJargonBadges === "function"
+          ? formatJargonBadges(j)
+          : [
+              {
+                text: `置信度 ${Math.round(Number(j.confidence || 0) * 100)}%`,
+                cls: "pill mono",
+              },
+              { text: `证据 ×${j.evidence_count ?? 1}`, cls: "pill mono" },
+            ];
+      for (const b of badges) {
+        right.appendChild(makeDiaryBadge(b.text, b.cls));
+      }
+      right.appendChild(
         makeDiaryBadge(formatBindingTimestamp(j.updated_at), "pill mono")
       );
+      if (j.source === "kb" || typeof j.verified === "boolean") {
+        const cardKbBtn = document.createElement("button");
+        cardKbBtn.type = "button";
+        cardKbBtn.className = "btn btn-secondary btn-sm";
+        cardKbBtn.textContent = "知识库";
+        cardKbBtn.addEventListener("click", () => {
+          if (typeof switchPage === "function") switchPage("kb");
+        });
+        right.appendChild(cardKbBtn);
+      }
       top.append(left, right);
 
       const meaning = document.createElement("p");
@@ -9944,6 +10620,7 @@ function renderMemories() {
       card.append(top, meaning);
       frag.appendChild(card);
     }
+    frag.appendChild(buildKbBanner());
   } else if (tab === "users") {
     const users = Array.isArray(data.users) ? data.users : [];
     if (users.length === 0) {
@@ -9965,8 +10642,16 @@ function renderMemories() {
   els.memoriesList.appendChild(frag);
 }
 
-async function loadMemories() {
+async function loadMemories(opts) {
+  const prefetchedRes = opts?.prefetchedRes ?? null;
   const reqSeq = ++state.memoriesReqSeq;
+  if (!state.memoriesLoaded && !state.memoriesData && els.memoriesList && !prefetchedRes) {
+    els.memoriesList.textContent = "";
+    const loading = document.createElement("div");
+    loading.className = "loading-state";
+    loading.textContent = "正在加载长期记忆库...";
+    els.memoriesList.appendChild(loading);
+  }
   try {
     const params = new URLSearchParams({ limit: "100" });
     const status = els.memoryStatusFilter?.value || "active";
@@ -9980,7 +10665,14 @@ async function loadMemories() {
     if (userId) params.set("user_id", userId);
     if (q) params.set("q", q);
 
-    const res = await apiFetch(`/api/memories?${params.toString()}`);
+    let res;
+    if (prefetchedRes && !prefetchedRes.__error) {
+      res = prefetchedRes;
+    } else if (prefetchedRes && prefetchedRes.__error) {
+      throw prefetchedRes.__error;
+    } else {
+      res = await apiFetch(`/api/memories?${params.toString()}`);
+    }
     if (reqSeq !== state.memoriesReqSeq) return;
     const data = res.data || {};
     if (res.status === 401) {
@@ -9992,6 +10684,7 @@ async function loadMemories() {
       return;
     }
     state.memoriesData = data;
+    state.memoriesLoaded = true;
     const opts = data.filter_options || {};
     syncSelectOptions(
       els.memoryGroupFilter,
@@ -16813,6 +17506,51 @@ function bindEvents() {
       void loadStickers();
     });
   }
+  if (els.btnStickerBatchMode) {
+    els.btnStickerBatchMode.addEventListener("click", () => {
+      setStickerBatchMode(!state.stickerBatchMode);
+    });
+  }
+  if (els.btnStickerBatchCancel) {
+    els.btnStickerBatchCancel.addEventListener("click", () => {
+      setStickerBatchMode(false);
+    });
+  }
+  if (els.btnStickerSelectAll) {
+    els.btnStickerSelectAll.addEventListener("click", () => {
+      const limit = Math.min(state.stickers.length, state.stickerRenderedCount);
+      for (let i = 0; i < limit; i += 1) {
+        const sid = state.stickers[i].id;
+        state.stickerSelectedIds.add(sid);
+        const card = els.stickerGrid?.querySelector(
+          `.sticker-card[data-sticker-id="${String(sid)}"]`
+        );
+        if (card) card.classList.add("is-selected");
+      }
+      syncStickerBatchBarDom();
+    });
+  }
+  if (els.btnStickerDeselectAll) {
+    els.btnStickerDeselectAll.addEventListener("click", () => {
+      state.stickerSelectedIds.clear();
+      if (els.stickerGrid && typeof els.stickerGrid.querySelectorAll === "function") {
+        for (const card of els.stickerGrid.querySelectorAll(".sticker-card.is-selected")) {
+          card.classList.remove("is-selected");
+        }
+      }
+      syncStickerBatchBarDom();
+    });
+  }
+  if (els.btnStickerBatchDelete) {
+    els.btnStickerBatchDelete.addEventListener("click", () => {
+      void handleBatchDeleteStickers();
+    });
+  }
+  if (els.btnStickerLoadMore) {
+    els.btnStickerLoadMore.addEventListener("click", () => {
+      appendMoreStickers();
+    });
+  }
   if (els.btnStickerImport) {
     els.btnStickerImport.addEventListener("click", () => {
       void handleImportStickerPack();
@@ -17213,6 +17951,30 @@ async function bootstrap() {
       state.activePage === "chats" && !state.dryRunLoaded
         ? apiFetch("/api/napcat/dry-run").catch((err) => ({ __error: err }))
         : null;
+    const diariesPrefetchPromise =
+      state.activePage === "diaries"
+        ? apiFetch("/api/diaries?limit=30&include_latest=1").catch((err) => ({
+            __error: err,
+          }))
+        : null;
+    const stickersPrefetchPromise =
+      state.activePage === "stickers"
+        ? apiFetch("/api/stickers?include_disabled=true").catch((err) => ({
+            __error: err,
+          }))
+        : null;
+    const memoriesPrefetchPromise =
+      state.activePage === "memories"
+        ? apiFetch("/api/memories?limit=100&status=active").catch((err) => ({
+            __error: err,
+          }))
+        : null;
+    const usagePrefetchPromise =
+      state.activePage === "usage"
+        ? apiFetch(
+            "/api/usage?window=today&kind=all&agent=all&persona=all&session=all"
+          ).catch((err) => ({ __error: err }))
+        : null;
     await loadMeta();
     if (
       state.meta.auth_required &&
@@ -17259,7 +18021,18 @@ async function bootstrap() {
         prefetchedDryRunRes,
       });
     } else if (typeof loadPageData === "function") {
-      await loadPageData(state.activePage);
+      const pagePrefetch =
+        state.activePage === "diaries"
+          ? diariesPrefetchPromise
+          : state.activePage === "stickers"
+            ? stickersPrefetchPromise
+            : state.activePage === "memories"
+              ? memoriesPrefetchPromise
+              : state.activePage === "usage"
+                ? usagePrefetchPromise
+                : null;
+      const prefetchedRes = pagePrefetch ? await pagePrefetch : null;
+      await loadPageData(state.activePage, { prefetchedRes });
     } else if (state.activePage === "settings") {
       await ensureSchemaAndConfigLoaded();
     }

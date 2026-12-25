@@ -11,6 +11,7 @@ import logging
 import os
 import re
 import tempfile
+import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -83,6 +84,18 @@ _CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]{2,}")
 _JSON_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
 _DEFAULT_REEMBED_BATCH_SIZE = 10
 _DEFAULT_REEMBED_CONCURRENCY = 2
+_PREVIEW_DIR_NAME = ".thumbs"
+_PREVIEW_MAX_SIDE = 200
+_PREVIEW_MAX_FRAMES = 36
+_PREVIEW_MIN_FRAME_MS = 40
+_PREVIEW_ANIM_QUALITY = 60
+_PREVIEW_ANIM_METHOD = 2
+_PREVIEW_STATIC_QUALITY = 78
+_PREVIEW_PASSTHROUGH_MAX_BYTES = 40 * 1024
+_PREVIEW_PASSTHROUGH_MAX_SIDE = 400
+_SAFE_SHA256_RE = re.compile(r"^[0-9a-fA-F]{8,128}$")
+_PREVIEW_LOCKS_GUARD = threading.Lock()
+_PREVIEW_LOCKS: dict[str, threading.Lock] = {}
 _SELECT_COLS = (
     "id, sha256, dhash, scope, enabled, pack_id, category, file_path, mime_type, "
     "is_animated, source, qq_res_id, qq_md5, description, emotion_tags, "
@@ -258,9 +271,9 @@ def _hamming_hex(a: str, b: str) -> int:
         return 64
 
 
-def _write_file_atomic(target: Path, data: bytes) -> None:
+def _write_file_atomic(target: Path, data: bytes, *, overwrite: bool = False) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
-    if target.is_file():
+    if not overwrite and target.is_file():
         return
     tmp_path: Path | None = None
     try:
@@ -280,6 +293,211 @@ def _write_file_atomic(target: Path, data: bytes) -> None:
         if tmp_path is not None:
             tmp_path.unlink(missing_ok=True)
         raise
+
+
+def _get_preview_lock(key: str) -> threading.Lock:
+    with _PREVIEW_LOCKS_GUARD:
+        lock = _PREVIEW_LOCKS.get(key)
+        if lock is None:
+            if len(_PREVIEW_LOCKS) > 2048:
+                # Prune unlocked entries to bound memory in long-running servers.
+                for k in list(_PREVIEW_LOCKS.keys()):
+                    cand = _PREVIEW_LOCKS[k]
+                    if not cand.locked():
+                        del _PREVIEW_LOCKS[k]
+            lock = threading.Lock()
+            _PREVIEW_LOCKS[key] = lock
+        return lock
+
+
+def sticker_preview_path(storage_dir: Path, sha256: str) -> Path | None:
+    """Return the disk cache path ``storage_dir/.thumbs/<sha256>.webp``."""
+    digest = (sha256 or "").strip()
+    if not _SAFE_SHA256_RE.match(digest):
+        return None
+    return storage_dir / _PREVIEW_DIR_NAME / f"{digest}.webp"
+
+
+def _fit_dimensions(width: int, height: int, max_side: int) -> tuple[int, int]:
+    if width <= max_side and height <= max_side:
+        return width, height
+    if width >= height:
+        new_w = max_side
+        new_h = max(1, round(height * max_side / width))
+    else:
+        new_h = max_side
+        new_w = max(1, round(width * max_side / height))
+    return new_w, new_h
+
+
+def generate_sticker_preview_webp_sync(
+    raw_bytes: bytes,
+    *,
+    max_side: int = _PREVIEW_MAX_SIDE,
+    max_frames: int = _PREVIEW_MAX_FRAMES,
+) -> bytes | None:
+    """Encode a lightweight WebP preview (animated WebP for GIF/animated WebP).
+
+    Returns ``None`` on corrupted/unreadable input so callers can gracefully
+    fall back to the original image bytes.
+    """
+    if not raw_bytes:
+        return None
+    try:
+        with Image.open(io.BytesIO(raw_bytes)) as img:
+            n_frames = max(1, int(getattr(img, "n_frames", 1) or 1))
+            is_anim = bool(getattr(img, "is_animated", False) or n_frames > 1)
+            fmt = (img.format or "").upper()
+
+            if is_anim and n_frames > 1:
+                step = max(1, (n_frames + max_frames - 1) // max_frames)
+                frames: list[Image.Image] = []
+                durations: list[int] = []
+                try:
+                    for idx in range(0, n_frames, step):
+                        img.seek(idx)
+                        rgba = img.convert("RGBA")
+                        raw_dur = img.info.get("duration", 100)
+                        try:
+                            dur_ms = int(raw_dur) if raw_dur else 100
+                        except (TypeError, ValueError):
+                            dur_ms = 100
+                        if dur_ms <= 0:
+                            dur_ms = 100
+                        durations.append(max(_PREVIEW_MIN_FRAME_MS, dur_ms * step))
+
+                        w, h = rgba.size
+                        nw, nh = _fit_dimensions(w, h, max_side)
+                        if (nw, nh) != (w, h):
+                            resized = rgba.resize((nw, nh), Image.Resampling.BILINEAR)
+                            rgba.close()
+                            frames.append(resized)
+                        else:
+                            frames.append(rgba)
+
+                    if not frames:
+                        return None
+                    out = io.BytesIO()
+                    frames[0].save(
+                        out,
+                        format="WEBP",
+                        save_all=True,
+                        append_images=frames[1:],
+                        duration=durations,
+                        loop=0,
+                        quality=_PREVIEW_ANIM_QUALITY,
+                        method=_PREVIEW_ANIM_METHOD,
+                    )
+                    return out.getvalue()
+                finally:
+                    for frame in frames:
+                        frame.close()
+
+            # Static image path
+            oriented = ImageOps.exif_transpose(img)
+            try:
+                w, h = oriented.size
+                if (
+                    fmt == "WEBP"
+                    and len(raw_bytes) <= _PREVIEW_PASSTHROUGH_MAX_BYTES
+                    and max(w, h) <= _PREVIEW_PASSTHROUGH_MAX_SIDE
+                ):
+                    return raw_bytes
+                has_alpha = oriented.mode in ("RGBA", "LA", "PA") or (
+                    oriented.mode == "P" and "transparency" in oriented.info
+                )
+                target_mode = "RGBA" if has_alpha else "RGB"
+                converted = (
+                    oriented
+                    if oriented.mode == target_mode
+                    else oriented.convert(target_mode)
+                )
+                try:
+                    nw, nh = _fit_dimensions(w, h, max_side)
+                    final_img = (
+                        converted.resize((nw, nh), Image.Resampling.BILINEAR)
+                        if (nw, nh) != (w, h)
+                        else converted
+                    )
+                    try:
+                        out = io.BytesIO()
+                        final_img.save(
+                            out,
+                            format="WEBP",
+                            quality=_PREVIEW_STATIC_QUALITY,
+                            method=_PREVIEW_ANIM_METHOD,
+                        )
+                        return out.getvalue()
+                    finally:
+                        if final_img is not converted:
+                            final_img.close()
+                finally:
+                    if converted is not oriented:
+                        converted.close()
+            finally:
+                if oriented is not img:
+                    oriented.close()
+    except Exception as exc:
+        logger.warning("Failed to generate sticker WebP preview: %s", exc)
+        return None
+
+
+def get_or_create_sticker_preview_sync(
+    file_path: Path,
+    storage_dir: Path,
+    sha256: str,
+    orig_mime: str,
+    *,
+    raw_bytes: bytes | None = None,
+) -> tuple[bytes, str] | None:
+    """Return cached or freshly generated WebP preview bytes and MIME type.
+
+    Uses a per-``sha256`` lock and atomic temp-file + ``os.replace`` write so
+    concurrent requests never duplicate transcoding or observe partial files.
+    Gracefully falls back to original image bytes if transcoding fails.
+    """
+    thumb_path = sticker_preview_path(storage_dir, sha256)
+    if thumb_path is not None and thumb_path.is_file():
+        try:
+            cached = thumb_path.read_bytes()
+            if cached:
+                return cached, "image/webp"
+        except OSError:
+            pass
+
+    lock_key = str(thumb_path) if thumb_path is not None else str(file_path)
+    lock = _get_preview_lock(lock_key)
+    with lock:
+        if thumb_path is not None and thumb_path.is_file():
+            try:
+                cached = thumb_path.read_bytes()
+                if cached:
+                    return cached, "image/webp"
+            except OSError:
+                pass
+
+        source_bytes = raw_bytes
+        if source_bytes is None:
+            try:
+                source_bytes = file_path.read_bytes()
+            except OSError as exc:
+                logger.warning("Failed to read sticker file %s: %s", file_path, exc)
+                return None
+        if not source_bytes:
+            return None
+
+        preview_bytes = generate_sticker_preview_webp_sync(source_bytes)
+        if preview_bytes:
+            if thumb_path is not None:
+                try:
+                    _write_file_atomic(thumb_path, preview_bytes, overwrite=True)
+                except OSError as exc:
+                    logger.warning(
+                        "Failed to persist sticker preview %s: %s", thumb_path, exc
+                    )
+            return preview_bytes, "image/webp"
+
+        return source_bytes, orig_mime
 
 
 def load_sticker_base64_uri(
@@ -464,14 +682,16 @@ class StickerStore:
         self._embedding_client = embedding_client
         self._time_fn = time_fn
         self._reembed_task: asyncio.Task[tuple[int, int]] | None = None
+        self._prewarm_task: asyncio.Task[int] | None = None
 
     async def close(self) -> None:
-        """Cancel and await any running background sticker re-embedding task."""
-        task = self._reembed_task
-        self._reembed_task = None
-        if task is not None and not task.done():
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
+        """Cancel and await any running background sticker tasks."""
+        for attr in ("_reembed_task", "_prewarm_task"):
+            task = getattr(self, attr)
+            setattr(self, attr, None)
+            if task is not None and not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
 
     def _resolve_target_model_tag(self) -> str | None:
         client = self._embedding_client
@@ -909,6 +1129,20 @@ class StickerStore:
         )
         return await self.get_sticker(sticker_id)
 
+    async def _unlink_preview_if_unreferenced(self, sha256: str) -> None:
+        thumb_path = sticker_preview_path(self._config.storage_dir, sha256)
+        if thumb_path is None:
+            return
+        if not await self._db.fetchone(
+            "SELECT 1 FROM stickers WHERE sha256 = ? LIMIT 1", (sha256,)
+        ):
+            try:
+                await asyncio.to_thread(thumb_path.unlink, missing_ok=True)
+            except OSError as exc:
+                logger.warning(
+                    "Failed to unlink sticker preview %s: %s", thumb_path, exc
+                )
+
     async def delete_sticker(
         self, sticker_id: int, *, remove_file_if_unreferenced: bool = True
     ) -> bool:
@@ -921,8 +1155,8 @@ class StickerStore:
         )
         if res.rowcount == 0:
             return False
-        if remove_file_if_unreferenced and cur.file_path:
-            if not await self._db.fetchone(
+        if remove_file_if_unreferenced:
+            if cur.file_path and not await self._db.fetchone(
                 "SELECT 1 FROM stickers WHERE file_path = ? LIMIT 1", (cur.file_path,)
             ):
                 try:
@@ -931,7 +1165,135 @@ class StickerStore:
                     logger.warning(
                         "Failed to unlink sticker file %s: %s", cur.file_path, exc
                     )
+            if cur.sha256:
+                await self._unlink_preview_if_unreferenced(cur.sha256)
         return True
+
+    async def delete_stickers_batch(
+        self,
+        sticker_ids: Sequence[int],
+        *,
+        remove_file_if_unreferenced: bool = True,
+    ) -> list[int]:
+        """Delete multiple stickers and clean up unreferenced files & previews."""
+        unique_ids = list(dict.fromkeys(int(sid) for sid in sticker_ids))
+        if not unique_ids:
+            return []
+        placeholders = ",".join("?" for _ in unique_ids)
+        rows = await self._db.fetchall(
+            f"SELECT id, sha256, file_path FROM stickers WHERE id IN ({placeholders})",
+            tuple(unique_ids),
+        )
+        if not rows:
+            return []
+        found_by_id = {int(r["id"]): r for r in rows}
+        deleted_ids = [sid for sid in unique_ids if sid in found_by_id]
+        del_placeholders = ",".join("?" for _ in deleted_ids)
+        await self._db.execute(
+            f"DELETE FROM stickers WHERE id IN ({del_placeholders})",
+            tuple(deleted_ids),
+        )
+        if remove_file_if_unreferenced:
+            unique_paths = list(
+                dict.fromkeys(
+                    str(found_by_id[sid]["file_path"] or "")
+                    for sid in deleted_ids
+                    if found_by_id[sid]["file_path"]
+                )
+            )
+            for fp in unique_paths:
+                if not await self._db.fetchone(
+                    "SELECT 1 FROM stickers WHERE file_path = ? LIMIT 1", (fp,)
+                ):
+                    try:
+                        await asyncio.to_thread(Path(fp).unlink, missing_ok=True)
+                    except OSError as exc:
+                        logger.warning("Failed to unlink sticker file %s: %s", fp, exc)
+
+            unique_shas = list(
+                dict.fromkeys(
+                    str(found_by_id[sid]["sha256"] or "")
+                    for sid in deleted_ids
+                    if found_by_id[sid]["sha256"]
+                )
+            )
+            for sha in unique_shas:
+                await self._unlink_preview_if_unreferenced(sha)
+        return deleted_ids
+
+    @staticmethod
+    def _collect_missing_previews_sync(
+        records: Sequence[StickerRecord], storage_dir: Path
+    ) -> list[tuple[Path, str, str]]:
+        seen_sha: set[str] = set()
+        todo: list[tuple[Path, str, str]] = []
+        for rec in records:
+            if not rec.sha256 or rec.sha256 in seen_sha:
+                continue
+            seen_sha.add(rec.sha256)
+            thumb = sticker_preview_path(storage_dir, rec.sha256)
+            if thumb is None or thumb.is_file():
+                continue
+            src_path = Path(rec.file_path)
+            if not src_path.is_file():
+                alt = storage_dir / src_path.name
+                if alt.is_file():
+                    src_path = alt
+                else:
+                    continue
+            todo.append((src_path, rec.sha256, rec.mime_type or "image/png"))
+        return todo
+
+    async def prewarm_preview_cache(self, *, concurrency: int = 2) -> int:
+        """Gently pre-generate missing WebP preview thumbnails in the background."""
+        records = await self.list_stickers(include_disabled=True)
+        if not records:
+            return 0
+        storage_dir = self._config.storage_dir
+        todo = await asyncio.to_thread(
+            self._collect_missing_previews_sync, records, storage_dir
+        )
+        if not todo:
+            return 0
+
+        sem = asyncio.Semaphore(max(1, int(concurrency)))
+        generated = 0
+
+        async def _one(src_path: Path, sha: str, mime: str) -> None:
+            nonlocal generated
+            async with sem:
+                res = await asyncio.to_thread(
+                    get_or_create_sticker_preview_sync,
+                    src_path,
+                    storage_dir,
+                    sha,
+                    mime,
+                )
+                if res is not None and res[1] == "image/webp":
+                    generated += 1
+
+        await asyncio.gather(*(_one(p, s, m) for p, s, m in todo))
+        return generated
+
+    def start_prewarm_task(self, *, concurrency: int = 2) -> asyncio.Task[int] | None:
+        """Start an idempotent background task to prewarm sticker preview cache."""
+        if self._prewarm_task is not None and not self._prewarm_task.done():
+            return self._prewarm_task
+
+        async def _runner() -> int:
+            try:
+                return await self.prewarm_preview_cache(concurrency=concurrency)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.warning(
+                    "Background sticker preview prewarm failed.", exc_info=True
+                )
+                return 0
+
+        task = asyncio.create_task(_runner(), name="spectra-sticker-preview-prewarm")
+        self._prewarm_task = task
+        return task
 
     async def record_used(
         self, sticker_ids: Sequence[int], *, now: int | None = None

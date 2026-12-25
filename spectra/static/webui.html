@@ -459,6 +459,17 @@
               <input id="sticker-include-disabled" type="checkbox" checked />
               <span>显示已禁用</span>
             </label>
+            <button id="btn-sticker-batch-mode" class="btn btn-secondary" type="button">批量管理</button>
+          </div>
+
+          <div id="sticker-batch-bar" class="sticker-batch-bar hidden" role="region" aria-label="表情包批量操作">
+            <span id="sticker-batch-count" class="persona-badge persona-badge-accent">已选 0 张</span>
+            <div class="sticker-batch-actions">
+              <button id="btn-sticker-select-all" class="btn btn-secondary btn-sm" type="button">全选当前页</button>
+              <button id="btn-sticker-deselect-all" class="btn btn-secondary btn-sm" type="button">取消全选</button>
+              <button id="btn-sticker-batch-delete" class="btn btn-danger btn-sm" type="button" disabled>批量删除已选</button>
+              <button id="btn-sticker-batch-cancel" class="btn btn-secondary btn-sm" type="button">完成</button>
+            </div>
           </div>
 
           <div class="sticker-import-bar">
@@ -486,6 +497,9 @@
 
           <div id="sticker-grid" class="sticker-grid">
             <div class="loading-state">正在加载表情包图库...</div>
+          </div>
+          <div id="sticker-load-more-wrap" class="sticker-load-more-wrap hidden">
+            <button id="btn-sticker-load-more" class="btn btn-secondary" type="button">加载更多</button>
           </div>
         </section>
 

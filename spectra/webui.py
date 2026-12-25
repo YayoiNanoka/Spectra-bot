@@ -81,7 +81,11 @@ from spectra.personas import (
 from spectra.prompts import PromptLoader
 from spectra.qrcode_gen import render_qr_png
 from spectra.sessions import SessionStore
-from spectra.stickers import StickerRecord, StickerStore
+from spectra.stickers import (
+    StickerRecord,
+    StickerStore,
+    get_or_create_sticker_preview_sync,
+)
 from spectra.topics import TopicStore
 from spectra.trace import TracePayloadStore, read_recent_traces
 from spectra.usage import (
@@ -1671,11 +1675,18 @@ def _load_standalone_app_config(config_path: Path) -> AppConfig:
     return AppConfig()
 
 
+def _sticker_image_version(rec: StickerRecord) -> str:
+    """Return a short cache-busting content fingerprint for a sticker image."""
+    digest = (rec.sha256 or "").strip()
+    return digest[:12] if digest else str(rec.updated_at or rec.id)
+
+
 def _serialize_sticker(rec: StickerRecord) -> dict[str, Any]:
     """Serialize a :class:`StickerRecord` into the WebUI API JSON payload."""
     return {
         "id": rec.id,
         "sha256": rec.sha256,
+        "image_v": _sticker_image_version(rec),
         "scope": rec.scope,
         "enabled": rec.enabled,
         "pack_id": rec.pack_id,
@@ -1696,8 +1707,10 @@ def _serialize_sticker(rec: StickerRecord) -> dict[str, Any]:
     }
 
 
-def _read_sticker_bytes(file_path: Path, fallback_dir: Path | None) -> bytes | None:
-    """Read raw sticker image bytes strictly within ``fallback_dir`` when set."""
+def _resolve_sticker_file_path(
+    file_path: Path, fallback_dir: Path | None
+) -> Path | None:
+    """Resolve sticker file path strictly within ``fallback_dir`` when set."""
     resolved_root = fallback_dir.resolve() if fallback_dir is not None else None
     candidates: list[Path] = [file_path]
     if fallback_dir is not None:
@@ -1709,13 +1722,20 @@ def _read_sticker_bytes(file_path: Path, fallback_dir: Path | None) -> bytes | N
             continue
         if resolved_root is not None and not resolved.is_relative_to(resolved_root):
             continue
-        if not resolved.is_file():
-            continue
-        try:
-            return resolved.read_bytes()
-        except OSError:
-            return None
+        if resolved.is_file():
+            return resolved
     return None
+
+
+def _read_sticker_bytes(file_path: Path, fallback_dir: Path | None) -> bytes | None:
+    """Read raw sticker image bytes strictly within ``fallback_dir`` when set."""
+    resolved = _resolve_sticker_file_path(file_path, fallback_dir)
+    if resolved is None:
+        return None
+    try:
+        return resolved.read_bytes()
+    except OSError:
+        return None
 
 
 def _resolve_pack_dir(
@@ -2377,6 +2397,7 @@ def create_webui_app(
     owned_napcat_webui_sig: tuple[str, str, float] | None = None
     avatar_cache: OrderedDict[tuple[str, str], tuple[bytes, str]] = OrderedDict()
     import_task: asyncio.Task[None] | None = None
+    prewarm_task: asyncio.Task[int] | None = None
     import_job: dict[str, Any] = {
         "running": False,
         "done": 0,
@@ -2928,17 +2949,23 @@ def create_webui_app(
         nonlocal owned_memory_store, owned_message_store, owned_session_store
         nonlocal owned_trace_payload_store, owned_usage_store, owned_avatar_client
         nonlocal owned_model_call_store, owned_character_kb, owned_kb_store
-        nonlocal import_task, owned_napcat_webui, owned_napcat_webui_sig
+        nonlocal import_task, prewarm_task, owned_napcat_webui, owned_napcat_webui_sig
         task = import_task
         import_task = None
         if task is not None and not task.done():
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+        pw_task = prewarm_task
+        prewarm_task = None
+        if pw_task is not None and not pw_task.done():
+            pw_task.cancel()
+            await asyncio.gather(pw_task, return_exceptions=True)
         async with store_lock:
             captioner = owned_captioner
             embedding_client = owned_embedding_client
             avatar_client = owned_avatar_client
             nc_webui = owned_napcat_webui
+            s_store = owned_sticker_store
             db = owned_db
             owned_captioner = None
             owned_embedding_client = None
@@ -2960,6 +2987,8 @@ def create_webui_app(
             owned_db = None
             avatar_cache.clear()
         await replay_registry.close_all()
+        if s_store is not None:
+            await s_store.close()
         if mc_store is not None:
             mc_store.close()
         if nc_webui is not None:
@@ -2974,6 +3003,26 @@ def create_webui_app(
             await db.close()
 
     app.config["_close_owned_persona_store"] = _close_owned_resources
+
+    @app.before_serving
+    async def _startup_background_tasks() -> None:
+        nonlocal prewarm_task
+        if sticker_store is not None and (prewarm_task is None or prewarm_task.done()):
+
+            async def _run_prewarm() -> int:
+                try:
+                    return await sticker_store.prewarm_preview_cache(concurrency=2)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.warning(
+                        "WebUI sticker preview prewarm failed.", exc_info=True
+                    )
+                    return 0
+
+            prewarm_task = asyncio.create_task(
+                _run_prewarm(), name="spectra-webui-sticker-prewarm"
+            )
 
     @app.after_serving
     async def _shutdown_owned_resources() -> None:
@@ -3802,28 +3851,6 @@ def create_webui_app(
                 ),
                 404,
             )
-        fallback_dir = getattr(getattr(store, "_config", None), "storage_dir", None)
-        if fallback_dir is None:
-            cfg = await asyncio.to_thread(
-                _load_standalone_app_config, resolved_config_path
-            )
-            fallback_dir = cfg.stickers.storage_dir
-        fallback_dir = _resolve_relative_path(
-            Path(fallback_dir), resolved_config_path.parent
-        )
-        raw_bytes = await asyncio.to_thread(
-            _read_sticker_bytes, Path(rec.file_path), fallback_dir
-        )
-        if raw_bytes is None:
-            return (
-                jsonify(
-                    {
-                        "error": "Not Found",
-                        "detail": "表情包图片文件不存在或无法读取。",
-                    }
-                ),
-                404,
-            )
         mime_type = (rec.mime_type or "").split(";", 1)[0].strip().lower()
         if mime_type not in _SAFE_RASTER_IMAGE_MIMES:
             return (
@@ -3835,15 +3862,91 @@ def create_webui_app(
                 ),
                 415,
             )
+
+        preview_raw = request.args.get("preview", "").strip().lower()
+        use_preview = preview_raw in {"1", "true", "yes"}
+        v_token = request.args.get("v", "").strip()
+        image_v = _sticker_image_version(rec)
+        mode_tag = "preview" if use_preview else "orig"
+        etag_seed = f"{rec.sha256 or rec.id}:{mode_tag}"
+        etag = f'"{hashlib.sha256(etag_seed.encode("utf-8")).hexdigest()[:24]}"'
+        cache_control = (
+            "private, max-age=31536000, immutable"
+            if (v_token and v_token == image_v)
+            else "private, max-age=86400"
+        )
+        base_headers = {
+            "ETag": etag,
+            "Cache-Control": cache_control,
+            "Content-Security-Policy": _SANDBOX_MEDIA_CSP,
+            "X-Content-Type-Options": "nosniff",
+        }
+        if _if_none_match_matches(request.headers.get("If-None-Match"), etag):
+            return Response(b"", status=304, headers=base_headers)
+
+        fallback_dir = getattr(getattr(store, "_config", None), "storage_dir", None)
+        if fallback_dir is None:
+            cfg = await asyncio.to_thread(
+                _load_standalone_app_config, resolved_config_path
+            )
+            fallback_dir = cfg.stickers.storage_dir
+        fallback_dir = _resolve_relative_path(
+            Path(fallback_dir), resolved_config_path.parent
+        )
+
+        if use_preview:
+            resolved_path = await asyncio.to_thread(
+                _resolve_sticker_file_path, Path(rec.file_path), fallback_dir
+            )
+            if resolved_path is None:
+                return (
+                    jsonify(
+                        {
+                            "error": "Not Found",
+                            "detail": "表情包图片文件不存在或无法读取。",
+                        }
+                    ),
+                    404,
+                )
+            preview_res = await asyncio.to_thread(
+                get_or_create_sticker_preview_sync,
+                resolved_path,
+                fallback_dir,
+                rec.sha256,
+                mime_type,
+            )
+            if preview_res is None:
+                return (
+                    jsonify(
+                        {
+                            "error": "Not Found",
+                            "detail": "表情包图片文件不存在或无法读取。",
+                        }
+                    ),
+                    404,
+                )
+            out_bytes, out_mime = preview_res
+        else:
+            raw_bytes = await asyncio.to_thread(
+                _read_sticker_bytes, Path(rec.file_path), fallback_dir
+            )
+            if raw_bytes is None:
+                return (
+                    jsonify(
+                        {
+                            "error": "Not Found",
+                            "detail": "表情包图片文件不存在或无法读取。",
+                        }
+                    ),
+                    404,
+                )
+            out_bytes, out_mime = raw_bytes, mime_type
+
         return Response(
-            raw_bytes,
+            out_bytes,
             status=200,
-            content_type=mime_type,
-            headers={
-                "Cache-Control": "private, max-age=86400",
-                "Content-Security-Policy": _SANDBOX_MEDIA_CSP,
-                "X-Content-Type-Options": "nosniff",
-            },
+            content_type=out_mime,
+            headers=base_headers,
         )
 
     @app.put("/api/stickers/<int:sticker_id>")
@@ -3923,6 +4026,49 @@ def create_webui_app(
                 404,
             )
         return jsonify({"deleted": True, "id": sticker_id}), 200
+
+    @app.post("/api/stickers/batch-delete")
+    async def _batch_delete_stickers() -> Response | tuple[Response, int]:
+        csrf_denied = _check_same_origin()
+        if csrf_denied is not None:
+            return csrf_denied
+        denied = _check_auth()
+        if denied is not None:
+            return denied
+        payload, err_resp, err_status = await _parse_json_object()
+        if err_resp is not None or payload is None:
+            assert err_resp is not None
+            return err_resp, err_status
+        raw_ids = payload.get("ids")
+        if (
+            not isinstance(raw_ids, list)
+            or not raw_ids
+            or len(raw_ids) > 200
+            or not all(
+                isinstance(x, int) and not isinstance(x, bool) and x > 0
+                for x in raw_ids
+            )
+        ):
+            return (
+                jsonify(
+                    {
+                        "error": "Validation Error",
+                        "detail": "ids 必须是 1~200 个正整数构成的列表。",
+                    }
+                ),
+                422,
+            )
+        store = await _get_sticker_store()
+        deleted_ids = await store.delete_stickers_batch(raw_ids)
+        return (
+            jsonify(
+                {
+                    "deleted_ids": deleted_ids,
+                    "deleted_count": len(deleted_ids),
+                }
+            ),
+            200,
+        )
 
     @app.post("/api/stickers/import-pack")
     async def _import_sticker_pack() -> Response | tuple[Response, int]:
@@ -4128,6 +4274,32 @@ def create_webui_app(
                 False if replay_handle is not None else diary_manager is not None
             ),
         }
+        include_latest = request.args.get("include_latest", "").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+        }
+        if include_latest:
+            preferred_date = request.args.get("preferred_date", "").strip()
+            target_rec = None
+            if preferred_date and _is_valid_diary_date(preferred_date):
+                target_rec = next(
+                    (r for r in rows if r.diary_date == preferred_date), None
+                )
+            if target_rec is None and rows:
+                target_rec = rows[0]
+            if target_rec is not None:
+                target_date = target_rec.diary_date
+                sessions = await store.get_session_diaries(target_date)
+                payload["latest_date"] = target_date
+                payload["latest_diary"] = _serialize_daily_detail(target_rec)
+                payload["latest_sessions"] = [
+                    _serialize_session_diary(s) for s in sessions
+                ]
+            else:
+                payload["latest_date"] = ""
+                payload["latest_diary"] = None
+                payload["latest_sessions"] = []
         if replay_handle is not None:
             payload["read_only"] = True
             payload["run_id"] = replay_handle.run_id
