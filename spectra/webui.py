@@ -75,7 +75,6 @@ from spectra.model_calls import ModelCallStore
 from spectra.model_transport import (
     ModelCallObserver,
     get_current_trace_id,
-    get_global_model_call_observer,
     model_call_scope,
     register_global_model_call_observer,
     unregister_global_model_call_observer,
@@ -2718,13 +2717,8 @@ def create_webui_app(
     def _call_sink_for_store(
         mc_store: ModelCallStore | None,
     ) -> ModelCallObserver | None:
-        """Return per-scope sink unless global observer targets this store."""
-        if mc_store is None:
-            return None
-        cur = get_global_model_call_observer()
-        if cur is not None and getattr(cur, "__self__", None) is mc_store:
-            return None
-        return mc_store.record
+        """Return per-scope sink; dispatch-time dedup prevents double recording."""
+        return mc_store.record if mc_store is not None else None
 
     def _scoped_model_call(
         mc_store: ModelCallStore | None,
@@ -2774,7 +2768,9 @@ def create_webui_app(
                     cfg.db.path, resolved_config_path.parent
                 )
             task = owned_mc_init_task
-            if task is None or task.done():
+            if task is None or (
+                task.done() and (task.cancelled() or task.exception() is not None)
+            ):
                 task = asyncio.create_task(
                     asyncio.to_thread(ModelCallStore, shared_db_path),
                     name="spectra-webui-mc-store-init",
@@ -4907,6 +4903,7 @@ def create_webui_app(
             )
 
         trusted = bool(payload.get("trusted", True))
+        mc_store = await _get_model_call_store()
         import_job.update(
             {
                 "running": True,
@@ -4921,8 +4918,6 @@ def create_webui_app(
         def _on_progress(done: int, total: int) -> None:
             import_job["done"] = done
             import_job["total"] = total
-
-        mc_store = await _get_model_call_store()
 
         async def _run_import() -> None:
             try:

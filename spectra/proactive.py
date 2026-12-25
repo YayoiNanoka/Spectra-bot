@@ -35,10 +35,13 @@ from spectra.diary import (
 )
 from spectra.jev import JevClient
 from spectra.llm import LLMClient, ToolSpec
-from spectra.log_system import redact_secrets
 from spectra.memory import MemoryStore, build_recall_memory_tool
 from spectra.messages import MessageStore
-from spectra.model_transport import model_call_scope
+from spectra.model_transport import (
+    collect_config_secrets,
+    model_call_scope,
+    sanitize_error_body,
+)
 from spectra.napcat import (
     NapCatAdapter,
     OutboundSticker,
@@ -838,6 +841,15 @@ class ProactiveChatScheduler:
         ) -> None:
             nonlocal trace_written
             trace_written = True
+            safe_error = (
+                sanitize_error_body(
+                    error_text,
+                    secrets=collect_config_secrets(self._config, speaker_client),
+                    max_len=500,
+                )
+                if error_text
+                else ""
+            )
             if self._trace_logger is None and self._trace_payload_store is None:
                 return
             capture = bool(
@@ -871,7 +883,7 @@ class ProactiveChatScheduler:
                 total_latency_ms=round(
                     max(0.0, (time.monotonic() - started) * 1000.0), 3
                 ),
-                error=error_text,
+                error=safe_error,
                 dry_run=dry_run,
                 trace_id=trace_id,
                 reply_db_id=msg_db_id,
@@ -934,7 +946,7 @@ class ProactiveChatScheduler:
                             if r.id in failed_sticker_ids
                         ],
                         "poke_sent_targets": poke_sent_targets,
-                        "error": error_text or None,
+                        "error": safe_error or None,
                     },
                 }
                 try:
@@ -949,6 +961,9 @@ class ProactiveChatScheduler:
                         "Failed to save proactive trace payload.", exc_info=True
                     )
 
+        reply_db_id: int | None = None
+        reply_sent = False
+        delivered_text = False
         try:
             result = await speaker_client.run_tool_loop(
                 context_messages,
@@ -1051,8 +1066,6 @@ class ProactiveChatScheduler:
                 )
                 return False
 
-            reply_db_id: int | None = None
-            reply_sent = False
             if not reply_text and not outbound_stickers:
                 if poke_sent_targets:
                     reply_db_id = await self._message_store.append_message(
@@ -1103,6 +1116,7 @@ class ProactiveChatScheduler:
                         )
                         return False
                     reply_db_id = delivery.message_db_id
+                    delivered_text = True
                 else:
                     assert self._adapter is not None
                     send_res = await send_reply_with_result(
@@ -1125,6 +1139,7 @@ class ProactiveChatScheduler:
                         )
                         return False
                     reply_db_id = send_res.message_db_id
+                    delivered_text = bool(send_res.sent_text or send_res.delivered)
                 if not dry_run and sent_sticker_ids and self._sticker_store is not None:
                     try:
                         await self._sticker_store.record_used(sent_sticker_ids)
@@ -1150,11 +1165,17 @@ class ProactiveChatScheduler:
             return reply_sent
         except Exception as exc:
             if not trace_written:
-                err_msg = redact_secrets(f"{type(exc).__name__}: {exc}")[:500]
+                err_msg = f"{type(exc).__name__}: {exc}"
+                partial = bool(
+                    reply_sent
+                    or delivered_text
+                    or sent_sticker_ids
+                    or getattr(exc, "partial_sent", False)
+                )
                 try:
                     await _write_proactive_trace(
-                        reply_sent_flag=bool(sent_sticker_ids),
-                        msg_db_id=None,
+                        reply_sent_flag=partial,
+                        msg_db_id=reply_db_id,
                         error_text=err_msg,
                     )
                 except Exception:

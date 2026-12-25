@@ -59,7 +59,6 @@ from spectra.kb import (
     KnowledgeBase,
 )
 from spectra.llm import LLMClient, LLMClientPool, ToolSpec
-from spectra.log_system import redact_secrets
 from spectra.memory import (
     MemorySearchHit,
     MemoryStore,
@@ -70,6 +69,7 @@ from spectra.memory import (
 from spectra.messages import MessageRecord, MessageStore
 from spectra.model_calls import ModelCallStore
 from spectra.model_transport import (
+    collect_config_secrets,
     get_current_persona_id,
     get_current_session_key,
     model_call_scope,
@@ -3014,7 +3014,11 @@ class SpectraBot:
             except Exception as exc:
                 if not owner_trace_written and self._trace_logger is not None:
                     owner_trace_written = True
-                    err_msg = redact_secrets(f"{type(exc).__name__}: {exc}")[:500]
+                    err_msg = sanitize_error_body(
+                        f"{type(exc).__name__}: {exc}",
+                        secrets=collect_config_secrets(self._config, owner_llm),
+                        max_len=500,
+                    )
                     err_entry = TraceEntry(
                         timestamp=datetime.fromtimestamp(
                             now_ts, tz=ZoneInfo("UTC")
@@ -3117,7 +3121,11 @@ class SpectraBot:
                     total_latency_ms=round(
                         max(0.0, (self._clock_fn() - started) * 1000.0), 3
                     ),
-                    error=delivery.error,
+                    error=sanitize_error_body(
+                        str(delivery.error or ""),
+                        secrets=collect_config_secrets(self._config, owner_llm),
+                        max_len=500,
+                    ),
                     dry_run=delivery.dry_run,
                     trace_id=trace_id,
                     reply_db_id=delivery.message_db_id,
@@ -3186,7 +3194,16 @@ class SpectraBot:
                                 for r in resolved_stickers
                                 if r.id in failed_sticker_ids
                             ],
-                            "error": delivery.error,
+                            "error": (
+                                sanitize_error_body(
+                                    str(delivery.error or ""),
+                                    secrets=collect_config_secrets(
+                                        self._config, owner_llm
+                                    ),
+                                    max_len=500,
+                                )
+                                or None
+                            ),
                         },
                     }
                     try:

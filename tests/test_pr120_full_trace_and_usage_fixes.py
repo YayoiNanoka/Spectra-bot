@@ -1808,3 +1808,348 @@ async def test_r2_p2_4_manual_webui_route_preserves_parent_trace_scope(
             assert seen[0] == ("parent-tr-99", "group:99")
         finally:
             mc_store.close()
+
+
+# ---------------------------------------------------------------------------
+# 10. Codex Round 3 Regressions: P1-1, P1-2, P2-1, P2-2, P2-3, P2-4
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_r3_p1_1_dispatch_time_dedup_nested_and_mid_request_swap(
+    tmp_path: Path,
+) -> None:
+    """emit_model_call deduplicates equivalent sinks across nested scopes & swaps."""
+    from spectra.model_transport import emit_model_call
+
+    prev = get_global_model_call_observer()
+    store_a = ModelCallStore(tmp_path / "a.db")
+    store_b = ModelCallStore(tmp_path / "b.db")
+    try:
+        # 1) Nested scopes binding the same store.record + global observer = store_a
+        set_global_model_call_observer(store_a.record)
+        with model_call_scope(sink=store_a.record):
+            with model_call_scope(sink=store_a.record):
+                await emit_model_call(
+                    _ev(scene="preset_test", trace_id="preset_test:1")
+                )
+                # 2) Mid-request swap global observer to store_b
+                set_global_model_call_observer(store_b.record)
+                await emit_model_call(
+                    _ev(scene="preset_test", trace_id="preset_test:2")
+                )
+                # 3) Swap global observer back to store_a
+                set_global_model_call_observer(store_a.record)
+                await emit_model_call(
+                    _ev(scene="preset_test", trace_id="preset_test:3")
+                )
+
+        assert len(store_a.list_calls(scene="preset_test", limit=10)) == 3
+        assert len(store_b.list_calls(scene="preset_test", limit=10)) == 1
+    finally:
+        set_global_model_call_observer(prev)
+        store_a.close()
+        store_b.close()
+
+
+@pytest.mark.asyncio
+async def test_r3_p1_2_non_sk_and_bearer_secrets_sanitized_in_traces_and_payloads(
+    tmp_path: Path,
+) -> None:
+    """Non-sk keys (AQ.xxx) and Bearer tokens never leak into TraceEntry or payload."""
+    from types import SimpleNamespace
+
+    from spectra.bot import SpectraBot
+    from spectra.llm import TokenUsage as LLMTokenUsage
+    from spectra.owner_channel import OwnerDeliveryResult
+    from spectra.trace import TraceEntry, TracePayloadStore
+
+    aq_secret = "AQ.non_sk_secret_token_987654"
+    bearer_secret = "my_raw_bearer_jwt_55555"
+    written_traces: list[TraceEntry] = []
+
+    class _LeakLLM:
+        config = LLMConfig(model="owner-m", api_key=aq_secret)
+
+        async def run_tool_loop(self, *args: Any, **kwargs: Any) -> Any:
+            return SimpleNamespace(
+                content="通知内容",
+                model="owner-m",
+                steps=1,
+                messages=list(args[0]) if args else [],
+                usage=LLMTokenUsage(input_other=5, input_cached=0, output=2),
+            )
+
+    class _CaptureLogger:
+        async def write(self, entry: TraceEntry) -> None:
+            written_traces.append(entry)
+
+    cfg = AppConfig()
+    cfg = cfg.model_copy(
+        update={
+            "db": cfg.db.model_copy(update={"path": str(tmp_path / "sec.db")}),
+            "access": cfg.access.model_copy(update={"owner_qq": "90001"}),
+            "llm": cfg.llm.model_copy(update={"api_key": aq_secret}),
+            "trace": cfg.trace.model_copy(update={"capture_payloads": True}),
+        }
+    )
+    bot = SpectraBot(
+        cfg,
+        llm_client=_LeakLLM(),  # type: ignore[arg-type]
+        disable_background_schedulers=True,
+    )
+    await bot.start()
+    try:
+        bot._trace_logger = _CaptureLogger()  # type: ignore[assignment]
+        bot._owner_channel.send_direct = AsyncMock(  # type: ignore[method-assign]
+            return_value=OwnerDeliveryResult(
+                ok=False,
+                transport="qq_private",
+                error=(
+                    f"auth failed key={aq_secret} Authorization: Bearer {bearer_secret}"
+                ),
+                dry_run=False,
+            )
+        )
+        await bot._run_owner_notify_turn(
+            "daily_report", "日报", "notification", {"priority": "normal"}
+        )
+        assert len(written_traces) == 1
+        assert aq_secret not in written_traces[0].error
+        assert bearer_secret not in written_traces[0].error
+
+        assert isinstance(bot._trace_payload_store, TracePayloadStore)
+        payload = await bot._trace_payload_store.get_payload(written_traces[0].trace_id)
+        assert payload is not None
+        serialized = json.dumps(payload, ensure_ascii=False)
+        assert aq_secret not in serialized
+        assert bearer_secret not in serialized
+    finally:
+        await bot.close()
+
+
+@pytest.mark.asyncio
+async def test_r3_p2_1_cancel_then_wait_complete_then_retry_reuses_single_store(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cancel -> wait finish -> retry reuses completed store (1 store total)."""
+    import asyncio
+    import threading
+
+    prev_observer = get_global_model_call_observer()
+    set_global_model_call_observer(None)
+    started_ev = threading.Event()
+    release_ev = threading.Event()
+    constructed: list[ModelCallStore] = []
+    orig_mc_store = ModelCallStore
+
+    def _slow_mc_store(db_path: Any, *args: Any, **kwargs: Any) -> ModelCallStore:
+        started_ev.set()
+        release_ev.wait(timeout=5.0)
+        st = orig_mc_store(db_path, *args, **kwargs)
+        constructed.append(st)
+        return st
+
+    try:
+        cfg_path = tmp_path / "config.json"
+        cfg = AppConfig()
+        cfg = cfg.model_copy(
+            update={"db": cfg.db.model_copy(update={"path": str(tmp_path / "r3.db")})}
+        )
+        save_config(cfg, cfg_path)
+
+        monkeypatch.setattr("spectra.webui.ModelCallStore", _slow_mc_store)
+        app = create_webui_app(WebUIConfig(), config_path=cfg_path)
+
+        async def _trigger_init() -> None:
+            for fn in app.before_serving_funcs:
+                await fn()
+
+        t1 = asyncio.create_task(_trigger_init())
+        assert await asyncio.to_thread(started_ev.wait, 2.0) is True
+        t1.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await t1
+
+        # Let background constructor finish BEFORE second waiter retries
+        release_ev.set()
+        await asyncio.sleep(0.15)
+        assert len(constructed) == 1
+
+        # Second waiter must reuse constructed[0], NOT construct a 2nd store!
+        await _trigger_init()
+        assert len(constructed) == 1
+        assert constructed[0]._closed is False
+
+        await app.config["_close_owned_persona_store"]()
+        assert constructed[0]._closed is True
+    finally:
+        release_ev.set()
+        set_global_model_call_observer(prev_observer)
+
+
+@pytest.mark.asyncio
+async def test_r3_p2_2_temp_swap_and_restore_token_observer_keeps_external_base(
+    tmp_path: Path,
+) -> None:
+    """external -> Bot start -> temp swap/restore -> Bot close restores external."""
+    from spectra.bot import SpectraBot
+
+    prev = get_global_model_call_observer()
+    ext_cb = lambda ev: None  # noqa: E731
+    temp_cb = lambda ev: None  # noqa: E731
+    set_global_model_call_observer(ext_cb)
+    try:
+        cfg = AppConfig()
+        cfg = cfg.model_copy(
+            update={"db": cfg.db.model_copy(update={"path": str(tmp_path / "b2.db")})}
+        )
+        bot = SpectraBot(cfg, disable_background_schedulers=True)
+        await bot.start()
+        try:
+            bot_obs = get_global_model_call_observer()
+            assert bot_obs is not None and bot_obs is not ext_cb
+            # Temporarily swap to temp_cb then restore bot_obs
+            set_global_model_call_observer(temp_cb)
+            set_global_model_call_observer(bot_obs)
+        finally:
+            await bot.close()
+        # Must restore ext_cb (not bot_obs)!
+        assert get_global_model_call_observer() is ext_cb
+    finally:
+        set_global_model_call_observer(prev)
+
+
+@pytest.mark.asyncio
+async def test_r3_p2_3_proactive_exception_after_send_preserves_reply_sent_and_db_id(
+    tmp_path: Path,
+) -> None:
+    """Exception after send_reply preserves reply_sent=True and reply_db_id."""
+    from datetime import datetime
+    from types import SimpleNamespace
+    from zoneinfo import ZoneInfo
+
+    from spectra.config import ProactiveConfig
+    from spectra.llm import TokenUsage as LLMTokenUsage
+    from spectra.napcat import SendResult
+    from spectra.personas import PersonaStore
+    from spectra.proactive import ProactiveChatScheduler, ProactiveStateRecord
+    from spectra.sessions import SessionStore
+    from spectra.trace import TraceEntry
+
+    traces: list[TraceEntry] = []
+
+    class _ProLLM:
+        config = LLMConfig(model="pro-m")
+
+        async def run_tool_loop(self, *args: Any, **kwargs: Any) -> Any:
+            return SimpleNamespace(
+                content="发完之后写库异常测试",
+                model="pro-m",
+                steps=1,
+                messages=list(args[0]) if args else [],
+                usage=LLMTokenUsage(input_other=5, input_cached=0, output=2),
+            )
+
+    class _OkAdapter:
+        async def send_reply(self, *args: Any, **kwargs: Any) -> Any:
+            return SendResult(sent_text=True, message_db_id=88)
+
+    class _CaptureLogger:
+        async def write(self, entry: TraceEntry) -> None:
+            traces.append(entry)
+
+    async with Database(tmp_path / "pro_partial.db") as db:
+        msg_store = MessageStore(db)
+        await msg_store.init()
+        cfg = AppConfig()
+        cfg = cfg.model_copy(update={"proactive": ProactiveConfig(enabled=True)})
+        sess_store = SessionStore(db, msg_store, cfg.session)
+        await sess_store.init()
+        sess_store.record_proactive_turn = AsyncMock(  # type: ignore[method-assign]
+            side_effect=RuntimeError("db locked after send")
+        )
+        persona_store = PersonaStore(db)
+        await persona_store.init()
+        sched = ProactiveChatScheduler(
+            db,
+            cfg,
+            message_store=msg_store,
+            session_store=sess_store,
+            persona_store=persona_store,
+            llm_client=_ProLLM(),  # type: ignore[arg-type]
+            adapter=_OkAdapter(),  # type: ignore[arg-type]
+            trace_logger=_CaptureLogger(),  # type: ignore[arg-type]
+        )
+        await sched.init()
+        st = ProactiveStateRecord(
+            user_id="10001",
+            unanswered_count=0,
+            last_user_msg_at=1000,
+            last_proactive_at=0,
+            next_trigger_at=4000,
+            updated_at=1000,
+        )
+        with pytest.raises(RuntimeError, match="db locked after send"):
+            await sched._trigger_for_user(
+                "10001",
+                state=st,
+                now_ts=5000,
+                local_dt=datetime(
+                    2026, 12, 25, 12, 0, tzinfo=ZoneInfo("Asia/Shanghai")
+                ),
+            )
+        assert len(traces) == 1
+        assert traces[0].reply_sent is True
+        assert traces[0].reply_db_id == 88
+        assert "db locked after send" in traces[0].error
+
+
+@pytest.mark.asyncio
+async def test_r3_p2_4_sticker_import_failure_does_not_wedge_409(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If ModelCallStore init fails during /api/stickers/import, running stays False."""
+    prev = get_global_model_call_observer()
+    set_global_model_call_observer(None)
+    try:
+        pack_dir = tmp_path / "pack"
+        pack_dir.mkdir()
+        cfg_path = tmp_path / "config.json"
+        cfg = AppConfig()
+        cfg = cfg.model_copy(
+            update={
+                "db": cfg.db.model_copy(update={"path": str(tmp_path / "imp.db")}),
+                "stickers": cfg.stickers.model_copy(
+                    update={"storage_dir": tmp_path / "stickers"}
+                ),
+            }
+        )
+        save_config(cfg, cfg_path)
+
+        monkeypatch.setattr(
+            "spectra.webui.ModelCallStore",
+            lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("init boom")),
+        )
+        app = create_webui_app(
+            WebUIConfig(),
+            config_path=cfg_path,
+            allowed_import_roots=[tmp_path],
+        )
+        async with app.test_app() as test_app:
+            client = test_app.test_client()
+            resp1 = await client.post(
+                "/api/stickers/import-pack",
+                headers={"Origin": "http://localhost"},
+                json={"pack_dir": str(pack_dir)},
+            )
+            assert resp1.status_code == 500
+            # Must NOT be wedged at 409 on subsequent call!
+            resp2 = await client.post(
+                "/api/stickers/import-pack",
+                headers={"Origin": "http://localhost"},
+                json={"pack_dir": str(pack_dir)},
+            )
+            assert resp2.status_code != 409
+    finally:
+        set_global_model_call_observer(prev)
