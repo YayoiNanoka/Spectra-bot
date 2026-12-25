@@ -4879,6 +4879,28 @@ def create_webui_app(
             "is_owner": cfg.access.is_owner(uid),
         }
 
+    async def _resolve_group_display_name(
+        gid: str,
+        *,
+        replay_handle: ReplayRunHandle | None = None,
+    ) -> str:
+        clean_gid = str(gid or "").strip()
+        if not clean_gid:
+            return ""
+        if replay_handle is not None:
+            return str(replay_handle.group_names.get(clean_gid, "") or "").strip()
+        fn = getattr(adapter, "get_group_name", None) if adapter is not None else None
+        if callable(fn):
+            try:
+                raw = fn(clean_gid)
+                if inspect.isawaitable(raw):
+                    raw = await asyncio.wait_for(raw, timeout=1.0)
+                if isinstance(raw, str):
+                    return raw.strip()
+            except Exception:
+                return ""
+        return ""
+
     @app.get("/api/memories")
     async def _get_memories() -> Response | tuple[Response, int]:
         denied = _check_auth()
@@ -4920,6 +4942,66 @@ def create_webui_app(
         result["users"] = [
             _enrich_user_affinity(raw_u, cfg) for raw_u in (result.get("users") or ())
         ]
+
+        candidate_gids: list[str] = []
+        seen_gids: set[str] = set()
+
+        def _add_gid(raw_gid: Any) -> None:
+            val = str(raw_gid or "").strip()
+            if val and val not in seen_gids:
+                seen_gids.add(val)
+                candidate_gids.append(val)
+
+        for row in result.get("available_groups") or ():
+            if isinstance(row, Mapping):
+                _add_gid(row.get("group_id"))
+        for row in result.get("groups") or ():
+            if isinstance(row, Mapping):
+                _add_gid(row.get("group_id"))
+        for row in result.get("items") or ():
+            if isinstance(row, Mapping):
+                _add_gid(row.get("source_group_id"))
+        for row in result.get("jargon") or ():
+            if isinstance(row, Mapping):
+                _add_gid(row.get("group_id"))
+        filter_opts = result.get("filter_options")
+        if isinstance(filter_opts, Mapping):
+            for raw_gid in filter_opts.get("group_ids") or ():
+                _add_gid(raw_gid)
+        _add_gid(group_id)
+
+        resolved_names = await asyncio.gather(
+            *(
+                _resolve_group_display_name(gid, replay_handle=replay_handle)
+                for gid in candidate_gids
+            )
+        )
+        group_names: dict[str, str] = {
+            gid: name
+            for gid, name in zip(candidate_gids, resolved_names, strict=True)
+            if name
+        }
+        result["available_groups"] = [
+            {
+                **row,
+                "group_name": group_names.get(
+                    str(row.get("group_id") or "").strip(), ""
+                ),
+            }
+            for row in (result.get("available_groups") or ())
+            if isinstance(row, Mapping)
+        ]
+        result["groups"] = [
+            {
+                **row,
+                "group_name": group_names.get(
+                    str(row.get("group_id") or "").strip(), ""
+                ),
+            }
+            for row in (result.get("groups") or ())
+            if isinstance(row, Mapping)
+        ]
+
         resp_body: dict[str, Any] = {
             "enabled": cfg.memory.enabled,
             "affinity_config": {
@@ -4933,6 +5015,7 @@ def create_webui_app(
                 "detailed_max_chars": (cfg.memory.user_detailed_profile_max_chars),
             },
             **result,
+            "group_names": group_names,
         }
         if replay_handle is not None:
             resp_body["read_only"] = True
@@ -4958,6 +5041,8 @@ def create_webui_app(
             else await _get_memory_store()
         )
         detail = await store.get_webui_group_profile_detail(gid)
+        group_name = await _resolve_group_display_name(gid, replay_handle=replay_handle)
+        detail = {**detail, "group_name": group_name}
         if replay_handle is not None:
             detail = {**detail, "read_only": True, "run_id": replay_handle.run_id}
         return jsonify(detail), 200

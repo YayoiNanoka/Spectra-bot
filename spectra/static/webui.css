@@ -5362,6 +5362,16 @@ body.is-chat-resizing {
   font-weight: 600;
 }
 
+.memory-group-pill-avatar {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  object-fit: cover;
+  flex-shrink: 0;
+  border: 1px solid var(--border);
+  background: var(--bg-input);
+}
+
 .memory-group-pill-dot {
   width: 6px;
   height: 6px;
@@ -5373,6 +5383,24 @@ body.is-chat-resizing {
 .memory-group-pill-count {
   font-size: 11px;
   opacity: 0.85;
+}
+
+.memory-group-identity {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.memory-group-avatar {
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+  object-fit: cover;
+  flex-shrink: 0;
+  border: 1px solid var(--border);
+  background: var(--bg-input);
 }
 
 /* Memories unified group + members view */

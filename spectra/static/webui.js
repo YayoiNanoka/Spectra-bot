@@ -8977,8 +8977,21 @@ const MEMORY_VIS_META = {
   private: { label: "私密", cls: "persona-badge persona-badge-warning" },
 };
 
-function syncSelectOptions(selectEl, values, defaultLabel, prefix) {
+function syncSelectOptions(
+  selectEl,
+  values,
+  defaultLabel,
+  prefix,
+  labelFormatter = null
+) {
   if (!selectEl) return;
+  const formatVal = (val) => {
+    if (typeof labelFormatter === "function") {
+      const formatted = labelFormatter(val);
+      if (formatted) return formatted;
+    }
+    return prefix ? `${prefix} ${val}` : val;
+  };
   const current = selectEl.value;
   selectEl.textContent = "";
   const allOpt = document.createElement("option");
@@ -8990,14 +9003,14 @@ function syncSelectOptions(selectEl, values, defaultLabel, prefix) {
     seen.add(val);
     const opt = document.createElement("option");
     opt.value = val;
-    opt.textContent = prefix ? `${prefix} ${val}` : val;
+    opt.textContent = formatVal(val);
     selectEl.appendChild(opt);
   }
   if (current) {
     if (!seen.has(current)) {
       const extraOpt = document.createElement("option");
       extraOpt.value = current;
-      extraOpt.textContent = prefix ? `${prefix} ${current}` : current;
+      extraOpt.textContent = formatVal(current);
       selectEl.appendChild(extraOpt);
     }
     selectEl.value = current;
@@ -9282,16 +9295,83 @@ function buildAffinityEditorBar(
   return affBar;
 }
 
+function normalizeKnownGroupName(rawName, groupId) {
+  const gid = String(groupId || "").trim();
+  const name = String(rawName || "").trim();
+  if (!name || name === gid || (gid && name === `群 ${gid}`)) return "";
+  return name;
+}
+
 function getKnownGroupDisplayName(groupId) {
   const gid = String(groupId || "").trim();
   if (!gid) return "";
-  const sess = (state.chatSessions || []).find(
-    (s) => s.chat_type === "group" && String(s.group_id || "") === gid
-  );
-  if (sess && sess.display_name && sess.display_name !== gid) {
-    return String(sess.display_name);
+  const memData = state.memoriesData;
+  if (memData && typeof memData === "object") {
+    const fromMap = normalizeKnownGroupName(memData.group_names?.[gid], gid);
+    if (fromMap) return fromMap;
+    if (Array.isArray(memData.available_groups)) {
+      const avail = memData.available_groups.find(
+        (g) => String(g?.group_id || "").trim() === gid
+      );
+      const fromAvail = normalizeKnownGroupName(avail?.group_name, gid);
+      if (fromAvail) return fromAvail;
+    }
+    if (Array.isArray(memData.groups)) {
+      const grp = memData.groups.find(
+        (g) => String(g?.group_id || "").trim() === gid
+      );
+      const fromGrp = normalizeKnownGroupName(grp?.group_name, gid);
+      if (fromGrp) return fromGrp;
+    }
   }
+  const sess = (state.chatSessions || []).find(
+    (s) => s.chat_type === "group" && String(s.group_id || "").trim() === gid
+  );
+  const fromSess = normalizeKnownGroupName(sess?.display_name, gid);
+  if (fromSess) return fromSess;
   return "";
+}
+
+function formatMemoryGroupOptionLabel(groupId) {
+  const gid = String(groupId || "").trim();
+  if (!gid) return "";
+  const knownName = getKnownGroupDisplayName(gid);
+  return knownName ? `${knownName} (${gid})` : `群 ${gid}`;
+}
+
+function makeMemoryGroupBadge(groupId) {
+  const gid = String(groupId || "").trim();
+  const knownName = getKnownGroupDisplayName(gid);
+  const badge = makeDiaryBadge(
+    knownName || `群 ${gid}`,
+    knownName ? "pill" : "pill mono"
+  );
+  badge.title = `群 ${gid}`;
+  return badge;
+}
+
+function buildMemoryGroupIdentity(groupId, explicitName = "") {
+  const gid = String(groupId || "").trim();
+  const knownName =
+    normalizeKnownGroupName(explicitName, gid) || getKnownGroupDisplayName(gid);
+  const identity = document.createElement("div");
+  identity.className = "memory-group-identity";
+
+  const avatar = document.createElement("img");
+  avatar.className = "memory-group-avatar";
+  avatar.alt = knownName || gid;
+  bindAvatarImgSrc(avatar, "group", gid);
+  identity.appendChild(avatar);
+
+  const title = document.createElement("strong");
+  title.className = knownName ? "" : "mono";
+  title.textContent = knownName || `群聊 ${gid}`;
+  identity.appendChild(title);
+
+  if (knownName && gid) {
+    identity.appendChild(makeDiaryBadge(gid, "pill mono"));
+  }
+  return identity;
 }
 
 function renderMemoryGroupPills(data) {
@@ -9306,14 +9386,24 @@ function renderMemoryGroupPills(data) {
   host.classList.remove("hidden");
   const currentGid = els.memoryGroupFilter?.value || "";
 
-  const makePill = (gid, labelText, countText, hasProfile) => {
+  const makePill = (gid, labelText, countText, hasProfile, titleText = "") => {
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "memory-group-pill";
     btn.dataset.groupId = gid;
+    if (titleText) {
+      btn.title = titleText;
+    }
     const isActive = currentGid === gid;
     btn.classList.toggle("active", isActive);
     btn.setAttribute("aria-pressed", String(isActive));
+    if (gid) {
+      const avatar = document.createElement("img");
+      avatar.className = "memory-group-pill-avatar";
+      avatar.alt = labelText || gid;
+      bindAvatarImgSrc(avatar, "group", gid);
+      btn.appendChild(avatar);
+    }
     if (hasProfile) {
       const dot = document.createElement("span");
       dot.className = "memory-group-pill-dot";
@@ -9334,7 +9424,7 @@ function renderMemoryGroupPills(data) {
       if (gid && !Array.from(els.memoryGroupFilter.options).some((o) => o.value === gid)) {
         const opt = document.createElement("option");
         opt.value = gid;
-        opt.textContent = `群 ${gid}`;
+        opt.textContent = formatMemoryGroupOptionLabel(gid);
         els.memoryGroupFilter.appendChild(opt);
       }
       if (els.memoryGroupFilter.value === gid) return;
@@ -9348,10 +9438,14 @@ function renderMemoryGroupPills(data) {
   for (const g of avail) {
     const gid = String(g.group_id || "").trim();
     if (!gid) continue;
-    const knownName = getKnownGroupDisplayName(gid);
-    const label = knownName ? `${knownName} (${gid})` : `群 ${gid}`;
+    const knownName =
+      normalizeKnownGroupName(g.group_name, gid) || getKnownGroupDisplayName(gid);
+    const label = knownName || `群 ${gid}`;
+    const titleText = knownName ? `${knownName} (${gid})` : `群 ${gid}`;
     const countText = Number(g.msg_count || 0) > 0 ? `${g.msg_count}条` : "";
-    host.appendChild(makePill(gid, label, countText, Boolean(g.has_profile)));
+    host.appendChild(
+      makePill(gid, label, countText, Boolean(g.has_profile), titleText)
+    );
   }
 }
 
@@ -9513,7 +9607,7 @@ function jumpToMemories({ tab = "groups", groupId = "", userId = "" } = {}) {
     if (gid && !Array.from(els.memoryGroupFilter.options).some((o) => o.value === gid)) {
       const opt = document.createElement("option");
       opt.value = gid;
-      opt.textContent = `群 ${gid}`;
+      opt.textContent = formatMemoryGroupOptionLabel(gid);
       els.memoryGroupFilter.appendChild(opt);
     }
     els.memoryGroupFilter.value = gid;
@@ -9541,6 +9635,13 @@ function renderMemories() {
   const data = state.memoriesData;
   if (!data) return;
 
+  if (els.memoryGroupFilter && els.memoryGroupFilter.options) {
+    for (const opt of Array.from(els.memoryGroupFilter.options)) {
+      if (opt.value) {
+        opt.textContent = formatMemoryGroupOptionLabel(opt.value);
+      }
+    }
+  }
   renderMemoryGroupPills(data);
   const selectedGid = els.memoryGroupFilter?.value || "";
   const affCfg = data.affinity_config || {};
@@ -9615,7 +9716,7 @@ function renderMemories() {
         )
       );
       if (item.source_group_id) {
-        left.appendChild(makeDiaryBadge(`群 ${item.source_group_id}`, "pill mono"));
+        left.appendChild(makeMemoryGroupBadge(item.source_group_id));
       }
       if (item.owner_user_id) {
         left.appendChild(makeDiaryBadge(`用户 ${item.owner_user_id}`, "pill mono"));
@@ -9662,13 +9763,7 @@ function renderMemories() {
       card.className = "memory-card";
       const head = document.createElement("div");
       head.className = "diary-meta-row";
-      const left = document.createElement("div");
-      left.className = "diary-meta-row";
-      const knownName = getKnownGroupDisplayName(g.group_id);
-      const title = document.createElement("strong");
-      title.className = knownName ? "" : "mono";
-      title.textContent = knownName ? `${knownName} (${g.group_id})` : `群聊 ${g.group_id}`;
-      left.appendChild(title);
+      const left = buildMemoryGroupIdentity(g.group_id, g.group_name);
       const ts = document.createElement("span");
       ts.className = "diary-item-meta mono";
       ts.textContent = `更新于 ${formatBindingTimestamp(g.updated_at)}`;
@@ -9705,13 +9800,7 @@ function renderMemories() {
         placeholder.className = "memory-card";
         const head = document.createElement("div");
         head.className = "diary-meta-row";
-        const title = document.createElement("strong");
-        title.className = "mono";
-        const knownName = getKnownGroupDisplayName(selectedGid);
-        title.textContent = knownName
-          ? `${knownName} (${selectedGid})`
-          : `群聊 ${selectedGid}`;
-        head.appendChild(title);
+        head.appendChild(buildMemoryGroupIdentity(selectedGid));
         const hint = document.createElement("div");
         hint.className = "profile-empty-hint";
         hint.textContent = "该群暂未沉淀群聊画像（消息较少或尚未到 04:00 合成）。";
@@ -9836,7 +9925,7 @@ function renderMemories() {
       left.className = "diary-meta-row";
       const termEl = document.createElement("strong");
       termEl.textContent = j.term || "";
-      left.append(termEl, makeDiaryBadge(`群 ${j.group_id}`, "pill mono"));
+      left.append(termEl, makeMemoryGroupBadge(j.group_id));
       const right = document.createElement("div");
       right.className = "diary-meta-row";
       right.append(
@@ -9908,7 +9997,8 @@ async function loadMemories() {
       els.memoryGroupFilter,
       Array.isArray(opts.group_ids) ? opts.group_ids : [],
       "全部群聊",
-      "群"
+      "群",
+      formatMemoryGroupOptionLabel
     );
     syncSelectOptions(
       els.memoryUserFilter,
@@ -12588,10 +12678,14 @@ async function openChatProfileDrawer() {
 
 function renderChatGroupProfileDrawer(data, sess) {
   if (!els.chatDrawerBody || !els.chatDrawerMeta) return;
-  const gid = String(data.group_id || sess.group_id || "");
+  const gid = String(data.group_id || sess.group_id || "").trim();
   const profile = data.profile || null;
   const memberTotal = Number(data.member_total || 0);
   const profiledCount = Number(data.profiled_member_count || 0);
+  const apiGroupName = normalizeKnownGroupName(data.group_name, gid);
+  const sessGroupName = normalizeKnownGroupName(sess?.display_name, gid);
+  const displayGroupName =
+    apiGroupName || sessGroupName || getKnownGroupDisplayName(gid);
 
   els.chatDrawerMeta.textContent = "";
   els.chatDrawerMeta.appendChild(makeChatBadge(`群 ${gid}`, "is-group"));
@@ -12612,13 +12706,13 @@ function renderChatGroupProfileDrawer(data, sess) {
   head.className = "chat-profile-drawer-head";
   const avatar = document.createElement("img");
   avatar.className = "chat-profile-drawer-avatar";
-  avatar.alt = sess.display_name || gid;
+  avatar.alt = displayGroupName || gid;
   bindAvatarImgSrc(avatar, "group", gid);
   const titleCol = document.createElement("div");
   titleCol.className = "chat-profile-drawer-title-col";
   const nameEl = document.createElement("div");
   nameEl.className = "chat-profile-drawer-name";
-  nameEl.textContent = sess.display_name || `群聊 ${gid}`;
+  nameEl.textContent = displayGroupName || `群聊 ${gid}`;
   const subEl = document.createElement("div");
   subEl.className = "chat-profile-drawer-sub mono";
   subEl.textContent = `群号 ${gid} · 成员画像 ${profiledCount}/${memberTotal}`;
