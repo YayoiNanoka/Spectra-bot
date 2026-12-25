@@ -45,7 +45,7 @@ from spectra.stickers import (
     StickerStore,
     compute_sticker_metadata_revision,
 )
-from spectra.usage import UsageStore, resolve_usage_agent
+from spectra.usage import UsageStore, is_global_usage_scene, resolve_usage_agent
 from spectra.vision import ImageCaptioner
 from spectra.webui import create_webui_app
 
@@ -1104,8 +1104,10 @@ async def test_webui_ai_preview_records_model_calls_and_usage_trace(
     assert is_background_trace_id("sticker_ai:abcdef123456") is True
     assert "sticker_ai_edit" in PROTECTED_BACKGROUND_SCENES
     assert "sticker_ai_edit_vision" in PROTECTED_BACKGROUND_SCENES
-    assert resolve_usage_agent("sticker_ai_edit") == "embedding_kb"
+    assert resolve_usage_agent("sticker_ai_edit") == "speaker"
+    assert is_global_usage_scene("sticker_ai_edit") is True
     assert resolve_usage_agent("sticker_ai_edit_vision") == "vision"
+    assert is_global_usage_scene("sticker_ai_edit_vision") is True
 
     cfg_path = tmp_path / "config.json"
     cfg = AppConfig()
