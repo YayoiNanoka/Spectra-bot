@@ -21,6 +21,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Literal
+from uuid import uuid4
 
 import httpx
 
@@ -424,7 +425,10 @@ class CharacterDetective:
             if normalize_wd_tag(k) not in _GENERIC_NON_IDENTITY_TAGS
         ][:20]
 
-        with model_call_scope(trace_id=None, session_key="spectra:detective"):
+        with model_call_scope(
+            trace_id=f"detective:{uuid4().hex[:8]}",
+            session_key="spectra:detective",
+        ):
             # Step 1: Fine-grained appearance & OCR extraction
             step1_ctx_lines = [_STEP1_EXTRACT_PROMPT]
             if wd_anchor_tags:

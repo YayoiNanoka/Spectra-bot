@@ -28,16 +28,19 @@ import re
 import time
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
 from urllib.parse import urlparse
+from uuid import uuid4
 
 import aiosqlite
 
 from spectra.config import KBConfig
 from spectra.db import Database
 from spectra.embedding import EmbeddingClient, pack_normalized_vector
+from spectra.model_transport import get_current_trace_id, model_call_scope
 from spectra.vector_index import VectorIndex
 from spectra.web_search import norm
 
@@ -3546,6 +3549,42 @@ class KBWebDistiller:
 
         if not self._kb.config.enabled:
             return KBWebDistillReport()
+
+        with ExitStack() as scope_stack:
+            if not get_current_trace_id():
+                scope_stack.enter_context(
+                    model_call_scope(
+                        trace_id=f"kb:{uuid4().hex[:8]}",
+                        session_key="kb:web_distill",
+                    )
+                )
+            return await self._run_web_distillation_body(
+                ts=ts,
+                attempted=attempted,
+                created=created,
+                merged=merged,
+                refreshed=refreshed,
+                fallback_usage=fallback_usage,
+                shadowed=shadowed,
+                skipped=skipped,
+                failed=failed,
+                searches_used=searches_used,
+            )
+
+    async def _run_web_distillation_body(
+        self,
+        *,
+        ts: int,
+        attempted: int,
+        created: int,
+        merged: int,
+        refreshed: int,
+        fallback_usage: int,
+        shadowed: int,
+        skipped: int,
+        failed: int,
+        searches_used: list[int],
+    ) -> KBWebDistillReport:
 
         # 1. Scan search evidence grouped by (group_id, term_norm), eligible first.
         cand_rows = await self._db.fetchall(

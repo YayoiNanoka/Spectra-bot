@@ -8,6 +8,7 @@ import logging
 import random
 import time
 from collections.abc import Awaitable, Callable, Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -553,9 +554,14 @@ class ProactiveChatScheduler:
         now_ts: int,
         local_dt: datetime,
     ) -> bool:
-        with model_call_scope(trace_id=None, session_key=f"private:{uid}"):
+        trace_id = new_trace_id()
+        with model_call_scope(trace_id=trace_id, session_key=f"private:{uid}"):
             return await self._trigger_for_user_body(
-                uid, state=state, now_ts=now_ts, local_dt=local_dt
+                uid,
+                state=state,
+                now_ts=now_ts,
+                local_dt=local_dt,
+                trace_id=trace_id,
             )
 
     async def _trigger_for_user_body(
@@ -565,17 +571,46 @@ class ProactiveChatScheduler:
         state: ProactiveStateRecord,
         now_ts: int,
         local_dt: datetime,
+        trace_id: str | None = None,
     ) -> bool:
         is_owner = self._config.access.is_owner(uid)
         use_owner_channel = is_owner and self._owner_channel is not None
         if not use_owner_channel and self._adapter is None:
             return False
+        resolved_trace_id = (trace_id or "").strip() or new_trace_id()
         session_key = f"private:{uid}"
         persona = await self._persona_store.resolve_effective_persona(
             group_id=None,
             user_id=uid,
             default_persona_id=self._config.session.default_persona_id,
         )
+        with ExitStack() as persona_scope:
+            persona_scope.enter_context(model_call_scope(persona_id=persona.persona_id))
+            return await self._trigger_for_user_with_persona(
+                uid,
+                state=state,
+                now_ts=now_ts,
+                local_dt=local_dt,
+                session_key=session_key,
+                persona=persona,
+                is_owner=is_owner,
+                use_owner_channel=use_owner_channel,
+                trace_id=resolved_trace_id,
+            )
+
+    async def _trigger_for_user_with_persona(
+        self,
+        uid: str,
+        *,
+        state: ProactiveStateRecord,
+        now_ts: int,
+        local_dt: datetime,
+        session_key: str,
+        persona: Any,
+        is_owner: bool,
+        use_owner_channel: bool,
+        trace_id: str,
+    ) -> bool:
         effective_system_prompt = render_bot_identity_placeholders(
             persona.system_prompt,
             bot_name=self._config.napcat.bot_name,
@@ -986,7 +1021,7 @@ class ProactiveChatScheduler:
                     max(0.0, (time.monotonic() - started) * 1000.0), 3
                 ),
                 dry_run=dry_run,
-                trace_id=new_trace_id(),
+                trace_id=trace_id,
                 reply_db_id=reply_db_id,
                 persona_id=persona.persona_id,
                 has_payload=capture,

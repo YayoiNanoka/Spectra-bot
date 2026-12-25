@@ -26,6 +26,7 @@ from html import escape as html_escape
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Self
 from urllib.parse import urljoin, urlsplit
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -71,6 +72,12 @@ from spectra.log_system import RingBufferLogHandler, read_log_file_tail, redact_
 from spectra.memory import MemoryStore
 from spectra.messages import MessageStore
 from spectra.model_calls import ModelCallStore
+from spectra.model_transport import (
+    ModelCallObserver,
+    get_global_model_call_observer,
+    model_call_scope,
+    set_global_model_call_observer,
+)
 from spectra.napcat_webui import (
     NapCatQRRefreshStuckError,
     NapCatWebUIClient,
@@ -2386,6 +2393,7 @@ def create_webui_app(
     owned_session_store: SessionStore | None = None
     owned_trace_payload_store: TracePayloadStore | None = None
     owned_model_call_store: ModelCallStore | None = None
+    owned_model_call_observer: ModelCallObserver | None = None
     owned_usage_store: UsageStore | None = None
     owned_character_kb: CharacterKB | None = None
     owned_kb_store: KnowledgeBase | None = None
@@ -2532,6 +2540,7 @@ def create_webui_app(
             return sticker_store
         if owned_sticker_store is not None:
             return owned_sticker_store
+        u_store = await _get_usage_store()
         async with store_lock:
             if owned_sticker_store is not None:
                 return owned_sticker_store
@@ -2548,9 +2557,13 @@ def create_webui_app(
             embedding_client: EmbeddingClient | None = None
             try:
                 if cfg.vision.enabled:
-                    captioner = ImageCaptioner(db, cfg.vision)
+                    captioner = ImageCaptioner(
+                        db, cfg.vision, usage_callback=u_store.record_safe
+                    )
                     await captioner.init()
-                embedding_client = EmbeddingClient(cfg.embedding)
+                embedding_client = EmbeddingClient(
+                    cfg.embedding, usage_callback=u_store.record_safe
+                )
                 store = StickerStore(
                     db,
                     sticker_cfg,
@@ -2698,7 +2711,7 @@ def create_webui_app(
             return store
 
     async def _get_model_call_store() -> ModelCallStore:
-        nonlocal owned_model_call_store
+        nonlocal owned_model_call_store, owned_model_call_observer
         if model_call_store is not None:
             return model_call_store
         if owned_model_call_store is not None:
@@ -2727,9 +2740,12 @@ def create_webui_app(
                 shared_db_path = _resolve_relative_path(
                     cfg.db.path, resolved_config_path.parent
                 )
-            owned_model_call_store = await asyncio.to_thread(
-                ModelCallStore, shared_db_path
-            )
+            store = await asyncio.to_thread(ModelCallStore, shared_db_path)
+            owned_model_call_store = store
+            if get_global_model_call_observer() is None:
+                observer = store.record
+                set_global_model_call_observer(observer)
+                owned_model_call_observer = observer
             return owned_model_call_store
 
     async def _get_usage_store() -> UsageStore:
@@ -2946,7 +2962,8 @@ def create_webui_app(
         nonlocal owned_embedding_client, owned_sticker_store, owned_diary_store
         nonlocal owned_memory_store, owned_message_store, owned_session_store
         nonlocal owned_trace_payload_store, owned_usage_store, owned_avatar_client
-        nonlocal owned_model_call_store, owned_character_kb, owned_kb_store
+        nonlocal owned_model_call_store, owned_model_call_observer
+        nonlocal owned_character_kb, owned_kb_store
         nonlocal import_task, prewarm_task, owned_napcat_webui, owned_napcat_webui_sig
         task = import_task
         import_task = None
@@ -2978,6 +2995,8 @@ def create_webui_app(
             owned_trace_payload_store = None
             mc_store = owned_model_call_store
             owned_model_call_store = None
+            mc_observer = owned_model_call_observer
+            owned_model_call_observer = None
             owned_usage_store = None
             owned_character_kb = None
             owned_kb_store = None
@@ -2987,6 +3006,8 @@ def create_webui_app(
         await replay_registry.close_all()
         if s_store is not None:
             await s_store.close()
+        if mc_observer is not None and get_global_model_call_observer() == mc_observer:
+            set_global_model_call_observer(None)
         if mc_store is not None:
             mc_store.close()
         if nc_webui is not None:
@@ -4366,16 +4387,22 @@ def create_webui_app(
                 "timeout_sec": min(float(resolved_llm.timeout_sec), 25.0),
             }
         )
-        client = LLMClient(test_cfg)
+        await _get_model_call_store()
+        u_store = await _get_usage_store()
+        client = LLMClient(test_cfg, usage_callback=u_store.record_safe)
         started = time.monotonic()
         try:
-            resp = await client.complete(
-                [{"role": "user", "content": "Reply with OK"}],
-                effort="default",
-                max_tokens=8,
-                scene="preset_test",
-                role_label="preset_test",
-            )
+            with model_call_scope(
+                trace_id=f"preset_test:{resolved_id}:{uuid4().hex[:8]}",
+                session_key=f"preset:{resolved_id}",
+            ):
+                resp = await client.complete(
+                    [{"role": "user", "content": "Reply with OK"}],
+                    effort="default",
+                    max_tokens=8,
+                    scene="preset_test",
+                    role_label="preset_test",
+                )
             latency_ms = round(max(0.0, (time.monotonic() - started) * 1000.0), 1)
             return (
                 jsonify(

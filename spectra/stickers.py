@@ -14,9 +14,11 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import httpx
 from PIL import Image, ImageOps
@@ -31,6 +33,7 @@ from spectra.embedding import (
 )
 from spectra.jev import JevClient
 from spectra.llm import ToolSpec
+from spectra.model_transport import get_current_trace_id, model_call_scope
 from spectra.vision import ImageCaptioner
 
 logger = logging.getLogger(__name__)
@@ -1046,7 +1049,11 @@ class StickerStore:
                         batch_updated += 1
             return (batch_updated, batch_failed)
 
-        outcomes = await asyncio.gather(*(_process_batch(b) for b in batches))
+        with model_call_scope(
+            trace_id=f"reembed:sticker:{uuid4().hex[:8]}",
+            session_key="reembed:sticker",
+        ):
+            outcomes = await asyncio.gather(*(_process_batch(b) for b in batches))
         for upd, fail in outcomes:
             updated_total += upd
             failed_total += fail
@@ -1208,31 +1215,39 @@ class StickerStore:
         scenarios = _parse_str_tuple(usage_scenarios or ())
         ocr = (ocr_text or "").strip()
 
-        if use_vlm and not desc and self._captioner is not None:
-            base = (
-                self._config.prompts.tagging_prompt.strip()
-                or DEFAULT_STICKER_TAGGING_PROMPT
-            )
-            prompt = f"{base}\n补充提示：{hint.strip()}" if hint.strip() else base
-            parsed = _parse_tagging_json(
-                await self._captioner.analyze_image_bytes(raw_bytes, prompt=prompt)
-            )
-            if parsed is not None:
-                if not trusted and parsed.get("is_sticker") is False:
-                    return None, "rejected"
-                desc = str(parsed.get("description") or "").strip()
-                tags = _parse_str_tuple(parsed.get("emotion_tags"))
-                scenarios = _parse_str_tuple(parsed.get("usage_scenarios"))
-                ocr = str(parsed.get("ocr_text") or "").strip()
+        with ExitStack() as scope_stack:
+            if not get_current_trace_id():
+                scope_stack.enter_context(
+                    model_call_scope(
+                        trace_id=f"sticker:{uuid4().hex[:8]}",
+                        session_key=scope,
+                    )
+                )
+            if use_vlm and not desc and self._captioner is not None:
+                base = (
+                    self._config.prompts.tagging_prompt.strip()
+                    or DEFAULT_STICKER_TAGGING_PROMPT
+                )
+                prompt = f"{base}\n补充提示：{hint.strip()}" if hint.strip() else base
+                parsed = _parse_tagging_json(
+                    await self._captioner.analyze_image_bytes(raw_bytes, prompt=prompt)
+                )
+                if parsed is not None:
+                    if not trusted and parsed.get("is_sticker") is False:
+                        return None, "rejected"
+                    desc = str(parsed.get("description") or "").strip()
+                    tags = _parse_str_tuple(parsed.get("emotion_tags"))
+                    scenarios = _parse_str_tuple(parsed.get("usage_scenarios"))
+                    ocr = str(parsed.get("ocr_text") or "").strip()
 
-        if not desc and hint.strip():
-            desc = hint.strip()[:60]
+            if not desc and hint.strip():
+                desc = hint.strip()[:60]
 
-        file_path = self._config.storage_dir / f"{digest}{ext}"
-        await asyncio.to_thread(_write_file_atomic, file_path, raw_bytes)
-        emb_blob, emb_model = await self._embed(
-            _join_retrieval_text(desc, tags, scenarios, ocr)
-        )
+            file_path = self._config.storage_dir / f"{digest}{ext}"
+            await asyncio.to_thread(_write_file_atomic, file_path, raw_bytes)
+            emb_blob, emb_model = await self._embed(
+                _join_retrieval_text(desc, tags, scenarios, ocr)
+            )
         ts = int(now if now is not None else self._time_fn())
         res = await self._db.execute(
             "INSERT OR IGNORE INTO stickers ("
@@ -2026,7 +2041,7 @@ class StickerStore:
           - If available pool size ``<= STICKER_FULL_JEV_THRESHOLD`` (48),
             skips vector search and sends the entire available pool directly to
             a single Jev Choice call.
-          - Otherwise runs wide recall (``top_k=max(16, recall_top_k)``) and
+          - Otherwise runs wide recall (``top_k=recall_top_k``, default 24) and
             passes those candidates to a single Jev Choice call.
           - On Jev degradation / ``none`` / missing ``jev_client``, safely
             returns no sticker instead of blindly picking Top-1.
@@ -2050,7 +2065,7 @@ class StickerStore:
 
         chosen: list[StickerRecord] = []
         seen_shas: set[str] = set()
-        wide_top_k = max(16, self._config.recall_top_k)
+        wide_top_k = max(1, self._config.recall_top_k)
 
         for query in queries:
             if len(chosen) >= cap:

@@ -25,6 +25,7 @@ from spectra.jev import EffortLevel, JevClient, JevDecision
 from spectra.messages import MessageRecord, MessageStore
 from spectra.model_transport import model_call_scope
 from spectra.napcat import InboundMessage
+from spectra.usage import UsageCallback
 
 logger = logging.getLogger(__name__)
 
@@ -147,11 +148,14 @@ class EntryGate:
         sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
         rand_fn: Callable[[], float] = random.random,
         shadow_backoff_only: bool = False,
+        usage_callback: UsageCallback | None = None,
     ) -> None:
         self._config = config
         self._message_store = message_store
         self._jev_client = (
-            jev_client if jev_client is not None else JevClient(config.jev)
+            jev_client
+            if jev_client is not None
+            else JevClient(config.jev, usage_callback=usage_callback)
         )
         self._owns_jev_client = jev_client is None
         self._on_trigger = on_trigger

@@ -1525,7 +1525,8 @@ class ModelPresetConfig(BaseModel):
         title="深度推理强度",
         description=(
             "复杂任务路由（high）时传入的 reasoning_effort 值；"
-            "留空时自动继承全局 llm.high_effort。"
+            "仅当该预设也配置了 default_effort 时留空才继承全局 llm.high_effort，"
+            "两者均留空则保持为空（避免向不支持 reasoning_effort 的模型发送该字段）。"
         ),
     )
     temperature: float | None = Field(
@@ -1733,14 +1734,21 @@ class LLMConfig(BaseModel):
 
     def _merge_preset(self, preset: ModelPresetConfig) -> LLMConfig:
         """Merge a named :class:`ModelPresetConfig` onto this top-level LLMConfig."""
+        preset_default_effort = preset.default_effort.strip()
+        preset_high_effort = preset.high_effort.strip()
+        resolved_high_effort = (
+            preset_high_effort
+            if preset_high_effort
+            else (self.high_effort if preset_default_effort else "")
+        )
         return self.model_copy(
             update={
                 "base_url": preset.base_url.strip() or self.base_url,
                 "api_key": preset.api_key if preset.api_key.strip() else self.api_key,
                 "model": preset.model.strip() or self.model,
                 "fallback_model": preset.fallback_model.strip(),
-                "default_effort": preset.default_effort.strip(),
-                "high_effort": preset.high_effort.strip() or self.high_effort,
+                "default_effort": preset_default_effort,
+                "high_effort": resolved_high_effort,
                 "timeout_sec": (
                     preset.timeout_sec
                     if preset.timeout_sec is not None
@@ -3433,12 +3441,12 @@ class StickerConfig(BaseModel):
         ),
     )
     recall_top_k: int = Field(
-        default=16,
+        default=24,
         ge=1,
         le=32,
         title="向量召回候选数",
         description=(
-            "大表情库触发向量召回时保留送入精挑或发送的最大候选数量（1~32，默认 16）。"
+            "大表情库触发向量召回时保留送入精挑或发送的最大候选数量（1~32，默认 24）。"
         ),
     )
     min_similarity: float = Field(
@@ -4953,6 +4961,9 @@ HOT_RELOAD_DIRECTOR_FIELDS: frozenset[str] = frozenset(
 )
 HOT_RELOAD_STICKERS_FIELDS: frozenset[str] = frozenset(
     {
+        "recall_top_k",
+        "min_similarity",
+        "cooldown_seconds",
         "prompt_nudge_enabled",
         "prompt_nudge_cooldown_turns",
         "prompt_nudge_probability",

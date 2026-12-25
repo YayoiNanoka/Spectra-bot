@@ -2829,8 +2829,9 @@ class SpectraBot:
                 else self._config.llm.model
             )
             llm_started = self._clock_fn()
+            trace_id = new_trace_id()
             with model_call_scope(
-                trace_id=None,
+                trace_id=trace_id,
                 session_key=session_key,
                 persona_id=persona.persona_id,
             ):
@@ -3000,7 +3001,7 @@ class SpectraBot:
                     ),
                     error=delivery.error,
                     dry_run=delivery.dry_run,
-                    trace_id=new_trace_id(),
+                    trace_id=trace_id,
                     reply_db_id=delivery.message_db_id,
                     persona_id=persona.persona_id,
                     has_payload=capture,

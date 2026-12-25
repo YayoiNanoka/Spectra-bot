@@ -19,6 +19,7 @@ from collections import OrderedDict
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from typing import Any, Literal
+from uuid import uuid4
 
 import aiosqlite
 
@@ -32,6 +33,7 @@ from spectra.embedding import (
 )
 from spectra.jev import JevClient
 from spectra.llm import ToolSpec
+from spectra.model_transport import model_call_scope
 from spectra.vector_index import VectorIndex
 
 logger = logging.getLogger(__name__)
@@ -1058,7 +1060,11 @@ class MemoryStore:
 
             return (batch_updated, batch_failed)
 
-        outcomes = await asyncio.gather(*(_process_batch(b) for b in batches))
+        with model_call_scope(
+            trace_id=f"reembed:memory:{uuid4().hex[:8]}",
+            session_key="reembed:memory",
+        ):
+            outcomes = await asyncio.gather(*(_process_batch(b) for b in batches))
         for upd, fail in outcomes:
             updated_total += upd
             failed_total += fail

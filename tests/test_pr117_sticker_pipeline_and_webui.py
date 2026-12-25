@@ -201,7 +201,7 @@ async def test_adaptive_jev_full_pool_vs_wide_recall_and_hard_cooldown(
         jev_select_enabled=True,
     )
     assert STICKER_FULL_JEV_THRESHOLD == 48
-    assert StickerConfig().recall_top_k == 16
+    assert StickerConfig().recall_top_k == 24
 
     async with Database(tmp_path / "bot.db") as db:
         store = StickerStore(db, cfg, embedding_client=embedder)  # type: ignore[arg-type]

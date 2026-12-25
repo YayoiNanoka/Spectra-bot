@@ -106,10 +106,12 @@ def parse_token_usage(usage_obj: Any) -> TokenUsage:
     """Parse token usage from a provider dict or SDK/slotted usage object."""
     if usage_obj is None or isinstance(usage_obj, _PRIMITIVE_NON_USAGE):
         return TokenUsage()
-    in_tok = _first_int(
+    in_tok = _first_pos_int(
         _get(usage_obj, "input_tokens"), _get(usage_obj, "prompt_tokens")
-    )
-    out_tok = _first_int(
+    ) or _first_int(_get(usage_obj, "input_tokens"), _get(usage_obj, "prompt_tokens"))
+    out_tok = _first_pos_int(
+        _get(usage_obj, "output_tokens"), _get(usage_obj, "completion_tokens")
+    ) or _first_int(
         _get(usage_obj, "output_tokens"), _get(usage_obj, "completion_tokens")
     )
     ptd = _get(usage_obj, "prompt_tokens_details")

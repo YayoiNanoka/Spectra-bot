@@ -7091,6 +7091,9 @@ export const USAGE_SCENE_LABELS = {
   embedding: "语义向量",
   vision: "视觉识图",
   llm_compaction: "上下文压缩",
+  preset_test: "预设连通性测试",
+  llm: "通用 LLM",
+  sticker_ai_edit: "表情包 AI 纠错",
 };
 
 const USAGE_KIND_META = {
@@ -15023,11 +15026,21 @@ function getModelCallSceneMeta(scene, roleLabel = "") {
     (roleLabel && String(roleLabel).trim()) ||
     key ||
     "未知场景";
-  if (key.startsWith("vision")) return { icon: "👁", label, cls: "mc-scene-vision" };
-  if (key === "director") return { icon: "🎬", label, cls: "mc-scene-director" };
-  if (key === "chat_reply" || key === "proactive" || key === "owner_notify") {
+  if (key.startsWith("vision") || key === "sticker_ai_edit") {
+    return { icon: "👁", label, cls: "mc-scene-vision" };
+  }
+  if (key === "director" || key === "critic_gate") {
+    return { icon: "🎬", label, cls: "mc-scene-director" };
+  }
+  if (
+    key === "chat_reply" ||
+    key === "proactive" ||
+    key === "owner_notify" ||
+    key === "bedtime_goodnight"
+  ) {
     return { icon: "💬", label, cls: "mc-scene-chat" };
   }
+  if (key === "preset_test") return { icon: "🧪", label, cls: "mc-scene-other" };
   if (key.startsWith("jev")) return { icon: "🧭", label, cls: "mc-scene-jev" };
   if (key.startsWith("embedding")) return { icon: "🧲", label, cls: "mc-scene-embed" };
   if (key.includes("memory") || key.includes("profile") || key.includes("consolidate")) {
