@@ -5491,6 +5491,32 @@ function syncStickerBatchBarDom() {
   if (els.btnStickerSelectAllFiltered) {
     els.btnStickerSelectAllFiltered.textContent = `全选全部筛选结果（${state.stickers.length} 张）`;
   }
+  if (els.btnStickerSelectAllFiltered) {
+    els.btnStickerSelectAllFiltered.addEventListener("click", () => {
+      if (
+        !isStickerListSyncedWithFilter(
+          state.stickersLoaded,
+          state.stickerLastFilterKey,
+          getStickerFilterKey(),
+          state.stickerListLoading
+        )
+      ) {
+        showToast("列表正在同步筛选条件，请稍候再全选。", "info");
+        return;
+      }
+      const allIds = selectAllFilteredStickerIds(state.stickers);
+      if (allIds.length === 0) return;
+      state.stickerSelectedIds = new Set(allIds);
+      if (els.stickerGrid && typeof els.stickerGrid.querySelectorAll === "function") {
+        for (const card of els.stickerGrid.querySelectorAll(".sticker-card")) {
+          const cid = Number(card.dataset.stickerId);
+          card.classList.toggle("is-selected", state.stickerSelectedIds.has(cid));
+        }
+      }
+      syncStickerBatchBarDom();
+      showToast(`已选中全部筛选结果共 ${allIds.length} 张表情包。`, "info", 2200);
+    });
+  }
   if (els.btnStickerBatchCopilot) {
     const synced = isStickerListSyncedWithFilter(
       state.stickersLoaded,
@@ -5517,6 +5543,32 @@ function syncStickerFilterActionButtons() {
   const canUseFiltered = synced && state.stickers.length > 0;
   if (els.btnStickerSelectAllFiltered) {
     els.btnStickerSelectAllFiltered.disabled = !canUseFiltered;
+  }
+  if (els.btnStickerSelectAllFiltered) {
+    els.btnStickerSelectAllFiltered.addEventListener("click", () => {
+      if (
+        !isStickerListSyncedWithFilter(
+          state.stickersLoaded,
+          state.stickerLastFilterKey,
+          getStickerFilterKey(),
+          state.stickerListLoading
+        )
+      ) {
+        showToast("列表正在同步筛选条件，请稍候再全选。", "info");
+        return;
+      }
+      const allIds = selectAllFilteredStickerIds(state.stickers);
+      if (allIds.length === 0) return;
+      state.stickerSelectedIds = new Set(allIds);
+      if (els.stickerGrid && typeof els.stickerGrid.querySelectorAll === "function") {
+        for (const card of els.stickerGrid.querySelectorAll(".sticker-card")) {
+          const cid = Number(card.dataset.stickerId);
+          card.classList.toggle("is-selected", state.stickerSelectedIds.has(cid));
+        }
+      }
+      syncStickerBatchBarDom();
+      showToast(`已选中全部筛选结果共 ${allIds.length} 张表情包。`, "info", 2200);
+    });
   }
   if (els.btnStickerBatchCopilot) {
     els.btnStickerBatchCopilot.disabled = state.stickerSelectedIds.size === 0 || !synced;
@@ -22302,14 +22354,48 @@ function syncStickerCopilotControlsDom() {
   }
 }
 
+function _applyUpdatedStickersToGrid(updatedStickers, categories = null) {
+  invalidateStickerLoads();
+  let changed = false;
+  if (Array.isArray(updatedStickers) && updatedStickers.length > 0) {
+    const res = applyStickerAiUpdatesInPlace(
+      state.stickers,
+      updatedStickers,
+      getStickerFilterSnapshot()
+    );
+    state.stickers = res.stickers;
+    for (const removedId of res.removedIds || []) {
+      state.stickerSelectedIds.delete(removedId);
+    }
+    changed = true;
+  }
+  let needsReload = false;
+  if (Array.isArray(categories)) {
+    needsReload = Boolean(applyStickerCategoriesFromResponse(categories));
+    changed = true;
+  }
+  if (changed) {
+    renderStickersView({ keepRenderedCount: true });
+  }
+  if (needsReload) {
+    void loadStickers({ silent: true });
+  }
+}
+
 function syncStickersFromCopilotPayload(payload) {
   if (!payload || typeof payload !== "object") return;
+  invalidateStickerLoads();
   let changed = false;
   if (Array.isArray(payload.stickers) && payload.stickers.length > 0) {
-    const byId = new Map(payload.stickers.map((s) => [Number(s.id), s]));
-    state.stickers = state.stickers.map((old) =>
-      byId.has(Number(old.id)) ? byId.get(Number(old.id)) : old
+    const res = applyStickerAiUpdatesInPlace(
+      state.stickers,
+      payload.stickers,
+      getStickerFilterSnapshot()
     );
+    state.stickers = res.stickers;
+    for (const removedId of res.removedIds || []) {
+      state.stickerSelectedIds.delete(removedId);
+    }
     changed = true;
   }
   if (Array.isArray(payload.deleted_ids) && payload.deleted_ids.length > 0) {
@@ -22317,6 +22403,7 @@ function syncStickersFromCopilotPayload(payload) {
     state.stickers = state.stickers.filter((s) => !delSet.has(Number(s.id)));
     for (const sid of delSet) {
       state.stickerSelectedIds.delete(sid);
+      revokeStickerImageCacheById(sid);
     }
     stickerCopilotState.referencedIds = stickerCopilotState.referencedIds.filter(
       (sid) => !delSet.has(sid)
@@ -22324,8 +22411,9 @@ function syncStickersFromCopilotPayload(payload) {
     renderStickerCopilotRefsBar();
     changed = true;
   }
+  let needsReload = false;
   if (Array.isArray(payload.categories)) {
-    state.stickerCategories = payload.categories;
+    needsReload = Boolean(applyStickerCategoriesFromResponse(payload.categories));
     changed = true;
   }
   if (
@@ -22337,6 +22425,9 @@ function syncStickersFromCopilotPayload(payload) {
   }
   if (changed) {
     renderStickersView({ keepRenderedCount: true });
+  }
+  if (needsReload) {
+    void loadStickers({ silent: true });
   }
 }
 
@@ -22383,22 +22474,22 @@ function _buildCopilotStepsEl(steps, { open = false } = {}) {
 function _buildCopilotDiffList(before, patch) {
   const list = document.createElement("div");
   list.className = "sticker-copilot-diff-list";
-  for (const key of STICKER_AI_FIELD_KEYS) {
-    if (!Object.prototype.hasOwnProperty.call(patch || {}, key)) continue;
+  const entries = buildStickerAiDiffEntries(before, patch);
+  for (const entry of entries) {
     const row = document.createElement("div");
     row.className = "sticker-copilot-diff-row";
     const label = document.createElement("span");
     label.className = "sticker-copilot-diff-label";
-    label.textContent = STICKER_AI_FIELD_LABELS[key] || key;
+    label.textContent = entry.label;
     const beforeEl = document.createElement("span");
     beforeEl.className = "sticker-copilot-diff-before";
-    beforeEl.textContent = formatStickerAiFieldValue(key, before?.[key]);
+    beforeEl.textContent = entry.beforeText;
     const arrow = document.createElement("span");
     arrow.className = "sticker-copilot-diff-arrow";
     arrow.textContent = "→";
     const afterEl = document.createElement("span");
     afterEl.className = "sticker-copilot-diff-after";
-    afterEl.textContent = formatStickerAiFieldValue(key, patch[key]);
+    afterEl.textContent = entry.afterText;
     row.append(label, beforeEl, arrow, afterEl);
     list.appendChild(row);
   }
@@ -22412,18 +22503,26 @@ function _buildCopilotInlineEditor(proposal, item, propUi, onDraftChange) {
     propUi.editingIds.has(sid) ? "" : " hidden"
   }`;
 
-  const draft = buildStickerAiInlineDraft(
+  const draft = resolveStickerAiCardDraftValues(
     item,
     propUi.editedPatches,
     propUi.editedDrafts
   );
   const inputs = {};
   const fieldDefs = [
-    { key: "description", label: "描述 (≤80)", type: "input" },
-    { key: "category", label: "分类 (≤24)", type: "input" },
-    { key: "ocr_text", label: "配字 (≤120)", type: "input" },
-    { key: "emotion_tags", label: "情绪标签 (≤6, 逗号分隔)", type: "input" },
-    { key: "usage_scenarios", label: "使用场景 (≤5, 逗号分隔)", type: "input" },
+    { key: "description", draftKey: "description", label: "描述 (≤80)" },
+    { key: "category", draftKey: "category", label: "分类 (≤24)" },
+    { key: "ocr_text", draftKey: "ocr_text", label: "配字 (≤120)" },
+    {
+      key: "emotion_tags",
+      draftKey: "emotion_tags_text",
+      label: "情绪标签 (≤6, 逗号分隔)",
+    },
+    {
+      key: "usage_scenarios",
+      draftKey: "usage_scenarios_text",
+      label: "使用场景 (≤5, 逗号分隔)",
+    },
   ];
 
   const errBox = document.createElement("div");
@@ -22443,7 +22542,7 @@ function _buildCopilotInlineEditor(proposal, item, propUi, onDraftChange) {
     const inp = document.createElement("input");
     inp.type = "text";
     inp.className = "text-input sticker-copilot-inline-input";
-    inp.value = draft[def.key] || "";
+    inp.value = draft[def.draftKey] || "";
     inp.addEventListener("input", () => {
       const rawDraft = {
         description: inputs.description.value,
@@ -22452,8 +22551,10 @@ function _buildCopilotInlineEditor(proposal, item, propUi, onDraftChange) {
         emotion_tags: inputs.emotion_tags.value,
         usage_scenarios: inputs.usage_scenarios.value,
       };
-      const errors = validateStickerAiInlineDraft(rawDraft);
-      const patch = buildStickerAiInlinePatch(item.before || {}, rawDraft);
+      const { patch, errors } = buildEditedStickerAiPatch(
+        item.before || {},
+        rawDraft
+      );
       propUi.editedDrafts.set(sid, rawDraft);
       propUi.editedPatches.set(sid, patch);
       if (errors.length > 0) {
@@ -22481,13 +22582,13 @@ function _buildCopilotInlineEditor(proposal, item, propUi, onDraftChange) {
     propUi.editedDrafts.delete(sid);
     propUi.editedPatches.delete(sid);
     propUi.editErrors.delete(sid);
-    const fresh = buildStickerAiInlineDraft(
+    const fresh = resolveStickerAiCardDraftValues(
       item,
       propUi.editedPatches,
       propUi.editedDrafts
     );
     for (const def of fieldDefs) {
-      inputs[def.key].value = fresh[def.key] || "";
+      inputs[def.key].value = fresh[def.draftKey] || "";
     }
     syncErr([]);
     onDraftChange();
@@ -23170,6 +23271,22 @@ async function sendStickerCopilotMessage() {
   renderStickerCopilotMessages({ scrollToBottom: true });
   _renderLiveAssistantPlaceholder();
 
+  const rollbackOptimistic = () => {
+    const idx = stickerCopilotState.messages.indexOf(optimisticUser);
+    if (idx !== -1) {
+      stickerCopilotState.messages.splice(idx, 1);
+    }
+    if (ui.input && !ui.input.value) ui.input.value = content;
+    if (refIds.length > 0) {
+      for (const rid of refIds) {
+        if (!stickerCopilotState.referencedIds.includes(rid)) {
+          stickerCopilotState.referencedIds.push(rid);
+        }
+      }
+      renderStickerCopilotRefsBar();
+    }
+  };
+
   try {
     const headers = { "Content-Type": "application/json" };
     const token = getAuthToken();
@@ -23186,6 +23303,7 @@ async function sendStickerCopilotMessage() {
     );
 
     if (resp.status === 401) {
+      rollbackOptimistic();
       openAuthModal();
       return;
     }
@@ -23197,9 +23315,8 @@ async function sendStickerCopilotMessage() {
       } catch {
         // ignore
       }
+      rollbackOptimistic();
       showToast(errMsg, "danger");
-      stickerCopilotState.messages.pop();
-      if (ui.input && !ui.input.value) ui.input.value = content;
       return;
     }
 
@@ -23406,6 +23523,32 @@ function bindStickerCopilotEvents() {
   if (ui.closeBtn) {
     ui.closeBtn.addEventListener("click", () => {
       setStickerCopilotOpen(false);
+    });
+  }
+  if (els.btnStickerSelectAllFiltered) {
+    els.btnStickerSelectAllFiltered.addEventListener("click", () => {
+      if (
+        !isStickerListSyncedWithFilter(
+          state.stickersLoaded,
+          state.stickerLastFilterKey,
+          getStickerFilterKey(),
+          state.stickerListLoading
+        )
+      ) {
+        showToast("列表正在同步筛选条件，请稍候再全选。", "info");
+        return;
+      }
+      const allIds = selectAllFilteredStickerIds(state.stickers);
+      if (allIds.length === 0) return;
+      state.stickerSelectedIds = new Set(allIds);
+      if (els.stickerGrid && typeof els.stickerGrid.querySelectorAll === "function") {
+        for (const card of els.stickerGrid.querySelectorAll(".sticker-card")) {
+          const cid = Number(card.dataset.stickerId);
+          card.classList.toggle("is-selected", state.stickerSelectedIds.has(cid));
+        }
+      }
+      syncStickerBatchBarDom();
+      showToast(`已选中全部筛选结果共 ${allIds.length} 张表情包。`, "info", 2200);
     });
   }
   if (els.btnStickerBatchCopilot) {

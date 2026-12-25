@@ -2851,14 +2851,16 @@ def create_webui_app(
         *,
         trace_id: str,
         session_key: str,
+        persona_id: str | None = None,
     ) -> Any:
         """Preserve any parent trace_id/session_key while attaching mc_store sink."""
         sink = _call_sink_for_store(mc_store)
         if get_current_trace_id():
-            return model_call_scope(sink=sink)
+            return model_call_scope(sink=sink, persona_id=persona_id)
         return model_call_scope(
             trace_id=trace_id,
             session_key=session_key,
+            persona_id=persona_id,
             sink=sink,
         )
 
@@ -5815,8 +5817,13 @@ def create_webui_app(
             return _json_err(403, "Forbidden", "回放只读模式禁止修改数据。")
 
         agent_store = await _get_sticker_agent_store()
-        deleted = await agent_store.delete_session(session_id)
-        sticker_agent_session_locks.pop(session_id, None)
+        lock = sticker_agent_session_locks.get(session_id)
+        if lock is not None:
+            async with lock:
+                deleted = await agent_store.delete_session(session_id)
+                sticker_agent_session_locks.pop(session_id, None)
+        else:
+            deleted = await agent_store.delete_session(session_id)
         if not deleted:
             return _json_err(404, "Not Found", f"会话 {session_id!r} 不存在。")
         return jsonify({"deleted": True, "session_id": session_id}), 200
@@ -5921,124 +5928,141 @@ def create_webui_app(
         active_captioner: ImageCaptioner | None = None
         temp_captioner: ImageCaptioner | None = None
         try:
-            active_captioner, temp_captioner = await _resolve_live_captioner(
-                store, latest_cfg, u_store
-            )
-        except Exception:
-            active_captioner, temp_captioner = None, None
-
-        turn_hex = uuid.uuid4().hex[:10]
-        trace_id = f"sticker_agent:{session_id}:{turn_hex}"
-        queue: asyncio.Queue[tuple[str, dict[str, Any]] | None] = asyncio.Queue()
-
-        async def _on_event(ev_name: str, ev_data: dict[str, Any]) -> None:
-            await queue.put((ev_name, ev_data))
-
-        async def _run_agent() -> None:
             try:
-                agent = StickerCopilotAgent(
-                    sticker_store=store,
-                    agent_store=agent_store,
-                    llm_client=active_llm,
-                    captioner=active_captioner,
-                    storage_dir=resolved_storage_dir,
-                    auto_collect_daily_limit=daily_limit,
-                    session_locks=sticker_agent_session_locks,
+                active_captioner, temp_captioner = await _resolve_live_captioner(
+                    store, latest_cfg, u_store
                 )
-                with _scoped_model_call(
-                    mc_store,
-                    trace_id=trace_id,
-                    session_key="",
-                ):
-                    result = await agent.run_turn(
-                        session_id,
-                        content=content,
-                        referenced_ids=referenced_ids,
-                        trace_id=trace_id,
-                        on_event=_on_event,
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                active_captioner, temp_captioner = None, None
+
+            turn_hex = uuid.uuid4().hex[:10]
+            trace_id = f"sticker_agent:{session_id}:{turn_hex}"
+            queue: asyncio.Queue[tuple[str, dict[str, Any]] | None] = asyncio.Queue()
+
+            async def _on_event(ev_name: str, ev_data: dict[str, Any]) -> None:
+                await queue.put((ev_name, ev_data))
+
+            async def _run_agent() -> None:
+                try:
+                    agent = StickerCopilotAgent(
+                        sticker_store=store,
+                        agent_store=agent_store,
+                        llm_client=active_llm,
+                        captioner=active_captioner,
+                        storage_dir=resolved_storage_dir,
+                        auto_collect_daily_limit=daily_limit,
+                        session_locks=sticker_agent_session_locks,
                     )
-                if result.applied_records or result.deleted_ids:
-                    all_records = await store.list_stickers(include_disabled=True)
-                    categories = sorted({r.category for r in all_records if r.category})
-                    daily_used = await store.count_auto_collected_today()
+                    with _scoped_model_call(
+                        mc_store,
+                        trace_id=trace_id,
+                        session_key="",
+                        persona_id="",
+                    ):
+                        result = await agent.run_turn(
+                            session_id,
+                            content=content,
+                            referenced_ids=referenced_ids,
+                            trace_id=trace_id,
+                            on_event=_on_event,
+                        )
+                    if result.applied_records or result.deleted_ids:
+                        all_records = await store.list_stickers(include_disabled=True)
+                        categories = sorted(
+                            {r.category for r in all_records if r.category}
+                        )
+                        daily_used = await store.count_auto_collected_today()
+                        await queue.put(
+                            (
+                                "applied_stickers",
+                                {
+                                    "stickers": [
+                                        _serialize_sticker(r)
+                                        for r in result.applied_records
+                                    ],
+                                    "deleted_ids": result.deleted_ids,
+                                    "categories": categories,
+                                    "auto_collect_daily_used": daily_used,
+                                },
+                            )
+                        )
                     await queue.put(
                         (
-                            "applied_stickers",
+                            "message",
                             {
-                                "stickers": [
-                                    _serialize_sticker(r)
-                                    for r in result.applied_records
-                                ],
-                                "deleted_ids": result.deleted_ids,
-                                "categories": categories,
-                                "auto_collect_daily_used": daily_used,
+                                "session": result.session,
+                                "user_message": result.user_message,
+                                "message": result.assistant_message,
+                                "trace_id": result.trace_id,
                             },
                         )
                     )
-                await queue.put(
-                    (
-                        "message",
-                        {
-                            "session": result.session,
-                            "user_message": result.user_message,
-                            "message": result.assistant_message,
-                            "trace_id": result.trace_id,
-                        },
+                    await queue.put(("done", {"trace_id": result.trace_id}))
+                except asyncio.CancelledError:
+                    raise
+                except StickerAgentError as exc:
+                    await queue.put(
+                        (
+                            "error",
+                            {"detail": exc.detail, "status_code": exc.status_code},
+                        )
                     )
-                )
-                await queue.put(("done", {"trace_id": result.trace_id}))
-            except asyncio.CancelledError:
-                raise
-            except StickerAgentError as exc:
-                await queue.put(
-                    ("error", {"detail": exc.detail, "status_code": exc.status_code})
-                )
-            except Exception as exc:
-                logger.warning(
-                    "Sticker copilot chat turn failed: %s", exc, exc_info=True
-                )
-                await queue.put(
-                    (
-                        "error",
-                        {
-                            "detail": "表情包助手执行失败，请稍后重试或检查模型配置。",
-                            "status_code": 502,
-                        },
+                except Exception as exc:
+                    logger.warning(
+                        "Sticker copilot chat turn failed: %s", exc, exc_info=True
                     )
-                )
-            finally:
-                await queue.put(None)
+                    await queue.put(
+                        (
+                            "error",
+                            {
+                                "detail": (
+                                    "表情包助手执行失败，请稍后重试或检查模型配置。"
+                                ),
+                                "status_code": 502,
+                            },
+                        )
+                    )
+                finally:
+                    await queue.put(None)
 
-        async def _stream() -> AsyncIterator[bytes]:
-            worker = asyncio.create_task(
-                _run_agent(), name=f"spectra-sticker-agent-{turn_hex}"
+            async def _stream() -> AsyncIterator[bytes]:
+                worker = asyncio.create_task(
+                    _run_agent(), name=f"spectra-sticker-agent-{turn_hex}"
+                )
+                try:
+                    while True:
+                        item = await queue.get()
+                        if item is None:
+                            break
+                        ev_name, ev_data = item
+                        yield _format_sse_event(ev_name, ev_data)
+                finally:
+                    if not worker.done():
+                        worker.cancel()
+                    await asyncio.gather(worker, return_exceptions=True)
+                    if temp_llm is not None:
+                        await temp_llm.close()
+                    if temp_captioner is not None:
+                        await temp_captioner.close()
+
+            return Response(
+                _stream(),
+                status=200,
+                content_type="text/event-stream; charset=utf-8",
+                headers={
+                    "Cache-Control": "no-cache, no-transform",
+                    "X-Accel-Buffering": "no",
+                    "Connection": "keep-alive",
+                },
             )
-            try:
-                while True:
-                    item = await queue.get()
-                    if item is None:
-                        break
-                    ev_name, ev_data = item
-                    yield _format_sse_event(ev_name, ev_data)
-            finally:
-                if not worker.done():
-                    worker.cancel()
-                await asyncio.gather(worker, return_exceptions=True)
-                if temp_llm is not None:
-                    await temp_llm.close()
-                if temp_captioner is not None:
-                    await temp_captioner.close()
-
-        return Response(
-            _stream(),
-            status=200,
-            content_type="text/event-stream; charset=utf-8",
-            headers={
-                "Cache-Control": "no-cache, no-transform",
-                "X-Accel-Buffering": "no",
-                "Connection": "keep-alive",
-            },
-        )
+        except BaseException:
+            if temp_llm is not None:
+                await temp_llm.close()
+            if temp_captioner is not None:
+                await temp_captioner.close()
+            raise
 
     @app.post("/api/sticker-agent/sessions/<session_id>/proposals/<proposal_id>/apply")
     async def _apply_sticker_agent_proposal(
@@ -6087,6 +6111,7 @@ def create_webui_app(
                 mc_store,
                 trace_id=f"sticker_agent:{session_id}:{turn_hex}",
                 session_key="",
+                persona_id="",
             ):
                 res = await agent.apply_proposal(
                     session_id,

@@ -980,7 +980,8 @@ def test_frontend_pr123_static_contracts_and_zero_innerhtml() -> None:
     # JS contracts: keyboard IME guard, inline edit, pure DOM copilot
     assert "isImeComposingKeyEvent(ev)" in js
     assert "shouldSubmitOnEnterKey(" in js
-    assert "validateStickerAiInlineDraft(" in js
+    assert "resolveStickerAiCardDraftValues(" in js
+    assert "buildEditedStickerAiPatch(" in js
     assert "stickerCopilotState" in js
 
     # Ensure zero innerHTML in the entire Sticker Copilot section

@@ -380,7 +380,7 @@ class StickerAgentStore:
     async def list_messages(
         self, session_id: str, *, limit: int = 200
     ) -> list[dict[str, Any]]:
-        """List messages for ``session_id`` ordered oldest-first by ``id``."""
+        """List the most recent ``limit`` messages ordered oldest-first by ``id``."""
         sid = str(session_id or "").strip()
         if not sid:
             return []
@@ -389,8 +389,12 @@ class StickerAgentStore:
             rows = await self._db.fetchall(
                 "SELECT id, session_id, role, content, referenced_ids_json, "
                 "tool_steps_json, proposals_json, trace_id, model, created_at "
-                "FROM sticker_agent_messages "
-                "WHERE session_id = ? ORDER BY id ASC LIMIT ?",
+                "FROM ("
+                "  SELECT id, session_id, role, content, referenced_ids_json, "
+                "  tool_steps_json, proposals_json, trace_id, model, created_at "
+                "  FROM sticker_agent_messages "
+                "  WHERE session_id = ? ORDER BY id DESC LIMIT ?"
+                ") ORDER BY id ASC",
                 (sid, bounded),
             )
         except Exception as exc:
@@ -500,11 +504,21 @@ class StickerAgentStore:
         pid = str(proposal_id or "").strip()
         if not sid or not pid:
             return None
-        messages = await self.list_messages(sid, limit=500)
-        for msg in reversed(messages):
-            for prop in msg.get("proposals") or ():
+        try:
+            rows = await self._db.fetchall(
+                "SELECT id, proposals_json FROM sticker_agent_messages "
+                "WHERE session_id = ? AND proposals_json != '[]' ORDER BY id DESC",
+                (sid,),
+            )
+        except Exception as exc:
+            if _is_missing_table_error(exc):
+                return None
+            raise
+        for row in rows:
+            proposals = _safe_json_loads(row["proposals_json"], [])
+            for prop in proposals:
                 if isinstance(prop, dict) and str(prop.get("proposal_id") or "") == pid:
-                    return int(msg["id"]), dict(prop)
+                    return int(row["id"]), dict(prop)
         return None
 
     async def update_proposal(
@@ -1670,7 +1684,7 @@ class StickerCopilotAgent:
                 )
             _, proposal = found
             cur_status = str(proposal.get("status") or "pending")
-            if cur_status in {"applied", "auto_applied"}:
+            if cur_status in {"applied", "auto_applied", "partial"}:
                 raise StickerAgentError("该提案已应用，无需重复操作。", status_code=409)
             if cur_status == "dismissed":
                 raise StickerAgentError(

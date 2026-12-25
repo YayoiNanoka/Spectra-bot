@@ -649,6 +649,94 @@ async def test_proposal_apply_cas_overrides_and_auto_apply_delete_safety(
         assert "黑名单" in del_prop.get("warning", "")
         assert await s_store.get_sticker(rec2.id) is not None
 
+        # 4) Long session (>30 msgs) keeps most recent window & finds latest proposal
+        long_sess = await a_store.create_session(auto_apply=False)
+        long_sid = long_sess["session_id"]
+        for i in range(40):
+            await a_store.append_message(
+                long_sid,
+                role="user" if i % 2 == 0 else "assistant",
+                content=f"msg-{i}",
+            )
+        recent_30 = await a_store.list_messages(long_sid, limit=30)
+        assert len(recent_30) == 30
+        assert recent_30[0]["content"] == "msg-10"
+        assert recent_30[-1]["content"] == "msg-39"
+
+        # 5) Partial proposal status blocks duplicate apply with 409
+        rec3 = await _seed_sticker(
+            s_store,
+            color=(100, 100, 240),
+            description="部分冲突A",
+            category="catP",
+            seed=3,
+        )
+        rec4 = await _seed_sticker(
+            s_store,
+            color=(240, 100, 100),
+            description="部分冲突B",
+            category="catP",
+            seed=4,
+        )
+        part_llm = _ScriptedLLMClient(
+            [
+                LLMResponse(
+                    content="",
+                    tool_calls=(
+                        ToolCall(
+                            id="p1",
+                            name="propose_sticker_edits",
+                            arguments=json.dumps(
+                                {
+                                    "edits": [
+                                        {
+                                            "id": rec3.id,
+                                            "patch": {"description": "更新A"},
+                                            "reason": "更新A",
+                                        },
+                                        {
+                                            "id": rec4.id,
+                                            "patch": {"description": "更新B"},
+                                            "reason": "更新B",
+                                        },
+                                    ]
+                                },
+                                ensure_ascii=False,
+                            ),
+                        ),
+                    ),
+                ),
+                LLMResponse(content="请确认两项修改。"),
+            ]
+        )
+        part_agent = StickerCopilotAgent(
+            sticker_store=s_store,
+            agent_store=a_store,
+            llm_client=part_llm,
+            storage_dir=storage_dir,
+        )
+        part_turn = await part_agent.run_turn(long_sid, content="修改两张")
+        # Also verifies long-session prompt saw recent msg-39, not stale msg-0
+        sent_contents = [m["content"] for m in part_llm.calls[0]["messages"]]
+        assert any("msg-39" in c for c in sent_contents)
+        assert not any("msg-0" in c for c in sent_contents)
+
+        part_prop_id = part_turn.assistant_message["proposals"][0]["proposal_id"]
+        # Bump rec4 revision to force partial apply (rec3 succeeds, rec4 conflicts)
+        await s_store.apply_metadata_patch(
+            rec4.id,
+            patch={"description": "并发改了B"},
+            expected_revision=compute_sticker_metadata_revision(rec4),
+        )
+        part_res = await part_agent.apply_proposal(long_sid, part_prop_id)
+        assert part_res["applied"] == [rec3.id]
+        assert part_res["conflicts"] == [rec4.id]
+        assert part_res["proposal"]["status"] == "partial"
+
+        with pytest.raises(StickerAgentError) as exc_partial:
+            await part_agent.apply_proposal(long_sid, part_prop_id)
+        assert exc_partial.value.status_code == 409
+
         # Explicit user confirmation deletes sticker & blacklists sha256
         del_res = await auto_agent.apply_proposal(auto_sid, del_prop["proposal_id"])
         assert del_res["deleted_ids"] == [rec2.id]
@@ -863,8 +951,17 @@ def test_helper_functions_and_frontend_esm_zero_innerhtml() -> None:
     html_src = webui_html.read_text(encoding="utf-8")
     css_src = webui_css.read_text(encoding="utf-8")
 
-    # Zero innerHTML anywhere in webui.js
+    # Zero innerHTML anywhere in webui.js & no dangling undefined legacy helpers
     assert "innerHTML" not in js_src
+    for forbidden_sym in (
+        "STICKER_AI_FIELD_KEYS",
+        "buildStickerAiInlineDraft",
+        "validateStickerAiInlineDraft",
+        "buildStickerAiInlinePatch",
+    ):
+        assert forbidden_sym not in js_src
+    assert "function _applyUpdatedStickersToGrid(" in js_src
+    assert "els.btnStickerSelectAllFiltered.addEventListener(" in js_src
     # Legacy modals removed, copilot side panel present
     assert 'id="sticker-ai-modal"' not in html_src
     assert 'id="sticker-modal-ai-bar"' not in html_src
@@ -893,6 +990,9 @@ import {{
   parseSseChunkBuffer,
   filterStickerMentionCandidates,
   formatStickerCopilotProposalStatus,
+  buildStickerAiDiffEntries,
+  resolveStickerAiCardDraftValues,
+  buildEditedStickerAiPatch,
 }} from {json.dumps(webui_js.as_uri())};
 
 // 1) Usage agent & scene labels
@@ -956,6 +1056,50 @@ assert.deepEqual(
 assert.equal(formatStickerCopilotProposalStatus("pending").label, "待确认");
 assert.equal(formatStickerCopilotProposalStatus("auto_applied").label, "已自动应用");
 assert.equal(formatStickerCopilotProposalStatus("dismissed").label, "已忽略");
+
+// 6) Real edit-proposal diff & inline editor draft/validation pipeline
+const item = {{
+  id: 12,
+  before: {{
+    description: "旧柴犬",
+    category: "dog",
+    ocr_text: "",
+    emotion_tags: ["开心"],
+    usage_scenarios: ["打招呼"],
+  }},
+  patch: {{
+    description: "戴墨镜柴犬",
+    ocr_text: "太酷了",
+  }},
+}};
+const diffs = buildStickerAiDiffEntries(item.before, item.patch);
+assert.equal(diffs.length, 2);
+assert.equal(diffs[0].beforeText, "旧柴犬");
+assert.equal(diffs[0].afterText, "戴墨镜柴犬");
+
+const draft = resolveStickerAiCardDraftValues(item, new Map(), new Map());
+assert.equal(draft.description, "戴墨镜柴犬");
+assert.equal(draft.emotion_tags_text, "开心");
+
+const edited = buildEditedStickerAiPatch(item.before, {{
+  description: "用户微调柴犬",
+  category: "dog",
+  ocr_text: "太酷了",
+  emotion_tags: "开心、得意",
+  usage_scenarios: "打招呼",
+}});
+assert.equal(edited.errors.length, 0);
+assert.equal(edited.patch.description, "用户微调柴犬");
+assert.deepEqual(edited.patch.emotion_tags, ["开心", "得意"]);
+
+const badEdited = buildEditedStickerAiPatch(item.before, {{
+  description: "超".repeat(90),
+  category: "dog",
+  ocr_text: "",
+  emotion_tags: "",
+  usage_scenarios: "",
+}});
+assert.ok(badEdited.errors.length > 0);
 
 console.log("PR125_ESM_OK");
 """
