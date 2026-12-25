@@ -543,9 +543,9 @@ async def test_bot_private_chat_no_quote_and_multi_turn_context(
                     "role": "user",
                     "content": (
                         "哈喽\n"
-                        "<system_reminder>\n"
+                        "<system-reminder>\n"
                         "Current datetime: 2023-11-15 06:15 (CST), Weekday: Wednesday\n"
-                        "</system_reminder>"
+                        "</system-reminder>"
                     ),
                 },
                 {"role": "assistant", "content": "你好呀，有什么事？"},
@@ -553,9 +553,9 @@ async def test_bot_private_chat_no_quote_and_multi_turn_context(
                     "role": "user",
                     "content": (
                         "你还记得我刚说啥吗\n"
-                        "<system_reminder>\n"
+                        "<system-reminder>\n"
                         "Current datetime: 2023-11-15 06:15 (CST), Weekday: Wednesday\n"
-                        "</system_reminder>"
+                        "</system-reminder>"
                     ),
                 },
             ]

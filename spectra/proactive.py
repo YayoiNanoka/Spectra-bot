@@ -57,7 +57,7 @@ from spectra.poke import (
     build_send_poke_tool,
 )
 from spectra.prompts import DEFAULT_SPEAKER_SYSTEM_PROMPT
-from spectra.sanitizer import clean_assistant_text
+from spectra.sanitizer import clean_assistant_text, normalize_literal_newlines
 from spectra.sessions import SessionStore
 from spectra.stickers import (
     StickerRecord,
@@ -748,9 +748,13 @@ class ProactiveChatScheduler:
                 unanswered_count=state.unanswered_count,
                 max_unanswered=self._config.proactive.max_unanswered,
             )
-        if not rendered_prompt.lstrip().startswith("<system_reminder>"):
+        stripped_prompt = rendered_prompt.lstrip()
+        if not (
+            stripped_prompt.startswith("<system-reminder>")
+            or stripped_prompt.startswith("<system_reminder>")
+        ):
             rendered_prompt = (
-                f"<system_reminder>\n{rendered_prompt}\n</system_reminder>"
+                f"<system-reminder>\n{rendered_prompt}\n</system-reminder>"
             )
 
         if context_messages and context_messages[-1].get("role") == "user":
@@ -993,7 +997,7 @@ class ProactiveChatScheduler:
                 and fn.get("name")
             ]
 
-            raw_reply = clean_assistant_text(result.content)
+            raw_reply = normalize_literal_newlines(clean_assistant_text(result.content))
             if self._config.stickers.enabled and raw_reply:
                 reply_text, sticker_queries = extract_sticker_queries(
                     raw_reply,

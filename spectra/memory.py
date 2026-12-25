@@ -3705,7 +3705,7 @@ def format_jargon_reminder(
     )
     if not wrap_tag:
         return body
-    return f"<system_reminder>\n{body}\n</system_reminder>"
+    return f"<system-reminder>\n{body}\n</system-reminder>"
 
 
 def format_mid_episode_user_reminder(
@@ -3731,7 +3731,7 @@ def format_mid_episode_user_reminder(
     body = "【新加入对话成员印象】\n" + "\n".join(lines)
     if not wrap_tag:
         return body
-    return f"<system_reminder>\n{body}\n</system_reminder>"
+    return f"<system-reminder>\n{body}\n</system-reminder>"
 
 
 def build_recall_memory_tool(

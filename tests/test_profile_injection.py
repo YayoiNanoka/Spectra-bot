@@ -179,7 +179,8 @@ async def test_render_group_snapshot_with_top_users_and_privacy(tmp_path: Path) 
         assert "PRIVATE_ONLY_U3" not in snapshot
 
         reminder = format_mid_episode_user_reminder([("老王(u4)", "摄影爱好者")])
-        assert "<system_reminder>" in reminder
+        assert "<system-reminder>" in reminder
+        assert "</system-reminder>" in reminder
         assert "【新加入对话成员印象】" in reminder
         assert "- 老王(u4)：摄影爱好者" in reminder
         assert format_mid_episode_user_reminder([]) == ""

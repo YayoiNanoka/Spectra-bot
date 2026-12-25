@@ -251,7 +251,8 @@ def format_reply_refs_reminder(
     if prefer_lines:
         blocks.append(
             "【优先回复 / 玩梗参考（符合语境时优先参考以下说法自然化用回应，"
-            "保持当前人设口吻）】\n" + "\n".join(prefer_lines)
+            "保持当前人设口吻；用梗就直接用，梗就是完整回复，别再补解释或自我介绍）】\n"
+            + "\n".join(prefer_lines)
         )
     if soft_lines:
         blocks.append(

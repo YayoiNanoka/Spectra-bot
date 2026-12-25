@@ -150,7 +150,11 @@ from spectra.providers import (
     should_omit_empty_tool_parameters,
     should_send_embedding_dimensions,
 )
-from spectra.sanitizer import clean_assistant_text, is_dirty_assistant_text
+from spectra.sanitizer import (
+    clean_assistant_text,
+    is_dirty_assistant_text,
+    normalize_literal_newlines,
+)
 from spectra.sessions import (
     ClosedEpisode,
     EpisodeResolution,
@@ -316,6 +320,7 @@ __all__ = [
     "load_config",
     "load_sticker_base64_uri",
     "normalize_decision_answers",
+    "normalize_literal_newlines",
     "pack_normalized_vector",
     "read_log_file_tail",
     "read_recent_traces",

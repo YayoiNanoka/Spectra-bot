@@ -230,7 +230,7 @@ WEEKDAY_NAMES: tuple[str, ...] = (
 
 
 def format_datetime_reminder(timestamp: int, tz: ZoneInfo, tz_name: str) -> str:
-    """Format an AstrBot-aligned ``<system_reminder>`` timestamp block.
+    """Format an AstrBot-aligned ``<system-reminder>`` timestamp block.
 
     Args:
         timestamp: Unix epoch timestamp in seconds.
@@ -238,7 +238,7 @@ def format_datetime_reminder(timestamp: int, tz: ZoneInfo, tz_name: str) -> str:
         tz_name: Canonical IANA timezone name fallback if ``%Z`` is empty.
 
     Returns:
-        Multi-line ``<system_reminder>`` block with date, time, timezone,
+        Multi-line ``<system-reminder>`` block with date, time, timezone,
         and English weekday name.
     """
     dt = datetime.fromtimestamp(int(timestamp), tz=tz)
@@ -246,9 +246,9 @@ def format_datetime_reminder(timestamp: int, tz: ZoneInfo, tz_name: str) -> str:
     current_time = f"{dt.strftime('%Y-%m-%d %H:%M')} ({tz_abbr_or_name})"
     weekday = WEEKDAY_NAMES[dt.weekday()]
     return (
-        "<system_reminder>\n"
+        "<system-reminder>\n"
         f"Current datetime: {current_time}, Weekday: {weekday}\n"
-        "</system_reminder>"
+        "</system-reminder>"
     )
 
 

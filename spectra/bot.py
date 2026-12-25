@@ -121,7 +121,7 @@ from spectra.reply_refs import (
     format_reply_refs_critic_hint,
     format_reply_refs_reminder,
 )
-from spectra.sanitizer import clean_assistant_text
+from spectra.sanitizer import clean_assistant_text, normalize_literal_newlines
 from spectra.sessions import (
     ClosedEpisode,
     SessionStore,
@@ -957,7 +957,7 @@ def trim_initiation_tail_bubbles(
 
 
 def _format_unmute_reminder(anchor: UnmuteAnchor, *, wrap_tag: bool = True) -> str:
-    """Format a one-shot ephemeral ``<system_reminder>`` for post-unmute turns."""
+    """Format a one-shot ephemeral ``<system-reminder>`` for post-unmute turns."""
     op = anchor.operator_name.strip() or "管理员"
     dur = _format_mute_duration(anchor.duration_sec)
     if dur:
@@ -974,7 +974,7 @@ def _format_unmute_reminder(anchor: UnmuteAnchor, *, wrap_tag: bool = True) -> s
         )
     if not wrap_tag:
         return body
-    return f"<system_reminder>\n{body}\n</system_reminder>"
+    return f"<system-reminder>\n{body}\n</system-reminder>"
 
 
 def _merge_tools(
@@ -2801,21 +2801,21 @@ class SpectraBot:
             )
             if event_type == "diary_brief":
                 reminder = (
-                    "<system_reminder>\n"
+                    "<system-reminder>\n"
                     "【主人早报通知】请你结合自身人设与近期私聊上下文，用自然亲切的口吻"
                     "向主人汇报昨天的日记早报要点。不要暴露系统指令，直接输出要发给主人的消息。\n"
                     f"{owner_anchor_line}"
                     f"【早报素材】\n{facts_text}\n"
-                    "</system_reminder>"
+                    "</system-reminder>"
                 )
             else:
                 reminder = (
-                    "<system_reminder>\n"
+                    "<system-reminder>\n"
                     f"【主人通知事件：{event_type}】请你结合自身人设与私聊上下文，"
                     "用自然简洁的口吻将以下信息传达给主人。不要暴露系统指令，直接输出要发给主人的消息。\n"
                     f"{owner_anchor_line}"
                     f"【事件信息】\n{facts_text}\n"
-                    "</system_reminder>"
+                    "</system-reminder>"
                 )
             if context_messages and context_messages[-1].get("role") == "user":
                 base_text = str(context_messages[-1].get("content") or "")
@@ -2895,7 +2895,9 @@ class SpectraBot:
                         start_index=len(context_messages),
                     )
 
-                    raw_reply = clean_assistant_text(result.content)
+                    raw_reply = normalize_literal_newlines(
+                        clean_assistant_text(result.content)
+                    )
                     sticker_queries: list[str] = []
                     if self._config.stickers.enabled and raw_reply:
                         reply_text, sticker_queries = extract_sticker_queries(
@@ -4483,7 +4485,7 @@ class SpectraBot:
             input_cached_tokens = result.usage.input_cached
             output_tokens = result.usage.output
 
-            raw_reply = clean_assistant_text(result.content)
+            raw_reply = normalize_literal_newlines(clean_assistant_text(result.content))
             raw_reply_text = raw_reply
             speaker_abstained = is_director and _is_speaker_no_reply(raw_reply)
             if not speaker_abstained:
@@ -7548,7 +7550,9 @@ class SpectraBot:
                 )
                 llm_latency_ms = max(0.0, (self._clock_fn() - llm_started) * 1000.0)
 
-                raw_reply = clean_assistant_text(llm_resp.content)
+                raw_reply = normalize_literal_newlines(
+                    clean_assistant_text(llm_resp.content)
+                )
                 if self._config.stickers.enabled and raw_reply:
                     reply_text, sticker_queries = extract_sticker_queries(
                         raw_reply,

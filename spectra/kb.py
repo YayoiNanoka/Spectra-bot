@@ -898,7 +898,7 @@ def format_kb_for_speaker(
     content = header + "\n" + "\n".join(lines)
     if not wrap_tag:
         return content
-    return f"<system_reminder>\n{content}\n</system_reminder>"
+    return f"<system-reminder>\n{content}\n</system-reminder>"
 
 
 # ---------------------------------------------------------------------------

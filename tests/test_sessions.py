@@ -277,16 +277,16 @@ async def test_build_context_group_formatting_timezone_coalescing_and_snapshot()
         )
         assert ctx[1]["content"] == (
             "[小明(1001) 09:05]: 早上好\n[小红(1002) 09:06]: 今天吃啥\n"
-            "<system_reminder>\n"
+            "<system-reminder>\n"
             "Current datetime: 2026-01-01 09:06 (CST), Weekday: Thursday\n"
-            "</system_reminder>"
+            "</system-reminder>"
         )
         assert ctx[2]["content"] == "早呀\n推荐牛肉面"
         assert ctx[3]["content"] == (
             "[小明(1001) 09:08]: 好主意\n"
-            "<system_reminder>\n"
+            "<system-reminder>\n"
             "Current datetime: 2026-01-01 09:08 (CST), Weekday: Thursday\n"
-            "</system_reminder>"
+            "</system-reminder>"
         )
     finally:
         await db.close()
@@ -338,17 +338,17 @@ async def test_build_context_private_raw_format_and_empty_snapshot() -> None:
         assert [m["role"] for m in ctx] == ["system", "user", "assistant", "user"]
         assert ctx[0]["content"] == "私聊人设"
         expected_rem = (
-            "<system_reminder>\n"
+            "<system-reminder>\n"
             "Current datetime: 1970-01-01 00:16 (UTC), Weekday: Thursday\n"
-            "</system_reminder>"
+            "</system-reminder>"
         )
         assert ctx[1]["content"] == f"你好\n在吗\n{expected_rem}"
         assert ctx[2]["content"] == "在的！"
         assert ctx[3]["content"] == (
             "帮我看下代码\n"
-            "<system_reminder>\n"
+            "<system-reminder>\n"
             "Current datetime: 1970-01-01 00:17 (UTC), Weekday: Thursday\n"
-            "</system_reminder>"
+            "</system-reminder>"
         )
     finally:
         await db.close()
@@ -1057,9 +1057,9 @@ async def test_datetime_system_prompt_toggle_and_kv_cache_prefix_invariance() ->
     assert format_datetime_reminder(
         ts_turn1_b, ZoneInfo("Asia/Shanghai"), "Asia/Shanghai"
     ) == (
-        "<system_reminder>\n"
+        "<system-reminder>\n"
         "Current datetime: 2026-06-15 10:12 (CST), Weekday: Monday\n"
-        "</system_reminder>"
+        "</system-reminder>"
     )
 
     # 2. Enabled (default): Turn 1 user block stays byte-for-byte identical after
@@ -1091,13 +1091,14 @@ async def test_datetime_system_prompt_toggle_and_kv_cache_prefix_invariance() ->
             system_prompt="固定系统提示词",
         )
         assert ctx_turn1[0] == {"role": "system", "content": "固定系统提示词"}
+        assert "<system-reminder>" not in ctx_turn1[0]["content"]
         assert "<system_reminder>" not in ctx_turn1[0]["content"]
         assert ctx_turn1[1]["content"] == (
             "[小明(1001) 10:10]: 第一句\n"
             "[小红(1002) 10:12]: 第二句\n"
-            "<system_reminder>\n"
+            "<system-reminder>\n"
             "Current datetime: 2026-06-15 10:12 (CST), Weekday: Monday\n"
-            "</system_reminder>"
+            "</system-reminder>"
         )
 
         # Bot replies, then Turn 2 arrives the next day.
@@ -1130,13 +1131,14 @@ async def test_datetime_system_prompt_toggle_and_kv_cache_prefix_invariance() ->
         assert ctx_turn2[2] == {"role": "assistant", "content": "收到啦！"}
         assert ctx_turn2[3]["content"] == (
             "[小明(1001) 18:45]: 第二天追问\n"
-            "<system_reminder>\n"
+            "<system-reminder>\n"
             "Current datetime: 2026-06-16 18:45 (CST), Weekday: Tuesday\n"
-            "</system_reminder>"
+            "</system-reminder>"
         )
 
-        # SQLite messages must never contain ephemeral <system_reminder>.
+        # SQLite messages must never contain ephemeral <system-reminder>.
         stored = await msg_store.get_group_messages("9001", limit=20)
+        assert all("<system-reminder>" not in rec.content for rec in stored)
         assert all("<system_reminder>" not in rec.content for rec in stored)
 
         # format_inbound_batch also appends reminder when enabled and non-empty.
@@ -1153,9 +1155,9 @@ async def test_datetime_system_prompt_toggle_and_kv_cache_prefix_invariance() ->
         formatted_batch = session_store.format_inbound_batch(batch, is_group=True)
         assert formatted_batch == (
             "[小明(1001) 18:45]: 兜底消息\n"
-            "<system_reminder>\n"
+            "<system-reminder>\n"
             "Current datetime: 2026-06-16 18:45 (CST), Weekday: Tuesday\n"
-            "</system_reminder>"
+            "</system-reminder>"
         )
         assert (
             session_store.format_inbound_batch(
@@ -1275,13 +1277,13 @@ async def test_begin_dialogs_alternation_no_datetime_reminder_and_kv_cache_prefi
         assert ctx1[2] == {"role": "assistant", "content": "我是 Spectra 呀！"}
         assert ctx1[3] == {"role": "user", "content": "说话风格是什么？"}
         assert ctx1[4] == {"role": "assistant", "content": "轻松自然不端着。"}
-        assert "<system_reminder>" not in ctx1[1]["content"]
-        assert "<system_reminder>" not in ctx1[3]["content"]
+        assert "<system-reminder>" not in ctx1[1]["content"]
+        assert "<system-reminder>" not in ctx1[3]["content"]
         assert "孤立的开头机器人回复" not in ctx1[4]["content"]
 
-        # Only real active-window user turn carries <system_reminder>.
+        # Only real active-window user turn carries <system-reminder>.
         assert "[小明(1001) 10:10]: 第一轮真实消息" in ctx1[5]["content"]
-        assert "<system_reminder>" in ctx1[5]["content"]
+        assert "<system-reminder>" in ctx1[5]["content"]
 
         # Append assistant reply + Turn 2 user message -> full prefix stays immutable!
         await msg_store.append_message(
@@ -1311,7 +1313,7 @@ async def test_begin_dialogs_alternation_no_datetime_reminder_and_kv_cache_prefi
         assert ctx2[6] == {"role": "assistant", "content": "第一轮回复"}
         assert ctx2[7]["role"] == "user"
         assert "[小明(1001) 10:15]: 第二轮追问" in ctx2[7]["content"]
-        assert "<system_reminder>" in ctx2[7]["content"]
+        assert "<system-reminder>" in ctx2[7]["content"]
 
         # begin_dialogs are NEVER persisted into SQLite messages table.
         stored = await msg_store.get_group_messages("9101", limit=20)

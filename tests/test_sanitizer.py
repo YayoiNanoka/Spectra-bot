@@ -34,6 +34,18 @@ def test_clean_and_detect_system_reminder_and_dsml_and_tool_tags() -> None:
             "正文",
         ),
         (
+            "你好 <system-reminder>连字符内部提示\n多行</system-reminder> 世界",
+            "你好  世界",
+        ),
+        (
+            "正文\n<system-reminder>连字符未闭合提示",
+            "正文",
+        ),
+        (
+            "正文</system-reminder>",
+            "正文",
+        ),
+        (
             '好的\n<｜DSML｜function_calls><｜DSML｜invoke name="x"/>'
             "</｜DSML｜function_calls>\n完事",
             "好的\n\n完事",

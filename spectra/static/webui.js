@@ -15757,10 +15757,24 @@ function renderModelCallInspector(call, { wide = false } = {}) {
       Number.isInteger(rawBdc) && rawBdc > 0 && reqObj.messages.length > rawBdc
         ? rawBdc
         : 0;
+    const hasNonDatetimeReminder = (text) => {
+      if (!text) return false;
+      const matches = text.match(/<system[-_]reminder>[\s\S]*?<\/system[-_]reminder>/gi);
+      if (!matches) {
+        return /<system[-_]reminder>/i.test(text);
+      }
+      return matches.some((block) => {
+        const inner = block
+          .replace(/^<system[-_]reminder>\s*/i, "")
+          .replace(/\s*<\/system[-_]reminder>$/i, "")
+          .trim();
+        return !/^Current datetime:[^\n]*$/i.test(inner);
+      });
+    };
     const buildMcMsgCard = (m, idx, { isBeginDialog = false } = {}) => {
       const role = String(m?.role || "unknown");
       const text = formatMessageContentText(m?.content);
-      const hasReminder = text.includes("<system-reminder>");
+      const hasReminder = hasNonDatetimeReminder(text);
       const collapseDefault = role === "system" && text.length > 400 && !hasReminder;
       const firstLine = text.split(/\r?\n/).map((s) => s.trim()).find(Boolean) || "(empty)";
       const preview = firstLine.length > 76 ? `${firstLine.slice(0, 76)}…` : firstLine;
