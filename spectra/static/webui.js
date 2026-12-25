@@ -4931,6 +4931,8 @@ async function loadPersonas() {
         : "default";
     state.personasLoaded = true;
     renderPersonasView();
+    syncReplyRefPersonaOptions();
+    void loadReplyRefs();
     return true;
   } catch (err) {
     showToast(
@@ -16659,6 +16661,24 @@ function renderChatTraceDrawer(summary, payloadRecord, loading = false) {
           body.appendChild(criticBox);
         }
 
+        if (
+          Array.isArray(deliv.reply_refs_matched) &&
+          deliv.reply_refs_matched.length > 0
+        ) {
+          const sub = document.createElement("div");
+          sub.className = "trace-sub-label";
+          sub.textContent = `命中情景回复参考（${deliv.reply_refs_matched.length}）`;
+          const chips = document.createElement("div");
+          chips.className = "trace-chip-list";
+          for (const rr of deliv.reply_refs_matched) {
+            const c = document.createElement("span");
+            c.className = "trace-chip";
+            c.textContent = formatReplyRefMatchLabel(rr);
+            chips.appendChild(c);
+          }
+          body.append(sub, chips);
+        }
+
         if (Array.isArray(deliv.stickers_sent) && deliv.stickers_sent.length > 0) {
           const sub = document.createElement("div");
           sub.className = "trace-sub-label";
@@ -17699,6 +17719,7 @@ function bindEvents() {
   }
   if (els.modePersonas) {
     els.modePersonas.addEventListener("click", () => switchPage("personas"));
+    bindReplyRefsEvents();
   }
   if (els.modeModelPresets) {
     els.modeModelPresets.addEventListener("click", () =>
@@ -18761,6 +18782,11 @@ function bindEvents() {
     if (ev.key === "Escape" && state.personaModal) {
       ev.preventDefault();
       closePersonaModal();
+      return;
+    }
+    if (ev.key === "Escape" && replyRefsState.modalOpen) {
+      ev.preventDefault();
+      closeReplyRefModal();
       return;
     }
     if (ev.key === "Escape" && modelPresetsState.modalOpen) {
@@ -22686,6 +22712,864 @@ function bindStickerAiEvents() {
   if (ui.singleBtn) {
     ui.singleBtn.addEventListener("click", () => {
       void handleSingleStickerAiPreview({ isFollowup: false });
+    });
+  }
+}
+
+// === Reply Reference Library (PR #121) ===
+
+const REPLY_REF_IMPORT_BATCH_SIZE = 200;
+const REPLY_REF_IMPORT_MAX_BYTES = 750 * 1024;
+
+export function parseReplyRefKeywords(raw) {
+  if (typeof raw !== "string") return [];
+  const parts = raw.split(/\r?\n/g);
+  const out = [];
+  const seen = new Set();
+  for (const part of parts) {
+    const s = part.trim();
+    if (!s) continue;
+    const key = s.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(s);
+  }
+  return out;
+}
+
+export function formatReplyRefKeywordsForInput(keywords) {
+  if (!Array.isArray(keywords) || keywords.length === 0) return "";
+  return keywords
+    .map((k) => String(k || "").trim())
+    .filter(Boolean)
+    .join("\n");
+}
+
+export function parseReplyRefVariants(raw) {
+  if (typeof raw !== "string") return [];
+  return raw
+    .split(/\r?\n/g)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+}
+
+export function formatReplyRefMatchLabel(hit) {
+  if (!hit || typeof hit !== "object") return "情景参考";
+  const title = String(hit.title || `#${hit.id ?? ""}`).trim() || "情景参考";
+  const src = hit.match_source === "vector" ? "向量" : "关键词";
+  const mode = hit.mode === "prefer" ? "优先" : "软参考";
+  const scorePart =
+    hit.match_source === "vector" && typeof hit.score === "number"
+      ? ` ${hit.score.toFixed(2)}`
+      : "";
+  return `「${title}」· ${src}${scorePart} · ${mode}`;
+}
+
+export const replyRefsState = {
+  items: [],
+  loaded: false,
+  loading: false,
+  loadSeq: 0,
+  filterPersona: "__all__",
+  searchQuery: "",
+  searchTimer: null,
+  modalOpen: false,
+  modalSessionSeq: 0,
+  editingId: null,
+  origKeywordsText: null,
+  origVariantsText: null,
+  pendingIds: new Set(),
+  eventsBound: false,
+};
+
+function _getRrEls() {
+  if (typeof document === "undefined") return {};
+  return {
+    panel: document.getElementById("reply-refs-panel"),
+    count: document.getElementById("reply-refs-count"),
+    filterPersona: document.getElementById("reply-refs-filter-persona"),
+    search: document.getElementById("reply-refs-search"),
+    btnImport: document.getElementById("btn-reply-refs-import"),
+    importFile: document.getElementById("reply-refs-import-file"),
+    btnExport: document.getElementById("btn-reply-refs-export"),
+    btnNew: document.getElementById("btn-reply-refs-new"),
+    list: document.getElementById("reply-refs-list"),
+    modal: document.getElementById("reply-ref-modal"),
+    modalTitle: document.getElementById("reply-ref-modal-title"),
+    form: document.getElementById("reply-ref-form"),
+    fieldTitle: document.getElementById("rr-field-title"),
+    fieldSituation: document.getElementById("rr-field-situation"),
+    fieldKeywords: document.getElementById("rr-field-keywords"),
+    fieldVariants: document.getElementById("rr-field-variants"),
+    fieldPersona: document.getElementById("rr-field-persona"),
+    fieldMode: document.getElementById("rr-field-mode"),
+    fieldProbability: document.getElementById("rr-field-probability"),
+    fieldCooldown: document.getElementById("rr-field-cooldown"),
+    fieldEnabled: document.getElementById("rr-field-enabled"),
+    modalError: document.getElementById("reply-ref-modal-error"),
+    modalCancel: document.getElementById("reply-ref-modal-cancel"),
+    modalSave: document.getElementById("reply-ref-modal-save"),
+  };
+}
+
+function _rrToast(message, variant = "info") {
+  if (typeof window !== "undefined" && els?.toastContainer) {
+    showToast(message, variant);
+  }
+}
+
+function _setReplyRefModalError(msg) {
+  const rrEls = _getRrEls();
+  if (!rrEls.modalError) return;
+  if (!msg) {
+    rrEls.modalError.textContent = "";
+    rrEls.modalError.classList.add("hidden");
+  } else {
+    rrEls.modalError.textContent = String(msg);
+    rrEls.modalError.classList.remove("hidden");
+  }
+}
+
+function syncReplyRefPersonaOptions(preservedPersonaId = "") {
+  const rrEls = _getRrEls();
+  const personas = Array.isArray(state.personas) ? state.personas : [];
+
+  if (rrEls.filterPersona) {
+    const cur =
+      rrEls.filterPersona.value || replyRefsState.filterPersona || "__all__";
+    rrEls.filterPersona.replaceChildren();
+    const optAll = document.createElement("option");
+    optAll.value = "__all__";
+    optAll.textContent = "全部作用域";
+    const optGlobal = document.createElement("option");
+    optGlobal.value = "__global__";
+    optGlobal.textContent = "仅全局通用";
+    rrEls.filterPersona.append(optAll, optGlobal);
+    for (const p of personas) {
+      const pid = String(p.persona_id || "").trim();
+      if (!pid) continue;
+      const opt = document.createElement("option");
+      opt.value = pid;
+      opt.textContent = p.name ? `${p.name} (${pid})` : pid;
+      rrEls.filterPersona.appendChild(opt);
+    }
+    const validVals = new Set(
+      Array.from(rrEls.filterPersona.options).map((o) => o.value)
+    );
+    rrEls.filterPersona.value = validVals.has(cur) ? cur : "__all__";
+    replyRefsState.filterPersona = rrEls.filterPersona.value;
+  }
+
+  if (rrEls.fieldPersona) {
+    const targetPid =
+      preservedPersonaId !== ""
+        ? String(preservedPersonaId).trim()
+        : String(rrEls.fieldPersona.value || "").trim();
+    rrEls.fieldPersona.replaceChildren();
+    const optGlobal = document.createElement("option");
+    optGlobal.value = "";
+    optGlobal.textContent = "全局通用（所有人设生效）";
+    rrEls.fieldPersona.appendChild(optGlobal);
+    const knownIds = new Set([""]);
+    for (const p of personas) {
+      const pid = String(p.persona_id || "").trim();
+      if (!pid) continue;
+      knownIds.add(pid);
+      const opt = document.createElement("option");
+      opt.value = pid;
+      opt.textContent = p.name ? `${p.name} (${pid})` : pid;
+      rrEls.fieldPersona.appendChild(opt);
+    }
+    if (targetPid && !knownIds.has(targetPid)) {
+      const optMissing = document.createElement("option");
+      optMissing.value = targetPid;
+      optMissing.textContent = `人设不存在（${targetPid}）`;
+      rrEls.fieldPersona.appendChild(optMissing);
+    }
+    rrEls.fieldPersona.value = targetPid;
+  }
+}
+
+export function resolveReplyRefPersonaLabel(personaId) {
+  const pid = String(personaId || "").trim();
+  if (!pid) return "全局通用";
+  const personas = Array.isArray(state.personas) ? state.personas : [];
+  const found = personas.find((p) => String(p.persona_id || "").trim() === pid);
+  if (!found) return `人设不存在 (${pid})`;
+  return found.name ? `${found.name} (${pid})` : pid;
+}
+
+function _resolvePersonaLabel(personaId) {
+  return resolveReplyRefPersonaLabel(personaId);
+}
+
+function renderReplyRefsList() {
+  const rrEls = _getRrEls();
+  if (rrEls.count) {
+    rrEls.count.textContent = `${replyRefsState.items.length} 条`;
+  }
+  if (!rrEls.list) return;
+  rrEls.list.replaceChildren();
+
+  if (replyRefsState.loading && !replyRefsState.loaded) {
+    const loading = document.createElement("div");
+    loading.className = "loading-state";
+    loading.textContent = "正在加载回复参考库...";
+    rrEls.list.appendChild(loading);
+    return;
+  }
+
+  if (!replyRefsState.items.length) {
+    const empty = document.createElement("div");
+    empty.className = "empty-state";
+    empty.textContent =
+      replyRefsState.searchQuery || replyRefsState.filterPersona !== "__all__"
+        ? "当前筛选条件下没有匹配的回复参考条目。"
+        : "尚未添加情景玩梗 / 回复参考条目，点击右上角「+ 新建参考」或「追加导入 JSON」开始配置。";
+    rrEls.list.appendChild(empty);
+    return;
+  }
+
+  for (const item of replyRefsState.items) {
+    const isPending = replyRefsState.pendingIds.has(item.id);
+    const card = document.createElement("article");
+    card.className = `reply-ref-card${item.enabled ? "" : " is-disabled"}`;
+
+    const header = document.createElement("div");
+    header.className = "reply-ref-card-header";
+    const titleEl = document.createElement("div");
+    titleEl.className = "reply-ref-card-title";
+    titleEl.textContent = item.title || `#${item.id}`;
+    const badges = document.createElement("div");
+    badges.className = "reply-ref-badges";
+
+    const modeBadge = document.createElement("span");
+    modeBadge.className = `reply-ref-badge${item.mode === "prefer" ? " mode-prefer" : ""}`;
+    modeBadge.textContent = item.mode === "prefer" ? "优先参考" : "软参考";
+    badges.appendChild(modeBadge);
+
+    const scopeBadge = document.createElement("span");
+    scopeBadge.className = "reply-ref-badge";
+    scopeBadge.textContent = _resolvePersonaLabel(item.persona_id);
+    badges.appendChild(scopeBadge);
+
+    if (!item.enabled) {
+      const disBadge = document.createElement("span");
+      disBadge.className = "reply-ref-badge";
+      disBadge.textContent = "已停用";
+      badges.appendChild(disBadge);
+    }
+
+    header.append(titleEl, badges);
+    card.appendChild(header);
+
+    const sitEl = document.createElement("div");
+    sitEl.className = "reply-ref-situation";
+    sitEl.textContent = item.situation || "";
+    card.appendChild(sitEl);
+
+    if (Array.isArray(item.keywords) && item.keywords.length > 0) {
+      const kwRow = document.createElement("div");
+      kwRow.className = "reply-ref-keywords";
+      for (const kw of item.keywords) {
+        const chip = document.createElement("span");
+        chip.className = "reply-ref-kw-chip";
+        chip.textContent = kw;
+        kwRow.appendChild(chip);
+      }
+      card.appendChild(kwRow);
+    }
+
+    if (Array.isArray(item.variants) && item.variants.length > 0) {
+      const ul = document.createElement("ul");
+      ul.className = "reply-ref-variants";
+      const previewList = item.variants.slice(0, 3);
+      for (const v of previewList) {
+        const li = document.createElement("li");
+        li.textContent = v;
+        ul.appendChild(li);
+      }
+      if (item.variants.length > 3) {
+        const moreLi = document.createElement("li");
+        moreLi.className = "reply-ref-meta-text";
+        moreLi.textContent = `… 共 ${item.variants.length} 条参考话术`;
+        ul.appendChild(moreLi);
+      }
+      card.appendChild(ul);
+    }
+
+    const footer = document.createElement("div");
+    footer.className = "reply-ref-card-footer";
+    const meta = document.createElement("span");
+    meta.className = "reply-ref-meta-text";
+    const probPct = Math.round(Number(item.probability ?? 1) * 100);
+    const cdSec = Number(item.cooldown_seconds ?? 0);
+    const embMark = item.has_embedding ? " · 向量就绪" : "";
+    meta.textContent = `概率 ${probPct}% · 冷却 ${cdSec}s${embMark}`;
+
+    const actions = document.createElement("div");
+    actions.className = "reply-ref-card-actions";
+
+    const btnToggle = document.createElement("button");
+    btnToggle.type = "button";
+    btnToggle.className = "btn btn-secondary btn-sm";
+    btnToggle.textContent = item.enabled ? "停用" : "启用";
+    btnToggle.disabled = isPending;
+    btnToggle.addEventListener("click", () => {
+      void toggleReplyRefEnabled(item);
+    });
+
+    const btnEdit = document.createElement("button");
+    btnEdit.type = "button";
+    btnEdit.className = "btn btn-secondary btn-sm";
+    btnEdit.textContent = "编辑";
+    btnEdit.disabled = isPending;
+    btnEdit.addEventListener("click", () => openReplyRefModal(item));
+
+    const btnDel = document.createElement("button");
+    btnDel.type = "button";
+    btnDel.className = "btn btn-danger btn-sm";
+    btnDel.textContent = "删除";
+    btnDel.disabled = isPending;
+    btnDel.addEventListener("click", () => {
+      void deleteReplyRefItem(item);
+    });
+
+    actions.append(btnToggle, btnEdit, btnDel);
+    footer.append(meta, actions);
+    card.appendChild(footer);
+    rrEls.list.appendChild(card);
+  }
+}
+
+export async function loadReplyRefs() {
+  const reqSeq = ++replyRefsState.loadSeq;
+  replyRefsState.loading = true;
+  if (!replyRefsState.loaded) {
+    renderReplyRefsList();
+  }
+  try {
+    const params = new URLSearchParams();
+    if (replyRefsState.filterPersona && replyRefsState.filterPersona !== "__all__") {
+      params.set("persona_id", replyRefsState.filterPersona);
+    }
+    if (replyRefsState.searchQuery.trim()) {
+      params.set("q", replyRefsState.searchQuery.trim());
+    }
+    const qs = params.toString();
+    const res = await apiFetch(`/api/reply-refs${qs ? `?${qs}` : ""}`);
+    if (reqSeq !== replyRefsState.loadSeq) {
+      return false;
+    }
+    if (res.status === 401) {
+      openAuthModal(getAuthToken() ? "令牌无效或已过期，请重试。" : "");
+      return false;
+    }
+    if (!res.ok || !res.data) {
+      _rrToast(res.data?.detail || "加载回复参考库失败。", "danger");
+      return false;
+    }
+    replyRefsState.items = Array.isArray(res.data.items) ? res.data.items : [];
+    replyRefsState.loaded = true;
+    renderReplyRefsList();
+    return true;
+  } catch (err) {
+    if (reqSeq !== replyRefsState.loadSeq) {
+      return false;
+    }
+    _rrToast(
+      `加载回复参考库失败：${err instanceof Error ? err.message : String(err)}`,
+      "danger"
+    );
+    return false;
+  } finally {
+    if (reqSeq === replyRefsState.loadSeq) {
+      replyRefsState.loading = false;
+    }
+  }
+}
+
+export function openReplyRefModal(item) {
+  const rrEls = _getRrEls();
+  if (!rrEls.modal) return;
+  const isEdit = Boolean(item && typeof item.id === "number");
+  const preservedPid = isEdit ? String(item.persona_id || "").trim() : "";
+  syncReplyRefPersonaOptions(preservedPid);
+  _setReplyRefModalError("");
+  replyRefsState.modalSessionSeq += 1;
+  replyRefsState.editingId = isEdit ? item.id : null;
+  replyRefsState.modalOpen = true;
+  if (rrEls.modalSave) rrEls.modalSave.disabled = false;
+  if (rrEls.modalTitle) {
+    rrEls.modalTitle.textContent = isEdit ? "编辑情景回复参考" : "新建情景回复参考";
+  }
+  if (rrEls.fieldTitle) rrEls.fieldTitle.value = isEdit ? String(item.title || "") : "";
+  if (rrEls.fieldSituation) {
+    rrEls.fieldSituation.value = isEdit ? String(item.situation || "") : "";
+  }
+  const initialKwText =
+    isEdit && Array.isArray(item.keywords)
+      ? formatReplyRefKeywordsForInput(item.keywords)
+      : "";
+  const initialVarText =
+    isEdit && Array.isArray(item.variants) ? item.variants.join("\n") : "";
+  replyRefsState.origKeywordsText = isEdit ? initialKwText : null;
+  replyRefsState.origVariantsText = isEdit ? initialVarText : null;
+  if (rrEls.fieldKeywords) {
+    rrEls.fieldKeywords.value = initialKwText;
+  }
+  if (rrEls.fieldVariants) {
+    rrEls.fieldVariants.value = initialVarText;
+  }
+  if (rrEls.fieldPersona) {
+    rrEls.fieldPersona.value = preservedPid;
+  }
+  if (rrEls.fieldMode) {
+    rrEls.fieldMode.value = isEdit && item.mode === "prefer" ? "prefer" : "soft";
+  }
+  if (rrEls.fieldProbability) {
+    rrEls.fieldProbability.value = isEdit ? String(item.probability ?? 1) : "1";
+  }
+  if (rrEls.fieldCooldown) {
+    rrEls.fieldCooldown.value = isEdit ? String(item.cooldown_seconds ?? 0) : "0";
+  }
+  if (rrEls.fieldEnabled) {
+    rrEls.fieldEnabled.checked = isEdit ? Boolean(item.enabled) : true;
+  }
+  rrEls.modal.classList.remove("hidden");
+  rrEls.fieldTitle?.focus();
+}
+
+export function closeReplyRefModal() {
+  const rrEls = _getRrEls();
+  replyRefsState.modalSessionSeq += 1;
+  replyRefsState.modalOpen = false;
+  replyRefsState.editingId = null;
+  replyRefsState.origKeywordsText = null;
+  replyRefsState.origVariantsText = null;
+  _setReplyRefModalError("");
+  if (rrEls.modalSave) rrEls.modalSave.disabled = false;
+  rrEls.modal?.classList.add("hidden");
+}
+
+export async function handleReplyRefFormSubmit(ev) {
+  ev?.preventDefault?.();
+  const rrEls = _getRrEls();
+  _setReplyRefModalError("");
+  const submitSeq = replyRefsState.modalSessionSeq;
+  const editingId = replyRefsState.editingId;
+  const isEdit = editingId !== null;
+  if (isEdit && replyRefsState.pendingIds.has(editingId)) {
+    return false;
+  }
+
+  const title = String(rrEls.fieldTitle?.value || "").trim();
+  const situation = String(rrEls.fieldSituation?.value || "").trim();
+  const rawKeywordsText = String(rrEls.fieldKeywords?.value || "");
+  const rawVariantsText = String(rrEls.fieldVariants?.value || "");
+  const keywordsUnchanged =
+    isEdit &&
+    replyRefsState.origKeywordsText !== null &&
+    rawKeywordsText === replyRefsState.origKeywordsText;
+  const variantsUnchanged =
+    isEdit &&
+    replyRefsState.origVariantsText !== null &&
+    rawVariantsText === replyRefsState.origVariantsText;
+  const keywords = parseReplyRefKeywords(rawKeywordsText);
+  const variants = parseReplyRefVariants(rawVariantsText);
+  const personaId = String(rrEls.fieldPersona?.value || "").trim();
+  const mode = String(rrEls.fieldMode?.value || "soft").trim();
+  const rawProbStr = String(rrEls.fieldProbability?.value ?? "").trim();
+  const rawCdStr = String(rrEls.fieldCooldown?.value ?? "").trim();
+  const enabled = Boolean(rrEls.fieldEnabled?.checked ?? true);
+
+  if (!title) {
+    _setReplyRefModalError("请填写场景标题。");
+    return false;
+  }
+  if (!situation) {
+    _setReplyRefModalError("请填写触发场景描述。");
+    return false;
+  }
+  if (!variantsUnchanged) {
+    if (!variants.length) {
+      _setReplyRefModalError("请至少填写 1 条参考回复话术（每行一条）。");
+      return false;
+    }
+    if (variants.length > 10) {
+      _setReplyRefModalError("参考回复话术最多支持 10 条。");
+      return false;
+    }
+  }
+  if (rawProbStr === "") {
+    _setReplyRefModalError("请填写触发概率（0.0 ~ 1.0）。");
+    return false;
+  }
+  const probability = Number(rawProbStr);
+  if (!Number.isFinite(probability) || probability < 0 || probability > 1) {
+    _setReplyRefModalError("触发概率必须在 0.0 ~ 1.0 之间。");
+    return false;
+  }
+  if (rawCdStr === "") {
+    _setReplyRefModalError("请填写冷却秒数（0 ~ 86400）。");
+    return false;
+  }
+  const cooldownSeconds = Number(rawCdStr);
+  if (
+    !Number.isInteger(cooldownSeconds) ||
+    cooldownSeconds < 0 ||
+    cooldownSeconds > 86400
+  ) {
+    _setReplyRefModalError("冷却秒数必须为 0 ~ 86400 之间的整数。");
+    return false;
+  }
+
+  const body = {
+    title,
+    situation,
+    persona_id: personaId,
+    mode,
+    probability,
+    cooldown_seconds: cooldownSeconds,
+    enabled,
+  };
+  if (!keywordsUnchanged) {
+    body.keywords = keywords;
+  }
+  if (!variantsUnchanged) {
+    body.variants = variants;
+  }
+
+  const url = isEdit
+    ? `/api/reply-refs/${encodeURIComponent(String(editingId))}`
+    : "/api/reply-refs";
+  const method = isEdit ? "PUT" : "POST";
+
+  if (rrEls.modalSave) rrEls.modalSave.disabled = true;
+  if (isEdit) {
+    replyRefsState.pendingIds.add(editingId);
+    renderReplyRefsList();
+  }
+  try {
+    const res = await apiFetch(url, { method, body: JSON.stringify(body) });
+    if (res.status === 401) {
+      if (submitSeq === replyRefsState.modalSessionSeq) {
+        openAuthModal(getAuthToken() ? "令牌无效或已过期，请重试。" : "");
+      }
+      return false;
+    }
+    if (!res.ok) {
+      if (submitSeq === replyRefsState.modalSessionSeq) {
+        _setReplyRefModalError(res.data?.detail || "保存失败，请检查输入。");
+      }
+      return false;
+    }
+    if (submitSeq === replyRefsState.modalSessionSeq) {
+      closeReplyRefModal();
+    }
+    await loadReplyRefs();
+    _rrToast(
+      isEdit ? `已更新参考「${title}」` : `已新建参考「${title}」`,
+      "success"
+    );
+    return true;
+  } catch (err) {
+    if (submitSeq === replyRefsState.modalSessionSeq) {
+      _setReplyRefModalError(
+        `保存失败：${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+    return false;
+  } finally {
+    if (isEdit) {
+      replyRefsState.pendingIds.delete(editingId);
+      renderReplyRefsList();
+    }
+    if (submitSeq === replyRefsState.modalSessionSeq && rrEls.modalSave) {
+      rrEls.modalSave.disabled = false;
+    }
+  }
+}
+
+export async function toggleReplyRefEnabled(item) {
+  if (!item || typeof item.id !== "number") return false;
+  if (replyRefsState.pendingIds.has(item.id)) return false;
+  replyRefsState.pendingIds.add(item.id);
+  renderReplyRefsList();
+  try {
+    const res = await apiFetch(
+      `/api/reply-refs/${encodeURIComponent(String(item.id))}`,
+      {
+        method: "PUT",
+        body: JSON.stringify({ enabled: !item.enabled }),
+      }
+    );
+    if (res.status === 401) {
+      openAuthModal(getAuthToken() ? "令牌无效或已过期，请重试。" : "");
+      return false;
+    }
+    if (!res.ok) {
+      _rrToast(res.data?.detail || "切换状态失败。", "danger");
+      return false;
+    }
+    await loadReplyRefs();
+    _rrToast(
+      !item.enabled ? `已启用「${item.title}」` : `已停用「${item.title}」`,
+      "success"
+    );
+    return true;
+  } catch (err) {
+    _rrToast(
+      `切换状态失败：${err instanceof Error ? err.message : String(err)}`,
+      "danger"
+    );
+    return false;
+  } finally {
+    replyRefsState.pendingIds.delete(item.id);
+    renderReplyRefsList();
+  }
+}
+
+export async function deleteReplyRefItem(item) {
+  if (!item || typeof item.id !== "number") return false;
+  if (replyRefsState.pendingIds.has(item.id)) return false;
+  if (
+    typeof window !== "undefined" &&
+    !window.confirm(`确定删除参考条目「${item.title}」吗？`)
+  ) {
+    return false;
+  }
+  replyRefsState.pendingIds.add(item.id);
+  renderReplyRefsList();
+  try {
+    const res = await apiFetch(
+      `/api/reply-refs/${encodeURIComponent(String(item.id))}`,
+      {
+        method: "DELETE",
+      }
+    );
+    if (res.status === 401) {
+      openAuthModal(getAuthToken() ? "令牌无效或已过期，请重试。" : "");
+      return false;
+    }
+    if (!res.ok) {
+      _rrToast(res.data?.detail || "删除失败。", "danger");
+      return false;
+    }
+    await loadReplyRefs();
+    _rrToast(`已删除参考「${item.title}」`, "success");
+    return true;
+  } catch (err) {
+    _rrToast(
+      `删除失败：${err instanceof Error ? err.message : String(err)}`,
+      "danger"
+    );
+    return false;
+  } finally {
+    replyRefsState.pendingIds.delete(item.id);
+    renderReplyRefsList();
+  }
+}
+
+export function buildReplyRefImportBatches(
+  items,
+  {
+    maxItems = REPLY_REF_IMPORT_BATCH_SIZE,
+    maxBytes = REPLY_REF_IMPORT_MAX_BYTES,
+  } = {}
+) {
+  const encoder = new TextEncoder();
+  const batches = [];
+  let cur = [];
+  let curBytes = 2; // "[]"
+  for (const item of items) {
+    const serialized = JSON.stringify(item);
+    const itemBytes = encoder.encode(serialized).length;
+    const extra = cur.length > 0 ? 1 : 0; // comma
+    if (
+      cur.length > 0 &&
+      (cur.length >= maxItems || curBytes + extra + itemBytes > maxBytes)
+    ) {
+      batches.push(cur);
+      cur = [];
+      curBytes = 2;
+    }
+    cur.push(item);
+    curBytes += (cur.length > 1 ? 1 : 0) + itemBytes;
+  }
+  if (cur.length > 0) {
+    batches.push(cur);
+  }
+  return batches;
+}
+
+export async function importReplyRefItemsInBatches(items, opts = {}) {
+  const batches = buildReplyRefImportBatches(items, opts);
+  let totalImported = 0;
+  for (let bIdx = 0; bIdx < batches.length; bIdx += 1) {
+    const chunk = batches[bIdx];
+    const batchNum = bIdx + 1;
+    try {
+      const res = await apiFetch("/api/reply-refs/import", {
+        method: "POST",
+        body: JSON.stringify(chunk),
+      });
+      if (res.status === 401) {
+        if (typeof window !== "undefined") {
+          openAuthModal(getAuthToken() ? "令牌无效或已过期，请重试。" : "");
+        }
+        return {
+          ok: false,
+          imported: totalImported,
+          failedBatch: batchNum,
+          unauthorized: true,
+          detail: `第 ${batchNum}/${batches.length} 批鉴权失效，已确认导入 ${totalImported} 条，请勿盲目全量重试。`,
+        };
+      }
+      if (!res.ok) {
+        return {
+          ok: false,
+          imported: totalImported,
+          failedBatch: batchNum,
+          detail: `第 ${batchNum}/${batches.length} 批导入失败（${res.data?.detail || "请求被拒绝"}），已确认导入 ${totalImported} 条，请勿盲目全量重试。`,
+        };
+      }
+      totalImported += Number(res.data?.imported ?? chunk.length);
+    } catch (err) {
+      return {
+        ok: false,
+        imported: totalImported,
+        failedBatch: batchNum,
+        detail: `第 ${batchNum}/${batches.length} 批网络异常（${err instanceof Error ? err.message : String(err)}），已确认导入 ${totalImported} 条，请刷新核对后再决定是否续传，勿盲目全量重试。`,
+      };
+    }
+  }
+  return { ok: true, imported: totalImported, batches: batches.length };
+}
+
+async function handleReplyRefImportFile(ev) {
+  const input = ev.target;
+  const file = input?.files?.[0];
+  if (!file) return;
+  try {
+    const text = await file.text();
+    const parsed = JSON.parse(text);
+    const payload = Array.isArray(parsed)
+      ? parsed
+      : parsed && typeof parsed === "object" && Array.isArray(parsed.items)
+        ? parsed.items
+        : null;
+    if (!payload || payload.length === 0) {
+      _rrToast(
+        '导入文件必须是包含至少 1 条记录的 JSON 数组或 "items" 对象。',
+        "danger"
+      );
+      return;
+    }
+    const result = await importReplyRefItemsInBatches(payload);
+    if (result.imported > 0) {
+      await loadReplyRefs();
+    }
+    if (!result.ok) {
+      _rrToast(result.detail || "批量导入失败。", "danger");
+      return;
+    }
+    _rrToast(`成功追加导入 ${result.imported} 条回复参考`, "success");
+  } catch (err) {
+    _rrToast(
+      `导入失败：${err instanceof Error ? err.message : String(err)}`,
+      "danger"
+    );
+  } finally {
+    if (input) input.value = "";
+  }
+}
+
+async function handleReplyRefExport() {
+  try {
+    const params = new URLSearchParams();
+    if (replyRefsState.filterPersona && replyRefsState.filterPersona !== "__all__") {
+      params.set("persona_id", replyRefsState.filterPersona);
+    }
+    const qs = params.toString();
+    const res = await apiFetch(`/api/reply-refs/export${qs ? `?${qs}` : ""}`);
+    if (res.status === 401) {
+      openAuthModal(getAuthToken() ? "令牌无效或已过期，请重试。" : "");
+      return;
+    }
+    if (!res.ok || !res.data) {
+      showToast(res.data?.detail || "导出失败。", "danger");
+      return;
+    }
+    const blob = new Blob([JSON.stringify(res.data, null, 2)], {
+      type: "application/json;charset=utf-8",
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "spectra-reply-references.json";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    showToast(`已导出 ${res.data.count ?? 0} 条回复参考`, "success");
+  } catch (err) {
+    showToast(
+      `导出失败：${err instanceof Error ? err.message : String(err)}`,
+      "danger"
+    );
+  }
+}
+
+function bindReplyRefsEvents() {
+  if (replyRefsState.eventsBound) return;
+  replyRefsState.eventsBound = true;
+  const rrEls = _getRrEls();
+  if (rrEls.filterPersona) {
+    rrEls.filterPersona.addEventListener("change", () => {
+      replyRefsState.filterPersona = rrEls.filterPersona.value || "__all__";
+      void loadReplyRefs();
+    });
+  }
+  if (rrEls.search) {
+    rrEls.search.addEventListener("input", () => {
+      replyRefsState.searchQuery = rrEls.search.value || "";
+      if (replyRefsState.searchTimer) {
+        clearTimeout(replyRefsState.searchTimer);
+      }
+      replyRefsState.searchTimer = setTimeout(() => {
+        replyRefsState.searchTimer = null;
+        void loadReplyRefs();
+      }, 220);
+    });
+  }
+  if (rrEls.btnNew) {
+    rrEls.btnNew.addEventListener("click", () => openReplyRefModal(null));
+  }
+  if (rrEls.btnImport && rrEls.importFile) {
+    rrEls.btnImport.addEventListener("click", () => rrEls.importFile.click());
+    rrEls.importFile.addEventListener("change", (ev) => {
+      void handleReplyRefImportFile(ev);
+    });
+  }
+  if (rrEls.btnExport) {
+    rrEls.btnExport.addEventListener("click", () => {
+      void handleReplyRefExport();
+    });
+  }
+  if (rrEls.modalCancel) {
+    rrEls.modalCancel.addEventListener("click", () => closeReplyRefModal());
+  }
+  if (rrEls.modal) {
+    rrEls.modal.addEventListener("click", (ev) => {
+      if (ev.target === rrEls.modal) {
+        closeReplyRefModal();
+      }
+    });
+  }
+  if (rrEls.form) {
+    rrEls.form.addEventListener("submit", (ev) => {
+      void handleReplyRefFormSubmit(ev);
     });
   }
 }

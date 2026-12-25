@@ -466,6 +466,56 @@
 
             <div id="binding-list-wrap" class="binding-list-wrap"></div>
           </div>
+
+          <!-- Reply Reference Library (PR #121) -->
+          <details id="reply-refs-panel" class="reply-refs-panel" open>
+            <summary class="reply-refs-summary">
+              <div class="reply-refs-title-group">
+                <span class="speaker-sysprompt-chevron" aria-hidden="true">▸</span>
+                <span class="reply-refs-title">情景玩梗 / 常用回复参考库</span>
+              </div>
+              <div class="reply-refs-summary-meta">
+                <span id="reply-refs-count" class="persona-badge">0 条</span>
+              </div>
+            </summary>
+            <div class="reply-refs-body">
+              <p class="section-desc reply-refs-desc">
+                为常见情景或群内玩梗配置参考话术（支持 <code>{bot_name}</code>、<code>{user_name}</code>、<code>{owner_name}</code> 占位符）。仅在回复阶段按需通过「关键词 + 语义向量」双路召回并软注入尾部提示，不占常驻上下文。
+              </p>
+              <div class="reply-refs-toolbar">
+                <select
+                  id="reply-refs-filter-persona"
+                  class="select-input reply-refs-filter-select"
+                  aria-label="按人设筛选回复参考"
+                >
+                  <option value="__all__">全部作用域</option>
+                  <option value="__global__">仅全局通用</option>
+                </select>
+                <input
+                  id="reply-refs-search"
+                  class="text-input reply-refs-search-input"
+                  type="search"
+                  placeholder="搜索场景、关键词或参考话术..."
+                  autocomplete="off"
+                  aria-label="搜索回复参考"
+                />
+                <div class="reply-refs-toolbar-actions">
+                  <button
+                    id="btn-reply-refs-import"
+                    class="btn btn-secondary"
+                    type="button"
+                    title="追加导入 JSON（不会覆盖现有条目；超过 200 条将自动按每批 200 条顺序提交）"
+                  >追加导入 JSON</button>
+                  <input id="reply-refs-import-file" type="file" accept=".json,application/json" class="hidden" />
+                  <button id="btn-reply-refs-export" class="btn btn-secondary" type="button">导出 JSON</button>
+                  <button id="btn-reply-refs-new" class="btn btn-primary" type="button">+ 新建参考</button>
+                </div>
+              </div>
+              <div id="reply-refs-list" class="reply-refs-list">
+                <div class="loading-state">正在加载回复参考库...</div>
+              </div>
+            </div>
+          </details>
         </section>
 
         <section id="model-presets-view" class="editor-view hidden" data-page="model-presets">
@@ -1818,6 +1868,118 @@
         <div class="modal-actions persona-modal-footer">
           <button id="model-preset-modal-cancel" class="btn btn-secondary" type="button">取消</button>
           <button id="model-preset-modal-save" class="btn btn-primary" type="submit">保存预设</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Reply Reference Modal (PR #121) -->
+  <div id="reply-ref-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="reply-ref-modal-title">
+    <div class="modal-card persona-modal-card reply-ref-modal-card">
+      <div class="modal-header">
+        <h3 id="reply-ref-modal-title">新建情景回复参考</h3>
+      </div>
+      <form id="reply-ref-form" class="modal-form persona-modal-form">
+        <div class="modal-scroll-body persona-modal-scroll">
+          <div class="persona-form-field">
+            <label class="field-label" for="rr-field-title">场景标题 *</label>
+            <input
+              id="rr-field-title"
+              class="text-input"
+              type="text"
+              maxlength="120"
+              required
+              placeholder="例如：被问你是谁 / 自我介绍"
+            />
+          </div>
+
+          <div class="persona-form-field">
+            <label class="field-label" for="rr-field-situation">触发场景描述 *（供语义向量召回）</label>
+            <textarea
+              id="rr-field-situation"
+              class="textarea-input"
+              rows="2"
+              maxlength="1000"
+              required
+              placeholder="例如：群友问机器人是谁、叫什么名字、要求自我介绍或打招呼"
+            ></textarea>
+          </div>
+
+          <div class="persona-form-field">
+            <label class="field-label" for="rr-field-keywords">触发关键词（可选，每行一条，零延迟快路径）</label>
+            <textarea
+              id="rr-field-keywords"
+              class="textarea-input"
+              rows="3"
+              placeholder="每行填写一个关键词，例如：&#10;你是谁&#10;自我介绍&#10;哪位"
+            ></textarea>
+          </div>
+
+          <div class="persona-form-field">
+            <label class="field-label" for="rr-field-variants">参考回复话术 *（1~10 条，每行一条；支持 {bot_name} / {user_name} / {owner_name}）</label>
+            <textarea
+              id="rr-field-variants"
+              class="textarea-input"
+              rows="4"
+              required
+              placeholder="每行填写一条参考说法，例如：&#10;DOMO，{user_name}=SAN，我是{bot_name} DESU！&#10;我是{owner_name}家的{bot_name}啦~"
+            ></textarea>
+          </div>
+
+          <div class="rr-modal-row-2">
+            <div class="persona-form-field">
+              <label class="field-label" for="rr-field-persona">绑定人设</label>
+              <select id="rr-field-persona" class="select-input">
+                <option value="">全局通用（所有人设生效）</option>
+              </select>
+            </div>
+            <div class="persona-form-field">
+              <label class="field-label" for="rr-field-mode">采用模式</label>
+              <select id="rr-field-mode" class="select-input">
+                <option value="soft">软参考（soft · 仅供灵感）</option>
+                <option value="prefer">优先参考（prefer · 高优先自然化用）</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="rr-modal-row-2">
+            <div class="persona-form-field">
+              <label class="field-label" for="rr-field-probability">触发概率（0.0 ~ 1.0）</label>
+              <input
+                id="rr-field-probability"
+                class="text-input mono"
+                type="number"
+                step="any"
+                min="0"
+                max="1"
+                value="1"
+              />
+            </div>
+            <div class="persona-form-field">
+              <label class="field-label" for="rr-field-cooldown">单会话冷却秒数（0 ~ 86400）</label>
+              <input
+                id="rr-field-cooldown"
+                class="text-input mono"
+                type="number"
+                step="1"
+                min="0"
+                max="86400"
+                value="0"
+              />
+            </div>
+          </div>
+
+          <label class="rr-checkbox-row" for="rr-field-enabled">
+            <input id="rr-field-enabled" type="checkbox" checked />
+            <span>启用此条目</span>
+          </label>
+        </div>
+
+        <div id="reply-ref-modal-error" class="inline-error hidden" role="alert"></div>
+
+        <div class="modal-actions persona-modal-footer">
+          <button id="reply-ref-modal-cancel" class="btn btn-secondary" type="button">取消</button>
+          <button id="reply-ref-modal-save" class="btn btn-primary" type="submit">保存参考</button>
         </div>
       </form>
     </div>
