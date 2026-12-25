@@ -381,7 +381,7 @@ async def test_embedding_failure_leaves_pending_and_reembed_recovers(
         assert st == "applied" and updated is not None
         assert updated.description == "待补算描述"
         assert updated.embedding is None
-        assert updated.embedding_model == ""
+        assert updated.embedding_model == "fake-emb-v1:sticker-v2"
 
         # Recover embedding service and run reembed_stale_stickers
         emb.fail_texts.clear()
@@ -1031,20 +1031,57 @@ assert.deepEqual(noSplit.payload, {{
   expected_revision: "rev1234567890abc",
 }});
 
-// 9) P1-3 + P2-2 follow-up merge preserves untouched/failed items & selection
+// 9) P1-3 + P2-1 + P2-2 follow-up merge preserves user's unchecked state
 const mergedFollowup = mergeStickerAiFollowupBatch(
   [
     {{ id: 1, patch: {{ description: "v1" }}, unchanged: false }},
     {{ id: 2, patch: {{ description: "v2" }}, unchanged: false }},
   ],
   new Set([2]),
-  [{{ id: 1, patch: {{ description: "v1-refined" }}, unchanged: false }}]
+  [
+    {{ id: 1, patch: {{ description: "v1-refined" }}, unchanged: false }},
+    {{ id: 3, patch: {{ description: "v3-new" }}, unchanged: false }},
+  ]
 );
-assert.equal(mergedFollowup.items.length, 2);
+assert.equal(mergedFollowup.items.length, 3);
 assert.equal(mergedFollowup.items[0].patch.description, "v1-refined");
 assert.equal(mergedFollowup.items[1].patch.description, "v2");
-assert.equal(mergedFollowup.selectedIds.has(1), true);
+// User unchecked #1 earlier -> must stay unchecked; #2 stays checked; new #3 checked
+assert.equal(mergedFollowup.selectedIds.has(1), false);
 assert.equal(mergedFollowup.selectedIds.has(2), true);
+assert.equal(mergedFollowup.selectedIds.has(3), true);
+
+// 10) P2-2 AI-filled array with identical joined text still emits structured change
+const aiSameTextDiffArray = buildSingleStickerUpdatePayload(
+  {{
+    description: "旧描述",
+    category: "catA",
+    ocr_text: "",
+    emotion_tags: ["开心、激动"],
+    usage_scenarios: ["打招呼"],
+    origTagsText: "开心、激动",
+    origScenariosText: "打招呼",
+    aiFilledTags: ["开心", "激动"],
+    aiFilledTagsText: "开心、激动",
+    enabled: true,
+    revision: "rev1234567890abc",
+  }},
+  {{
+    description: "旧描述",
+    category: "catA",
+    ocr_text: "",
+    emotion_tags: ["开心", "激动"],
+    emotion_tags_text: "开心、激动",
+    usage_scenarios: ["打招呼"],
+    usage_scenarios_text: "打招呼",
+    enabled: true,
+  }}
+);
+assert.equal(aiSameTextDiffArray.hasChanges, true);
+assert.deepEqual(aiSameTextDiffArray.payload, {{
+  emotion_tags: ["开心", "激动"],
+  expected_revision: "rev1234567890abc",
+}});
 
 console.log("PR118_ESM_OK");
 """
@@ -1412,7 +1449,159 @@ async def test_p2_1_phase2_commit_failure_does_not_claim_has_embedding(
         assert updated.description == "已提交元数据"
         # Because phase-2 COMMIT failed & rolled back, embedding MUST be None!
         assert updated.embedding is None
-        assert updated.embedding_model == ""
+        assert updated.embedding_model == "model-v1:sticker-v2"
+
+
+@pytest.mark.asyncio
+async def test_p1_1_reverse_order_v1_pass1_never_hijacks_inflight_v2(
+    tmp_path: Path,
+) -> None:
+    """Reverse order: v2 phase 1 claims row -> v1 Pass 1 runs -> v2 phase 2 writes."""
+    v2_started = asyncio.Event()
+    v2_gate = asyncio.Event()
+    emb_v1 = _FakeEmbeddingClient(model_tag="model-v1")
+    emb_v2 = _FakeEmbeddingClient(
+        model_tag="model-v2",
+        delay_by_substring={"V2在途新描述": v2_gate},
+        started_by_substring={"V2在途新描述": v2_started},
+    )
+    async with Database(tmp_path / "reverse_order.db") as db:
+        cfg = StickerConfig(enabled=True, storage_dir=tmp_path / "stickers")
+        store_v1 = StickerStore(db, cfg, embedding_client=emb_v1)
+        store_v2 = StickerStore(db, cfg, embedding_client=emb_v2)
+        await store_v1.init()
+
+        r1, _ = await store_v2.add_sticker_bytes(
+            _make_png_bytes((15, 75, 135)), description="初始描述", use_vlm=False
+        )
+        assert r1 is not None
+
+        # v2 phase 1 commits embedding=NULL, embedding_model='model-v2:sticker-v2'
+        task_v2 = asyncio.create_task(
+            store_v2.apply_metadata_patch(r1.id, patch={"description": "V2在途新描述"})
+        )
+        await v2_started.wait()
+
+        # v1 runs reembed_stale_stickers (both pass 0 and dirty pass 1) while v2 is
+        # still in flight -> v1 MUST NOT hijack r1!
+        store_v1._reembed_dirty = True
+        upd_v1, fail_v1 = await store_v1.reembed_stale_stickers()
+        assert upd_v1 == 0 and fail_v1 == 0
+
+        # Now let v2 finish phase 2 -> r1 gets v2 vector cleanly!
+        v2_gate.set()
+        final_r1, st = await task_v2
+        assert st == "applied" and final_r1 is not None
+        assert final_r1.embedding == _FakeEmbeddingClient._vec_for("V2在途新描述")
+        assert final_r1.embedding_model == "model-v2:sticker-v2"
+
+
+@pytest.mark.asyncio
+async def test_p2_5_external_client_usage_callback_unbound_between_apps(
+    tmp_path: Path,
+) -> None:
+    """Reusing one LLMClient across two WebUI apps never cross-accounts usage."""
+    cfg_path = tmp_path / "config.json"
+    cfg_path.write_text(AppConfig().model_dump_json(indent=2), encoding="utf-8")
+
+    def _make_openai(sid: int) -> Any:
+        content = json.dumps(
+            {"items": [{"id": sid, "patch": {"description": "改后"}, "reason": "ok"}]},
+            ensure_ascii=False,
+        )
+        parsed = SimpleNamespace(
+            model="fake-llm",
+            usage=SimpleNamespace(
+                prompt_tokens=10, completion_tokens=5, total_tokens=15
+            ),
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(
+                        content=content, tool_calls=None, reasoning_content=None
+                    ),
+                    finish_reason="stop",
+                )
+            ],
+            model_dump=lambda mode="json": {"model": "fake-llm", "choices": []},
+        )
+
+        async def _create(**_kw: Any) -> Any:
+            return parsed
+
+        return SimpleNamespace(
+            chat=SimpleNamespace(completions=SimpleNamespace(create=_create)),
+            base_url="https://fake.local/v1/",
+            close=lambda: asyncio.sleep(0),
+        )
+
+    async with (
+        Database(tmp_path / "app_a.db") as db_a,
+        Database(tmp_path / "app_b.db") as db_b,
+    ):
+        u_a = UsageStore(db_a)
+        u_b = UsageStore(db_b)
+        await u_a.init()
+        await u_b.init()
+        s_a = StickerStore(
+            db_a, StickerConfig(enabled=True, storage_dir=tmp_path / "sa")
+        )
+        s_b = StickerStore(
+            db_b, StickerConfig(enabled=True, storage_dir=tmp_path / "sb")
+        )
+        await s_a.init()
+        await s_b.init()
+        r_a, _ = await s_a.add_sticker_bytes(
+            _make_png_bytes((1, 2, 3)), description="A", use_vlm=False
+        )
+        r_b, _ = await s_b.add_sticker_bytes(
+            _make_png_bytes((4, 5, 6)), description="B", use_vlm=False
+        )
+        assert r_a is not None and r_b is not None
+
+        shared_llm = LLMClient(
+            LLMConfig(api_key="k", base_url="https://fake.local/v1", model="fake-llm"),
+            openai_client=_make_openai(r_a.id),
+        )
+        try:
+            app_a = create_webui_app(
+                WebUIConfig(auth_token="tok"),
+                config_path=cfg_path,
+                sticker_store=s_a,
+                usage_store=u_a,
+                llm_client=shared_llm,
+            )
+            async with app_a.test_app() as ta:
+                res_a = await ta.test_client().post(
+                    "/api/stickers/ai/preview",
+                    headers={"Authorization": "Bearer tok"},
+                    json={"ids": [r_a.id], "instruction": "改A", "vision": False},
+                )
+                assert res_a.status_code == 200
+            # App A exited -> callback must be unbound back to None
+            assert shared_llm._usage_callback is None
+
+            app_b = create_webui_app(
+                WebUIConfig(auth_token="tok"),
+                config_path=cfg_path,
+                sticker_store=s_b,
+                usage_store=u_b,
+                llm_client=shared_llm,
+            )
+            async with app_b.test_app() as tb:
+                res_b = await tb.test_client().post(
+                    "/api/stickers/ai/preview",
+                    headers={"Authorization": "Bearer tok"},
+                    json={"ids": [r_b.id], "instruction": "改B", "vision": False},
+                )
+                assert res_b.status_code == 200
+            assert shared_llm._usage_callback is None
+
+            snap_a = await u_a.query_summary(window="all")
+            snap_b = await u_b.query_summary(window="all")
+            assert snap_a["totals"]["request_count"] == 1
+            assert snap_b["totals"]["request_count"] == 1
+        finally:
+            await shared_llm.close()
 
 
 @pytest.mark.asyncio

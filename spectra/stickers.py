@@ -1057,30 +1057,45 @@ class StickerStore:
                     FROM stickers
                     WHERE enabled = 1
                       AND (
-                          embedding IS NULL
-                          OR embedding_model IS NULL
-                          OR embedding_model != ?
+                          (
+                              embedding IS NULL
+                              AND (
+                                  embedding_model IS NULL
+                                  OR embedding_model = ''
+                                  OR embedding_model = ?
+                              )
+                          )
+                          OR (
+                              embedding IS NOT NULL
+                              AND (
+                                  embedding_model IS NULL
+                                  OR embedding_model != ?
+                              )
+                          )
                       )
                     ORDER BY id ASC
                     """,
-                    (resolved_tag,),
+                    (resolved_tag, resolved_tag),
                 )
             else:
                 # Compensation pass triggered by _reembed_dirty only fills rows
-                # still missing a vector; never hijacks another model's completed
-                # non-empty embedding.
+                # still missing a vector that are unclaimed or owned by this
+                # model; never hijacks another model's in-flight or completed
+                # embedding.
                 rows = await self._db.fetchall(
                     f"""
                     SELECT {_SELECT_COLS}
                     FROM stickers
                     WHERE enabled = 1
+                      AND embedding IS NULL
                       AND (
-                          embedding IS NULL
-                          OR embedding_model IS NULL
+                          embedding_model IS NULL
                           OR embedding_model = ''
+                          OR embedding_model = ?
                       )
                     ORDER BY id ASC
-                    """
+                    """,
+                    (resolved_tag,),
                 )
             if not rows:
                 break
@@ -1374,6 +1389,7 @@ class StickerStore:
                 norm[key] = _parse_str_tuple(val)
 
         exp_rev = (expected_revision or "").strip() or None
+        target_model = self._resolve_target_model_tag() or ""
         retrieval_changed = False
         need_embed = False
         target_retrieval = ""
@@ -1440,7 +1456,8 @@ class StickerStore:
             else:
                 if retrieval_changed:
                     set_clauses.append("embedding = NULL")
-                    set_clauses.append("embedding_model = ''")
+                    set_clauses.append("embedding_model = ?")
+                    params.append(target_model)
                 set_clauses.append("updated_at = ?")
                 params.append(int(self._time_fn()))
                 params.append(sid)
@@ -1455,7 +1472,9 @@ class StickerStore:
                 status = "applied"
                 target_retrieval = build_sticker_retrieval_text(updated)
                 expected_emb_model = (
-                    "" if retrieval_changed else (updated.embedding_model or "")
+                    target_model
+                    if retrieval_changed
+                    else (updated.embedding_model or "")
                 )
                 need_embed = (
                     bool(target_retrieval)
@@ -1484,9 +1503,11 @@ class StickerStore:
                         )
                         if latest_row is not None:
                             latest = _row_to_record(latest_row)
+                            latest_model = latest.embedding_model or ""
+                            allowed_models = {expected_emb_model, "", emb_model}
                             if (
                                 latest.embedding is None
-                                and (latest.embedding_model or "") == expected_emb_model
+                                and latest_model in allowed_models
                                 and build_sticker_retrieval_text(latest)
                                 == target_retrieval
                             ):

@@ -2405,6 +2405,7 @@ def create_webui_app(
     owned_napcat_webui: NapCatWebUIClient | None = None
     owned_napcat_webui_sig: tuple[str, str, float] | None = None
     avatar_cache: OrderedDict[tuple[str, str], tuple[bytes, str]] = OrderedDict()
+    installed_usage_callbacks: list[tuple[Any, Any]] = []
     import_task: asyncio.Task[None] | None = None
     prewarm_task: asyncio.Task[int] | None = None
     import_job: dict[str, Any] = {
@@ -3001,6 +3002,12 @@ def create_webui_app(
             owned_persona_store = None
             owned_db = None
             avatar_cache.clear()
+        for ext_client, installed_cb in installed_usage_callbacks:
+            if getattr(ext_client, "_usage_callback", None) is installed_cb:
+                setter = getattr(ext_client, "set_usage_callback", None)
+                if callable(setter):
+                    setter(None)
+        installed_usage_callbacks.clear()
         await replay_registry.close_all()
         if s_store is not None:
             await s_store.close()
@@ -4617,6 +4624,25 @@ def create_webui_app(
             headers=resp_headers,
         )
 
+    def _ensure_client_usage_callback(client: Any, u_store: UsageStore) -> None:
+        if (
+            client is not None
+            and getattr(client, "_usage_callback", None) is None
+            and callable(getattr(client, "set_usage_callback", None))
+        ):
+            cb = u_store.record
+            client.set_usage_callback(cb)
+            installed_usage_callbacks.append((client, cb))
+
+    def _is_sticker_embedding_pending(store: StickerStore, rec: StickerRecord) -> bool:
+        if not build_sticker_retrieval_text(rec):
+            return False
+        if rec.embedding is None:
+            return True
+        resolver = getattr(store, "_resolve_target_model_tag", None)
+        target_model = resolver() if callable(resolver) else None
+        return bool(target_model and rec.embedding_model != target_model)
+
     @app.put("/api/stickers/<int:sticker_id>")
     async def _update_sticker(sticker_id: int) -> Response | tuple[Response, int]:
         csrf_denied = _check_same_origin()
@@ -4663,13 +4689,9 @@ def create_webui_app(
         store = await _get_sticker_store()
         mc_store = await _get_model_call_store()
         u_store = await _get_usage_store()
-        emb_cli = getattr(store, "_embedding_client", None)
-        if (
-            emb_cli is not None
-            and getattr(emb_cli, "_usage_callback", None) is None
-            and callable(getattr(emb_cli, "set_usage_callback", None))
-        ):
-            emb_cli.set_usage_callback(u_store.record)
+        _ensure_client_usage_callback(
+            getattr(store, "_embedding_client", None), u_store
+        )
         short_id = uuid.uuid4().hex[:12]
         scope_sink = (
             mc_store.record
@@ -4718,10 +4740,7 @@ def create_webui_app(
                 {
                     "sticker": _serialize_sticker(updated),
                     "categories": categories,
-                    "embedding_pending": bool(
-                        updated.embedding is None
-                        and build_sticker_retrieval_text(updated)
-                    ),
+                    "embedding_pending": _is_sticker_embedding_pending(store, updated),
                 }
             ),
             200,
@@ -4820,13 +4839,9 @@ def create_webui_app(
         store = await _get_sticker_store()
         mc_store = await _get_model_call_store()
         u_store = await _get_usage_store()
-        emb_cli = getattr(store, "_embedding_client", None)
-        if (
-            emb_cli is not None
-            and getattr(emb_cli, "_usage_callback", None) is None
-            and callable(getattr(emb_cli, "set_usage_callback", None))
-        ):
-            emb_cli.set_usage_callback(u_store.record)
+        _ensure_client_usage_callback(
+            getattr(store, "_embedding_client", None), u_store
+        )
         u_store = await _get_usage_store()
         storage_dir = getattr(getattr(store, "_config", None), "storage_dir", None)
         standalone_cfg: AppConfig | None = None
@@ -4839,12 +4854,7 @@ def create_webui_app(
             Path(storage_dir), resolved_config_path.parent
         )
         captioner = getattr(store, "_captioner", None) or owned_captioner
-        if (
-            captioner is not None
-            and getattr(captioner, "_usage_callback", None) is None
-            and callable(getattr(captioner, "set_usage_callback", None))
-        ):
-            captioner.set_usage_callback(u_store.record)
+        _ensure_client_usage_callback(captioner, u_store)
 
         active_llm: LLMClient | None = llm_client
         temp_llm: LLMClient | None = None
@@ -4865,10 +4875,8 @@ def create_webui_app(
                         standalone_cfg.llm, usage_callback=u_store.record
                     )
                     active_llm = temp_llm
-                elif getattr(active_llm, "_usage_callback", None) is None and callable(
-                    getattr(active_llm, "set_usage_callback", None)
-                ):
-                    active_llm.set_usage_callback(u_store.record)
+                else:
+                    _ensure_client_usage_callback(active_llm, u_store)
 
             editor = StickerAIEditor(
                 store,
@@ -4924,13 +4932,9 @@ def create_webui_app(
         store = await _get_sticker_store()
         mc_store = await _get_model_call_store()
         u_store = await _get_usage_store()
-        emb_cli = getattr(store, "_embedding_client", None)
-        if (
-            emb_cli is not None
-            and getattr(emb_cli, "_usage_callback", None) is None
-            and callable(getattr(emb_cli, "set_usage_callback", None))
-        ):
-            emb_cli.set_usage_callback(u_store.record)
+        _ensure_client_usage_callback(
+            getattr(store, "_embedding_client", None), u_store
+        )
         applied: list[int] = []
         unchanged: list[int] = []
         conflicts: list[int] = []
@@ -4971,7 +4975,7 @@ def create_webui_app(
                     applied.append(item.id)
                     if rec is not None:
                         stickers_out.append(_serialize_sticker(rec))
-                        if rec.embedding is None and build_sticker_retrieval_text(rec):
+                        if _is_sticker_embedding_pending(store, rec):
                             embedding_pending.append(item.id)
                 elif status == "unchanged":
                     unchanged.append(item.id)

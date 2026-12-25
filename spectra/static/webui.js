@@ -440,40 +440,50 @@ export function buildSingleStickerUpdatePayload(origSnapshot, formValues) {
     payload.ocr_text = nextOcr;
     hasChanges = true;
   }
-  const tagsTextChanged =
-    typeof form.emotion_tags_text !== "string" ||
-    typeof orig.origTagsText !== "string" ||
-    form.emotion_tags_text !== orig.origTagsText;
-  if (tagsTextChanged) {
-    const nextTags =
-      Array.isArray(orig.aiFilledTags) &&
-      typeof form.emotion_tags_text === "string" &&
-      form.emotion_tags_text === orig.aiFilledTagsText
-        ? orig.aiFilledTags.slice()
-        : Array.isArray(form.emotion_tags)
-          ? form.emotion_tags
-          : [];
-    if (!_sameStrList(nextTags, orig.emotion_tags)) {
-      payload.emotion_tags = nextTags;
+  const hasMatchedAiTags =
+    Array.isArray(orig.aiFilledTags) &&
+    typeof form.emotion_tags_text === "string" &&
+    form.emotion_tags_text === orig.aiFilledTagsText;
+  if (hasMatchedAiTags) {
+    if (!_sameStrList(orig.aiFilledTags, orig.emotion_tags)) {
+      payload.emotion_tags = orig.aiFilledTags.slice();
       hasChanges = true;
     }
+  } else {
+    const tagsTextChanged =
+      typeof form.emotion_tags_text !== "string" ||
+      typeof orig.origTagsText !== "string" ||
+      form.emotion_tags_text !== orig.origTagsText;
+    if (tagsTextChanged) {
+      const nextTags = Array.isArray(form.emotion_tags) ? form.emotion_tags : [];
+      if (!_sameStrList(nextTags, orig.emotion_tags)) {
+        payload.emotion_tags = nextTags;
+        hasChanges = true;
+      }
+    }
   }
-  const scenariosTextChanged =
-    typeof form.usage_scenarios_text !== "string" ||
-    typeof orig.origScenariosText !== "string" ||
-    form.usage_scenarios_text !== orig.origScenariosText;
-  if (scenariosTextChanged) {
-    const nextSc =
-      Array.isArray(orig.aiFilledScenarios) &&
-      typeof form.usage_scenarios_text === "string" &&
-      form.usage_scenarios_text === orig.aiFilledScenariosText
-        ? orig.aiFilledScenarios.slice()
-        : Array.isArray(form.usage_scenarios)
-          ? form.usage_scenarios
-          : [];
-    if (!_sameStrList(nextSc, orig.usage_scenarios)) {
-      payload.usage_scenarios = nextSc;
+  const hasMatchedAiScenarios =
+    Array.isArray(orig.aiFilledScenarios) &&
+    typeof form.usage_scenarios_text === "string" &&
+    form.usage_scenarios_text === orig.aiFilledScenariosText;
+  if (hasMatchedAiScenarios) {
+    if (!_sameStrList(orig.aiFilledScenarios, orig.usage_scenarios)) {
+      payload.usage_scenarios = orig.aiFilledScenarios.slice();
       hasChanges = true;
+    }
+  } else {
+    const scenariosTextChanged =
+      typeof form.usage_scenarios_text !== "string" ||
+      typeof orig.origScenariosText !== "string" ||
+      form.usage_scenarios_text !== orig.origScenariosText;
+    if (scenariosTextChanged) {
+      const nextSc = Array.isArray(form.usage_scenarios)
+        ? form.usage_scenarios
+        : [];
+      if (!_sameStrList(nextSc, orig.usage_scenarios)) {
+        payload.usage_scenarios = nextSc;
+        hasChanges = true;
+      }
     }
   }
   if (typeof form.enabled === "boolean" && form.enabled !== Boolean(orig.enabled)) {
@@ -507,15 +517,23 @@ export function mergeStickerAiFollowupBatch(prevItems, prevSelectedIds, batchIte
     for (const item of batchItems) {
       if (!item || !Number.isSafeInteger(item.id)) continue;
       if (indexById.has(item.id)) {
-        nextItems[indexById.get(item.id)] = item;
+        const prevIdx = indexById.get(item.id);
+        const prevItem = nextItems[prevIdx];
+        nextItems[prevIdx] = item;
+        if (item.unchanged) {
+          nextSelected.delete(item.id);
+        } else if (prevItem && prevItem.unchanged) {
+          nextSelected.add(item.id);
+        }
+        // If previously changed and still changed, preserve user's existing selection!
       } else {
         indexById.set(item.id, nextItems.length);
         nextItems.push(item);
-      }
-      if (item.unchanged) {
-        nextSelected.delete(item.id);
-      } else {
-        nextSelected.add(item.id);
+        if (item.unchanged) {
+          nextSelected.delete(item.id);
+        } else {
+          nextSelected.add(item.id);
+        }
       }
     }
   }
@@ -5679,10 +5697,15 @@ function setStickerModalError(msg) {
 
 function openStickerModal(sticker) {
   if (!els.stickerModal) return;
+  const sid = Number(sticker?.id);
+  if (!Number.isSafeInteger(sid) || sid <= 0) {
+    showToast("无效的表情包 ID，无法编辑。", "danger");
+    return;
+  }
   const origTagsText = (sticker.emotion_tags || []).join("、");
   const origScenariosText = (sticker.usage_scenarios || []).join("、");
   state.stickerModal = {
-    id: sticker.id,
+    id: sid,
     saving: false,
     origSnapshot: {
       description: String(sticker.description || "").trim(),
@@ -5738,6 +5761,10 @@ function closeStickerModal() {
 async function handleSaveSticker() {
   if (!state.stickerModal || state.stickerModal.saving) return;
   const { id, origSnapshot } = state.stickerModal;
+  if (!Number.isSafeInteger(id) || id <= 0) {
+    setStickerModalError("无效的表情包 ID，无法保存。");
+    return;
+  }
   if (state.stickerInflightIds.has(id)) return;
 
   const { payload, hasChanges } = buildSingleStickerUpdatePayload(origSnapshot, {
@@ -21910,6 +21937,40 @@ function _appendStickerAiBatchToDom(newBatchItems) {
   _syncStickerAiButtons();
 }
 
+function _upsertStickerAiBatchCardsInDom(batchItems) {
+  const ui = _getStickerAiEls();
+  if (!ui.results) return;
+  const { errWrap, cardsWrap, unchangedWrap } = _ensureStickerAiResultContainers(
+    ui.results
+  );
+  const byId = new Map(state.stickers.map((s) => [s.id, s]));
+  const appendFrag = document.createDocumentFragment();
+  for (const item of batchItems) {
+    if (!item || !Number.isSafeInteger(item.id)) continue;
+    const existing = cardsWrap.querySelector(
+      `.sticker-ai-card[data-sticker-id="${String(item.id)}"]`
+    );
+    if (item.unchanged) {
+      if (existing) existing.remove();
+    } else {
+      const nextCard = _buildStickerAiCardDom(item, byId);
+      if (existing && typeof existing.replaceWith === "function") {
+        existing.replaceWith(nextCard);
+      } else {
+        appendFrag.appendChild(nextCard);
+      }
+    }
+  }
+  if (appendFrag.childNodes.length > 0) {
+    cardsWrap.appendChild(appendFrag);
+  }
+  _renderStickerAiErrorsSection(errWrap);
+  const totalChanged = stickerAiState.items.filter((it) => !it.unchanged).length;
+  const totalUnchanged = stickerAiState.items.filter((it) => it.unchanged);
+  _renderStickerAiUnchangedSection(unchangedWrap, totalUnchanged, totalChanged);
+  _syncStickerAiButtons();
+}
+
 function openStickerAiModal(targetIds, { title = "AI 批量纠错" } = {}) {
   const ui = _getStickerAiEls();
   if (!ui.modal) return;
@@ -22103,7 +22164,7 @@ async function runStickerAiPreview({ isFollowup = false } = {}) {
         }
         doneCount += chunk.length;
         _updateStickerAiProgress(doneCount, totalCount);
-        _renderStickerAiResults();
+        _upsertStickerAiBatchCardsInDom(batchItems);
       } else {
         for (const item of batchItems) {
           stickerAiState.items.push(item);
@@ -22452,7 +22513,11 @@ async function handleSingleStickerAiPreview({ isFollowup = false } = {}) {
     return;
   }
 
-  const stickerId = state.stickerModal.id;
+  const stickerId = Number(state.stickerModal.id);
+  if (!Number.isSafeInteger(stickerId) || stickerId <= 0) {
+    setStickerModalError("无效的表情包 ID，无法生成 AI 建议。");
+    return;
+  }
   const vision = Boolean(ui.singleVision?.checked);
   const controller =
     typeof AbortController !== "undefined" ? new AbortController() : null;
