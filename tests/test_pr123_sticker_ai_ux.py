@@ -32,7 +32,7 @@ from spectra.model_transport import (
     get_current_trace_id,
     model_call_scope,
 )
-from spectra.sticker_ai_editor import StickerAIEditor
+from spectra.sticker_ai_editor import StickerAIEditor, StickerAIEditorError
 from spectra.stickers import StickerStore
 from spectra.usage import UsageStore
 from spectra.vision import ImageCaptioner
@@ -358,6 +358,100 @@ async def test_preview_edits_batched_concurrency_order_isolation_and_contextvars
 
 
 @pytest.mark.asyncio
+async def test_preview_edits_batched_partial_503_preserves_all_ids_and_all_503_raises(
+    tmp_path: Path,
+) -> None:
+    """P1-4 regression: partial 503 never silently drops IDs; all-503 raises."""
+    async with Database(tmp_path / "p1_4_503.db") as db:
+        store = StickerStore(
+            db, StickerConfig(enabled=True, storage_dir=tmp_path / "stickers")
+        )
+        await store.init()
+        ids: list[int] = []
+        for idx in range(1, 33):  # 2 batches of 16
+            rec, _ = await store.add_sticker_bytes(
+                _make_png_bytes(idx + 200),
+                description=f"图-{idx}",
+                use_vlm=False,
+            )
+            assert rec is not None
+            ids.append(rec.id)
+
+        class _Partial503Editor(StickerAIEditor):
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                super().__init__(*args, **kwargs)
+                self._call_no = 0
+
+            async def preview_edits(
+                self,
+                *,
+                ids: Any,
+                instruction: str,
+                vision: bool = False,
+                previous_patches: Any = None,
+                followup_instruction: str | None = None,
+            ) -> Any:
+                call_idx = self._call_no
+                self._call_no += 1
+                if call_idx == 1:
+                    raise StickerAIEditorError("临时过载 503", status_code=503)
+                return await super().preview_edits(
+                    ids=ids,
+                    instruction=instruction,
+                    vision=vision,
+                    previous_patches=previous_patches,
+                    followup_instruction=followup_instruction,
+                )
+
+        class _OkLLM:
+            def __init__(self) -> None:
+                self._config = SimpleNamespace(api_key="k")
+
+            async def complete(
+                self, messages: list[dict[str, Any]], **_kw: Any
+            ) -> LLMResponse:
+                user_text = messages[1]["content"]
+                payload_json = json.loads(user_text[user_text.find("{") :])
+                return LLMResponse(
+                    content=json.dumps(
+                        {
+                            "items": [
+                                {
+                                    "id": s["id"],
+                                    "patch": {"description": f"已改-{s['id']}"},
+                                    "reason": "ok",
+                                }
+                                for s in payload_json["stickers"]
+                            ]
+                        },
+                        ensure_ascii=False,
+                    ),
+                    model="fake-llm",
+                )
+
+        editor = _Partial503Editor(
+            store,
+            llm_client=_OkLLM(),  # type: ignore[arg-type]
+            max_concurrency=2,
+        )
+        res = await editor.preview_edits_batched(
+            ids=ids, instruction="测试部分503", vision=False
+        )
+        assert len(res.items) == 16
+        assert len(res.errors) == 16
+        assert len(res.items) + len(res.errors) == len(ids)
+        assert {it.id for it in res.items} | {e.id for e in res.errors} == set(ids)
+
+        # When ALL batches fail with 503 (e.g. missing LLM), still raises 503!
+        editor_no_llm = StickerAIEditor(store, llm_client=None, max_concurrency=2)
+        with pytest.raises(StickerAIEditorError) as exc_info:
+            await editor_no_llm.preview_edits_batched(
+                ids=ids, instruction="全部503", vision=False
+            )
+        assert exc_info.value.status_code == 503
+
+
+@pytest.mark.asyncio
 async def test_vision_preview_honors_max_concurrency_3(tmp_path: Path) -> None:
     """Vision preview semaphore honors max_concurrency=3 instead of clamping to 2."""
     async with Database(tmp_path / "vis3.db") as db:
@@ -588,6 +682,119 @@ def test_main_wires_llm_and_captioner_getters_to_webui_server() -> None:
     assert "captioner_getter=" in src
 
 
+@pytest.mark.asyncio
+async def test_webui_missing_baseline_config_respects_newly_written_config(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P2-2 regression: when config.json didn't exist at startup (baseline=None),
+    newly written config.json overrides stale client instead of reusing it.
+    """
+    cfg_path = tmp_path / "missing_at_start.json"
+    assert not cfg_path.exists()
+
+    async with Database(tmp_path / "no_base.db") as db:
+        u_store = UsageStore(db)
+        await u_store.init()
+        store = StickerStore(
+            db, StickerConfig(enabled=True, storage_dir=tmp_path / "stickers")
+        )
+        await store.init()
+        rec, _ = await store.add_sticker_bytes(
+            _make_png_bytes(311), description="初始", use_vlm=False
+        )
+        assert rec is not None
+
+        stale_recorded: list[dict[str, Any]] = []
+        stale_llm = LLMClient(
+            LLMConfig(
+                api_key="old-key",
+                base_url="https://fake.local/v1",
+                model="stale-model",
+            ),
+            openai_client=_make_fake_openai(
+                content_fn=lambda _kw: json.dumps(
+                    {"items": [{"id": rec.id, "patch": {}, "reason": ""}]}
+                ),
+                recorded_kwargs=stale_recorded,
+            ),
+        )
+        stale_cap = ImageCaptioner(
+            db, VisionConfig(enabled=True, api_key="old-vis", model="vis-old")
+        )
+        await stale_cap.init()
+
+        temp_models: list[str] = []
+        real_llm_cls = LLMClient
+
+        def _patched_llm(cfg: LLMConfig, **kw: Any) -> LLMClient:
+            temp_models.append(cfg.model)
+            return real_llm_cls(
+                cfg,
+                openai_client=_make_fake_openai(
+                    content_fn=lambda _k: json.dumps(
+                        {
+                            "items": [
+                                {
+                                    "id": rec.id,
+                                    "patch": {"description": "新配置生效"},
+                                    "reason": "ok",
+                                }
+                            ]
+                        },
+                        ensure_ascii=False,
+                    ),
+                    recorded_kwargs=[],
+                ),
+                **kw,
+            )
+
+        monkeypatch.setattr("spectra.webui.LLMClient", _patched_llm)
+
+        try:
+            app = create_webui_app(
+                WebUIConfig(auth_token="tok-p2"),
+                config_path=cfg_path,
+                sticker_store=store,
+                usage_store=u_store,
+                llm_client_getter=lambda: stale_llm,
+                captioner_getter=lambda: stale_cap,
+            )
+            # Now write config.json AFTER app creation
+            new_cfg = AppConfig(
+                llm=LLMConfig(
+                    api_key="new-key",
+                    base_url="https://fake.local/v1",
+                    model="fresh-model",
+                ),
+                vision=VisionConfig(enabled=False, api_key=""),
+            )
+            cfg_path.write_text(new_cfg.model_dump_json(indent=2), encoding="utf-8")
+
+            async with app.test_app() as ta:
+                client = ta.test_client()
+                headers = {"Authorization": "Bearer tok-p2"}
+
+                r_list = await client.get("/api/stickers", headers=headers)
+                assert r_list.status_code == 200
+                assert (await r_list.get_json())["vision_available"] is False
+
+                r_prev = await client.post(
+                    "/api/stickers/ai/preview",
+                    headers=headers,
+                    json={"ids": [rec.id], "instruction": "改名", "vision": False},
+                )
+                assert r_prev.status_code == 200
+                assert (await r_prev.get_json())["items"][0]["patch"] == {
+                    "description": "新配置生效"
+                }
+                assert stale_recorded == []
+                assert temp_models == ["fresh-model"]
+        finally:
+            await stale_llm.close()
+            await stale_cap.close()
+
+
 # ---------------------------------------------------------------------------
 # 4. Frontend ESM helper unit tests & static HTML/JS/CSS contracts
 # ---------------------------------------------------------------------------
@@ -620,6 +827,7 @@ import {{
   shouldSubmitOnEnterKey,
   buildStickerAiSummaryText,
   getEffectiveStickerAiPatch,
+  resolveStickerAiCardDraftValues,
   buildEditedStickerAiPatch,
   formatStickerAiHttpError,
 }} from {json.dumps(js_path)};
@@ -657,9 +865,29 @@ const editedInvalid = buildEditedStickerAiPatch(before, {{
 }});
 
 const editedMap = new Map([[42, editedOk.patch]]);
+const rawInvalidDraft = {{
+  description: "原描述",
+  category: "daily",
+  ocr_text: "原字",
+  emotion_tags: "a、b、c、d、e、f、g",
+  usage_scenarios: "吐槽",
+}};
+const draftMap = new Map([[42, rawInvalidDraft]]);
+const restoredInvalidDraft = resolveStickerAiCardDraftValues(
+  {{ id: 42, before, patch: {{ description: "AI版" }} }},
+  new Map([[42, {{}}]]),
+  draftMap
+);
+const restoredFallbackDraft = resolveStickerAiCardDraftValues(
+  {{ id: 43, before, patch: {{ description: "AI版" }} }},
+  new Map(),
+  draftMap
+);
 
 const out = {{
   concurrency: STICKER_AI_PREVIEW_CONCURRENCY,
+  restoredInvalidDraft,
+  restoredFallbackDraft,
   imeComposing: isImeComposingKeyEvent({{ isComposing: true, key: "Enter" }}),
   ime229: isImeComposingKeyEvent({{ keyCode: 229, key: "Enter" }}),
   imeProcess: isImeComposingKeyEvent({{ key: "Process" }}),
@@ -730,6 +958,9 @@ console.log(JSON.stringify(out));
     assert "422" in res["err422"]
     assert "500" in res["err500"]
     assert res["errDetail"] == "自定义错误"
+    # P1-1 regression: raw invalid draft survives re-render instead of reverting
+    assert res["restoredInvalidDraft"]["emotion_tags_text"] == "a、b、c、d、e、f、g"
+    assert res["restoredFallbackDraft"]["description"] == "AI版"
 
 
 def test_frontend_pr123_static_contracts_and_zero_innerhtml() -> None:
@@ -751,10 +982,29 @@ def test_frontend_pr123_static_contracts_and_zero_innerhtml() -> None:
     assert 'fillBtn.textContent = "填入表单微调"' in js
     assert "ui.singleVision.checked = visionReady" in js
     assert "stickerAiState.editedPatches" in js
+    assert "stickerAiState.editedDrafts" in js
     assert "stickerAiState.editingIds" in js
     assert "stickerAiState.singleOpSeq" in js
     assert "isImeComposingKeyEvent(ev)" in js
     assert "ev.stopPropagation()" in js
+    # P1-2: abort sibling workers on fatal error & sort/re-render multi-batch followup
+    assert "abortSiblingWorkers(controller)" in js
+    # P1-3: grid cache syncs even if single modal closes mid-apply
+    apply_fn_start = js.index("async function handleApplySingleStickerAiPreview()")
+    apply_fn_end = js.index("function _renderSingleStickerAiPreview(")
+    apply_fn = js[apply_fn_start:apply_fn_end]
+    assert apply_fn.index("_applyUpdatedStickersToGrid(") < apply_fn.index(
+        "mySingleSeq !== stickerAiState.singleOpSeq"
+    )
+    assert "invalidateStickerLoads();" in apply_fn
+    assert "closeStickerModal({ force: true })" in apply_fn
+    # P2-1: any non-IME Enter in #sticker-modal-ai-input prevents form submit
+    single_key_start = js.index("if (ui.singleInput) {")
+    single_key_end = js.index("if (ui.instruction) {", single_key_start)
+    single_key_block = js[single_key_start:single_key_end]
+    assert single_key_block.index("ev.preventDefault()") < single_key_block.index(
+        "shouldSubmitOnEnterKey("
+    )
 
     # Ensure zero innerHTML in the entire Sticker AI section
     ai_start = js.index("/* ---------- Sticker AI Editor")

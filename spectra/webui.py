@@ -4843,18 +4843,32 @@ def create_webui_app(
     def _is_sticker_vision_available(
         store: StickerStore, latest_cfg: AppConfig | None
     ) -> bool:
-        if (
-            runtime_baseline_cfg is not None
-            and latest_cfg is not None
-            and _vision_config_signature(latest_cfg.vision)
-            != _vision_config_signature(runtime_baseline_cfg.vision)
-        ):
-            return bool(latest_cfg.vision.enabled and latest_cfg.vision.api_key.strip())
         candidate = (
             captioner_getter()
             if captioner_getter is not None
             else (getattr(store, "_captioner", None) or owned_captioner)
         )
+        if latest_cfg is not None:
+            if runtime_baseline_cfg is not None and _vision_config_signature(
+                latest_cfg.vision
+            ) != _vision_config_signature(runtime_baseline_cfg.vision):
+                return bool(
+                    latest_cfg.vision.enabled and latest_cfg.vision.api_key.strip()
+                )
+            if runtime_baseline_cfg is None:
+                cand_cfg = getattr(candidate, "_config", None)
+                if (
+                    isinstance(cand_cfg, VisionConfig)
+                    and _vision_config_signature(cand_cfg)
+                    != _vision_config_signature(latest_cfg.vision)
+                    and (
+                        not latest_cfg.vision.enabled
+                        or bool(latest_cfg.vision.api_key.strip())
+                    )
+                ):
+                    return bool(
+                        latest_cfg.vision.enabled and latest_cfg.vision.api_key.strip()
+                    )
         if _is_captioner_usable(candidate):
             return True
         if latest_cfg is not None:
@@ -4875,8 +4889,16 @@ def create_webui_app(
         )
         if candidate is not None:
             cand_cfg = getattr(candidate, "_config", None)
+            baseline_missing_override = (
+                runtime_baseline_cfg is None
+                and latest_cfg is not None
+                and isinstance(cand_cfg, LLMConfig)
+                and bool(latest_cfg.llm.api_key.strip())
+                and _llm_config_signature(cand_cfg)
+                != _llm_config_signature(latest_cfg.llm)
+            )
             if (
-                llm_cfg_changed
+                (llm_cfg_changed or baseline_missing_override)
                 and isinstance(cand_cfg, LLMConfig)
                 and latest_cfg is not None
             ):
@@ -4916,8 +4938,19 @@ def create_webui_app(
         )
         if candidate is not None:
             cand_cfg = getattr(candidate, "_config", None)
+            baseline_missing_override = (
+                runtime_baseline_cfg is None
+                and latest_cfg is not None
+                and isinstance(cand_cfg, VisionConfig)
+                and _vision_config_signature(cand_cfg)
+                != _vision_config_signature(latest_cfg.vision)
+                and (
+                    not latest_cfg.vision.enabled
+                    or bool(latest_cfg.vision.api_key.strip())
+                )
+            )
             if (
-                vision_cfg_changed
+                (vision_cfg_changed or baseline_missing_override)
                 and isinstance(cand_cfg, VisionConfig)
                 and latest_cfg is not None
             ):

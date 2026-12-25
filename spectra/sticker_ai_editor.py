@@ -962,19 +962,17 @@ class StickerAIEditor:
                 except asyncio.CancelledError:
                     raise
                 except StickerAIEditorError as exc:
-                    if exc.status_code in (400, 503):
-                        return None, exc
-                    return (
-                        StickerAIPreviewResult(
-                            items=[],
-                            errors=[
-                                StickerAIPreviewError(id=sid, detail=exc.detail)
-                                for sid in chunk
-                            ],
-                            vision_used=vision,
-                        ),
-                        None,
+                    err_result = StickerAIPreviewResult(
+                        items=[],
+                        errors=[
+                            StickerAIPreviewError(id=sid, detail=exc.detail)
+                            for sid in chunk
+                        ],
+                        vision_used=vision,
                     )
+                    if exc.status_code in (400, 503):
+                        return err_result, exc
+                    return err_result, None
                 except Exception as exc:
                     logger.warning("Sticker AI batch preview failed: %s", exc)
                     return (

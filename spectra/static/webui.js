@@ -587,6 +587,52 @@ export function getEffectiveStickerAiPatch(item, editedPatches) {
   return item && item.patch && typeof item.patch === "object" ? item.patch : {};
 }
 
+export function resolveStickerAiCardDraftValues(item, editedPatches, editedDrafts) {
+  if (
+    item &&
+    Number.isSafeInteger(item.id) &&
+    editedDrafts instanceof Map &&
+    editedDrafts.has(item.id)
+  ) {
+    const saved = editedDrafts.get(item.id) || {};
+    return {
+      description: String(saved.description ?? ""),
+      category: String(saved.category ?? ""),
+      ocr_text: String(saved.ocr_text ?? ""),
+      emotion_tags_text: String(saved.emotion_tags ?? ""),
+      usage_scenarios_text: String(saved.usage_scenarios ?? ""),
+    };
+  }
+  const effPatch = getEffectiveStickerAiPatch(item, editedPatches);
+  const beforeObj = item && item.before && typeof item.before === "object" ? item.before : {};
+  const tagsArr = Array.isArray(effPatch.emotion_tags)
+    ? effPatch.emotion_tags
+    : Array.isArray(beforeObj.emotion_tags)
+      ? beforeObj.emotion_tags
+      : [];
+  const scArr = Array.isArray(effPatch.usage_scenarios)
+    ? effPatch.usage_scenarios
+    : Array.isArray(beforeObj.usage_scenarios)
+      ? beforeObj.usage_scenarios
+      : [];
+  return {
+    description:
+      effPatch.description !== undefined
+        ? String(effPatch.description)
+        : String(beforeObj.description || ""),
+    category:
+      effPatch.category !== undefined
+        ? String(effPatch.category)
+        : String(beforeObj.category || ""),
+    ocr_text:
+      effPatch.ocr_text !== undefined
+        ? String(effPatch.ocr_text)
+        : String(beforeObj.ocr_text || ""),
+    emotion_tags_text: tagsArr.join("、"),
+    usage_scenarios_text: scArr.join("、"),
+  };
+}
+
 export function buildEditedStickerAiPatch(before, draftValues) {
   const beforeObj = before && typeof before === "object" ? before : {};
   const draft = draftValues && typeof draftValues === "object" ? draftValues : {};
@@ -5905,8 +5951,12 @@ function openStickerModal(sticker) {
   els.stickerFieldDesc.focus();
 }
 
-function closeStickerModal() {
+function closeStickerModal({ force = false } = {}) {
   if (!els.stickerModal) return;
+  if ((state.stickerModal?.saving || stickerAiState.singleApplying) && !force) {
+    showToast("正在保存修改，请等待保存完成后再关闭。", "warning");
+    return;
+  }
   resetSingleStickerAiBar();
   els.stickerModal.classList.add("hidden");
   if (els.stickerModalPreview) {
@@ -5973,7 +6023,7 @@ async function handleSaveSticker() {
       setStickerModalError(res.data?.detail || "保存表情包信息失败。");
       return;
     }
-    closeStickerModal();
+    closeStickerModal({ force: true });
     const updated = res.data?.sticker;
     if (updated && typeof updated.id === "number") {
       const stillMatches = matchesStickerFilter(
@@ -21815,6 +21865,7 @@ const stickerAiState = {
   selectedIds: new Set(),
   editingIds: new Set(),
   editedPatches: new Map(),
+  editedDrafts: new Map(),
   editErrors: new Map(),
   showUnchanged: false,
   visionUsed: false,
@@ -22112,9 +22163,13 @@ function _buildStickerAiCardDom(item, byId) {
   idSpan.textContent = `#${item.id}`;
   headLeft.appendChild(idSpan);
 
+  const hasManualEdits =
+    stickerAiState.editedPatches.has(item.id) ||
+    stickerAiState.editedDrafts.has(item.id);
+
   const editedBadge = document.createElement("span");
   editedBadge.className = `sticker-ai-edited-badge${
-    stickerAiState.editedPatches.has(item.id) ? "" : " hidden"
+    hasManualEdits ? "" : " hidden"
   }`;
   editedBadge.textContent = "已手动微调";
   headLeft.appendChild(editedBadge);
@@ -22160,36 +22215,11 @@ function _buildStickerAiCardDom(item, byId) {
     stickerAiState.editingIds.has(item.id) ? "" : " hidden"
   }`;
 
-  const getMergedValues = () => {
-    const effPatch = getEffectiveStickerAiPatch(item, stickerAiState.editedPatches);
-    const beforeObj = item.before || {};
-    return {
-      description:
-        effPatch.description !== undefined
-          ? effPatch.description
-          : beforeObj.description || "",
-      category:
-        effPatch.category !== undefined
-          ? effPatch.category
-          : beforeObj.category || "",
-      ocr_text:
-        effPatch.ocr_text !== undefined
-          ? effPatch.ocr_text
-          : beforeObj.ocr_text || "",
-      emotion_tags: Array.isArray(effPatch.emotion_tags)
-        ? effPatch.emotion_tags
-        : Array.isArray(beforeObj.emotion_tags)
-          ? beforeObj.emotion_tags
-          : [],
-      usage_scenarios: Array.isArray(effPatch.usage_scenarios)
-        ? effPatch.usage_scenarios
-        : Array.isArray(beforeObj.usage_scenarios)
-          ? beforeObj.usage_scenarios
-          : [],
-    };
-  };
-
-  const mergedInit = getMergedValues();
+  const mergedInit = resolveStickerAiCardDraftValues(
+    item,
+    stickerAiState.editedPatches,
+    stickerAiState.editedDrafts
+  );
 
   const makeField = (labelText, inputEl) => {
     const wrap = document.createElement("div");
@@ -22226,14 +22256,14 @@ function _buildStickerAiCardDom(item, byId) {
   tagsInput.type = "text";
   tagsInput.className = "text-input sticker-ai-inline-input";
   tagsInput.placeholder = "逗号或顿号分隔，最多 6 个";
-  tagsInput.value = mergedInit.emotion_tags.join("、");
+  tagsInput.value = mergedInit.emotion_tags_text;
   tagsInput.setAttribute("aria-label", `表情包 #${item.id} 情绪标签`);
 
   const scenariosInput = document.createElement("input");
   scenariosInput.type = "text";
   scenariosInput.className = "text-input sticker-ai-inline-input";
   scenariosInput.placeholder = "逗号或顿号分隔，最多 5 个";
-  scenariosInput.value = mergedInit.usage_scenarios.join("、");
+  scenariosInput.value = mergedInit.usage_scenarios_text;
   scenariosInput.setAttribute("aria-label", `表情包 #${item.id} 适用场景`);
 
   const inlineErr = document.createElement("div");
@@ -22248,16 +22278,18 @@ function _buildStickerAiCardDom(item, byId) {
   resetBtn.type = "button";
   resetBtn.className = "btn btn-secondary btn-sm";
   resetBtn.textContent = "恢复 AI 建议";
-  resetBtn.disabled = !stickerAiState.editedPatches.has(item.id);
+  resetBtn.disabled = !hasManualEdits;
 
   const onInlineChange = () => {
-    const { patch, errors } = buildEditedStickerAiPatch(item.before, {
+    const rawDraft = {
       description: descInput.value,
       category: catInput.value,
       ocr_text: ocrInput.value,
       emotion_tags: tagsInput.value,
       usage_scenarios: scenariosInput.value,
-    });
+    };
+    const { patch, errors } = buildEditedStickerAiPatch(item.before, rawDraft);
+    stickerAiState.editedDrafts.set(item.id, rawDraft);
     stickerAiState.editedPatches.set(item.id, patch);
     if (errors.length > 0) {
       stickerAiState.editErrors.set(item.id, errors);
@@ -22279,14 +22311,19 @@ function _buildStickerAiCardDom(item, byId) {
   }
 
   resetBtn.addEventListener("click", () => {
+    stickerAiState.editedDrafts.delete(item.id);
     stickerAiState.editedPatches.delete(item.id);
     stickerAiState.editErrors.delete(item.id);
-    const restored = getMergedValues();
+    const restored = resolveStickerAiCardDraftValues(
+      item,
+      stickerAiState.editedPatches,
+      stickerAiState.editedDrafts
+    );
     descInput.value = restored.description;
     catInput.value = restored.category;
     ocrInput.value = restored.ocr_text;
-    tagsInput.value = restored.emotion_tags.join("、");
-    scenariosInput.value = restored.usage_scenarios.join("、");
+    tagsInput.value = restored.emotion_tags_text;
+    scenariosInput.value = restored.usage_scenarios_text;
     inlineErr.textContent = "";
     inlineErr.classList.add("hidden");
     editedBadge.classList.add("hidden");
@@ -22528,6 +22565,7 @@ function openStickerAiModal(targetIds, { title = "AI 批量纠错" } = {}) {
   stickerAiState.selectedIds = new Set();
   stickerAiState.editingIds = new Set();
   stickerAiState.editedPatches = new Map();
+  stickerAiState.editedDrafts = new Map();
   stickerAiState.editErrors = new Map();
   stickerAiState.showUnchanged = false;
   stickerAiState.visionUsed = false;
@@ -22630,13 +22668,14 @@ async function runStickerAiPreview({ isFollowup = false } = {}) {
     stickerAiState.selectedIds = new Set();
     stickerAiState.editingIds = new Set();
     stickerAiState.editedPatches = new Map();
+    stickerAiState.editedDrafts = new Map();
     stickerAiState.editErrors = new Map();
     stickerAiState.visionUsed = vision;
     stickerAiState.lastInstruction = instruction;
     _renderStickerAiResults();
   } else {
     stickerAiState.errors = [];
-    _syncStickerAiButtons();
+    _renderStickerAiResults();
   }
 
   let doneCount = 0;
@@ -22645,6 +22684,17 @@ async function runStickerAiPreview({ isFollowup = false } = {}) {
   let totalBatchErrors = 0;
   let nextChunkIdx = 0;
   let fatalStop = false;
+
+  const abortSiblingWorkers = (exceptCtrl = null) => {
+    for (const ctrl of stickerAiState.abortControllers) {
+      if (ctrl === exceptCtrl) continue;
+      try {
+        ctrl.abort();
+      } catch {
+        // ignore
+      }
+    }
+  };
 
   const sortItemsByTargetOrder = () => {
     stickerAiState.items.sort((a, b) => {
@@ -22703,17 +22753,26 @@ async function runStickerAiPreview({ isFollowup = false } = {}) {
 
       try {
         const res = await apiFetch("/api/stickers/ai/preview", fetchOpts);
-        if (myOpSeq !== stickerAiState.opSeq || !stickerAiState.open) return;
+        if (
+          fatalStop ||
+          myOpSeq !== stickerAiState.opSeq ||
+          stickerAiState.stopRequested ||
+          !stickerAiState.open
+        ) {
+          return;
+        }
 
         if (res.status === 401) {
           hadFailure = true;
           fatalStop = true;
+          abortSiblingWorkers(controller);
           openAuthModal("访问令牌无效，请重新输入。");
           return;
         }
         if (!res.ok || !res.data) {
           hadFailure = true;
           fatalStop = true;
+          abortSiblingWorkers(controller);
           _setStickerAiError(
             formatStickerAiHttpError(
               res.status,
@@ -22735,6 +22794,7 @@ async function runStickerAiPreview({ isFollowup = false } = {}) {
           if (batchItems.length > 0) {
             for (const item of batchItems) {
               if (item && Number.isSafeInteger(item.id)) {
+                stickerAiState.editedDrafts.delete(item.id);
                 stickerAiState.editedPatches.delete(item.id);
                 stickerAiState.editErrors.delete(item.id);
               }
@@ -22753,7 +22813,11 @@ async function runStickerAiPreview({ isFollowup = false } = {}) {
           }
           doneCount += chunk.length;
           _updateStickerAiProgress(doneCount, totalCount);
-          _upsertStickerAiBatchCardsInDom(batchItems);
+          if (chunks.length > 1) {
+            _renderStickerAiResults();
+          } else {
+            _upsertStickerAiBatchCardsInDom(batchItems);
+          }
         } else {
           for (const item of batchItems) {
             stickerAiState.items.push(item);
@@ -22773,11 +22837,12 @@ async function runStickerAiPreview({ isFollowup = false } = {}) {
         }
       } catch (err) {
         if (myOpSeq !== stickerAiState.opSeq) return;
-        if (err?.name === "AbortError" || stickerAiState.stopRequested) {
+        if (fatalStop || err?.name === "AbortError" || stickerAiState.stopRequested) {
           return;
         }
         hadFailure = true;
         fatalStop = true;
+        abortSiblingWorkers(controller);
         _setStickerAiError(
           `生成建议时发生网络错误：${err instanceof Error ? err.message : String(err)}`
         );
@@ -22973,6 +23038,7 @@ async function handleApplyStickerAiEdits() {
       for (const sid of settledIds) {
         stickerAiState.selectedIds.delete(sid);
         stickerAiState.editingIds.delete(sid);
+        stickerAiState.editedDrafts.delete(sid);
         stickerAiState.editedPatches.delete(sid);
         stickerAiState.editErrors.delete(sid);
       }
@@ -23114,6 +23180,7 @@ async function handleApplySingleStickerAiPreview() {
   if (refineBtn) refineBtn.disabled = true;
   if (ui.singleBtn) ui.singleBtn.disabled = true;
   if (els.stickerModalSave) els.stickerModalSave.disabled = true;
+  invalidateStickerLoads();
 
   try {
     const res = await apiFetch("/api/stickers/ai/apply", {
@@ -23128,6 +23195,18 @@ async function handleApplySingleStickerAiPreview() {
         ],
       }),
     });
+    invalidateStickerLoads();
+    const updatedStickers =
+      res.ok && res.data && Array.isArray(res.data.stickers)
+        ? res.data.stickers
+        : [];
+    const resCategories =
+      res.ok && res.data && Array.isArray(res.data.categories)
+        ? res.data.categories
+        : null;
+    if (updatedStickers.length > 0) {
+      _applyUpdatedStickersToGrid(updatedStickers, resCategories);
+    }
     if (
       mySingleSeq !== stickerAiState.singleOpSeq ||
       !state.stickerModal ||
@@ -23156,17 +23235,8 @@ async function handleApplySingleStickerAiPreview() {
     const pending = Array.isArray(res.data.embedding_pending)
       ? res.data.embedding_pending
       : [];
-    const updatedStickers = Array.isArray(res.data.stickers)
-      ? res.data.stickers
-      : [];
-    const resCategories = Array.isArray(res.data.categories)
-      ? res.data.categories
-      : null;
 
     if (conflicts.includes(stickerId)) {
-      if (updatedStickers.length > 0) {
-        _applyUpdatedStickersToGrid(updatedStickers, resCategories);
-      }
       setStickerModalError(
         "该表情包在编辑期间已被其他操作修改（409 冲突），未覆盖当前数据，请重新生成建议后再应用。"
       );
@@ -23177,9 +23247,6 @@ async function handleApplySingleStickerAiPreview() {
         failed[0]?.detail || "一键应用 AI 修改失败，请稍后重试。"
       );
       return;
-    }
-    if (updatedStickers.length > 0) {
-      _applyUpdatedStickersToGrid(updatedStickers, resCategories);
     }
     if (applied.includes(stickerId)) {
       if (pending.includes(stickerId)) {
@@ -23194,7 +23261,7 @@ async function handleApplySingleStickerAiPreview() {
     } else if (unchanged.includes(stickerId)) {
       showToast("未检测到元数据变更。", "info");
     }
-    closeStickerModal();
+    closeStickerModal({ force: true });
   } catch (err) {
     if (
       mySingleSeq === stickerAiState.singleOpSeq &&
@@ -23525,10 +23592,12 @@ function bindStickerAiEvents() {
   if (ui.singleInput) {
     ui.singleInput.addEventListener("keydown", (ev) => {
       if (isImeComposingKeyEvent(ev)) return;
-      if (shouldSubmitOnEnterKey(ev, { multiline: false })) {
+      if (ev.key === "Enter") {
         ev.preventDefault();
         ev.stopPropagation();
-        void handleSingleStickerAiPreview({ isFollowup: false });
+        if (shouldSubmitOnEnterKey(ev, { multiline: false })) {
+          void handleSingleStickerAiPreview({ isFollowup: false });
+        }
       }
     });
   }
