@@ -480,7 +480,7 @@
             </summary>
             <div class="reply-refs-body">
               <p class="section-desc reply-refs-desc">
-                为常见情景或群内玩梗配置参考话术（支持 <code>{bot_name}</code>、<code>{user_name}</code>、<code>{owner_name}</code> 占位符）。仅在回复阶段按需通过「关键词 + 语义向量」双路召回并软注入尾部提示，不占常驻上下文。
+                为常见情景或群内玩梗配置参考话术（支持 <code>{bot_name}</code>、<code>{user_name}</code>、<code>{owner_name}</code> 占位符；其中 <code>{owner_name}</code> 仅在主人一对一私聊生效，群聊及非主人私聊自动隐藏不触发，保护主人隐私）。仅在回复阶段按需通过「关键词 + 语义向量」双路召回并软注入尾部提示，不占常驻上下文。
               </p>
               <div class="reply-refs-toolbar">
                 <select
@@ -1916,13 +1916,13 @@
           </div>
 
           <div class="persona-form-field">
-            <label class="field-label" for="rr-field-variants">参考回复话术 *（1~10 条，每行一条；支持 {bot_name} / {user_name} / {owner_name}）</label>
+            <label class="field-label" for="rr-field-variants">参考回复话术 *（1~10 条，每行一条；支持 {bot_name} / {user_name}，{owner_name} 仅主人一对一私聊生效）</label>
             <textarea
               id="rr-field-variants"
               class="textarea-input"
               rows="4"
               required
-              placeholder="每行填写一条参考说法，例如：&#10;DOMO，{user_name}=SAN，我是{bot_name} DESU！&#10;我是{owner_name}家的{bot_name}啦~"
+              placeholder="每行填写一条参考说法，例如：&#10;DOMO，{user_name}=SAN，{bot_name} DESU！&#10;今天也在努力营业的{bot_name}报道~"
             ></textarea>
           </div>
 

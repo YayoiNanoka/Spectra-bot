@@ -1272,6 +1272,7 @@ class ReplyRefStore:
         bot_name: str = "",
         user_name: str = "",
         owner_name: str = "",
+        allow_owner_placeholder: bool = False,
         precomputed_query_vec: (
             EmbeddingResult | np.ndarray | bytes | Sequence[float] | None
         ) = None,
@@ -1299,12 +1300,18 @@ class ReplyRefStore:
         norm_pid = str(persona_id or "").strip()
         norm_sk = str(session_key or "").strip()
         now_ts = float(self._time_fn() if now is None else now)
+        allow_owner = bool(allow_owner_placeholder)
+        effective_owner_name = owner_name if allow_owner else ""
 
         eligible: list[ReplyReference] = []
         for ref in all_enabled:
             if ref.probability <= 0.0:
                 continue
             if ref.persona_id and ref.persona_id != norm_pid:
+                continue
+            if not allow_owner and not any(
+                "{owner_name}" not in v for v in ref.variants
+            ):
                 continue
             if norm_sk and ref.cooldown_seconds > 0:
                 expiry_ts = self._cooldowns.get((norm_sk, ref.id))
@@ -1435,7 +1442,11 @@ class ReplyRefStore:
             if prob < 1.0 and rand_src.random() >= prob:
                 continue
 
-            raw_variants = list(ref.variants)
+            raw_variants = [
+                v for v in ref.variants if allow_owner or "{owner_name}" not in v
+            ]
+            if not raw_variants:
+                continue
             if len(raw_variants) > MAX_RENDERED_VARIANTS:
                 sampled = rand_src.sample(raw_variants, MAX_RENDERED_VARIANTS)
             else:
@@ -1449,7 +1460,7 @@ class ReplyRefStore:
                             v,
                             bot_name=bot_name,
                             user_name=user_name,
-                            owner_name=owner_name,
+                            owner_name=effective_owner_name,
                         )
                     )
                 )

@@ -4224,16 +4224,7 @@ class SpectraBot:
                                 owner_identity.is_configured
                                 and uid == owner_identity.owner_qq
                             ):
-                                label_head = label.rsplit("(", 1)[0].strip()
-                                oname = owner_identity.display_name.strip()
-                                name_hint = (
-                                    f"（主人称呼：{oname}）"
-                                    if oname
-                                    and oname != "主人"
-                                    and oname.casefold() != label_head.casefold()
-                                    else ""
-                                )
-                                label = f"[主人] {label}{name_hint}"
+                                label = f"[主人] {label}"
                             newcomer_entries.append((label, brief))
                             newly_injected_ids.append(uid)
 
@@ -5544,16 +5535,22 @@ class SpectraBot:
             if target_msg is not None
             else ""
         )
+        is_owner_dm = (
+            decision.group_id is None
+            and bool(decision.user_id)
+            and self._config.access.is_owner(decision.user_id)
+        )
         owner_name = ""
-        try:
-            owner_id_info = await self._resolve_owner_identity()
-            owner_name = str(owner_id_info.display_name or "").strip()
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            owner_name = ""
-        if not owner_name:
-            owner_name = "主人"
+        if is_owner_dm:
+            try:
+                owner_id_info = await self._resolve_owner_identity()
+                owner_name = str(owner_id_info.display_name or "").strip()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                owner_name = ""
+            if not owner_name:
+                owner_name = "主人"
 
         try:
             return await self._reply_ref_store.recall(
@@ -5563,6 +5560,7 @@ class SpectraBot:
                 bot_name=bot_name,
                 user_name=user_name,
                 owner_name=owner_name,
+                allow_owner_placeholder=is_owner_dm,
                 precomputed_query_vec=precomputed_vec,
                 now=float(batch_ts) if batch_ts > 0 else None,
             )

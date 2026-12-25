@@ -908,7 +908,9 @@ class DiaryManager:
             owner_anchor = format_owner_identity_anchor(
                 resolved_owner,
                 guidance=(
-                    "`public_diary` 中提到主人时请自然称呼（可用群名或昵称）；\n"
+                    "`public_diary` 面向公开展示，严禁出现“主人”称呼"
+                    "或任何暴露/暗示主人身份的表述，"
+                    "提到时只像普通群友一样自然用群昵称；\n"
                     f"`private_diary` 与 `owner_brief` 是直接写给主人本人看的，"
                     f"提到主人在群里的事必须用第二人称「你」或「{owner_name}」，"
                     "绝不能说「他/她」或叫主人去围观自己的事！"

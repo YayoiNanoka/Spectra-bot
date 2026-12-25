@@ -1902,7 +1902,7 @@ class MemoryStore:
         """
         group_block = await self.render_group_profile(group_id)
         norm_owner_qq = str(owner_qq or "").strip()
-        norm_owner_name = str(owner_name or "").strip()
+        _ = owner_name  # Omitted in group snapshots to protect owner privacy.
         member_lines: list[str] = []
         included_ids: list[str] = []
         for uid in _normalize_speaker_ids(top_user_ids):
@@ -1913,15 +1913,7 @@ class MemoryStore:
                 continue
             label, brief_text = entry
             if norm_owner_qq and uid == norm_owner_qq:
-                label_head = label.rsplit("(", 1)[0].strip()
-                name_hint = (
-                    f"（主人称呼：{norm_owner_name}）"
-                    if norm_owner_name
-                    and norm_owner_name != "主人"
-                    and norm_owner_name.casefold() != label_head.casefold()
-                    else ""
-                )
-                member_lines.append(f"- [主人] {label}{name_hint}：{brief_text}")
+                member_lines.append(f"- [主人] {label}：{brief_text}")
             else:
                 member_lines.append(f"- {label}：{brief_text}")
             included_ids.append(uid)

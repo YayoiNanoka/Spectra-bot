@@ -809,13 +809,12 @@ async def test_memory_store_group_snapshot_and_private_profile_owner_card(
             owner_name="小测试",
         )
         assert included == ("100001", "100002")
-        assert (
-            "- [主人] 群名阿明(100001)（主人称呼：小测试）：【称呼与性格】爱买数码产品"
-            in snap
-        )
+        assert "- [主人] 群名阿明(100001)：【称呼与性格】爱买数码产品" in snap
+        assert "主人称呼" not in snap
+        assert "小测试" not in snap
         assert "- 测试群友(100002)：【称呼与性格】热心群友" in snap
 
-        # When owner_name matches alias, no redundant （主人称呼：...） hint
+        # Even when owner_name matches alias, no （主人称呼：...） hint is added
         snap_same, _ = await mem_store.render_group_snapshot_with_top_users(
             "200001",
             ["100001"],

@@ -436,10 +436,12 @@ class ProfileSynthesisManager:
         if owner_identity.is_configured:
             sys_p = (
                 f"{sys_p}\n"
-                "8. 主人身份识别：若成员条目带有 `is_owner=true`"
+                "8. 主人身份识别与对外保密：若成员条目带有 `is_owner=true`"
                 "（对应顶层 `owner_identity`），"
                 f"说明该成员就是「{persona_name}」的主人，请准确认知其主人身份"
-                "（称呼可参考 `owner_name`）。"
+                "（称呼可参考 `owner_name`）；"
+                "但群内画像仅作内部认知参考，严禁把主人的跨群真名、"
+                "QQ 号或对外称呼“主人”写进群聊互动习惯中，群聊对外必须保密主人身份。"
             )
         run_tid = f"profile:group:{gid}:{uuid4().hex[:8]}"
         with model_call_scope(trace_id=run_tid, session_key=f"group:{gid}"):
