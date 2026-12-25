@@ -5491,32 +5491,6 @@ function syncStickerBatchBarDom() {
   if (els.btnStickerSelectAllFiltered) {
     els.btnStickerSelectAllFiltered.textContent = `全选全部筛选结果（${state.stickers.length} 张）`;
   }
-  if (els.btnStickerSelectAllFiltered) {
-    els.btnStickerSelectAllFiltered.addEventListener("click", () => {
-      if (
-        !isStickerListSyncedWithFilter(
-          state.stickersLoaded,
-          state.stickerLastFilterKey,
-          getStickerFilterKey(),
-          state.stickerListLoading
-        )
-      ) {
-        showToast("列表正在同步筛选条件，请稍候再全选。", "info");
-        return;
-      }
-      const allIds = selectAllFilteredStickerIds(state.stickers);
-      if (allIds.length === 0) return;
-      state.stickerSelectedIds = new Set(allIds);
-      if (els.stickerGrid && typeof els.stickerGrid.querySelectorAll === "function") {
-        for (const card of els.stickerGrid.querySelectorAll(".sticker-card")) {
-          const cid = Number(card.dataset.stickerId);
-          card.classList.toggle("is-selected", state.stickerSelectedIds.has(cid));
-        }
-      }
-      syncStickerBatchBarDom();
-      showToast(`已选中全部筛选结果共 ${allIds.length} 张表情包。`, "info", 2200);
-    });
-  }
   if (els.btnStickerBatchCopilot) {
     const synced = isStickerListSyncedWithFilter(
       state.stickersLoaded,
@@ -5543,32 +5517,6 @@ function syncStickerFilterActionButtons() {
   const canUseFiltered = synced && state.stickers.length > 0;
   if (els.btnStickerSelectAllFiltered) {
     els.btnStickerSelectAllFiltered.disabled = !canUseFiltered;
-  }
-  if (els.btnStickerSelectAllFiltered) {
-    els.btnStickerSelectAllFiltered.addEventListener("click", () => {
-      if (
-        !isStickerListSyncedWithFilter(
-          state.stickersLoaded,
-          state.stickerLastFilterKey,
-          getStickerFilterKey(),
-          state.stickerListLoading
-        )
-      ) {
-        showToast("列表正在同步筛选条件，请稍候再全选。", "info");
-        return;
-      }
-      const allIds = selectAllFilteredStickerIds(state.stickers);
-      if (allIds.length === 0) return;
-      state.stickerSelectedIds = new Set(allIds);
-      if (els.stickerGrid && typeof els.stickerGrid.querySelectorAll === "function") {
-        for (const card of els.stickerGrid.querySelectorAll(".sticker-card")) {
-          const cid = Number(card.dataset.stickerId);
-          card.classList.toggle("is-selected", state.stickerSelectedIds.has(cid));
-        }
-      }
-      syncStickerBatchBarDom();
-      showToast(`已选中全部筛选结果共 ${allIds.length} 张表情包。`, "info", 2200);
-    });
   }
   if (els.btnStickerBatchCopilot) {
     els.btnStickerBatchCopilot.disabled = state.stickerSelectedIds.size === 0 || !synced;

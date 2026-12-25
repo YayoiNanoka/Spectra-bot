@@ -764,6 +764,19 @@ def test_usage_bucket_and_model_calls_protected_bucket() -> None:
     assert is_background_trace_id("sticker_agent:sess1:abcd") is True
 
 
+def test_scoped_model_call_preserves_parent_persona_when_omitted() -> None:
+    from spectra.model_transport import get_current_persona_id, model_call_scope
+
+    with model_call_scope(trace_id="parent:1", persona_id="persona_chat"):
+        # Omitting persona_id preserves parent scope
+        with model_call_scope(sink=None):
+            assert get_current_persona_id() == "persona_chat"
+        # Explicit persona_id="" clears it for global sticker_agent calls
+        with model_call_scope(sink=None, persona_id=""):
+            assert get_current_persona_id() == ""
+        assert get_current_persona_id() == "persona_chat"
+
+
 @pytest.mark.asyncio
 async def test_webui_sticker_agent_routes_sse_auth_csrf_replay_and_presets(
     tmp_path: Path,
@@ -961,7 +974,7 @@ def test_helper_functions_and_frontend_esm_zero_innerhtml() -> None:
     ):
         assert forbidden_sym not in js_src
     assert "function _applyUpdatedStickersToGrid(" in js_src
-    assert "els.btnStickerSelectAllFiltered.addEventListener(" in js_src
+    assert js_src.count("els.btnStickerSelectAllFiltered.addEventListener(") == 1
     # Legacy modals removed, copilot side panel present
     assert 'id="sticker-ai-modal"' not in html_src
     assert 'id="sticker-modal-ai-bar"' not in html_src

@@ -2855,13 +2855,16 @@ def create_webui_app(
     ) -> Any:
         """Preserve any parent trace_id/session_key while attaching mc_store sink."""
         sink = _call_sink_for_store(mc_store)
+        extra: dict[str, Any] = {}
+        if persona_id is not None:
+            extra["persona_id"] = persona_id
         if get_current_trace_id():
-            return model_call_scope(sink=sink, persona_id=persona_id)
+            return model_call_scope(sink=sink, **extra)
         return model_call_scope(
             trace_id=trace_id,
             session_key=session_key,
-            persona_id=persona_id,
             sink=sink,
+            **extra,
         )
 
     async def _get_model_call_store() -> ModelCallStore:
