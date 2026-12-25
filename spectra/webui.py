@@ -98,6 +98,13 @@ from spectra.prompts import PromptLoader
 from spectra.qrcode_gen import render_qr_png
 from spectra.reply_refs import MAX_IMPORT_ITEMS, ReplyRefStore, validate_ref_id
 from spectra.sessions import SessionStore
+from spectra.sticker_agent import (
+    MAX_REFERENCED_IDS,
+    MAX_USER_MESSAGE_LEN,
+    StickerAgentError,
+    StickerAgentStore,
+    StickerCopilotAgent,
+)
 from spectra.sticker_ai_editor import (
     StickerAIApplyRequest,
     StickerAIEditor,
@@ -184,6 +191,7 @@ _STATIC_ASSETS: dict[str, tuple[str, str]] = {
 }
 _COMPRESSION_EXCLUDED_HANDLERS: list[str] = [
     r"^/api/stickers/\d+/image$",
+    r"^/api/sticker-agent/sessions/[^/]+/chat$",
     r"^/api/media/",
     r"^/api/avatar/",
     r"^/api/napcat/qrcode/image$",
@@ -280,6 +288,15 @@ class _CoalesceBodyASGI:
                 return
             msg_type = message.get("type")
             if msg_type == "http.response.start":
+                raw_headers = message.get("headers") or ()
+                is_sse = any(
+                    k.lower() == b"content-type" and b"text/event-stream" in v.lower()
+                    for k, v in raw_headers
+                )
+                if is_sse:
+                    passthrough = True
+                    await send(message)
+                    return
                 start_msg = message
                 return
             if msg_type == "http.response.body":
@@ -2410,6 +2427,8 @@ def create_webui_app(
     owned_captioner: ImageCaptioner | None = None
     owned_embedding_client: EmbeddingClient | None = None
     owned_sticker_store: StickerStore | None = None
+    owned_sticker_agent_store: StickerAgentStore | None = None
+    sticker_agent_session_locks: dict[str, asyncio.Lock] = {}
     owned_diary_store: DiaryStore | None = None
     owned_memory_store: MemoryStore | None = None
     owned_message_store: MessageStore | None = None
@@ -2670,6 +2689,29 @@ def create_webui_app(
                 owned_embedding_client = embedding_client
             owned_sticker_store = store
             return store
+
+    async def _get_sticker_agent_store() -> StickerAgentStore:
+        nonlocal owned_sticker_agent_store
+        if owned_sticker_agent_store is not None:
+            return owned_sticker_agent_store
+        s_store = await _get_sticker_store()
+        async with store_lock:
+            if owned_sticker_agent_store is not None:
+                return owned_sticker_agent_store
+            db = getattr(s_store, "_db", None)
+            if db is None:
+                cfg = await asyncio.to_thread(
+                    _load_standalone_app_config,
+                    resolved_config_path,
+                )
+                db_path = _resolve_relative_path(
+                    cfg.db.path, resolved_config_path.parent
+                )
+                db = await _ensure_owned_db(db_path)
+            agent_store = StickerAgentStore(db)
+            await agent_store.init()
+            owned_sticker_agent_store = agent_store
+            return agent_store
 
     async def _get_diary_store() -> DiaryStore:
         nonlocal owned_diary_store
@@ -3086,6 +3128,7 @@ def create_webui_app(
     async def _close_owned_resources() -> None:
         nonlocal owned_db, owned_persona_store, owned_reply_ref_store, owned_captioner
         nonlocal owned_embedding_client, owned_sticker_store, owned_diary_store
+        nonlocal owned_sticker_agent_store
         nonlocal owned_memory_store, owned_message_store, owned_session_store
         nonlocal owned_trace_payload_store, owned_usage_store, owned_avatar_client
         nonlocal owned_model_call_store, owned_model_call_observer_token
@@ -3125,6 +3168,7 @@ def create_webui_app(
             owned_napcat_webui = None
             owned_napcat_webui_sig = None
             owned_sticker_store = None
+            owned_sticker_agent_store = None
             owned_diary_store = None
             owned_memory_store = None
             owned_message_store = None
@@ -5304,12 +5348,6 @@ def create_webui_app(
         _ensure_client_usage_callback(
             getattr(store, "_embedding_client", None), u_store
         )
-        applied: list[int] = []
-        unchanged: list[int] = []
-        conflicts: list[int] = []
-        failed: list[dict[str, Any]] = []
-        embedding_pending: list[int] = []
-        stickers_out: list[dict[str, Any]] = []
 
         short_id = uuid.uuid4().hex[:12]
         with _scoped_model_call(
@@ -5317,54 +5355,20 @@ def create_webui_app(
             trace_id=f"sticker_ai:{short_id}",
             session_key="stickers:ai_edit",
         ):
-            for item in req_model.items:
-                try:
-                    rec, status = await store.apply_metadata_patch(
-                        item.id,
-                        patch=item.patch.to_patch_dict(),
-                        expected_revision=item.revision,
-                    )
-                except Exception as exc:
-                    logger.warning(
-                        "Failed to apply AI metadata patch for sticker #%d: %s",
-                        item.id,
-                        exc,
-                    )
-                    failed.append(
-                        {"id": item.id, "detail": "保存表情包元数据失败，请稍后重试。"}
-                    )
-                    continue
-
-                if status == "applied":
-                    applied.append(item.id)
-                    if rec is not None:
-                        stickers_out.append(_serialize_sticker(rec))
-                        if _is_sticker_embedding_pending(store, rec):
-                            embedding_pending.append(item.id)
-                elif status == "unchanged":
-                    unchanged.append(item.id)
-                    if rec is not None:
-                        stickers_out.append(_serialize_sticker(rec))
-                elif status == "conflict":
-                    conflicts.append(item.id)
-                    if rec is not None:
-                        stickers_out.append(_serialize_sticker(rec))
-                else:
-                    failed.append(
-                        {"id": item.id, "detail": f"表情包 #{item.id} 不存在。"}
-                    )
+            editor = StickerAIEditor(store)
+            apply_res = await editor.apply_edits(req_model.items)
 
         all_records = await store.list_stickers(include_disabled=True)
         categories = sorted({r.category for r in all_records if r.category})
         return (
             jsonify(
                 {
-                    "applied": applied,
-                    "unchanged": unchanged,
-                    "conflicts": conflicts,
-                    "failed": failed,
-                    "embedding_pending": embedding_pending,
-                    "stickers": stickers_out,
+                    "applied": apply_res.applied,
+                    "unchanged": apply_res.unchanged,
+                    "conflicts": apply_res.conflicts,
+                    "failed": apply_res.failed,
+                    "embedding_pending": apply_res.embedding_pending,
+                    "stickers": [_serialize_sticker(r) for r in apply_res.records],
                     "categories": categories,
                 }
             ),
@@ -5598,6 +5602,553 @@ def create_webui_app(
                 404,
             )
         return jsonify({"sticker": _serialize_sticker(updated)}), 200
+
+    def _sticker_agent_llm_signature(cfg: LLMConfig) -> tuple[Any, ...]:
+        return (
+            *_llm_config_signature(cfg),
+            cfg.default_effort.strip(),
+            cfg.high_effort.strip(),
+            cfg.default_temperature,
+            cfg.default_max_tokens,
+        )
+
+    def _resolve_sticker_agent_llm_client(
+        latest_cfg: AppConfig | None,
+        model_preset_id: str,
+        u_store: UsageStore,
+    ) -> tuple[LLMClient | None, LLMClient | None]:
+        """Resolve LLM client for Sticker Copilot with preset & hot-reload safety."""
+        preset_id = str(model_preset_id or "").strip()
+        candidate = llm_client_getter() if llm_client_getter is not None else llm_client
+
+        if not preset_id:
+            if latest_cfg is not None:
+                _, target_cfg = latest_cfg.llm.resolve_effective_preset()
+                if candidate is not None:
+                    cand_cfg = getattr(candidate, "_config", None)
+                    if not isinstance(cand_cfg, LLMConfig):
+                        _ensure_client_usage_callback(candidate, u_store)
+                        return candidate, None
+                    if _sticker_agent_llm_signature(
+                        cand_cfg
+                    ) == _sticker_agent_llm_signature(target_cfg):
+                        _ensure_client_usage_callback(candidate, u_store)
+                        return candidate, None
+                    if not target_cfg.api_key.strip() and runtime_baseline_cfg is None:
+                        _ensure_client_usage_callback(candidate, u_store)
+                        return candidate, None
+                if not target_cfg.api_key.strip():
+                    return None, None
+                temp = LLMClient(target_cfg, usage_callback=u_store.record)
+                return temp, temp
+            return _resolve_live_llm_client(latest_cfg, u_store)
+
+        base_llm_cfg: LLMConfig | None = (
+            latest_cfg.llm if latest_cfg is not None else None
+        )
+        if base_llm_cfg is None and candidate is not None:
+            cand_cfg = getattr(candidate, "_config", None)
+            if isinstance(cand_cfg, LLMConfig):
+                base_llm_cfg = cand_cfg
+        if base_llm_cfg is None:
+            raise StickerAgentError(
+                f"无法解析模型预设「{preset_id}」，当前未加载配置文件。",
+                status_code=400,
+            )
+        try:
+            _, target_cfg = base_llm_cfg.resolve_preset_by_id(preset_id)
+        except (KeyError, ValueError) as exc:
+            raise StickerAgentError(
+                f"所选模型预设「{preset_id}」不存在或已失效，请重新选择。",
+                status_code=400,
+            ) from exc
+
+        if candidate is not None:
+            cand_cfg = getattr(candidate, "_config", None)
+            if isinstance(cand_cfg, LLMConfig) and _sticker_agent_llm_signature(
+                cand_cfg
+            ) == _sticker_agent_llm_signature(target_cfg):
+                _ensure_client_usage_callback(candidate, u_store)
+                return candidate, None
+
+        if not target_cfg.api_key.strip():
+            raise StickerAgentError(
+                f"模型预设「{preset_id}」未配置 API Key，无法发起对话。",
+                status_code=503,
+            )
+        temp = LLMClient(target_cfg, usage_callback=u_store.record)
+        return temp, temp
+
+    def _format_sse_event(event_name: str, data: dict[str, Any]) -> bytes:
+        payload = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+        return f"event: {event_name}\ndata: {payload}\n\n".encode()
+
+    @app.get("/api/sticker-agent/sessions")
+    async def _list_sticker_agent_sessions() -> Response | tuple[Response, int]:
+        denied = _check_auth()
+        if denied is not None:
+            return denied
+        replay_handle, replay_err = await _resolve_replay_handle()
+        if replay_err is not None:
+            return replay_err
+        if replay_handle is not None:
+            ro_store = StickerAgentStore(replay_handle.db)
+            sessions = await ro_store.list_sessions()
+            return jsonify({"sessions": sessions, "read_only": True}), 200
+        agent_store = await _get_sticker_agent_store()
+        sessions = await agent_store.list_sessions()
+        return jsonify({"sessions": sessions, "read_only": False}), 200
+
+    @app.post("/api/sticker-agent/sessions")
+    async def _create_sticker_agent_session() -> Response | tuple[Response, int]:
+        csrf_denied = _check_same_origin()
+        if csrf_denied is not None:
+            return csrf_denied
+        denied = _check_auth()
+        if denied is not None:
+            return denied
+        replay_handle, replay_err = await _resolve_replay_handle()
+        if replay_err is not None:
+            return replay_err
+        if replay_handle is not None:
+            return _json_err(403, "Forbidden", "回放只读模式禁止修改数据。")
+
+        raw_body = await request.get_json(silent=True)
+        payload = raw_body if isinstance(raw_body, dict) else {}
+        title = str(payload.get("title") or "").strip()
+        model_preset_id = str(payload.get("model_preset_id") or "").strip()
+        auto_apply = bool(payload.get("auto_apply", False))
+
+        agent_store = await _get_sticker_agent_store()
+        session = await agent_store.create_session(
+            title=title,
+            model_preset_id=model_preset_id,
+            auto_apply=auto_apply,
+        )
+        return jsonify({"session": session}), 201
+
+    @app.get("/api/sticker-agent/sessions/<session_id>")
+    async def _get_sticker_agent_session(
+        session_id: str,
+    ) -> Response | tuple[Response, int]:
+        denied = _check_auth()
+        if denied is not None:
+            return denied
+        replay_handle, replay_err = await _resolve_replay_handle()
+        if replay_err is not None:
+            return replay_err
+        agent_store = (
+            StickerAgentStore(replay_handle.db)
+            if replay_handle is not None
+            else await _get_sticker_agent_store()
+        )
+        session = await agent_store.get_session(session_id)
+        if session is None:
+            return _json_err(404, "Not Found", f"会话 {session_id!r} 不存在。")
+        messages = await agent_store.list_messages(session_id)
+        return (
+            jsonify(
+                {
+                    "session": session,
+                    "messages": messages,
+                    "read_only": replay_handle is not None,
+                }
+            ),
+            200,
+        )
+
+    @app.patch("/api/sticker-agent/sessions/<session_id>")
+    async def _update_sticker_agent_session(
+        session_id: str,
+    ) -> Response | tuple[Response, int]:
+        csrf_denied = _check_same_origin()
+        if csrf_denied is not None:
+            return csrf_denied
+        denied = _check_auth()
+        if denied is not None:
+            return denied
+        replay_handle, replay_err = await _resolve_replay_handle()
+        if replay_err is not None:
+            return replay_err
+        if replay_handle is not None:
+            return _json_err(403, "Forbidden", "回放只读模式禁止修改数据。")
+        payload, err_resp, err_status = await _parse_json_object()
+        if err_resp is not None or payload is None:
+            assert err_resp is not None
+            return err_resp, err_status
+
+        title = payload.get("title")
+        if title is not None and not isinstance(title, str):
+            return _json_err(422, "Validation Error", "title 必须是字符串。")
+        model_preset_id = payload.get("model_preset_id")
+        if model_preset_id is not None and not isinstance(model_preset_id, str):
+            return _json_err(422, "Validation Error", "model_preset_id 必须是字符串。")
+        auto_apply = payload.get("auto_apply")
+        if auto_apply is not None and not isinstance(auto_apply, bool):
+            return _json_err(422, "Validation Error", "auto_apply 必须是布尔值。")
+
+        agent_store = await _get_sticker_agent_store()
+        updated = await agent_store.update_session(
+            session_id,
+            title=title,
+            model_preset_id=model_preset_id,
+            auto_apply=auto_apply,
+        )
+        if updated is None:
+            return _json_err(404, "Not Found", f"会话 {session_id!r} 不存在。")
+        return jsonify({"session": updated}), 200
+
+    @app.delete("/api/sticker-agent/sessions/<session_id>")
+    async def _delete_sticker_agent_session(
+        session_id: str,
+    ) -> Response | tuple[Response, int]:
+        csrf_denied = _check_same_origin()
+        if csrf_denied is not None:
+            return csrf_denied
+        denied = _check_auth()
+        if denied is not None:
+            return denied
+        replay_handle, replay_err = await _resolve_replay_handle()
+        if replay_err is not None:
+            return replay_err
+        if replay_handle is not None:
+            return _json_err(403, "Forbidden", "回放只读模式禁止修改数据。")
+
+        agent_store = await _get_sticker_agent_store()
+        deleted = await agent_store.delete_session(session_id)
+        sticker_agent_session_locks.pop(session_id, None)
+        if not deleted:
+            return _json_err(404, "Not Found", f"会话 {session_id!r} 不存在。")
+        return jsonify({"deleted": True, "session_id": session_id}), 200
+
+    @app.post("/api/sticker-agent/sessions/<session_id>/chat")
+    async def _chat_sticker_agent(
+        session_id: str,
+    ) -> Response | tuple[Response, int]:
+        csrf_denied = _check_same_origin()
+        if csrf_denied is not None:
+            return csrf_denied
+        denied = _check_auth()
+        if denied is not None:
+            return denied
+        replay_handle, replay_err = await _resolve_replay_handle()
+        if replay_err is not None:
+            return replay_err
+        if replay_handle is not None:
+            return _json_err(403, "Forbidden", "回放只读模式禁止修改数据。")
+        payload, err_resp, err_status = await _parse_json_object()
+        if err_resp is not None or payload is None:
+            assert err_resp is not None
+            return err_resp, err_status
+
+        raw_content = payload.get("content")
+        if not isinstance(raw_content, str) or not raw_content.strip():
+            return _json_err(422, "Validation Error", "消息内容不能为空。")
+        content = raw_content.strip()
+        if len(content) > MAX_USER_MESSAGE_LEN:
+            return _json_err(
+                422,
+                "Validation Error",
+                f"消息内容不能超过 {MAX_USER_MESSAGE_LEN} 字。",
+            )
+
+        raw_refs = payload.get("referenced_ids")
+        referenced_ids: list[int] = []
+        if raw_refs is not None:
+            if not isinstance(raw_refs, list):
+                return _json_err(
+                    422, "Validation Error", "referenced_ids 必须是正整数列表。"
+                )
+            for item in raw_refs[:MAX_REFERENCED_IDS]:
+                if isinstance(item, bool) or not isinstance(item, int) or item <= 0:
+                    return _json_err(
+                        422, "Validation Error", "referenced_ids 项必须是正整数。"
+                    )
+                if item not in referenced_ids:
+                    referenced_ids.append(item)
+
+        store = await _get_sticker_store()
+        agent_store = await _get_sticker_agent_store()
+        session = await agent_store.get_session(session_id)
+        if session is None:
+            return _json_err(404, "Not Found", f"会话 {session_id!r} 不存在。")
+
+        mc_store = await _get_model_call_store()
+        u_store = await _get_usage_store()
+        _ensure_client_usage_callback(
+            getattr(store, "_embedding_client", None), u_store
+        )
+
+        latest_cfg: AppConfig | None = None
+        try:
+            latest_cfg = await asyncio.to_thread(
+                _load_standalone_app_config, resolved_config_path
+            )
+        except Exception:
+            latest_cfg = None
+
+        storage_dir = getattr(getattr(store, "_config", None), "storage_dir", None)
+        if storage_dir is None and latest_cfg is not None:
+            storage_dir = latest_cfg.stickers.storage_dir
+        resolved_storage_dir = _resolve_relative_path(
+            Path(storage_dir) if storage_dir is not None else Path("data/stickers"),
+            resolved_config_path.parent,
+        )
+        daily_limit = (
+            int(latest_cfg.stickers.auto_collect_daily_limit)
+            if latest_cfg is not None
+            else int(
+                getattr(getattr(store, "_config", None), "auto_collect_daily_limit", 10)
+            )
+        )
+
+        try:
+            active_llm, temp_llm = _resolve_sticker_agent_llm_client(
+                latest_cfg,
+                str(session.get("model_preset_id") or ""),
+                u_store,
+            )
+        except StickerAgentError as exc:
+            return _json_err(exc.status_code, "Sticker Agent Error", exc.detail)
+
+        if active_llm is None:
+            return _json_err(
+                503,
+                "Service Unavailable",
+                "主语言模型未配置 API Key，无法启动表情包助手。",
+            )
+
+        active_captioner: ImageCaptioner | None = None
+        temp_captioner: ImageCaptioner | None = None
+        try:
+            active_captioner, temp_captioner = await _resolve_live_captioner(
+                store, latest_cfg, u_store
+            )
+        except Exception:
+            active_captioner, temp_captioner = None, None
+
+        turn_hex = uuid.uuid4().hex[:10]
+        trace_id = f"sticker_agent:{session_id}:{turn_hex}"
+        queue: asyncio.Queue[tuple[str, dict[str, Any]] | None] = asyncio.Queue()
+
+        async def _on_event(ev_name: str, ev_data: dict[str, Any]) -> None:
+            await queue.put((ev_name, ev_data))
+
+        async def _run_agent() -> None:
+            try:
+                agent = StickerCopilotAgent(
+                    sticker_store=store,
+                    agent_store=agent_store,
+                    llm_client=active_llm,
+                    captioner=active_captioner,
+                    storage_dir=resolved_storage_dir,
+                    auto_collect_daily_limit=daily_limit,
+                    session_locks=sticker_agent_session_locks,
+                )
+                with _scoped_model_call(
+                    mc_store,
+                    trace_id=trace_id,
+                    session_key="",
+                ):
+                    result = await agent.run_turn(
+                        session_id,
+                        content=content,
+                        referenced_ids=referenced_ids,
+                        trace_id=trace_id,
+                        on_event=_on_event,
+                    )
+                if result.applied_records or result.deleted_ids:
+                    all_records = await store.list_stickers(include_disabled=True)
+                    categories = sorted({r.category for r in all_records if r.category})
+                    daily_used = await store.count_auto_collected_today()
+                    await queue.put(
+                        (
+                            "applied_stickers",
+                            {
+                                "stickers": [
+                                    _serialize_sticker(r)
+                                    for r in result.applied_records
+                                ],
+                                "deleted_ids": result.deleted_ids,
+                                "categories": categories,
+                                "auto_collect_daily_used": daily_used,
+                            },
+                        )
+                    )
+                await queue.put(
+                    (
+                        "message",
+                        {
+                            "session": result.session,
+                            "user_message": result.user_message,
+                            "message": result.assistant_message,
+                            "trace_id": result.trace_id,
+                        },
+                    )
+                )
+                await queue.put(("done", {"trace_id": result.trace_id}))
+            except asyncio.CancelledError:
+                raise
+            except StickerAgentError as exc:
+                await queue.put(
+                    ("error", {"detail": exc.detail, "status_code": exc.status_code})
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Sticker copilot chat turn failed: %s", exc, exc_info=True
+                )
+                await queue.put(
+                    (
+                        "error",
+                        {
+                            "detail": "表情包助手执行失败，请稍后重试或检查模型配置。",
+                            "status_code": 502,
+                        },
+                    )
+                )
+            finally:
+                await queue.put(None)
+
+        async def _stream() -> AsyncIterator[bytes]:
+            worker = asyncio.create_task(
+                _run_agent(), name=f"spectra-sticker-agent-{turn_hex}"
+            )
+            try:
+                while True:
+                    item = await queue.get()
+                    if item is None:
+                        break
+                    ev_name, ev_data = item
+                    yield _format_sse_event(ev_name, ev_data)
+            finally:
+                if not worker.done():
+                    worker.cancel()
+                await asyncio.gather(worker, return_exceptions=True)
+                if temp_llm is not None:
+                    await temp_llm.close()
+                if temp_captioner is not None:
+                    await temp_captioner.close()
+
+        return Response(
+            _stream(),
+            status=200,
+            content_type="text/event-stream; charset=utf-8",
+            headers={
+                "Cache-Control": "no-cache, no-transform",
+                "X-Accel-Buffering": "no",
+                "Connection": "keep-alive",
+            },
+        )
+
+    @app.post("/api/sticker-agent/sessions/<session_id>/proposals/<proposal_id>/apply")
+    async def _apply_sticker_agent_proposal(
+        session_id: str,
+        proposal_id: str,
+    ) -> Response | tuple[Response, int]:
+        csrf_denied = _check_same_origin()
+        if csrf_denied is not None:
+            return csrf_denied
+        denied = _check_auth()
+        if denied is not None:
+            return denied
+        replay_handle, replay_err = await _resolve_replay_handle()
+        if replay_err is not None:
+            return replay_err
+        if replay_handle is not None:
+            return _json_err(403, "Forbidden", "回放只读模式禁止修改数据。")
+
+        raw_body = await request.get_json(silent=True)
+        payload = raw_body if isinstance(raw_body, dict) else {}
+        selected_ids = payload.get("selected_ids")
+        if selected_ids is not None and not isinstance(selected_ids, list):
+            return _json_err(422, "Validation Error", "selected_ids 必须是列表。")
+        patch_overrides = payload.get("patch_overrides")
+        if patch_overrides is not None and not isinstance(patch_overrides, dict):
+            return _json_err(
+                422, "Validation Error", "patch_overrides 必须是对象映射。"
+            )
+
+        store = await _get_sticker_store()
+        agent_store = await _get_sticker_agent_store()
+        mc_store = await _get_model_call_store()
+        u_store = await _get_usage_store()
+        _ensure_client_usage_callback(
+            getattr(store, "_embedding_client", None), u_store
+        )
+
+        agent = StickerCopilotAgent(
+            sticker_store=store,
+            agent_store=agent_store,
+            session_locks=sticker_agent_session_locks,
+        )
+        turn_hex = uuid.uuid4().hex[:10]
+        try:
+            with _scoped_model_call(
+                mc_store,
+                trace_id=f"sticker_agent:{session_id}:{turn_hex}",
+                session_key="",
+            ):
+                res = await agent.apply_proposal(
+                    session_id,
+                    proposal_id,
+                    selected_ids=selected_ids,
+                    patch_overrides=patch_overrides,
+                )
+        except StickerAgentError as exc:
+            return _json_err(exc.status_code, "Sticker Agent Error", exc.detail)
+
+        all_records = await store.list_stickers(include_disabled=True)
+        categories = sorted({r.category for r in all_records if r.category})
+        daily_used = await store.count_auto_collected_today()
+        return (
+            jsonify(
+                {
+                    "proposal": res["proposal"],
+                    "applied": res["applied"],
+                    "unchanged": res["unchanged"],
+                    "conflicts": res["conflicts"],
+                    "failed": res["failed"],
+                    "embedding_pending": res["embedding_pending"],
+                    "deleted_ids": res["deleted_ids"],
+                    "stickers": [_serialize_sticker(r) for r in res["records"]],
+                    "categories": categories,
+                    "auto_collect_daily_used": daily_used,
+                }
+            ),
+            200,
+        )
+
+    @app.post(
+        "/api/sticker-agent/sessions/<session_id>/proposals/<proposal_id>/dismiss"
+    )
+    async def _dismiss_sticker_agent_proposal(
+        session_id: str,
+        proposal_id: str,
+    ) -> Response | tuple[Response, int]:
+        csrf_denied = _check_same_origin()
+        if csrf_denied is not None:
+            return csrf_denied
+        denied = _check_auth()
+        if denied is not None:
+            return denied
+        replay_handle, replay_err = await _resolve_replay_handle()
+        if replay_err is not None:
+            return replay_err
+        if replay_handle is not None:
+            return _json_err(403, "Forbidden", "回放只读模式禁止修改数据。")
+
+        store = await _get_sticker_store()
+        agent_store = await _get_sticker_agent_store()
+        agent = StickerCopilotAgent(
+            sticker_store=store,
+            agent_store=agent_store,
+            session_locks=sticker_agent_session_locks,
+        )
+        try:
+            updated = await agent.dismiss_proposal(session_id, proposal_id)
+        except StickerAgentError as exc:
+            return _json_err(exc.status_code, "Sticker Agent Error", exc.detail)
+        return jsonify({"proposal": updated}), 200
 
     @app.get("/api/diaries")
     async def _list_diaries() -> Response | tuple[Response, int]:

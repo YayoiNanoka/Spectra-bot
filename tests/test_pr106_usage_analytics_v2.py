@@ -278,6 +278,10 @@ def test_resolve_usage_agent_all_eight_agents_and_global_scenes() -> None:
         ("kb_web_distill", "llm", "embedding_kb"),
         ("vision_custom_probe", "llm", "vision"),
         ("other_emb", "embedding", "embedding_kb"),
+        ("sticker_agent", "llm", "sticker_agent"),
+        ("sticker_agent_vision", "vision", "sticker_agent"),
+        ("sticker_ai_edit", "llm", "sticker_agent"),
+        ("sticker_ai_edit_vision", "vision", "sticker_agent"),
     ]
     seen_agents: set[str] = set()
     for scene, kind, expected in expected_cases:
@@ -1022,9 +1026,9 @@ const ctx = {
 vm.createContext(ctx);
 vm.runInContext(bundle, ctx);
 
-// 1. Validate USAGE_AGENT_META covers all 8 agents
+// 1. Validate USAGE_AGENT_META covers all 9 agents
 const agents = Object.keys(ctx.USAGE_AGENT_META);
-if (agents.length !== 8) throw new Error(`Expected 8 agents, got ${agents.length}`);
+if (agents.length !== 9) throw new Error(`Expected 9 agents, got ${agents.length}`);
 if (ctx.classifyCacheHitTier(0.75) !== "high") throw new Error("Expected high tier");
 if (ctx.classifyCacheHitTier(0.5) !== "mid") throw new Error("Expected mid tier");
 if (ctx.classifyCacheHitTier(0.2) !== "low") throw new Error("Expected low tier");

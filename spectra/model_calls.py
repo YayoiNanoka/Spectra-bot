@@ -81,6 +81,8 @@ PROTECTED_BACKGROUND_SCENES: frozenset[str] = frozenset(
         "proactive",
         "jev_sticker",
         "jev_sticker_collect",
+        "sticker_agent",
+        "sticker_agent_vision",
         "sticker_ai_edit",
         "sticker_ai_edit_vision",
         "vision_sticker",
@@ -120,6 +122,7 @@ BACKGROUND_TRACE_PREFIXES: tuple[str, ...] = (
     "reembed:",
     "sticker:",
     "sticker_collect:",
+    "sticker_agent:",
     "sticker_ai:",
     "preset_test:",
 )

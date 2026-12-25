@@ -329,6 +329,7 @@ def test_model_call_store_three_bucket_retention_and_prefixes(tmp_path: Path) ->
         "reembed:",
         "sticker:",
         "sticker_collect:",
+        "sticker_agent:",
         "sticker_ai:",
         "preset_test:",
     )
@@ -444,9 +445,9 @@ def test_usage_scene_mapping_and_webui_js_labels() -> None:
     assert is_global_usage_scene("preset_test") is True
     assert resolve_usage_agent("preset_test", "llm") == "speaker"
     assert is_global_usage_scene("sticker_ai_edit") is True
-    assert resolve_usage_agent("sticker_ai_edit", "llm") == "speaker"
+    assert resolve_usage_agent("sticker_ai_edit", "llm") == "sticker_agent"
     assert is_global_usage_scene("sticker_ai_edit_vision") is True
-    assert resolve_usage_agent("sticker_ai_edit_vision", "vision") == "vision"
+    assert resolve_usage_agent("sticker_ai_edit_vision", "vision") == "sticker_agent"
 
     js_path = Path(__file__).resolve().parent.parent / "spectra" / "static" / "webui.js"
     js_text = js_path.read_text(encoding="utf-8")

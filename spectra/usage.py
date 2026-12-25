@@ -28,6 +28,7 @@ UsageAgent = Literal[
     "diary",
     "jev",
     "embedding_kb",
+    "sticker_agent",
 ]
 
 USAGE_KINDS: tuple[str, ...] = ("llm", "vision", "embedding", "jev", "director")
@@ -42,6 +43,7 @@ USAGE_AGENTS: tuple[str, ...] = (
     "diary",
     "jev",
     "embedding_kb",
+    "sticker_agent",
 )
 VALID_USAGE_AGENTS: frozenset[str] = frozenset(USAGE_AGENTS)
 _AGENT_ORDER: dict[str, int] = {name: idx for idx, name in enumerate(USAGE_AGENTS)}
@@ -55,11 +57,18 @@ _SPEAKER_SCENES: frozenset[str] = frozenset(
         "owner_notify",
         "llm_compaction",
         "preset_test",
-        "sticker_ai_edit",
     }
 )
 _VISION_SCENES: frozenset[str] = frozenset(
-    {"vision_inbound", "vision_sticker", "vision", "sticker_ai_edit_vision"}
+    {"vision_inbound", "vision_sticker", "vision"}
+)
+_STICKER_AGENT_SCENES: frozenset[str] = frozenset(
+    {
+        "sticker_agent",
+        "sticker_agent_vision",
+        "sticker_ai_edit",
+        "sticker_ai_edit_vision",
+    }
 )
 _MEMORY_SCENES: frozenset[str] = frozenset({"memory_extract", "consolidate_topic"})
 _PROFILE_SCENES: frozenset[str] = frozenset(
@@ -95,13 +104,14 @@ _EMBEDDING_KB_SCENES: frozenset[str] = frozenset(
 )
 
 GLOBAL_USAGE_SCENES: frozenset[str] = frozenset(
-    _VISION_SCENES | _EMBEDDING_KB_SCENES | {"preset_test", "sticker_ai_edit"}
+    _VISION_SCENES | _EMBEDDING_KB_SCENES | _STICKER_AGENT_SCENES | {"preset_test"}
 )
 _GLOBAL_USAGE_PREFIXES: tuple[str, ...] = (
     "kb_",
     "detective_",
     "embedding_",
     "vision_",
+    "sticker_agent_",
 )
 
 
@@ -130,9 +140,11 @@ def normalize_usage_session_key(raw: str | None) -> str:
 
 
 def resolve_usage_agent(scene: str, kind: str = "") -> str:
-    """Deterministically map ``(scene, kind)`` to one of the 8 standard agents."""
+    """Deterministically map ``(scene, kind)`` to one of the 9 standard agents."""
     norm_scene = (scene or "").strip().lower()
     norm_kind = (kind or "").strip().lower()
+    if norm_scene in _STICKER_AGENT_SCENES or norm_scene.startswith("sticker_agent_"):
+        return "sticker_agent"
     if norm_scene in _DIRECTOR_SCENES:
         return "director"
     if norm_scene in _SPEAKER_SCENES:

@@ -408,6 +408,18 @@ class StickerAIPreviewError:
 
 
 @dataclass(slots=True)
+class StickerAIApplyResult:
+    """Aggregate result returned by :meth:`StickerAIEditor.apply_edits`."""
+
+    applied: list[int] = field(default_factory=list)
+    unchanged: list[int] = field(default_factory=list)
+    conflicts: list[int] = field(default_factory=list)
+    failed: list[dict[str, Any]] = field(default_factory=list)
+    embedding_pending: list[int] = field(default_factory=list)
+    records: list[StickerRecord] = field(default_factory=list)
+
+
+@dataclass(slots=True)
 class StickerAIPreviewResult:
     """Aggregate result returned by :meth:`StickerAIEditor.preview_edits`."""
 
@@ -1009,3 +1021,59 @@ class StickerAIEditor:
             errors=merged_errors,
             vision_used=vision,
         )
+
+    async def apply_edits(
+        self,
+        items: Sequence[StickerAIApplyItem],
+    ) -> StickerAIApplyResult:
+        """Apply validated metadata patches with CAS and embedding refresh."""
+        from spectra.stickers import build_sticker_retrieval_text
+
+        result = StickerAIApplyResult()
+        resolver = getattr(self._store, "_resolve_target_model_tag", None)
+        target_model = resolver() if callable(resolver) else None
+
+        for item in items:
+            try:
+                rec, status = await self._store.apply_metadata_patch(
+                    item.id,
+                    patch=item.patch.to_patch_dict(),
+                    expected_revision=item.revision,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning(
+                    "Failed to apply AI metadata patch for sticker #%d: %s",
+                    item.id,
+                    exc,
+                )
+                result.failed.append(
+                    {"id": item.id, "detail": "保存表情包元数据失败，请稍后重试。"}
+                )
+                continue
+
+            if status == "applied":
+                result.applied.append(item.id)
+                if rec is not None:
+                    result.records.append(rec)
+                    if build_sticker_retrieval_text(rec) and (
+                        rec.embedding is None
+                        or (rec.embedding_model or "").startswith("__pending__:")
+                        or bool(target_model and rec.embedding_model != target_model)
+                    ):
+                        result.embedding_pending.append(item.id)
+            elif status == "unchanged":
+                result.unchanged.append(item.id)
+                if rec is not None:
+                    result.records.append(rec)
+            elif status == "conflict":
+                result.conflicts.append(item.id)
+                if rec is not None:
+                    result.records.append(rec)
+            else:
+                result.failed.append(
+                    {"id": item.id, "detail": f"表情包 #{item.id} 不存在。"}
+                )
+
+        return result

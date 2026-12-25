@@ -579,78 +579,141 @@
               </p>
             </div>
             <div class="persona-header-actions">
+              <button id="btn-sticker-copilot-toggle" class="btn btn-primary" type="button" aria-expanded="true">表情包助手</button>
               <button type="button" class="btn btn-secondary" data-jump-settings="stickers">策略设置</button>
             </div>
           </div>
 
-          <div class="sticker-toolbar">
-            <select id="sticker-category-filter" class="select-input sticker-cat-select" aria-label="按分类筛选">
-              <option value="">全部分类</option>
-            </select>
-            <select id="sticker-source-filter" class="select-input sticker-source-select" aria-label="按来源筛选">
-              <option value="">全部来源</option>
-              <option value="manual">手工</option>
-              <option value="meme_pack">图包</option>
-              <option value="qq_favorite">QQ收藏</option>
-              <option value="auto_tool">AI主动心动</option>
-              <option value="auto_popular">群友高频</option>
-            </select>
-            <input
-              id="sticker-search-input"
-              class="text-input sticker-search-input"
-              type="search"
-              placeholder="搜索描述、标签、配字..."
-              autocomplete="off"
-              aria-label="搜索表情包"
-            />
-            <label class="sticker-toggle-label">
-              <input id="sticker-include-disabled" type="checkbox" checked />
-              <span>显示已禁用</span>
-            </label>
-            <button id="btn-sticker-batch-mode" class="btn btn-secondary" type="button">批量管理</button>
-            <button id="btn-sticker-ai-all" class="btn btn-secondary" type="button">全库 AI 纠错</button>
-          </div>
+          <div id="sticker-workspace" class="sticker-workspace">
+            <div class="sticker-library-pane">
+              <div class="sticker-toolbar">
+                <select id="sticker-category-filter" class="select-input sticker-cat-select" aria-label="按分类筛选">
+                  <option value="">全部分类</option>
+                </select>
+                <select id="sticker-source-filter" class="select-input sticker-source-select" aria-label="按来源筛选">
+                  <option value="">全部来源</option>
+                  <option value="manual">手工</option>
+                  <option value="meme_pack">图包</option>
+                  <option value="qq_favorite">QQ收藏</option>
+                  <option value="auto_tool">AI主动心动</option>
+                  <option value="auto_popular">群友高频</option>
+                </select>
+                <input
+                  id="sticker-search-input"
+                  class="text-input sticker-search-input"
+                  type="search"
+                  placeholder="搜索描述、标签、配字..."
+                  autocomplete="off"
+                  aria-label="搜索表情包"
+                />
+                <label class="sticker-toggle-label">
+                  <input id="sticker-include-disabled" type="checkbox" checked />
+                  <span>显示已禁用</span>
+                </label>
+                <button id="btn-sticker-batch-mode" class="btn btn-secondary" type="button">批量管理</button>
+              </div>
 
-          <div id="sticker-batch-bar" class="sticker-batch-bar hidden" role="region" aria-label="表情包批量操作">
-            <span id="sticker-batch-count" class="persona-badge persona-badge-accent">已选 0 张</span>
-            <div class="sticker-batch-actions">
-              <button id="btn-sticker-select-all" class="btn btn-secondary btn-sm" type="button">全选当前已加载（0 张）</button>
-              <button id="btn-sticker-select-all-filtered" class="btn btn-secondary btn-sm" type="button">全选全部筛选结果（0 张）</button>
-              <button id="btn-sticker-deselect-all" class="btn btn-secondary btn-sm" type="button">取消全选</button>
-              <button id="btn-sticker-batch-ai" class="btn btn-primary btn-sm" type="button" disabled>AI 纠错</button>
-              <button id="btn-sticker-batch-delete" class="btn btn-danger btn-sm" type="button" disabled>批量删除已选</button>
-              <button id="btn-sticker-batch-cancel" class="btn btn-secondary btn-sm" type="button">完成</button>
+              <div id="sticker-batch-bar" class="sticker-batch-bar hidden" role="region" aria-label="表情包批量操作">
+                <span id="sticker-batch-count" class="persona-badge persona-badge-accent">已选 0 张</span>
+                <div class="sticker-batch-actions">
+                  <button id="btn-sticker-select-all" class="btn btn-secondary btn-sm" type="button">全选当前已加载（0 张）</button>
+                  <button id="btn-sticker-select-all-filtered" class="btn btn-secondary btn-sm" type="button">全选全部筛选结果（0 张）</button>
+                  <button id="btn-sticker-deselect-all" class="btn btn-secondary btn-sm" type="button">取消全选</button>
+                  <button id="btn-sticker-batch-copilot" class="btn btn-primary btn-sm" type="button" disabled>发给助手 (0 张)</button>
+                  <button id="btn-sticker-batch-delete" class="btn btn-danger btn-sm" type="button" disabled>批量删除已选</button>
+                  <button id="btn-sticker-batch-cancel" class="btn btn-secondary btn-sm" type="button">完成</button>
+                </div>
+              </div>
+
+              <div class="sticker-import-bar">
+                <input
+                  id="sticker-pack-dir"
+                  class="text-input mono sticker-pack-input"
+                  type="text"
+                  value="data/server_meme_packs/blue-fat-fish-meme-pack"
+                  placeholder="输入服务器本地表情包目录路径..."
+                  aria-label="表情包目录路径"
+                />
+                <button id="btn-sticker-import" class="btn btn-primary" type="button">导入并识图向量化</button>
+                <button id="btn-sticker-sync-qq" class="btn btn-secondary" type="button">同步 QQ 收藏</button>
+              </div>
+
+              <div id="sticker-import-progress" class="sticker-progress hidden" role="status">
+                <div class="sticker-progress-top">
+                  <span id="sticker-import-text">正在导入...</span>
+                  <span id="sticker-import-pct" class="mono">0%</span>
+                </div>
+                <div class="sticker-progress-track">
+                  <div id="sticker-import-bar" class="sticker-progress-fill" style="width: 0%"></div>
+                </div>
+              </div>
+
+              <div id="sticker-grid" class="sticker-grid">
+                <div class="loading-state">正在加载表情包图库...</div>
+              </div>
+              <div id="sticker-load-more-wrap" class="sticker-load-more-wrap hidden">
+                <button id="btn-sticker-load-more" class="btn btn-secondary" type="button">加载更多</button>
+              </div>
             </div>
-          </div>
 
-          <div class="sticker-import-bar">
-            <input
-              id="sticker-pack-dir"
-              class="text-input mono sticker-pack-input"
-              type="text"
-              value="data/server_meme_packs/blue-fat-fish-meme-pack"
-              placeholder="输入服务器本地表情包目录路径..."
-              aria-label="表情包目录路径"
-            />
-            <button id="btn-sticker-import" class="btn btn-primary" type="button">导入并识图向量化</button>
-            <button id="btn-sticker-sync-qq" class="btn btn-secondary" type="button">同步 QQ 收藏</button>
-          </div>
+            <aside id="sticker-copilot-panel" class="sticker-copilot-panel" aria-label="表情包助手">
+              <div class="sticker-copilot-header">
+                <div class="sticker-copilot-title-group">
+                  <h3 class="sticker-copilot-title">表情包助手</h3>
+                  <span class="persona-badge persona-badge-accent">Agent</span>
+                </div>
+                <button id="sticker-copilot-close" class="icon-btn" type="button" title="收起助手侧栏" aria-label="收起助手侧栏">&times;</button>
+              </div>
 
-          <div id="sticker-import-progress" class="sticker-progress hidden" role="status">
-            <div class="sticker-progress-top">
-              <span id="sticker-import-text">正在导入...</span>
-              <span id="sticker-import-pct" class="mono">0%</span>
-            </div>
-            <div class="sticker-progress-track">
-              <div id="sticker-import-bar" class="sticker-progress-fill" style="width: 0%"></div>
-            </div>
-          </div>
+              <div class="sticker-copilot-controls">
+                <div class="sticker-copilot-control-row">
+                  <select id="sticker-copilot-session-select" class="select-input sticker-copilot-session-select" aria-label="切换历史会话">
+                    <option value="">加载会话中...</option>
+                  </select>
+                  <button id="sticker-copilot-new-btn" class="btn btn-secondary btn-sm" type="button">新对话</button>
+                  <button id="sticker-copilot-delete-btn" class="btn btn-danger-ghost btn-sm" type="button" title="删除当前会话">删除</button>
+                </div>
+                <div class="sticker-copilot-control-row">
+                  <select id="sticker-copilot-model-select" class="select-input sticker-copilot-model-select" aria-label="选择助手模型预设">
+                    <option value="">跟随主模型</option>
+                  </select>
+                  <label
+                    class="sticker-toggle-label sticker-copilot-auto-label"
+                    title="开启后，元数据修改与置顶/取消置顶将直接落库并展示结果卡；删除表情包始终需要手动确认"
+                  >
+                    <input id="sticker-copilot-auto-apply" type="checkbox" />
+                    <span>免确认直改</span>
+                  </label>
+                </div>
+              </div>
 
-          <div id="sticker-grid" class="sticker-grid">
-            <div class="loading-state">正在加载表情包图库...</div>
-          </div>
-          <div id="sticker-load-more-wrap" class="sticker-load-more-wrap hidden">
-            <button id="btn-sticker-load-more" class="btn btn-secondary" type="button">加载更多</button>
+              <div id="sticker-copilot-messages" class="sticker-copilot-messages" role="log" aria-live="polite">
+                <div class="sticker-copilot-empty">
+                  可以直接让我盘点图库、检索、看图核实、批量纠错、置顶或清理表情包；点击左侧卡片「引用」或输入 # 可精准指定表情包。
+                </div>
+              </div>
+
+              <div class="sticker-copilot-composer">
+                <div id="sticker-copilot-refs" class="sticker-copilot-refs hidden" aria-label="已引用表情包"></div>
+                <div class="sticker-copilot-input-wrap">
+                  <div id="sticker-copilot-mention-popup" class="sticker-copilot-mention-popup hidden" role="listbox" aria-label="表情包联想列表"></div>
+                  <textarea
+                    id="sticker-copilot-input"
+                    class="textarea-input sticker-copilot-input"
+                    rows="2"
+                    placeholder="发指令整理图库，或输入 # 引用表情包（Enter 发送，Shift+Enter 换行）..."
+                    aria-label="向表情包助手发送指令"
+                  ></textarea>
+                </div>
+                <div class="sticker-copilot-composer-foot">
+                  <span id="sticker-copilot-status" class="sticker-copilot-status"></span>
+                  <div class="sticker-copilot-composer-actions">
+                    <button id="sticker-copilot-stop" class="btn btn-danger btn-sm hidden" type="button">停止</button>
+                    <button id="sticker-copilot-send" class="btn btn-primary btn-sm" type="button">发送</button>
+                  </div>
+                </div>
+              </div>
+            </aside>
           </div>
         </section>
 
@@ -1427,31 +1490,16 @@
     <div class="modal-card modal-card-wide sticker-modal-card">
       <div class="sticker-modal-head">
         <img id="sticker-modal-preview" class="sticker-modal-thumb" alt="表情包预览" />
-        <div>
+        <div class="sticker-modal-head-info">
           <h2 id="sticker-modal-title" class="modal-title">编辑表情包</h2>
           <p class="modal-desc">修改描述、标签、使用场景、配字或分类后，将自动重新计算语义向量。</p>
+          <div class="sticker-modal-head-actions">
+            <button id="sticker-modal-quote-btn" class="btn btn-secondary btn-sm" type="button">引用到右侧 AI 助手</button>
+          </div>
         </div>
       </div>
       <form id="sticker-form" class="persona-modal-form" novalidate>
         <div class="persona-modal-scroll">
-          <div id="sticker-modal-ai-bar" class="sticker-modal-ai-bar">
-            <div class="sticker-modal-ai-row">
-              <input
-                id="sticker-modal-ai-input"
-                class="text-input sticker-modal-ai-input"
-                type="text"
-                placeholder="一句话让 AI 纠错（Enter 生成建议，如：把主角名改为小猫、补全吐槽标签）..."
-                autocomplete="off"
-                aria-label="单张表情包 AI 纠错指令"
-              />
-              <label class="sticker-toggle-label sticker-modal-ai-vision-label">
-                <input id="sticker-modal-ai-vision" type="checkbox" />
-                <span>附带看图</span>
-              </label>
-              <button id="sticker-modal-ai-btn" class="btn btn-secondary btn-sm" type="button">生成建议</button>
-            </div>
-            <div id="sticker-modal-ai-preview" class="sticker-modal-ai-preview hidden"></div>
-          </div>
           <div class="persona-form-field">
             <label class="field-label" for="sticker-field-desc">画面与含义描述</label>
             <textarea id="sticker-field-desc" class="textarea-input" rows="3" placeholder="描述表情包画面内容、人物动作和情绪表达..."></textarea>
@@ -1992,73 +2040,6 @@
     role="dialog"
     aria-label="群友画像资料卡"
   ></div>
-
-  <div id="sticker-ai-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="sticker-ai-modal-title">
-    <div class="modal-card modal-card-wide sticker-ai-modal-card">
-      <div class="sticker-ai-modal-header">
-        <div>
-          <h2 id="sticker-ai-modal-title" class="modal-title">AI 批量纠错</h2>
-          <p id="sticker-ai-modal-subtitle" class="modal-desc">输入自然语言纠错要求，先生成字段级 Diff 预览，确认后再应用并重算语义向量。</p>
-        </div>
-        <button id="sticker-ai-close" class="icon-btn" type="button" title="关闭 (Esc)" aria-label="关闭">&times;</button>
-      </div>
-
-      <div class="sticker-ai-controls">
-        <div class="sticker-ai-input-row">
-          <input
-            id="sticker-ai-instruction"
-            class="text-input sticker-ai-instruction-input"
-            type="text"
-            placeholder="例如：统一把描述里的“狗子”改成“柴犬”（Enter 生成建议）..."
-            autocomplete="off"
-            aria-label="AI 纠错指令"
-          />
-          <label class="sticker-toggle-label">
-            <input id="sticker-ai-vision" type="checkbox" />
-            <span>附带看图重识</span>
-          </label>
-          <button id="sticker-ai-generate" class="btn btn-primary btn-sm" type="button">生成修改建议</button>
-          <button id="sticker-ai-stop" class="btn btn-danger btn-sm hidden" type="button">停止</button>
-        </div>
-        <div id="sticker-ai-vision-hint" class="sticker-ai-vision-hint hidden" role="note"></div>
-        <div id="sticker-ai-progress-wrap" class="sticker-ai-progress-wrap hidden" role="status">
-          <div class="sticker-progress-top">
-            <span id="sticker-ai-progress-text">正在生成建议...</span>
-            <span id="sticker-ai-progress-pct" class="mono">0%</span>
-          </div>
-          <div class="sticker-progress-track">
-            <div id="sticker-ai-progress-bar" class="sticker-progress-fill" style="width: 0%"></div>
-          </div>
-        </div>
-        <div id="sticker-ai-error" class="inline-error hidden" role="alert"></div>
-      </div>
-
-      <div id="sticker-ai-summary" class="sticker-ai-summary-bar hidden" role="status"></div>
-
-      <div id="sticker-ai-results" class="sticker-ai-results">
-        <div class="sticker-ai-empty">请输入纠错指令并点击「生成修改建议」。</div>
-      </div>
-
-      <div class="sticker-ai-footer">
-        <div class="sticker-ai-followup-row">
-          <input
-            id="sticker-ai-followup"
-            class="text-input sticker-ai-followup-input"
-            type="text"
-            placeholder="对当前预览不满意？输入追问微调要求（Enter 发送，如：描述再简短一点）..."
-            autocomplete="off"
-            aria-label="追问微调指令"
-            disabled
-          />
-          <button id="sticker-ai-followup-btn" class="btn btn-secondary btn-sm" type="button" disabled>追问微调</button>
-        </div>
-        <div class="sticker-ai-footer-actions">
-          <button id="sticker-ai-cancel" class="btn btn-secondary" type="button">关闭</button>
-          <button id="sticker-ai-apply" class="btn btn-primary" type="button" disabled>确认应用所选（0 张）并重算向量</button>
-        </div>
-      </div>
-    </div>
-  </div>
 
   <div id="toast-container" class="toast-container" aria-live="polite"></div>
 

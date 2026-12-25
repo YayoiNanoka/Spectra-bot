@@ -969,49 +969,22 @@ def test_frontend_pr123_static_contracts_and_zero_innerhtml() -> None:
     js = (root / "webui.js").read_text(encoding="utf-8")
     css = (root / "webui.css").read_text(encoding="utf-8")
 
-    # HTML elements
-    assert 'id="sticker-modal-ai-input"' in html
-    assert 'id="sticker-ai-summary"' in html
-    assert 'id="sticker-ai-vision-hint"' in html
+    # Legacy modals replaced by PR #125 copilot side panel
+    assert 'id="sticker-modal-ai-input"' not in html
+    assert 'id="sticker-ai-modal"' not in html
+    assert 'id="sticker-copilot-panel"' in html
+    assert 'id="sticker-copilot-input"' in html
+    assert 'id="sticker-modal-quote-btn"' in html
     assert "Enter" in html
 
-    # JS contracts: keyboard IME guard, one-click apply, default vision, inline edit
-    assert "handleApplySingleStickerAiPreview" in js
-    assert 'applyBtn.id = "sticker-modal-ai-apply"' in js
-    assert 'applyBtn.textContent = "一键应用并保存"' in js
-    assert 'fillBtn.textContent = "填入表单微调"' in js
-    assert "ui.singleVision.checked = visionReady" in js
-    assert "stickerAiState.editedPatches" in js
-    assert "stickerAiState.editedDrafts" in js
-    assert "stickerAiState.editingIds" in js
-    assert "stickerAiState.singleOpSeq" in js
+    # JS contracts: keyboard IME guard, inline edit, pure DOM copilot
     assert "isImeComposingKeyEvent(ev)" in js
-    assert "ev.stopPropagation()" in js
-    # P1-2: abort sibling workers on fatal error & sort/re-render multi-batch followup
-    assert "abortSiblingWorkers(controller)" in js
-    # P1-3: grid cache syncs even if single modal closes mid-apply
-    apply_fn_start = js.index("async function handleApplySingleStickerAiPreview()")
-    apply_fn_end = js.index("function _renderSingleStickerAiPreview(")
-    apply_fn = js[apply_fn_start:apply_fn_end]
-    assert apply_fn.index("_applyUpdatedStickersToGrid(") < apply_fn.index(
-        "mySingleSeq !== stickerAiState.singleOpSeq"
-    )
-    assert "invalidateStickerLoads();" in apply_fn
-    assert "closeStickerModal({ force: true })" in apply_fn
-    # P2-1: any non-IME Enter in #sticker-modal-ai-input prevents form submit
-    single_key_start = js.index("if (ui.singleInput) {")
-    single_key_end = js.index("if (ui.instruction) {", single_key_start)
-    single_key_block = js[single_key_start:single_key_end]
-    assert single_key_block.index("ev.preventDefault()") < single_key_block.index(
-        "shouldSubmitOnEnterKey("
-    )
+    assert "shouldSubmitOnEnterKey(" in js
+    assert "validateStickerAiInlineDraft(" in js
+    assert "stickerCopilotState" in js
 
-    # Ensure zero innerHTML in the entire Sticker AI section
-    ai_start = js.index("/* ---------- Sticker AI Editor")
+    # Ensure zero innerHTML in the entire Sticker Copilot section
+    ai_start = js.index("/* ---------- Sticker Copilot Agent (PR #125)")
     ai_end = js.index("// === Reply Reference Library")
     assert "innerHTML" not in js[ai_start:ai_end]
-
-    # CSS classes for compact single preview, summary bar, and inline editor
-    assert ".sticker-ai-summary-bar" in css
-    assert ".sticker-ai-inline-editor" in css
-    assert ".sticker-ai-vision-hint" in css
+    assert ".sticker-copilot-panel" in css

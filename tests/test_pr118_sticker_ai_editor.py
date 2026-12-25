@@ -847,29 +847,26 @@ def test_pr118_webui_static_and_node_esm() -> None:
     js_src = webui_js.read_text(encoding="utf-8")
     html_src = webui_html.read_text(encoding="utf-8")
 
-    # Zero innerHTML in PR #118 section
-    marker = "/* ---------- Sticker AI Editor (PR #118) ---------- */"
+    # Zero innerHTML in Sticker Copilot section
+    marker = "/* ---------- Sticker Copilot Agent (PR #125) ---------- */"
     ai_section_idx = js_src.index(marker)
     assert "innerHTML" not in js_src[ai_section_idx:]
 
-    # Structural HTML assertions
+    # Structural HTML assertions (legacy modals replaced by copilot panel in PR #125)
     for dom_id in (
-        'id="sticker-ai-modal"',
         'id="btn-sticker-select-all-filtered"',
-        'id="btn-sticker-batch-ai"',
-        'id="btn-sticker-ai-all"',
-        'id="sticker-modal-ai-bar"',
-        'id="sticker-modal-ai-input"',
-        'id="sticker-modal-ai-vision"',
-        'id="sticker-modal-ai-btn"',
+        'id="btn-sticker-batch-copilot"',
+        'id="btn-sticker-copilot-toggle"',
+        'id="sticker-copilot-panel"',
+        'id="sticker-modal-quote-btn"',
     ):
         assert dom_id in html_src, f"Missing {dom_id} in webui.html"
+    assert 'id="sticker-ai-modal"' not in html_src
+    assert 'id="sticker-modal-ai-bar"' not in html_src
 
-    # Structural assertions for P1-1, P1-3, P2-3, P2-4
+    # Structural assertions for P1-1, P1-3
     assert "__stickerFilterKey" in js_src
     assert "state.stickerListLoading = false;" in js_src
-    assert "cb.disabled = busy;" in js_src
-    assert "stickerAiState.targetIds = stickerAiState.targetIds.filter(" in js_src
 
     node_bin = shutil.which("node")
     assert node_bin is not None, "node is required for WebUI ESM tests"
@@ -1104,9 +1101,9 @@ async def test_webui_ai_preview_records_model_calls_and_usage_trace(
     assert is_background_trace_id("sticker_ai:abcdef123456") is True
     assert "sticker_ai_edit" in PROTECTED_BACKGROUND_SCENES
     assert "sticker_ai_edit_vision" in PROTECTED_BACKGROUND_SCENES
-    assert resolve_usage_agent("sticker_ai_edit") == "speaker"
+    assert resolve_usage_agent("sticker_ai_edit") == "sticker_agent"
     assert is_global_usage_scene("sticker_ai_edit") is True
-    assert resolve_usage_agent("sticker_ai_edit_vision") == "vision"
+    assert resolve_usage_agent("sticker_ai_edit_vision") == "sticker_agent"
     assert is_global_usage_scene("sticker_ai_edit_vision") is True
 
     cfg_path = tmp_path / "config.json"
