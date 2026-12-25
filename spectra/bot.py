@@ -1553,11 +1553,60 @@ class SpectraBot:
                         self._gate.clear_group_runtime_state(gid)
         if self._poke_manager is not None:
             self._poke_manager._bot_name = self._config.napcat.bot_name
+        old_access_snapshot = self._config.access.model_copy(deep=True)
         for field_name in HOT_RELOAD_ACCESS_FIELDS:
             val = getattr(new_config.access, field_name)
             if isinstance(val, list):
                 val = list(val)
             setattr(self._config.access, field_name, val)
+
+        newly_disabled_groups: set[str] = set()
+        candidate_access_gids: set[str] = (
+            {
+                str(g).strip()
+                for g in self._config.access.group_blacklist
+                if str(g).strip()
+            }
+            | {
+                str(g).strip()
+                for g in old_access_snapshot.group_whitelist
+                if str(g).strip()
+            }
+            | set(self._director_queues.keys())
+            | set(self._director_states.keys())
+            | set(self._director_workers.keys())
+            | set(self._pending_group_idle_reset.keys())
+        )
+        for gid in candidate_access_gids:
+            if old_access_snapshot.is_group_allowed(
+                gid
+            ) and not self._config.access.is_group_allowed(gid):
+                newly_disabled_groups.add(gid)
+
+        if self._gate is not None:
+            if (
+                old_access_snapshot.group_mode == "blacklist"
+                and self._config.access.group_mode == "whitelist"
+            ):
+                allowed_wl = {
+                    str(g).strip()
+                    for g in self._config.access.group_whitelist
+                    if str(g).strip()
+                }
+                self._gate.clear_group_runtime_state(None, exclude_groups=allowed_wl)
+            else:
+                for gid in newly_disabled_groups:
+                    self._gate.clear_group_runtime_state(gid)
+
+        for gid in newly_disabled_groups:
+            self._director_queues.pop(gid, None)
+            self._cancel_director_wait_timer(gid, clear_held=True)
+            self._director_states.pop(gid, None)
+            self._pending_group_idle_reset.pop(gid, None)
+            worker = self._director_workers.pop(gid, None)
+            if worker is not None and not worker.done():
+                worker.cancel()
+
         self._owner_identity_cache.invalidate()
         if self._diary_manager is not None:
             self._diary_manager.invalidate_owner_identity_cache()

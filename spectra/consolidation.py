@@ -711,6 +711,10 @@ class MemoryConsolidator:
         episode: ClosedEpisode,
     ) -> ConsolidationResult:
         """Consolidate one closed episode, serialized per ``episode.session_key``."""
+        if self._config is not None and not self._config.access.is_session_allowed(
+            episode.session_key
+        ):
+            return _zero_result(episode)
         lock = self._acquire_session_lock_entry(episode.session_key)
         try:
             async with lock:
@@ -731,6 +735,17 @@ class MemoryConsolidator:
     ) -> ConsolidationResult:
         """Consolidate one archived group topic using the shared dual-call pipeline."""
         sk = str(topic.session_key).strip()
+        if self._config is not None and not self._config.access.is_session_allowed(sk):
+            return ConsolidationResult(
+                session_key=sk,
+                episode_id=int(getattr(topic, "id", 0) or 0),
+                group_profile_updated=False,
+                user_profiles_updated=0,
+                memories_added=0,
+                memories_reinforced=0,
+                memories_superseded=0,
+                jargon_upserted=0,
+            )
         gid = sk[6:] if sk.startswith("group:") else sk
         tid = int(topic.id)
         closed_at = (

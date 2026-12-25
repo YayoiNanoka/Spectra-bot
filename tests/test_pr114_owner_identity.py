@@ -102,8 +102,8 @@ def test_access_config_owner_fields_and_hot_reload_registry(tmp_path: Path) -> N
     cfg = AppConfig()
     assert cfg.access.owner_name == ""
     assert cfg.access.owner_aliases == []
-    assert HOT_RELOAD_ACCESS_FIELDS == frozenset(
-        {"owner_qq", "owner_name", "owner_aliases"}
+    assert {"owner_qq", "owner_name", "owner_aliases"}.issubset(
+        HOT_RELOAD_ACCESS_FIELDS
     )
 
     schema = AccessConfig.model_json_schema()

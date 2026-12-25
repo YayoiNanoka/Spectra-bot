@@ -225,6 +225,31 @@
                   <span class="dry-run-dot" aria-hidden="true"></span>
                   <span class="dry-run-label">本群：实盘（跟全局）</span>
                 </button>
+                <div
+                  id="chat-session-mode-control"
+                  class="session-mode-segmented hidden"
+                  role="group"
+                  aria-label="当前会话三档运行模式"
+                >
+                  <button
+                    type="button"
+                    class="session-mode-btn"
+                    data-session-mode="live"
+                    title="实盘发言（正常接收并按策略回复）"
+                  >实盘</button>
+                  <button
+                    type="button"
+                    class="session-mode-btn"
+                    data-session-mode="dry_run"
+                    title="仅观测（Dry-Run：记录落库与推理但不发往 QQ）"
+                  >仅观测</button>
+                  <button
+                    type="button"
+                    class="session-mode-btn is-danger"
+                    data-session-mode="disabled"
+                    title="彻底停用 = 不读不存不处理 0 Token"
+                  >彻底停用</button>
+                </div>
                 <span
                   id="chat-private-dry-run-hint"
                   class="chat-dry-run-hint hidden"
@@ -240,6 +265,12 @@
                   <span class="dry-run-dot" aria-hidden="true"></span>
                   <span class="dry-run-label">全局 Dry-Run：关</span>
                 </button>
+                <button
+                  id="btn-session-policy-modal"
+                  type="button"
+                  class="btn btn-secondary btn-sm"
+                  title="打开全群与私聊策略总览面板（三档开关与人格预设绑定）"
+                >群聊策略</button>
                 <button
                   id="btn-chat-profile"
                   type="button"
@@ -1513,6 +1544,42 @@
         <button id="bg-trace-modal-close" class="btn btn-secondary btn-sm" type="button" aria-label="关闭 Trace 面板">关闭</button>
       </div>
       <div id="bg-trace-modal-body" class="bg-trace-modal-body"></div>
+    </div>
+  </div>
+
+  <div id="session-policy-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="session-policy-modal-title">
+    <div class="modal-card modal-card-wide session-policy-modal-card">
+      <div class="session-policy-modal-head">
+        <div class="session-policy-modal-title-wrap">
+          <h2 id="session-policy-modal-title" class="modal-title">群聊与私聊策略总览</h2>
+          <div id="session-policy-modal-subtitle" class="session-policy-modal-subtitle"></div>
+        </div>
+        <div class="session-policy-modal-head-actions">
+          <button id="session-policy-refresh" class="btn btn-secondary btn-sm" type="button">刷新</button>
+          <button id="session-policy-close" class="btn btn-secondary btn-sm" type="button" aria-label="关闭群聊策略面板">关闭</button>
+        </div>
+      </div>
+      <div class="session-policy-toolbar">
+        <input
+          id="session-policy-search"
+          type="search"
+          class="text-input session-policy-search"
+          placeholder="搜索群名 / 群号 / 私聊昵称 / QQ 号..."
+          autocomplete="off"
+        />
+        <div id="session-policy-filter-tabs" class="view-toggle session-policy-filter-tabs" role="tablist" aria-label="策略筛选">
+          <button type="button" class="toggle-btn active" data-policy-filter="all" role="tab" aria-selected="true">全部</button>
+          <button type="button" class="toggle-btn" data-policy-filter="group" role="tab" aria-selected="false">群聊</button>
+          <button type="button" class="toggle-btn" data-policy-filter="private" role="tab" aria-selected="false">私聊</button>
+          <button type="button" class="toggle-btn" data-policy-filter="disabled" role="tab" aria-selected="false">仅已停用</button>
+        </div>
+      </div>
+      <div class="session-policy-legend">
+        <span><strong>实盘</strong>：正常收发</span>
+        <span><strong>仅观测</strong>：记录落库与推理但不发往 QQ</span>
+        <span><strong>彻底停用</strong>：不读不存不处理 0 Token</span>
+      </div>
+      <div id="session-policy-list" class="session-policy-list"></div>
     </div>
   </div>
 

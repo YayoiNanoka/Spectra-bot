@@ -7700,7 +7700,13 @@ function renderGroupDryRunToggle() {
   const btn = els.chatGroupDryRunToggle;
   const hint = els.chatPrivateDryRunHint;
   const sess = state.chatActiveSession;
+  renderChatSessionModeControl();
   if (!btn) return;
+  if (document.getElementById("chat-session-mode-control")) {
+    btn.classList.add("hidden");
+    if (hint) hint.classList.add("hidden");
+    return;
+  }
 
   if (state.chatReplayRunId) {
     btn.classList.add("hidden");
@@ -7824,21 +7830,36 @@ function renderDryRunToggles() {
 }
 
 function syncChatSessionsDryRunFlags() {
+  const dryCtx = {
+    dryRun: Boolean(state.dryRun),
+    dryRunGroups: state.dryRunGroups,
+    dryRunOverrides: state.dryRunOverrides,
+  };
   if (Array.isArray(state.chatSessions)) {
     for (const sess of state.chatSessions) {
-      const info = getSessionDryRunInfo(sess);
-      sess.is_dry_run = info.isDryRun;
-      sess.dry_run_override = info.overrideVal;
+      applyGlobalDryRunToSessionItem(sess, dryCtx);
     }
     state.chatSessionsSignature = buildChatSessionsSignature(state.chatSessions);
   }
   if (state.chatActiveSession) {
-    const activeInfo = getSessionDryRunInfo(state.chatActiveSession);
-    state.chatActiveSession.is_dry_run = activeInfo.isDryRun;
-    state.chatActiveSession.dry_run_override = activeInfo.overrideVal;
+    applyGlobalDryRunToSessionItem(state.chatActiveSession, dryCtx);
+  }
+  if (typeof sessionPolicyState !== "undefined") {
+    sessionPolicyState.globalMeta = {
+      ...(sessionPolicyState.globalMeta || {}),
+      dry_run: Boolean(state.dryRun),
+    };
+    if (Array.isArray(sessionPolicyState.sessions)) {
+      for (const item of sessionPolicyState.sessions) {
+        applyGlobalDryRunToSessionItem(item, dryCtx);
+      }
+    }
   }
   renderChatSessionList();
   renderActiveChatHeader();
+  if (typeof sessionPolicyState !== "undefined" && sessionPolicyState.open) {
+    renderSessionPolicyModal();
+  }
 }
 
 function syncDryRunState(dryRun, dryRunGroups, dryRunOverrides) {
@@ -7849,6 +7870,12 @@ function syncDryRunState(dryRun, dryRunGroups, dryRunOverrides) {
   }
   if (dryRunOverrides && typeof dryRunOverrides === "object" && !Array.isArray(dryRunOverrides)) {
     state.dryRunOverrides = normalizeDryRunOverrides(dryRunOverrides);
+  }
+  if (typeof sessionPolicyState !== "undefined") {
+    sessionPolicyState.globalMeta = {
+      ...(sessionPolicyState.globalMeta || {}),
+      dry_run: Boolean(state.dryRun),
+    };
   }
   renderDryRunToggles();
 }
@@ -11999,7 +12026,9 @@ function renderChatSessionList() {
     sub.appendChild(idSpan);
     if (sess.is_muted) sub.appendChild(makeChatBadge("已禁言", "is-muted"));
     if (!state.chatReplayRunId) {
-      if (state.dryRun && !sess.is_dry_run) {
+      if (sess.disabled || sess.mode === "disabled") {
+        sub.appendChild(makeChatBadge("已停用", "is-disabled"));
+      } else if (state.dryRun && !sess.is_dry_run) {
         sub.appendChild(makeChatBadge("实盘", "is-live"));
       } else if (sess.is_dry_run) {
         sub.appendChild(makeChatBadge("静默", "is-dryrun"));
@@ -12066,7 +12095,9 @@ function renderActiveChatHeader() {
       els.chatActiveBadges.appendChild(makeChatBadge("已禁言", "is-muted"));
     }
     if (!state.chatReplayRunId) {
-      if (state.dryRun && !sess.is_dry_run) {
+      if (sess.disabled || sess.mode === "disabled") {
+        els.chatActiveBadges.appendChild(makeChatBadge("已停用", "is-disabled"));
+      } else if (state.dryRun && !sess.is_dry_run) {
         els.chatActiveBadges.appendChild(makeChatBadge("实盘", "is-live"));
       } else if (sess.is_dry_run) {
         els.chatActiveBadges.appendChild(makeChatBadge("静默", "is-dryrun"));
@@ -12127,6 +12158,8 @@ function buildChatSessionsSignature(sessions) {
         s.last_content || "",
         s.is_muted ? "1" : "0",
         s.is_dry_run ? "1" : "0",
+        s.disabled ? "1" : "0",
+        s.mode || "",
         state.dryRun ? "1" : "0",
       ].join("|")
     )
@@ -17816,6 +17849,11 @@ function bindEvents() {
       closeMcModal();
       return;
     }
+    if (ev.key === "Escape" && sessionPolicyState.open) {
+      ev.preventDefault();
+      closeSessionPolicyModal();
+      return;
+    }
     if (ev.key === "Escape" && bgTraceState.open) {
       ev.preventDefault();
       closeBgTraceModal();
@@ -17965,6 +18003,9 @@ function observeSettingsTopbarHeight() {
 
 async function bootstrap() {
   initElements();
+  if (typeof bindSessionPolicyEvents === "function") {
+    bindSessionPolicyEvents();
+  }
   state.chatAutoRefresh = loadChatAutoRefreshPref();
   syncChatAutoRefreshButton();
   if (
@@ -18460,6 +18501,14 @@ function syncChatReplayBannerDom() {
   }
   if (els.chatGroupDryRunToggle && isReplay) {
     els.chatGroupDryRunToggle.classList.add("hidden");
+  }
+  const modeCtrl = document.getElementById("chat-session-mode-control");
+  if (modeCtrl && isReplay) {
+    modeCtrl.classList.add("hidden");
+  }
+  const policyBtn = document.getElementById("btn-session-policy-modal");
+  if (policyBtn) {
+    policyBtn.classList.toggle("hidden", isReplay);
   }
   if (els.chatPrivateDryRunHint && isReplay) {
     els.chatPrivateDryRunHint.classList.add("hidden");
@@ -19265,6 +19314,624 @@ export async function openProfileTraceModal(
     highlightSessionKey: "",
     runId,
   });
+}
+
+/* === PR #115: Session Silence Policy & Modal === */
+
+const sessionPolicyState = {
+  open: false,
+  loading: false,
+  error: "",
+  filter: "all",
+  query: "",
+  globalMeta: { dry_run: false, group_mode: "blacklist", private_mode: "blacklist" },
+  sessions: [],
+  personas: [],
+  defaultPersonaId: "",
+  pendingKeys: new Set(),
+  reqSeq: 0,
+  wired: false,
+};
+
+export function normalizeSessionPolicyMode(raw) {
+  const s = String(raw || "").trim().toLowerCase();
+  if (s === "live" || s === "dry_run" || s === "disabled") return s;
+  return "live";
+}
+
+export function applyGlobalDryRunToSessionItem(
+  sess,
+  {
+    dryRun = Boolean(state.dryRun),
+    dryRunGroups = state.dryRunGroups,
+    dryRunOverrides = state.dryRunOverrides,
+  } = {}
+) {
+  if (!sess || typeof sess !== "object") return sess;
+  const sk = getSessionKeyForChat(sess);
+  const isGroup = Boolean(
+    sess.chat_type === "group" || sess.kind === "group" || sk.startsWith("group:")
+  );
+  const gid = isGroup
+    ? String(
+        sess.group_id || sess.target_id || (sk.startsWith("group:") ? sk.slice(6) : "")
+      ).trim()
+    : "";
+  const overrides = dryRunOverrides || {};
+  const hasOverride =
+    Boolean(sk) &&
+    Object.prototype.hasOwnProperty.call(overrides, sk) &&
+    typeof overrides[sk] === "boolean";
+  const overrideVal = hasOverride ? overrides[sk] : null;
+  const groupSet = new Set(Array.isArray(dryRunGroups) ? dryRunGroups : []);
+  const legacyGroupDry = Boolean(isGroup && gid && groupSet.has(gid));
+
+  let isDryRun = false;
+  if (overrideVal !== null) {
+    isDryRun = overrideVal;
+  } else if (dryRun) {
+    isDryRun = true;
+  } else if (legacyGroupDry) {
+    isDryRun = true;
+  }
+
+  sess.is_dry_run = isDryRun;
+  sess.dry_run_override = overrideVal;
+  if (sess.disabled || sess.mode === "disabled") {
+    sess.mode = "disabled";
+    sess.disabled = true;
+  } else {
+    sess.mode = isDryRun ? "dry_run" : "live";
+    sess.disabled = false;
+  }
+  return sess;
+}
+
+export function resolveChatSessionMode(sess) {
+  if (!sess) return "live";
+  if (sess.disabled || sess.mode === "disabled") return "disabled";
+  if (state.dryRunLoaded) {
+    return getSessionDryRunInfo(sess).isDryRun ? "dry_run" : "live";
+  }
+  if (sess.mode === "dry_run" || sess.mode === "live") return sess.mode;
+  const info = getSessionDryRunInfo(sess);
+  return info.isDryRun ? "dry_run" : "live";
+}
+
+export function filterSessionPolicyItems(
+  items,
+  { filter = "all", query = "" } = {}
+) {
+  const list = Array.isArray(items) ? items : [];
+  const normFilter = String(filter || "all").trim().toLowerCase();
+  const needle = String(query || "").trim().toLowerCase();
+  return list.filter((item) => {
+    if (!item || typeof item !== "object") return false;
+    if (normFilter === "group" && item.kind !== "group") return false;
+    if (normFilter === "private" && item.kind !== "private") return false;
+    if (normFilter === "disabled" && item.mode !== "disabled") return false;
+    if (needle) {
+      const hay = [
+        item.display_name || "",
+        item.target_id || "",
+        item.session_key || "",
+        item.persona_id || "",
+      ]
+        .join(" ")
+        .toLowerCase();
+      if (!hay.includes(needle)) return false;
+    }
+    return true;
+  });
+}
+
+function _sessionPolicyEls() {
+  return {
+    modal: document.getElementById("session-policy-modal"),
+    subtitle: document.getElementById("session-policy-modal-subtitle"),
+    refresh: document.getElementById("session-policy-refresh"),
+    close: document.getElementById("session-policy-close"),
+    search: document.getElementById("session-policy-search"),
+    filterTabs: document.getElementById("session-policy-filter-tabs"),
+    list: document.getElementById("session-policy-list"),
+    topbarCtrl: document.getElementById("chat-session-mode-control"),
+    openBtn: document.getElementById("btn-session-policy-modal"),
+  };
+}
+
+function renderChatSessionModeControl() {
+  if (typeof document === "undefined") return;
+  const ctrl = document.getElementById("chat-session-mode-control");
+  if (!ctrl) return;
+  const sess = state.chatActiveSession;
+  if (state.chatReplayRunId || !sess) {
+    ctrl.classList.add("hidden");
+    return;
+  }
+  const sk = getSessionKeyForChat(sess);
+  if (!sk) {
+    ctrl.classList.add("hidden");
+    return;
+  }
+  ctrl.classList.remove("hidden");
+  const curMode = resolveChatSessionMode(sess);
+  const canDisable = sess.can_disable !== false && !sess.is_owner;
+  const busy = Boolean(state.dryRunPending || sessionPolicyState.pendingKeys.has(sk));
+  const buttons = ctrl.querySelectorAll("[data-session-mode]");
+  for (const btn of buttons) {
+    const mode = btn.getAttribute("data-session-mode");
+    const active = mode === curMode;
+    btn.classList.toggle("is-active", active);
+    btn.setAttribute("aria-pressed", String(active));
+    if (mode === "disabled" && !canDisable) {
+      btn.disabled = true;
+      btn.title = "主人或管理员账号不可彻底停用";
+    } else {
+      btn.disabled = busy;
+      if (mode === "disabled") {
+        btn.title = "彻底停用 = 不读不存不处理 0 Token";
+      } else if (mode === "dry_run") {
+        btn.title = "仅观测（Dry-Run：记录落库与推理但不发往 QQ）";
+      } else {
+        btn.title = "实盘发言（正常接收并按策略回复）";
+      }
+    }
+  }
+}
+
+async function applySessionPolicyMode(sessionKey, nextMode) {
+  const sk = String(sessionKey || "").trim();
+  const mode = normalizeSessionPolicyMode(nextMode);
+  if (!sk || sessionPolicyState.pendingKeys.has(sk)) return false;
+
+  sessionPolicyState.pendingKeys.add(sk);
+  renderChatSessionModeControl();
+  if (sessionPolicyState.open) renderSessionPolicyModal();
+
+  try {
+    const res = await apiFetch("/api/sessions/policy", {
+      method: "POST",
+      body: JSON.stringify({ session_key: sk, mode }),
+    });
+    if (res.status === 401) {
+      openAuthModal("访问令牌无效，请重新输入。");
+      return false;
+    }
+    if (!res.ok) {
+      const detail = res.data?.detail || `更新会话策略失败 (${res.status})`;
+      showToast(detail, "danger");
+      return false;
+    }
+    const data = res.data || {};
+    const finalMode = normalizeSessionPolicyMode(data.mode || mode);
+    const isDisabled = finalMode === "disabled";
+    const isDryRun = Boolean(data.is_dry_run);
+
+    if (typeof data.dry_run === "boolean") {
+      syncDryRunState(
+        data.dry_run,
+        Array.isArray(data.dry_run_groups) ? data.dry_run_groups : state.dryRunGroups,
+        data.dry_run_overrides !== undefined
+          ? data.dry_run_overrides
+          : state.dryRunOverrides
+      );
+    }
+
+    if (Array.isArray(state.chatSessions)) {
+      for (const s of state.chatSessions) {
+        if (getSessionKeyForChat(s) === sk) {
+          s.mode = finalMode;
+          s.disabled = isDisabled;
+          s.is_dry_run = isDryRun;
+          s.dry_run_override = data.dry_run_override ?? null;
+        }
+      }
+      state.chatSessionsSignature = buildChatSessionsSignature(state.chatSessions);
+    }
+    if (state.chatActiveSession && getSessionKeyForChat(state.chatActiveSession) === sk) {
+      state.chatActiveSession.mode = finalMode;
+      state.chatActiveSession.disabled = isDisabled;
+      state.chatActiveSession.is_dry_run = isDryRun;
+      state.chatActiveSession.dry_run_override = data.dry_run_override ?? null;
+    }
+    for (const item of sessionPolicyState.sessions) {
+      if (item.session_key === sk) {
+        item.mode = finalMode;
+        item.disabled = isDisabled;
+        item.dry_run_override = data.dry_run_override ?? null;
+      }
+    }
+
+    renderChatSessionList();
+    renderActiveChatHeader();
+    const labelMap = {
+      live: "实盘",
+      dry_run: "仅观测（Dry-Run）",
+      disabled: "彻底停用（0 读取 / 0 Token）",
+    };
+    showToast(
+      `已将 ${sk} 切换为「${labelMap[finalMode]}」${data.hot_reloaded ? "并热生效" : ""}`,
+      finalMode === "disabled" ? "warning" : "success"
+    );
+    return true;
+  } catch (err) {
+    showToast(
+      `切换会话策略失败：${err instanceof Error ? err.message : String(err)}`,
+      "danger"
+    );
+    return false;
+  } finally {
+    sessionPolicyState.pendingKeys.delete(sk);
+    renderChatSessionModeControl();
+    if (sessionPolicyState.open) renderSessionPolicyModal();
+  }
+}
+
+async function handleSessionPolicyPersonaChange(item, nextPersonaId, selectEl) {
+  if (!item) return;
+  const scope = item.kind === "group" ? "group" : "private";
+  const targetId = String(item.target_id || "").trim();
+  if (!targetId) return;
+  const prevPersonaId = item.persona_id || "";
+  if (selectEl) selectEl.disabled = true;
+  try {
+    let res;
+    if (!nextPersonaId) {
+      res = await apiFetch(
+        `/api/persona-bindings/${encodeURIComponent(scope)}/${encodeURIComponent(targetId)}`,
+        { method: "DELETE" }
+      );
+      if (res.status === 404) {
+        item.persona_id = null;
+        return;
+      }
+    } else {
+      res = await apiFetch("/api/persona-bindings", {
+        method: "PUT",
+        body: JSON.stringify({
+          scope,
+          target_id: targetId,
+          persona_id: nextPersonaId,
+        }),
+      });
+    }
+    if (res.status === 401) {
+      openAuthModal("访问令牌无效，请重新输入。");
+      if (selectEl) selectEl.value = prevPersonaId;
+      return;
+    }
+    if (!res.ok) {
+      showToast(res.data?.detail || `切换人格绑定失败 (${res.status})`, "danger");
+      if (selectEl) selectEl.value = prevPersonaId;
+      return;
+    }
+    item.persona_id = nextPersonaId || null;
+    showToast(
+      nextPersonaId
+        ? `已将 ${item.display_name || item.session_key} 绑定人格「${nextPersonaId}」`
+        : `已将 ${item.display_name || item.session_key} 恢复为默认人格`,
+      "success"
+    );
+  } catch (err) {
+    showToast(
+      `更新人格绑定失败：${err instanceof Error ? err.message : String(err)}`,
+      "danger"
+    );
+    if (selectEl) selectEl.value = prevPersonaId;
+  } finally {
+    if (selectEl) selectEl.disabled = false;
+  }
+}
+
+function renderSessionPolicyModal() {
+  const { modal, subtitle, filterTabs, list } = _sessionPolicyEls();
+  if (!modal || !list) return;
+  modal.classList.toggle("hidden", !sessionPolicyState.open);
+  if (!sessionPolicyState.open) return;
+
+  if (subtitle) {
+    const g = sessionPolicyState.globalMeta || {};
+    const dryText = g.dry_run ? "全局静默（Dry-Run）" : "全局实盘";
+    const grpMode = g.group_mode === "whitelist" ? "群白名单" : "群黑名单";
+    const prvMode = g.private_mode === "whitelist" ? "私聊白名单" : "私聊黑名单";
+    const total = sessionPolicyState.sessions.length;
+    const disabledCnt = sessionPolicyState.sessions.filter(
+      (s) => s.mode === "disabled"
+    ).length;
+    subtitle.textContent = `${dryText} · ${grpMode} / ${prvMode} · 共 ${total} 个会话（已停用 ${disabledCnt}）`;
+  }
+
+  if (filterTabs) {
+    for (const btn of filterTabs.querySelectorAll("[data-policy-filter]")) {
+      const f = btn.getAttribute("data-policy-filter");
+      const active = f === sessionPolicyState.filter;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-selected", String(active));
+    }
+  }
+
+  list.textContent = "";
+  if (sessionPolicyState.loading) {
+    const el = document.createElement("div");
+    el.className = "session-policy-empty";
+    el.textContent = "正在加载群聊与私聊策略...";
+    list.appendChild(el);
+    return;
+  }
+  if (sessionPolicyState.error) {
+    const el = document.createElement("div");
+    el.className = "session-policy-empty";
+    el.textContent = sessionPolicyState.error;
+    list.appendChild(el);
+    return;
+  }
+
+  const filtered = filterSessionPolicyItems(sessionPolicyState.sessions, {
+    filter: sessionPolicyState.filter,
+    query: sessionPolicyState.query,
+  });
+  if (!filtered.length) {
+    const el = document.createElement("div");
+    el.className = "session-policy-empty";
+    el.textContent = "没有匹配的群聊或私聊会话。";
+    list.appendChild(el);
+    return;
+  }
+
+  const frag = document.createDocumentFragment();
+  for (const item of filtered) {
+    const row = document.createElement("div");
+    row.className = "session-policy-row";
+    if (item.mode === "disabled") {
+      row.classList.add("is-disabled-row");
+    }
+
+    const info = document.createElement("div");
+    info.className = "session-policy-info";
+
+    const img = document.createElement("img");
+    img.className = "chat-avatar";
+    img.alt = item.display_name || item.session_key;
+    bindAvatarImgSrc(
+      img,
+      item.kind === "group" ? "group" : "user",
+      item.target_id
+    );
+
+    const meta = document.createElement("div");
+    meta.className = "session-policy-meta";
+
+    const nameRow = document.createElement("div");
+    nameRow.className = "session-policy-name-row";
+
+    const nameEl = document.createElement("span");
+    nameEl.className = "session-policy-name";
+    nameEl.textContent = item.display_name || item.session_key;
+    nameRow.appendChild(nameEl);
+
+    nameRow.appendChild(
+      makeChatBadge(
+        item.kind === "group" ? "群聊" : "私聊",
+        item.kind === "group" ? "is-group" : "is-private"
+      )
+    );
+    if (item.joined_live) {
+      nameRow.appendChild(makeChatBadge("已加群", "is-live"));
+    }
+    if (item.is_owner) {
+      nameRow.appendChild(makeChatBadge("主人", "is-dryrun"));
+    }
+    if (item.mode === "disabled") {
+      nameRow.appendChild(makeChatBadge("已停用", "is-disabled"));
+    }
+
+    const idEl = document.createElement("div");
+    idEl.className = "session-policy-id mono";
+    idEl.textContent = item.session_key;
+
+    meta.append(nameRow, idEl);
+    info.append(img, meta);
+
+    const controls = document.createElement("div");
+    controls.className = "session-policy-controls";
+
+    const seg = document.createElement("div");
+    seg.className = "session-mode-segmented";
+    seg.setAttribute("role", "group");
+    seg.setAttribute("aria-label", `${item.display_name || item.session_key} 运行模式`);
+
+    const isPending = sessionPolicyState.pendingKeys.has(item.session_key);
+    const modes = [
+      { key: "live", label: "实盘", title: "实盘发言（正常收发）" },
+      { key: "dry_run", label: "仅观测", title: "Dry-Run：落库推理不发 QQ" },
+      {
+        key: "disabled",
+        label: "彻底停用",
+        title: item.can_disable
+          ? "彻底停用 = 不读不存不处理 0 Token"
+          : "主人或管理员账号不可彻底停用",
+      },
+    ];
+    for (const m of modes) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "session-mode-btn";
+      if (m.key === "disabled") btn.classList.add("is-danger");
+      btn.setAttribute("data-session-mode", m.key);
+      btn.textContent = m.label;
+      btn.title = m.title;
+      const isActive = item.mode === m.key;
+      btn.classList.toggle("is-active", isActive);
+      btn.setAttribute("aria-pressed", String(isActive));
+      btn.disabled = isPending || (m.key === "disabled" && !item.can_disable);
+      btn.addEventListener("click", () => {
+        if (item.mode === m.key) return;
+        void applySessionPolicyMode(item.session_key, m.key);
+      });
+      seg.appendChild(btn);
+    }
+
+    const personaSel = document.createElement("select");
+    personaSel.className = "select-input session-policy-persona-select";
+    personaSel.setAttribute("aria-label", `${item.display_name || item.session_key} 人格预设`);
+
+    const defOpt = document.createElement("option");
+    defOpt.value = "";
+    defOpt.textContent = sessionPolicyState.defaultPersonaId
+      ? `默认人格 (${sessionPolicyState.defaultPersonaId})`
+      : "默认人格";
+    personaSel.appendChild(defOpt);
+
+    const knownIds = new Set();
+    for (const p of sessionPolicyState.personas) {
+      const pid = String(p.id || "").trim();
+      if (!pid || knownIds.has(pid)) continue;
+      knownIds.add(pid);
+      const opt = document.createElement("option");
+      opt.value = pid;
+      opt.textContent = p.name && p.name !== pid ? `${p.name} (${pid})` : pid;
+      personaSel.appendChild(opt);
+    }
+    if (item.persona_id && !knownIds.has(item.persona_id)) {
+      const opt = document.createElement("option");
+      opt.value = item.persona_id;
+      opt.textContent = item.persona_id;
+      personaSel.appendChild(opt);
+    }
+    personaSel.value = item.persona_id || "";
+    personaSel.addEventListener("change", () => {
+      void handleSessionPolicyPersonaChange(item, personaSel.value, personaSel);
+    });
+
+    const modelSlot = document.createElement("div");
+    modelSlot.className = "policy-model-slot";
+    modelSlot.setAttribute("data-session-key", item.session_key);
+
+    controls.append(seg, personaSel, modelSlot);
+    row.append(info, controls);
+    frag.appendChild(row);
+  }
+  list.appendChild(frag);
+}
+
+async function loadSessionPolicies() {
+  const reqSeq = ++sessionPolicyState.reqSeq;
+  sessionPolicyState.loading = true;
+  sessionPolicyState.error = "";
+  renderSessionPolicyModal();
+
+  try {
+    const [polRes, perRes] = await Promise.all([
+      apiFetch("/api/sessions/policies"),
+      apiFetch("/api/personas"),
+    ]);
+    if (reqSeq !== sessionPolicyState.reqSeq || !sessionPolicyState.open) return;
+    if (polRes.status === 401 || perRes.status === 401) {
+      closeSessionPolicyModal();
+      openAuthModal("访问令牌无效，请重新输入。");
+      return;
+    }
+    if (!polRes.ok) {
+      sessionPolicyState.error =
+        polRes.data?.detail || `加载会话策略失败 (${polRes.status})`;
+      sessionPolicyState.loading = false;
+      renderSessionPolicyModal();
+      return;
+    }
+    sessionPolicyState.globalMeta = polRes.data?.global || {
+      dry_run: Boolean(state.dryRun),
+      group_mode: "blacklist",
+      private_mode: "blacklist",
+    };
+    sessionPolicyState.sessions = Array.isArray(polRes.data?.sessions)
+      ? polRes.data.sessions
+      : [];
+    if (perRes.ok && perRes.data) {
+      sessionPolicyState.personas = Array.isArray(perRes.data.personas)
+        ? perRes.data.personas
+        : [];
+      sessionPolicyState.defaultPersonaId = String(
+        perRes.data.default_persona_id || ""
+      ).trim();
+    }
+    sessionPolicyState.loading = false;
+    renderSessionPolicyModal();
+  } catch (err) {
+    if (reqSeq !== sessionPolicyState.reqSeq || !sessionPolicyState.open) return;
+    sessionPolicyState.error = `加载会话策略失败：${err instanceof Error ? err.message : String(err)}`;
+    sessionPolicyState.loading = false;
+    renderSessionPolicyModal();
+  }
+}
+
+export function openSessionPolicyModal() {
+  if (state.chatReplayRunId) {
+    showToast("回放只读模式不支持编辑群聊策略。", "warning");
+    return;
+  }
+  bindSessionPolicyEvents();
+  sessionPolicyState.open = true;
+  renderSessionPolicyModal();
+  void loadSessionPolicies();
+}
+
+export function closeSessionPolicyModal() {
+  sessionPolicyState.open = false;
+  const { modal } = _sessionPolicyEls();
+  if (modal) modal.classList.add("hidden");
+}
+
+function bindSessionPolicyEvents() {
+  if (typeof document === "undefined" || sessionPolicyState.wired) return;
+  sessionPolicyState.wired = true;
+  const { modal, refresh, close, search, filterTabs, topbarCtrl, openBtn } =
+    _sessionPolicyEls();
+  if (openBtn) {
+    openBtn.addEventListener("click", () => {
+      openSessionPolicyModal();
+    });
+  }
+  if (topbarCtrl) {
+    topbarCtrl.addEventListener("click", (ev) => {
+      const target = ev.target instanceof Element ? ev.target : null;
+      const btn = target ? target.closest("[data-session-mode]") : null;
+      if (!btn || btn.disabled) return;
+      const nextMode = btn.getAttribute("data-session-mode");
+      const sess = state.chatActiveSession;
+      if (!nextMode || !sess) return;
+      const sk = getSessionKeyForChat(sess);
+      if (!sk || resolveChatSessionMode(sess) === nextMode) return;
+      void applySessionPolicyMode(sk, nextMode);
+    });
+  }
+  if (close) {
+    close.addEventListener("click", () => closeSessionPolicyModal());
+  }
+  if (refresh) {
+    refresh.addEventListener("click", () => void loadSessionPolicies());
+  }
+  if (modal) {
+    modal.addEventListener("click", (ev) => {
+      if (ev.target === modal) closeSessionPolicyModal();
+    });
+  }
+  if (search) {
+    search.addEventListener("input", () => {
+      sessionPolicyState.query = search.value || "";
+      renderSessionPolicyModal();
+    });
+  }
+  if (filterTabs) {
+    filterTabs.addEventListener("click", (ev) => {
+      const target = ev.target instanceof Element ? ev.target : null;
+      const btn = target ? target.closest("[data-policy-filter]") : null;
+      if (!btn) return;
+      const f = btn.getAttribute("data-policy-filter");
+      if (!f || f === sessionPolicyState.filter) return;
+      sessionPolicyState.filter = f;
+      renderSessionPolicyModal();
+    });
+  }
 }
 
 if (typeof document !== "undefined" && typeof window !== "undefined") {

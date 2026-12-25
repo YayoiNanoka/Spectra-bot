@@ -1040,6 +1040,11 @@ class DiaryManager:
             for session_key, recs in grouped.items():
                 gid = recs[0].group_id
                 uid = recs[0].user_id if gid is None else ""
+                if gid is not None:
+                    if not self._config.access.is_group_allowed(gid):
+                        continue
+                elif uid and not self._config.access.is_private_allowed(uid):
+                    continue
                 user_msgs = sum(1 for r in recs if r.role == "user")
                 bot_msgs = sum(1 for r in recs if r.role == "assistant")
                 is_owner_dm = bool(gid is None and owner_qq and uid == owner_qq)

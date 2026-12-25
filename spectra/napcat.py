@@ -38,6 +38,7 @@ _DEFAULT_INTERVAL = (1.5, 3.5)
 _DEFAULT_LOG_BASE = 2.6
 _MEMBER_CACHE_MAX_SIZE = 4096
 _MEMBER_ROBOT_CACHE_TTL_SEC = 86400.0
+_GROUP_LIST_CACHE_TTL_SEC = 60.0
 _REPLY_SUMMARY_MAX_LEN = 200
 _REPLY_LOCAL_SUMMARY_MAX_LEN = 180
 _REPLY_CACHE_DOWNLOAD_TIMEOUT_SEC = 2.0
@@ -962,6 +963,7 @@ class NapCatAdapter:
             tuple[str, str], tuple[bool | None, float]
         ] = OrderedDict()
         self._group_name_cache: OrderedDict[str, str] = OrderedDict()
+        self._group_list_cache: tuple[float, list[dict[str, str]]] | None = None
         self._user_name_cache: OrderedDict[str, str] = OrderedDict()
         self._self_muted_groups: dict[str, GroupMuteState] = {}
         self._whole_muted_groups: dict[str, GroupMuteState] = {}
@@ -1064,6 +1066,51 @@ class NapCatAdapter:
         while len(self._group_name_cache) > _MEMBER_CACHE_MAX_SIZE:
             self._group_name_cache.popitem(last=False)
         return name
+
+    async def list_groups(self) -> list[dict[str, str]]:
+        """Return joined QQ groups via OneBot ``get_group_list`` with ~60s cache."""
+        now = float(self._wall_clock())
+        if self._group_list_cache is not None:
+            cached_at, cached_items = self._group_list_cache
+            if (now - cached_at) < _GROUP_LIST_CACHE_TTL_SEC:
+                return [dict(item) for item in cached_items]
+
+        _, routing = self._build_routing(self._last_self_id)
+        try:
+            raw = await self._call_action("get_group_list", **routing)
+        except Exception:
+            logger.debug("Failed to query get_group_list", exc_info=True)
+            return []
+
+        if isinstance(raw, Mapping):
+            raw_items: Any = raw.get("data")
+        else:
+            raw_items = raw
+        if not isinstance(raw_items, list):
+            return []
+
+        seen: set[str] = set()
+        groups: list[dict[str, str]] = []
+        for entry in raw_items:
+            if not isinstance(entry, Mapping):
+                continue
+            raw_gid = entry.get("group_id")
+            if raw_gid is None or isinstance(raw_gid, bool):
+                continue
+            gid = str(raw_gid).strip()
+            if not gid or gid == "0" or gid in seen:
+                continue
+            seen.add(gid)
+            gname = str(entry.get("group_name") or "").strip()
+            groups.append({"group_id": gid, "group_name": gname})
+            if gname:
+                self._group_name_cache[gid] = gname
+                self._group_name_cache.move_to_end(gid)
+                while len(self._group_name_cache) > _MEMBER_CACHE_MAX_SIZE:
+                    self._group_name_cache.popitem(last=False)
+
+        self._group_list_cache = (now, groups)
+        return [dict(item) for item in groups]
 
     async def get_user_nickname(self, user_id: str) -> str | None:
         """Return cached or live QQ nickname via ``get_stranger_info``."""
@@ -2160,14 +2207,14 @@ class NapCatAdapter:
             gid_str = str(raw_group_id).strip()
             group_id = None if gid_str in ("", "0") else gid_str
 
-        self._notify_self_connected(self_id)
-
         if not self._config.access.is_allowed(
             group_id=group_id,
             user_id=user_id,
             self_id=self_id,
         ):
             return None
+
+        self._notify_self_connected(self_id)
 
         raw_time = event.get("time")
         try:
@@ -2301,6 +2348,8 @@ class NapCatAdapter:
             return None
         group_id = str(raw_group_id).strip()
         if not group_id or group_id == "0":
+            return None
+        if not self._config.access.is_group_allowed(group_id):
             return None
 
         raw_self_id = event.get("self_id")

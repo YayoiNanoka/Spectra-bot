@@ -6034,3 +6034,226 @@ body.is-chat-resizing {
     align-items: flex-start;
   }
 }
+
+/* === PR #115: Session Silence Policy & Modal === */
+
+.chat-mini-badge.is-disabled {
+  background: var(--danger-soft, rgba(220, 38, 38, 0.14));
+  color: var(--danger, #dc2626);
+  border: 1px solid rgba(220, 38, 38, 0.28);
+}
+
+.session-mode-segmented {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-subtle, rgba(128, 128, 128, 0.08));
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.session-mode-btn {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.2;
+  padding: 4px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease;
+  white-space: nowrap;
+}
+
+.session-mode-btn:hover:not(:disabled) {
+  color: var(--text);
+  background: var(--bg-hover, rgba(128, 128, 128, 0.12));
+}
+
+.session-mode-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.session-mode-btn.is-active[data-session-mode="live"] {
+  background: rgba(16, 185, 129, 0.18);
+  color: var(--success, #059669);
+  font-weight: 600;
+}
+
+.session-mode-btn.is-active[data-session-mode="dry_run"] {
+  background: rgba(245, 158, 11, 0.2);
+  color: var(--warning, #d97706);
+  font-weight: 600;
+}
+
+.session-mode-btn.is-active[data-session-mode="disabled"] {
+  background: var(--danger-soft, rgba(220, 38, 38, 0.18));
+  color: var(--danger, #dc2626);
+  font-weight: 600;
+}
+
+.session-policy-modal-card {
+  width: min(920px, 94vw);
+  max-height: 86vh;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.session-policy-modal-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.session-policy-modal-title-wrap {
+  min-width: 0;
+}
+
+.session-policy-modal-subtitle {
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.session-policy-modal-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.session-policy-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.session-policy-search {
+  flex: 1 1 240px;
+  min-width: 180px;
+}
+
+.session-policy-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  font-size: 12px;
+  color: var(--text-muted);
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: var(--bg-subtle, rgba(128, 128, 128, 0.06));
+}
+
+.session-policy-list {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-right: 2px;
+  min-height: 200px;
+}
+
+.session-policy-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg-panel, transparent);
+}
+
+.session-policy-row.is-disabled-row {
+  opacity: 0.85;
+  border-color: rgba(220, 38, 38, 0.25);
+}
+
+.session-policy-info {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.session-policy-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.session-policy-name-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.session-policy-name {
+  font-weight: 600;
+  font-size: 13px;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 240px;
+}
+
+.session-policy-id {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.session-policy-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.session-policy-persona-select {
+  min-width: 136px;
+  max-width: 190px;
+  font-size: 12px;
+  padding: 4px 8px;
+}
+
+.policy-model-slot:empty {
+  display: none;
+}
+
+.session-policy-empty {
+  padding: 32px 12px;
+  text-align: center;
+  color: var(--text-muted);
+  font-size: 13px;
+}
+
+@media (max-width: 720px) {
+  .session-policy-modal-card {
+    width: 96vw;
+    max-height: 90vh;
+  }
+
+  .session-policy-row {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .session-policy-controls {
+    justify-content: space-between;
+  }
+}

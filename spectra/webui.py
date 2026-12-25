@@ -5395,6 +5395,21 @@ def create_webui_app(
     def _json_err(status: int, error: str, detail: str) -> tuple[Response, int]:
         return jsonify({"error": error, "detail": detail}), status
 
+    def _compute_session_policy_mode(cfg: AppConfig, session_key: str) -> str:
+        raw = str(session_key or "").strip()
+        if not raw or ":" not in raw:
+            return "live"
+        if not cfg.access.is_session_allowed(raw):
+            return "disabled"
+        kind, tid = raw.split(":", 1)
+        kind = kind.strip().lower()
+        tid = tid.strip()
+        gid = tid if kind == "group" else None
+        uid = tid if kind == "private" else None
+        if cfg.napcat.is_dry_run(gid, user_id=uid, session_key=raw):
+            return "dry_run"
+        return "live"
+
     @app.get("/api/chats")
     async def _get_chats() -> Response | tuple[Response, int]:
         if (denied := _check_auth()) is not None:
@@ -5469,6 +5484,33 @@ def create_webui_app(
             gid = sess.get("group_id")
             uid = sess.get("user_id")
             skey = sess.get("session_key")
+            skey_str = str(skey or "")
+            is_disabled = (
+                False
+                if replay_handle is not None
+                else (not cfg.access.is_session_allowed(skey_str))
+            )
+            policy_mode = (
+                "live"
+                if replay_handle is not None
+                else _compute_session_policy_mode(cfg, skey_str)
+            )
+            is_owner_dm = (
+                False
+                if replay_handle is not None
+                else (not gid and cfg.access.is_owner(str(uid or "")))
+            )
+            can_disable = (
+                False
+                if replay_handle is not None
+                else (
+                    bool(gid)
+                    or (
+                        not cfg.access.is_owner(str(uid or ""))
+                        and not cfg.access.is_admin(str(uid or ""))
+                    )
+                )
+            )
             item = {
                 **sess,
                 "display_name": display_name,
@@ -5487,8 +5529,12 @@ def create_webui_app(
                 "dry_run_override": (
                     None
                     if replay_handle is not None
-                    else cfg.napcat.dry_run_overrides.get(str(skey or ""))
+                    else cfg.napcat.dry_run_overrides.get(skey_str)
                 ),
+                "mode": policy_mode,
+                "disabled": is_disabled,
+                "is_owner": is_owner_dm,
+                "can_disable": can_disable,
             }
             if needle:
                 hay = " ".join(
@@ -6974,6 +7020,354 @@ def create_webui_app(
             jsonify(
                 {
                     "ok": True,
+                    "dry_run": bool(cfg.napcat.dry_run),
+                    "dry_run_groups": list(cfg.napcat.dry_run_groups),
+                    "dry_run_overrides": dict(cfg.napcat.dry_run_overrides),
+                    "hot_reloaded": hot_reloaded,
+                    "restart_required": False,
+                }
+            ),
+            200,
+        )
+
+    @app.get("/api/sessions/policies")
+    async def _get_sessions_policies() -> Response | tuple[Response, int]:
+        denied = _check_auth()
+        if denied is not None:
+            return denied
+        cfg = await asyncio.to_thread(_load_standalone_app_config, resolved_config_path)
+        bot_name = cfg.napcat.bot_name.strip() or "Spectra"
+
+        async def _fetch_live_groups() -> list[dict[str, str]]:
+            if adapter is None:
+                return []
+            fn = getattr(adapter, "list_groups", None)
+            if not callable(fn):
+                return []
+            try:
+                res = fn()
+                if inspect.isawaitable(res):
+                    res = await asyncio.wait_for(res, timeout=5.0)
+            except Exception:
+                return []
+            if not isinstance(res, list):
+                return []
+            cleaned: list[dict[str, str]] = []
+            for item in res:
+                if not isinstance(item, Mapping):
+                    continue
+                gid = str(item.get("group_id") or "").strip()
+                if not gid or gid == "0":
+                    continue
+                cleaned.append(
+                    {
+                        "group_id": gid,
+                        "group_name": str(item.get("group_name") or "").strip(),
+                    }
+                )
+            return cleaned
+
+        async def _fetch_chat_sessions() -> list[dict[str, Any]]:
+            try:
+                msg_store = await _get_message_store()
+                return await msg_store.list_chat_sessions(
+                    chat_type="all", q="", limit=500
+                )
+            except Exception:
+                return []
+
+        async def _fetch_persona_bindings() -> list[Any]:
+            try:
+                p_store = await _get_persona_store()
+                return await p_store.list_bindings()
+            except Exception:
+                return []
+
+        live_groups, chat_sessions, persona_bindings = await asyncio.gather(
+            _fetch_live_groups(),
+            _fetch_chat_sessions(),
+            _fetch_persona_bindings(),
+        )
+
+        entries: dict[str, dict[str, Any]] = {}
+
+        def _ensure_entry(raw_sk: str) -> dict[str, Any] | None:
+            try:
+                sk = normalize_dry_run_session_key(raw_sk)
+            except ValueError:
+                return None
+            existing = entries.get(sk)
+            if existing is not None:
+                return existing
+            kind, tid = sk.split(":", 1)
+            entry = {
+                "session_key": sk,
+                "kind": kind,
+                "target_id": tid,
+                "display_name": "",
+                "joined_live": False,
+                "persona_id": None,
+                "last_created_at": 0,
+                "message_count": 0,
+                "last_sender_name": "",
+            }
+            entries[sk] = entry
+            return entry
+
+        for grp in live_groups:
+            entry = _ensure_entry(f"group:{grp['group_id']}")
+            if entry is not None:
+                entry["joined_live"] = True
+                if grp["group_name"]:
+                    entry["display_name"] = grp["group_name"]
+
+        for sess in chat_sessions:
+            raw_sk = str(sess.get("session_key") or "").strip()
+            entry = _ensure_entry(raw_sk)
+            if entry is None:
+                continue
+            entry["message_count"] = int(sess.get("message_count") or 0)
+            entry["last_created_at"] = int(sess.get("last_created_at") or 0)
+            last_sender = str(sess.get("last_sender_name") or "").strip()
+            if last_sender and last_sender != bot_name:
+                entry["last_sender_name"] = last_sender
+
+        for binding in persona_bindings:
+            raw_sk = str(getattr(binding, "session_key", "") or "").strip()
+            entry = _ensure_entry(raw_sk)
+            if entry is not None:
+                pid = str(getattr(binding, "persona_id", "") or "").strip()
+                if pid:
+                    entry["persona_id"] = pid
+
+        for gid in (
+            *cfg.access.group_blacklist,
+            *cfg.access.group_whitelist,
+            *cfg.napcat.dry_run_groups,
+        ):
+            cleaned = str(gid or "").strip()
+            if cleaned:
+                _ensure_entry(f"group:{cleaned}")
+
+        for uid in (
+            *cfg.access.private_blacklist,
+            *cfg.access.private_whitelist,
+        ):
+            cleaned = str(uid or "").strip()
+            if cleaned:
+                _ensure_entry(f"private:{cleaned}")
+
+        owner_qq = cfg.access.owner_qq.strip()
+        if owner_qq:
+            _ensure_entry(f"private:{owner_qq}")
+
+        for raw_sk in cfg.napcat.dry_run_overrides:
+            _ensure_entry(raw_sk)
+
+        group_name_cache = (
+            getattr(adapter, "_group_name_cache", None) if adapter is not None else None
+        )
+        user_name_cache = (
+            getattr(adapter, "_user_name_cache", None) if adapter is not None else None
+        )
+
+        sessions_out: list[dict[str, Any]] = []
+        for sk, entry in entries.items():
+            kind = entry["kind"]
+            tid = entry["target_id"]
+            display_name = entry["display_name"]
+            if not display_name:
+                if kind == "group":
+                    cached = (
+                        group_name_cache.get(tid)
+                        if isinstance(group_name_cache, Mapping)
+                        else None
+                    )
+                    display_name = (
+                        str(cached).strip()
+                        if isinstance(cached, str) and cached.strip()
+                        else f"群 {tid}"
+                    )
+                else:
+                    cached = (
+                        user_name_cache.get(tid)
+                        if isinstance(user_name_cache, Mapping)
+                        else None
+                    )
+                    if isinstance(cached, str) and cached.strip():
+                        display_name = cached.strip()
+                    elif entry["last_sender_name"]:
+                        display_name = entry["last_sender_name"]
+                    elif cfg.access.is_owner(tid) and cfg.access.owner_name.strip():
+                        display_name = cfg.access.owner_name.strip()
+                    else:
+                        display_name = tid
+
+            mode = _compute_session_policy_mode(cfg, sk)
+            is_owner_dm = kind == "private" and cfg.access.is_owner(tid)
+            can_disable = (kind == "group") or (
+                not is_owner_dm and not cfg.access.is_admin(tid)
+            )
+            sessions_out.append(
+                {
+                    "session_key": sk,
+                    "kind": kind,
+                    "target_id": tid,
+                    "display_name": display_name,
+                    "mode": mode,
+                    "disabled": mode == "disabled",
+                    "dry_run_override": cfg.napcat.dry_run_overrides.get(sk),
+                    "persona_id": entry["persona_id"],
+                    "is_owner": is_owner_dm,
+                    "can_disable": can_disable,
+                    "joined_live": bool(entry["joined_live"]),
+                    "message_count": int(entry["message_count"]),
+                    "last_created_at": int(entry["last_created_at"]),
+                }
+            )
+
+        sessions_out.sort(
+            key=lambda item: (
+                0 if item["kind"] == "group" else 1,
+                0 if item["joined_live"] else 1,
+                -int(item["last_created_at"]),
+                item["target_id"],
+            )
+        )
+
+        return (
+            jsonify(
+                {
+                    "ok": True,
+                    "global": {
+                        "dry_run": bool(cfg.napcat.dry_run),
+                        "group_mode": cfg.access.group_mode,
+                        "private_mode": cfg.access.private_mode,
+                    },
+                    "sessions": sessions_out,
+                }
+            ),
+            200,
+        )
+
+    @app.post("/api/sessions/policy")
+    async def _post_session_policy() -> Response | tuple[Response, int]:
+        nonlocal runtime_baseline_cfg
+        for guard in (_check_same_origin(), _check_auth()):
+            if guard is not None:
+                return guard
+        payload, err_resp, err_status = await _parse_json_object()
+        if err_resp is not None or payload is None:
+            assert err_resp is not None
+            return err_resp, err_status
+
+        raw_sk = payload.get("session_key")
+        if not isinstance(raw_sk, str):
+            return _json_err(
+                400,
+                "Invalid Request",
+                "session_key 必须为 group:<群号> 或 private:<QQ号> 格式字符串。",
+            )
+        try:
+            sk = normalize_dry_run_session_key(raw_sk)
+        except ValueError as exc:
+            return _json_err(400, "Invalid Request", str(exc))
+
+        raw_mode = payload.get("mode")
+        if not isinstance(raw_mode, str) or raw_mode.strip() not in {
+            "live",
+            "dry_run",
+            "disabled",
+        }:
+            return _json_err(
+                400,
+                "Invalid Request",
+                "mode 仅支持 live、dry_run 或 disabled。",
+            )
+        mode = raw_mode.strip()
+        kind, tid = sk.split(":", 1)
+
+        async with write_lock:
+            try:
+                cfg = await asyncio.to_thread(load_config, resolved_config_path)
+                if mode == "disabled":
+                    if kind == "private" and cfg.access.is_owner(tid):
+                        return _json_err(
+                            422,
+                            "Unprocessable Entity",
+                            "主人账号不可彻底停用。",
+                        )
+                    if kind == "private" and cfg.access.is_admin(tid):
+                        return _json_err(
+                            422,
+                            "Unprocessable Entity",
+                            "管理员账号受访问控制豁免，不可彻底停用。",
+                        )
+                    try:
+                        cfg.access.set_session_disabled(sk, True)
+                    except ValueError as exc:
+                        return _json_err(422, "Unprocessable Entity", str(exc))
+                else:
+                    cfg.access.set_session_disabled(sk, False)
+                    overrides = dict(cfg.napcat.dry_run_overrides)
+                    if mode == "dry_run":
+                        if cfg.napcat.dry_run:
+                            overrides.pop(sk, None)
+                        else:
+                            overrides[sk] = True
+                    else:
+                        if not cfg.napcat.dry_run:
+                            overrides.pop(sk, None)
+                        else:
+                            overrides[sk] = False
+                        if kind == "group":
+                            cfg.napcat.dry_run_groups = [
+                                str(g).strip()
+                                for g in cfg.napcat.dry_run_groups
+                                if str(g).strip() and str(g).strip() != tid
+                            ]
+                    cfg.napcat.dry_run_overrides = overrides
+
+                await asyncio.to_thread(save_config, cfg, resolved_config_path)
+            except (ValidationError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                return _json_err(
+                    422,
+                    "Config Invalid",
+                    f"当前配置文件无效，无法更新会话策略：{exc}",
+                )
+            except OSError as exc:
+                return _json_err(500, "Write Error", f"无法保存配置文件：{exc}")
+
+            hot_reloaded = False
+            if on_config_saved is not None:
+                try:
+                    await on_config_saved(cfg)
+                except Exception:
+                    logger.warning(
+                        "Failed to hot-reload session policy configuration.",
+                        exc_info=True,
+                    )
+                else:
+                    if runtime_baseline_cfg is not None:
+                        runtime_baseline_cfg = _apply_hot_fields_to_baseline(
+                            runtime_baseline_cfg, cfg
+                        )
+                    hot_reloaded = True
+
+        final_mode = _compute_session_policy_mode(cfg, sk)
+        gid = tid if kind == "group" else None
+        uid = tid if kind == "private" else None
+        return (
+            jsonify(
+                {
+                    "ok": True,
+                    "session_key": sk,
+                    "mode": final_mode,
+                    "disabled": final_mode == "disabled",
+                    "is_dry_run": bool(
+                        cfg.napcat.is_dry_run(gid, user_id=uid, session_key=sk)
+                    ),
+                    "dry_run_override": cfg.napcat.dry_run_overrides.get(sk),
                     "dry_run": bool(cfg.napcat.dry_run),
                     "dry_run_groups": list(cfg.napcat.dry_run_groups),
                     "dry_run_overrides": dict(cfg.napcat.dry_run_overrides),

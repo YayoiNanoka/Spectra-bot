@@ -651,6 +651,86 @@ class AccessConfig(BaseModel):
             return gid not in self.group_blacklist
         return gid in self.group_whitelist
 
+    def is_private_allowed(self, user_id: str) -> bool:
+        """Return whether ``user_id`` passes the private whitelist/blacklist policy."""
+        uid = str(user_id).strip()
+        if not uid or uid in self.ignored_users:
+            return False
+        if self.is_admin(uid):
+            return True
+        if self.private_mode == "blacklist":
+            return uid not in self.private_blacklist
+        return uid in self.private_whitelist
+
+    def is_session_allowed(self, session_key: str) -> bool:
+        """Return whether a ``group:<gid>`` or ``private:<uid>`` session is allowed."""
+        raw = str(session_key or "").strip()
+        if ":" not in raw:
+            return False
+        kind, target = raw.split(":", 1)
+        kind = kind.strip().lower()
+        target = target.strip()
+        if not target:
+            return False
+        if kind == "group":
+            return self.is_group_allowed(target)
+        if kind == "private":
+            return self.is_private_allowed(target)
+        return False
+
+    def set_session_disabled(self, session_key: str, disabled: bool) -> None:
+        """Mutate blacklist/whitelist in-place to disable or re-enable a session."""
+        norm = normalize_dry_run_session_key(session_key)
+        kind, target = norm.split(":", 1)
+
+        def _dedupe(items: Sequence[str]) -> list[str]:
+            seen: set[str] = set()
+            out: list[str] = []
+            for item in items:
+                cleaned = str(item).strip()
+                if cleaned and cleaned not in seen:
+                    seen.add(cleaned)
+                    out.append(cleaned)
+            return out
+
+        if kind == "group":
+            if self.group_mode == "blacklist":
+                bl = _dedupe(self.group_blacklist)
+                if disabled:
+                    if target not in bl:
+                        bl.append(target)
+                else:
+                    bl = [g for g in bl if g != target]
+                self.group_blacklist = bl
+            else:
+                wl = _dedupe(self.group_whitelist)
+                if disabled:
+                    wl = [g for g in wl if g != target]
+                else:
+                    if target not in wl:
+                        wl.append(target)
+                self.group_whitelist = wl
+            return
+
+        if disabled and self.is_owner(target):
+            raise ValueError("主人账号不可彻底停用")
+        if self.private_mode == "blacklist":
+            pbl = _dedupe(self.private_blacklist)
+            if disabled:
+                if target not in pbl:
+                    pbl.append(target)
+            else:
+                pbl = [u for u in pbl if u != target]
+            self.private_blacklist = pbl
+        else:
+            pwl = _dedupe(self.private_whitelist)
+            if disabled:
+                pwl = [u for u in pwl if u != target]
+            else:
+                if target not in pwl:
+                    pwl.append(target)
+            self.private_whitelist = pwl
+
     def is_allowed(
         self,
         *,
@@ -4401,7 +4481,19 @@ HOT_RELOAD_NAPCAT_FIELDS: frozenset[str] = frozenset(
     }
 )
 HOT_RELOAD_ACCESS_FIELDS: frozenset[str] = frozenset(
-    {"owner_qq", "owner_name", "owner_aliases"}
+    {
+        "owner_qq",
+        "owner_name",
+        "owner_aliases",
+        "admin_users",
+        "ignored_users",
+        "group_mode",
+        "group_blacklist",
+        "group_whitelist",
+        "private_mode",
+        "private_blacklist",
+        "private_whitelist",
+    }
 )
 HOT_RELOAD_AFFINITY_FIELDS: frozenset[str] = frozenset(
     {"enabled", "estranged_avoid_direct_prob"}

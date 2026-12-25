@@ -308,6 +308,8 @@ class ProfileSynthesisManager:
             daily_applied: dict[str, int] = {}
             ge = gu = gs = bu = pe = pu = ps = oc = 0
             for gid in await self._mem.list_groups_with_unconsumed_observations():
+                if not self._cfg.access.is_group_allowed(gid):
+                    continue
                 ge += 1
                 ok, nb, no = await self._synth_group(
                     gid, force, now_ts, daily_applied=daily_applied
@@ -321,6 +323,8 @@ class ProfileSynthesisManager:
             for (
                 uid
             ) in await self._mem.list_private_users_with_unconsumed_observations():  # noqa: E501
+                if not self._cfg.access.is_private_allowed(uid):
+                    continue
                 pe += 1
                 ok, no = await self._synth_private(
                     uid, force, now_ts, daily_applied=daily_applied
