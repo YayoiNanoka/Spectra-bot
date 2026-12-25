@@ -3007,6 +3007,10 @@ class NapCatAdapter:
             )
             group_info = None
         if isinstance(group_info, Mapping):
+            has_whole_field = any(
+                k in group_info and group_info.get(k) is not None
+                for k in ("group_all_shut", "whole_ban", "shutup_time_whole")
+            )
             if self._whole_muted_groups.get(gid) is prev_whole:
                 now = self._wall_clock()
                 if _is_group_info_whole_banned(group_info):
@@ -3022,7 +3026,7 @@ class NapCatAdapter:
                     await self._persist_group_mute(whole_state)
                     if self._whole_muted_groups.get(gid) is None:
                         await self._delete_group_mute(gid, "whole")
-                elif prev_whole is not None:
+                elif has_whole_field and prev_whole is not None:
                     self._whole_muted_groups.pop(gid, None)
                     await self._delete_group_mute(gid, "whole")
 
@@ -3724,6 +3728,7 @@ class NapCatAdapter:
                 logger.warning("Proactive mute sync list_groups failed: %s", exc)
                 groups = []
             if groups:
+                self._mute_sync_due = False
                 target_gids = [
                     gid
                     for item in groups
@@ -3733,7 +3738,6 @@ class NapCatAdapter:
                     and self._config.access.is_session_allowed(f"group:{gid}")
                 ]
                 await self._sync_groups_bounded(target_gids)
-                self._mute_sync_due = False
                 self._last_mute_recheck_ts = float(self._wall_clock())
                 return
 

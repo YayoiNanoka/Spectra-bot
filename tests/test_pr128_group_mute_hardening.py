@@ -924,3 +924,95 @@ async def test_webui_group_mute_apis_and_guards(tmp_path: Path) -> None:
         assert r503_rec.status_code == 503
         r503_del = await client_no_adapter.delete("/api/groups/10001/mute")
         assert r503_del.status_code == 503
+
+
+# P1-1 regression: missing/empty whole-ban fields in get_group_info preserve whole mute
+async def test_sync_group_mute_preserves_whole_when_group_info_lacks_mute_fields(
+    store: MessageStore,
+) -> None:
+    clock = _FakeClock(1_700_000_000.0)
+    adapter, _rec, _ = _make_adapter(
+        store,
+        wall_clock=clock,
+        action_responses={
+            "get_group_member_info": {"role": "member", "shut_up_timestamp": 0},
+            "get_group_info": {},
+        },
+    )
+    adapter._last_self_id = "99999"
+    existing_whole = GroupMuteState(
+        group_id="10001",
+        kind="whole",
+        muted_until=None,
+        muted_at=clock.now,
+        source="event",
+    )
+    adapter._whole_muted_groups["10001"] = existing_whole
+
+    # Empty dict {} -> treated as unknown, preserves existing whole mute
+    res_empty = await adapter.sync_group_mute(
+        "10001", self_id="99999", on_send_failure=False
+    )
+    assert res_empty is existing_whole
+    assert adapter.is_group_muted("10001") is True
+
+    # Standard OneBot group_info without whole-ban fields -> preserves existing whole
+    adapter.bot.call_action._responses["get_group_info"] = {  # type: ignore[attr-defined]
+        "group_id": 10001,
+        "group_name": "测试群",
+        "member_count": 10,
+    }
+    res_no_fields = await adapter.sync_group_mute(
+        "10001", self_id="99999", on_send_failure=False
+    )
+    assert res_no_fields is existing_whole
+    assert adapter.is_group_muted("10001") is True
+
+    # Explicit group_all_shut=0 -> clears whole mute
+    adapter.bot.call_action._responses["get_group_info"] = {  # type: ignore[attr-defined]
+        "group_id": 10001,
+        "group_all_shut": 0,
+    }
+    res_cleared = await adapter.sync_group_mute(
+        "10001", self_id="99999", on_send_failure=False
+    )
+    assert res_cleared is None
+    assert adapter.is_group_muted("10001") is False
+
+
+# P1-2 regression: mark_mute_sync_due() during bounded probe is not swallowed
+async def test_run_mute_sync_tick_does_not_swallow_mid_probe_sync_due(
+    store: MessageStore,
+) -> None:
+    clock = _FakeClock(1_700_000_000.0)
+    entered_probe = asyncio.Event()
+    release_probe = asyncio.Event()
+
+    async def slow_member_info(_params: dict[str, Any]) -> dict[str, Any]:
+        entered_probe.set()
+        await release_probe.wait()
+        return {"role": "member", "shut_up_timestamp": 0}
+
+    adapter, _rec, _ = _make_adapter(
+        store,
+        wall_clock=clock,
+        action_responses={
+            "get_group_list": [{"group_id": 10001, "group_name": "群A"}],
+            "get_group_member_info": slow_member_info,
+            "get_group_info": {"group_all_shut": 0},
+        },
+    )
+    adapter._last_self_id = "99999"
+    adapter._bot._wsr_api_clients = {"99999": object()}  # type: ignore[attr-defined]
+    adapter.mark_mute_sync_due()
+
+    tick_task = asyncio.create_task(adapter.run_mute_sync_tick())
+    await entered_probe.wait()
+    # Flag was already cleared before bounded probe, so a hot-reload / reconnect
+    # occurring mid-probe sets it back to True and survives after tick finishes.
+    assert adapter._mute_sync_due is False
+    adapter.mark_mute_sync_due()
+    release_probe.set()
+    await tick_task
+
+    assert adapter._mute_sync_due is True
