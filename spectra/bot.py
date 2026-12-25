@@ -6214,7 +6214,6 @@ class SpectraBot:
             or self._message_store is None
             or not batch
             or not self._config.stickers.enabled
-            or not self._config.stickers.auto_collect_popular_enabled
         ):
             return
         gid = str(group_id or "").strip()

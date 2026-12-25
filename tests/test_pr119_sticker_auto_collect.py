@@ -420,7 +420,7 @@ async def test_track2_popular_consensus_jev_and_reject_cache(tmp_path: Path) -> 
         assert not o1.ok and o1.status == "observed"
         assert len(fake_jev.calls) == 0
 
-        # Second distinct speaker triggers 1 pure-text Jev call with trace_id.
+        # Second distinct speaker (seen=2 < min_count=3): still observed under AND rule.
         o2 = await collector.observe_inbound_sticker(
             group_id="g200",
             speaker_id="u2",
@@ -430,12 +430,26 @@ async def test_track2_popular_consensus_jev_and_reject_cache(tmp_path: Path) -> 
             caption="流泪猫猫头",
             now=now_ts + 5,
         )
-        assert o2.ok and o2.sticker is not None
-        assert o2.sticker.source == "auto_popular"
-        assert o2.sticker.scope == "global"
-        assert o2.sticker.enabled is True
+        assert not o2.ok and o2.status == "observed"
+        assert len(fake_jev.calls) == 0
+
+        # Third sighting (2 speakers AND 3 sightings) triggers 1 pure-text Jev call.
+        o3 = await collector.observe_inbound_sticker(
+            group_id="g200",
+            speaker_id="u1",
+            sha256=sha_ok,
+            kind="sticker",
+            category="sticker",
+            caption="流泪猫猫头",
+            now=now_ts + 8,
+        )
+        assert o3.ok and o3.sticker is not None
+        assert o3.sticker.source == "auto_popular"
+        assert o3.sticker.scope == "global"
+        assert o3.sticker.enabled is True
         assert len(fake_jev.calls) == 1
         assert fake_jev.calls[0]["speaker_count"] == 2
+        assert fake_jev.calls[0]["seen_count"] == 3
         assert fake_jev.calls[0]["persona_style"] == "毒舌猫娘"
         assert fake_jev.trace_ids[0] == f"sticker_collect:g200:{sha_ok[:8]}"
         assert fake_jev.session_keys[0] == "group:g200"
@@ -451,9 +465,18 @@ async def test_track2_popular_consensus_jev_and_reject_cache(tmp_path: Path) -> 
             caption="无聊截图",
             now=now_ts + 10,
         )
-        o_rej = await collector.observe_inbound_sticker(
+        await collector.observe_inbound_sticker(
             group_id="g200",
             speaker_id="u2",
+            sha256=sha_rej,
+            kind="sticker",
+            category="sticker",
+            caption="无聊截图",
+            now=now_ts + 12,
+        )
+        o_rej = await collector.observe_inbound_sticker(
+            group_id="g200",
+            speaker_id="u1",
             sha256=sha_rej,
             kind="sticker",
             category="sticker",
@@ -503,8 +526,11 @@ async def test_track2_popular_consensus_jev_and_reject_cache(tmp_path: Path) -> 
         await collector_nojev.observe_inbound_sticker(
             group_id="g200", speaker_id="u1", sha256=sha_nojev, kind="sticker"
         )
-        o_nojev = await collector_nojev.observe_inbound_sticker(
+        await collector_nojev.observe_inbound_sticker(
             group_id="g200", speaker_id="u2", sha256=sha_nojev, kind="sticker"
+        )
+        o_nojev = await collector_nojev.observe_inbound_sticker(
+            group_id="g200", speaker_id="u1", sha256=sha_nojev, kind="sticker"
         )
         assert not o_nojev.ok and o_nojev.status == "jev_unavailable"
         await store.close()

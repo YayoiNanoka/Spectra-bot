@@ -2550,15 +2550,189 @@ details.nested-collapsible[open] > .nested-summary .collapse-chevron {
   flex-wrap: wrap;
 }
 
+.sticker-foot-stats {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
 .sticker-use-count {
   font-size: 11.5px;
   color: var(--text-subtle);
+}
+
+.sticker-group-heat {
+  font-size: 11px;
+  color: var(--accent);
 }
 
 .sticker-actions {
   display: flex;
   align-items: center;
   gap: 6px;
+}
+
+.sticker-subtabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px;
+  border-radius: 10px;
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  margin-bottom: 12px;
+}
+
+.sticker-subtab {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 13px;
+  font-weight: 500;
+  padding: 6px 14px;
+  border-radius: 7px;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+
+.sticker-subtab:hover {
+  color: var(--text);
+}
+
+.sticker-subtab.is-active {
+  background: var(--bg-card);
+  color: var(--accent);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
+}
+
+.sticker-hot-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+
+.sticker-hot-group-select {
+  min-width: 140px;
+  max-width: 220px;
+}
+
+.sticker-hot-sort-select {
+  min-width: 124px;
+}
+
+.sticker-hot-status-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.sticker-hot-pill {
+  appearance: none;
+  border: 1px solid var(--border);
+  background: var(--bg-input);
+  color: var(--text-muted);
+  font-size: 12px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.sticker-hot-pill:hover {
+  color: var(--text);
+  border-color: var(--accent);
+}
+
+.sticker-hot-pill.is-active {
+  background: var(--accent-soft, rgba(99, 102, 241, 0.14));
+  color: var(--accent);
+  border-color: var(--accent);
+  font-weight: 600;
+}
+
+.sticker-hot-banner {
+  padding: 8px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-input);
+  color: var(--text-muted);
+  font-size: 12.5px;
+  margin-bottom: 12px;
+}
+
+.sticker-hot-placeholder {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  width: 100%;
+  height: 100%;
+  padding: 8px;
+  text-align: center;
+  color: var(--text-subtle);
+  font-size: 12px;
+}
+
+.sticker-hot-metrics {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: var(--text);
+}
+
+.sticker-hot-metric-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  font-size: 11.5px;
+  font-weight: 500;
+}
+
+.sticker-hot-time {
+  font-size: 11px;
+  color: var(--text-subtle);
+  margin-left: auto;
+}
+
+.sticker-hot-groups {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.sticker-hot-status-badge {
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+}
+
+.sticker-hot-status-badge.is-collected {
+  background: rgba(34, 197, 94, 0.14);
+  color: #16a34a;
+  border: 1px solid rgba(34, 197, 94, 0.35);
+}
+
+.sticker-hot-status-badge.is-rejected {
+  background: rgba(239, 68, 68, 0.12);
+  color: #dc2626;
+  border: 1px solid rgba(239, 68, 68, 0.35);
+}
+
+.sticker-card.is-highlight {
+  outline: 2px solid var(--accent);
+  box-shadow: 0 0 0 4px rgba(99, 102, 241, 0.18);
+  transition: box-shadow 0.3s ease;
 }
 
 .sticker-modal-card {

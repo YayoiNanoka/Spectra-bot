@@ -3579,8 +3579,8 @@ class StickerConfig(BaseModel):
         default=True,
         title="启用群聊高频共识自动收藏",
         description=(
-            "开启后，群聊中多人或多次重复出现的表情包将在触发门槛后"
-            "由 Jev 轻量审核并自动收藏。"
+            "开启后，群聊中同时满足「不同发言人数」与「总出现次数」门槛的表情包"
+            "将由 Jev 轻量审核并自动收藏；关闭时仍继续统计群聊热门榜。"
         ),
     )
     auto_collect_popular_min_speakers: int = Field(
@@ -3588,14 +3588,14 @@ class StickerConfig(BaseModel):
         ge=1,
         le=50,
         title="高频收藏不同发言人门槛",
-        description="同一张表情在群内被至少多少位不同群友发送后触发收藏审核（≥1）。",
+        description="同一张表情需至少被多少位不同群友发送（≥1，需同时满足总出现次数门槛）。",
     )
     auto_collect_popular_min_count: int = Field(
         default=3,
         ge=1,
         le=100,
         title="高频收藏总出现次数门槛",
-        description="同一张表情在群内累计出现至少多少次后触发收藏审核（≥1）。",
+        description="同一张表情需累计出现至少多少次（≥1，需同时满足不同发言人门槛）。",
     )
     auto_collect_allow_meme: bool = Field(
         default=False,

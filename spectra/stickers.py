@@ -125,6 +125,12 @@ _MIGRATIONS: tuple[str, ...] = (
             AND l.created_at = CAST(s.created_at AS REAL)
       );
     """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_sticker_obs_sha256
+        ON sticker_observations(sha256);
+    CREATE INDEX IF NOT EXISTS idx_sticker_obs_last_seen
+        ON sticker_observations(last_seen_at);
+    """,
 )
 
 _IMAGE_EXTS = frozenset({".gif", ".png", ".jpg", ".jpeg", ".webp"})
@@ -164,6 +170,20 @@ _PREVIEW_STATIC_QUALITY = 78
 _PREVIEW_PASSTHROUGH_MAX_BYTES = 40 * 1024
 _PREVIEW_PASSTHROUGH_MAX_SIDE = 400
 _SAFE_SHA256_RE = re.compile(r"^[0-9a-fA-F]{8,128}$")
+_STRICT_SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_OBS_GC_INTERVAL_SECONDS = 6 * 3600
+_OBS_RETENTION_SECONDS = 30 * 86400
+_OBS_SPEAKER_CAP = 64
+
+
+def normalize_identity_sha256(identity_sha256: str | None) -> str | None:
+    """Return normalized lowercase 64-hex SHA-256 if valid, else ``None``."""
+    raw = str(identity_sha256 or "").strip()
+    if raw and _STRICT_SHA256_RE.fullmatch(raw):
+        return raw.lower()
+    return None
+
+
 _PREVIEW_LOCKS_GUARD = threading.Lock()
 _PREVIEW_LOCKS: dict[str, threading.Lock] = {}
 _SELECT_COLS_LEGACY = (
@@ -962,6 +982,10 @@ class StickerStore:
         self._prewarm_task: asyncio.Task[int] | None = None
         self._has_pinned_col: bool | None = None
         self._has_auto_collect_log_table: bool | None = None
+        self._has_observations_table: bool | None = None
+        self._has_rejected_table: bool | None = None
+        self._has_image_cache_table: bool | None = None
+        self._last_obs_gc_ts: float = 0.0
 
     async def close(self) -> None:
         """Cancel and await any running background sticker tasks."""
@@ -1224,6 +1248,8 @@ class StickerStore:
         await self._db.migrate("stickers", _MIGRATIONS)
         self._has_pinned_col = True
         self._has_auto_collect_log_table = True
+        self._has_observations_table = True
+        self._has_rejected_table = True
 
     def _resolve_timezone(self) -> ZoneInfo:
         if self._timezone_getter is not None:
@@ -1245,6 +1271,45 @@ class StickerStore:
             except Exception:
                 self._has_auto_collect_log_table = False
         return bool(self._has_auto_collect_log_table)
+
+    async def _has_sticker_observations(self) -> bool:
+        """Return whether ``sticker_observations`` exists (read-only safe)."""
+        if self._has_observations_table is None:
+            try:
+                row = await self._db.fetchone(
+                    "SELECT 1 FROM sqlite_master "
+                    "WHERE type = 'table' AND name = 'sticker_observations' LIMIT 1"
+                )
+                self._has_observations_table = row is not None
+            except Exception:
+                self._has_observations_table = False
+        return bool(self._has_observations_table)
+
+    async def _has_sticker_rejected(self) -> bool:
+        """Return whether ``sticker_rejected`` exists (read-only safe)."""
+        if self._has_rejected_table is None:
+            try:
+                row = await self._db.fetchone(
+                    "SELECT 1 FROM sqlite_master "
+                    "WHERE type = 'table' AND name = 'sticker_rejected' LIMIT 1"
+                )
+                self._has_rejected_table = row is not None
+            except Exception:
+                self._has_rejected_table = False
+        return bool(self._has_rejected_table)
+
+    async def _has_image_cache(self) -> bool:
+        """Return whether ``image_cache`` exists (read-only safe)."""
+        if self._has_image_cache_table is None:
+            try:
+                row = await self._db.fetchone(
+                    "SELECT 1 FROM sqlite_master "
+                    "WHERE type = 'table' AND name = 'image_cache' LIMIT 1"
+                )
+                self._has_image_cache_table = row is not None
+            except Exception:
+                self._has_image_cache_table = False
+        return bool(self._has_image_cache_table)
 
     async def count_auto_collected_today(self, *, now: float | None = None) -> int:
         """Count auto-collected stickers logged in the current local calendar day.
@@ -1306,6 +1371,26 @@ class StickerStore:
         row = await self._db.fetchone(
             f"SELECT {cols} FROM stickers WHERE id = ?", (int(sticker_id),)
         )
+        return _row_to_record(row) if row is not None else None
+
+    async def get_sticker_by_sha256(
+        self, sha256: str, *, scope: str | None = None
+    ) -> StickerRecord | None:
+        """Fetch a sticker by ``sha256`` (optionally restricted to ``scope``)."""
+        digest = normalize_identity_sha256(sha256)
+        if digest is None:
+            return None
+        cols = await self._select_cols()
+        if scope and scope.strip():
+            row = await self._db.fetchone(
+                f"SELECT {cols} FROM stickers WHERE sha256 = ? AND scope = ? LIMIT 1",
+                (digest, scope.strip()),
+            )
+        else:
+            row = await self._db.fetchone(
+                f"SELECT {cols} FROM stickers WHERE sha256 = ? ORDER BY id ASC LIMIT 1",
+                (digest,),
+            )
         return _row_to_record(row) if row is not None else None
 
     async def list_stickers(
@@ -1403,6 +1488,7 @@ class StickerStore:
         now: int | None = None,
         group_id: str | None = None,
         daily_limit: int | None = None,
+        identity_sha256: str | None = None,
     ) -> tuple[StickerRecord | None, str]:
         """Ingest image bytes with SHA-256 + static dHash dedup, VLM, and embedding."""
         if not raw_bytes:
@@ -1420,7 +1506,10 @@ class StickerStore:
             if used_today >= eff_daily_limit:
                 return None, "daily_limit_reached"
 
-        digest = hashlib.sha256(raw_bytes).hexdigest()
+        digest = (
+            normalize_identity_sha256(identity_sha256)
+            or hashlib.sha256(raw_bytes).hexdigest()
+        )
         if await self._db.fetchone(
             "SELECT 1 FROM stickers WHERE sha256 = ? AND scope = ?", (digest, scope)
         ):
@@ -2098,6 +2187,25 @@ class StickerStore:
             return True
         return False
 
+    async def _maybe_gc_observations(self, now_ts: float) -> int:
+        """Lazily prune observations older than 30 days (at most once / 6h)."""
+        if getattr(self._db, "read_only", False):
+            return 0
+        if (
+            self._last_obs_gc_ts > 0.0
+            and (now_ts - self._last_obs_gc_ts) < _OBS_GC_INTERVAL_SECONDS
+        ):
+            return 0
+        if not await self._has_sticker_observations():
+            return 0
+        self._last_obs_gc_ts = now_ts
+        cutoff = int(now_ts) - _OBS_RETENTION_SECONDS
+        res = await self._db.execute(
+            "DELETE FROM sticker_observations WHERE last_seen_at < ?",
+            (cutoff,),
+        )
+        return int(res.rowcount or 0)
+
     async def record_sticker_observation(
         self,
         group_id: str,
@@ -2112,7 +2220,8 @@ class StickerStore:
         uid = str(speaker_id or "").strip()
         if not gid or not digest or not uid:
             return 0, 0, False
-        ts = int(now if now is not None else self._time_fn())
+        ts_f = float(now if now is not None else self._time_fn())
+        ts = int(ts_f)
         async with self._db.transaction() as tx:
             row = await tx.fetchone(
                 "SELECT speakers_json, seen_count, promoted_at "
@@ -2132,7 +2241,7 @@ class StickerStore:
                 )
             else:
                 speakers = list(_parse_str_tuple(row["speakers_json"]))
-                if uid not in speakers and len(speakers) < 64:
+                if uid not in speakers and len(speakers) < _OBS_SPEAKER_CAP:
                     speakers.append(uid)
                 seen_count = int(row["seen_count"] or 0) + 1
                 promoted = row["promoted_at"] is not None
@@ -2142,26 +2251,381 @@ class StickerStore:
                     "WHERE group_id = ? AND sha256 = ?",
                     (_dumps_list(speakers), seen_count, ts, gid, digest),
                 )
+        await self._maybe_gc_observations(ts_f)
         return len(speakers), seen_count, promoted
+
+    async def get_observation_stats(
+        self,
+        sha256: str,
+        *,
+        group_id: str | None = None,
+    ) -> tuple[int, int, bool]:
+        """Return ``(speaker_count, seen_count, promoted)`` for a sticker hash.
+
+        When ``group_id`` is ``None`` (global scope), aggregates across all
+        groups using an independent ``json_each`` subquery so ``SUM(seen_count)``
+        is never multiplied by speaker fan-out.
+        """
+        digest = (sha256 or "").strip().lower()
+        if not digest or not await self._has_sticker_observations():
+            return 0, 0, False
+        gid = str(group_id or "").strip() if group_id is not None else ""
+        if gid:
+            row = await self._db.fetchone(
+                "SELECT speakers_json, seen_count, promoted_at "
+                "FROM sticker_observations WHERE group_id = ? AND sha256 = ?",
+                (gid, digest),
+            )
+            if row is None:
+                return 0, 0, False
+            speakers = _parse_str_tuple(row["speakers_json"])
+            return (
+                len(speakers),
+                int(row["seen_count"] or 0),
+                row["promoted_at"] is not None,
+            )
+
+        row = await self._db.fetchone(
+            """
+            SELECT
+                COALESCE(SUM(seen_count), 0) AS total_seen,
+                MAX(
+                    CASE WHEN promoted_at IS NOT NULL THEN 1 ELSE 0 END
+                ) AS any_promoted,
+                (
+                    SELECT COUNT(DISTINCT je.value)
+                    FROM sticker_observations o2, json_each(o2.speakers_json) AS je
+                    WHERE o2.sha256 = ?
+                ) AS distinct_speakers
+            FROM sticker_observations
+            WHERE sha256 = ?
+            """,
+            (digest, digest),
+        )
+        if row is None:
+            return 0, 0, False
+        return (
+            int(row["distinct_speakers"] or 0),
+            int(row["total_seen"] or 0),
+            bool(row["any_promoted"]),
+        )
 
     async def mark_observation_promoted(
         self,
-        group_id: str,
+        group_id: str | None,
         sha256: str,
         *,
         now: int | None = None,
     ) -> None:
-        """Mark a group sticker observation as already evaluated/promoted."""
-        gid = str(group_id or "").strip()
+        """Mark sticker observation(s) as already evaluated/promoted.
+
+        If ``group_id`` is ``None``, marks all group rows for ``sha256``.
+        """
         digest = (sha256 or "").strip().lower()
-        if not gid or not digest:
+        if not digest or not await self._has_sticker_observations():
             return
         ts = int(now if now is not None else self._time_fn())
+        if group_id is None:
+            await self._db.execute(
+                "UPDATE sticker_observations SET promoted_at = ? WHERE sha256 = ?",
+                (ts, digest),
+            )
+            return
+        gid = str(group_id or "").strip()
+        if not gid:
+            return
         await self._db.execute(
             "UPDATE sticker_observations SET promoted_at = ? "
             "WHERE group_id = ? AND sha256 = ?",
             (ts, gid, digest),
         )
+
+    async def mark_observation_promoted_all(
+        self,
+        sha256: str,
+        *,
+        now: int | None = None,
+    ) -> None:
+        """Mark all group observation rows for ``sha256`` as promoted."""
+        await self.mark_observation_promoted(None, sha256, now=now)
+
+    async def get_observation_counts_for_shas(
+        self, shas: Sequence[str]
+    ) -> dict[str, dict[str, int]]:
+        """Batch-fetch group observation metrics for ``shas`` (zero N+1)."""
+        if not shas or not await self._has_sticker_observations():
+            return {}
+        unique_shas = list(
+            dict.fromkeys(
+                norm for s in shas if (norm := normalize_identity_sha256(s)) is not None
+            )
+        )
+        if not unique_shas:
+            return {}
+        result: dict[str, dict[str, int]] = {}
+        chunk_size = 400
+        for idx in range(0, len(unique_shas), chunk_size):
+            chunk = unique_shas[idx : idx + chunk_size]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = await self._db.fetchall(
+                f"""
+                SELECT
+                    o.sha256 AS sha256,
+                    COALESCE(SUM(o.seen_count), 0) AS seen_count,
+                    COUNT(*) AS group_count,
+                    COALESCE(MAX(o.last_seen_at), 0) AS last_seen_at,
+                    (
+                        SELECT COUNT(DISTINCT je.value)
+                        FROM sticker_observations o2, json_each(o2.speakers_json) AS je
+                        WHERE o2.sha256 = o.sha256
+                    ) AS speaker_count
+                FROM sticker_observations o
+                WHERE o.sha256 IN ({placeholders})
+                GROUP BY o.sha256
+                """,
+                tuple(chunk),
+            )
+            for r in rows:
+                sha = str(r["sha256"] or "").lower()
+                if not sha:
+                    continue
+                result[sha] = {
+                    "seen_count": int(r["seen_count"] or 0),
+                    "speaker_count": int(r["speaker_count"] or 0),
+                    "group_count": int(r["group_count"] or 0),
+                    "last_seen_at": int(r["last_seen_at"] or 0),
+                }
+        return result
+
+    async def count_hot_observations(self) -> int:
+        """Return count of distinct observed sticker hashes (read-only safe)."""
+        if not await self._has_sticker_observations():
+            return 0
+        row = await self._db.fetchone(
+            "SELECT COUNT(DISTINCT sha256) AS cnt FROM sticker_observations"
+        )
+        return int(row["cnt"] or 0) if row is not None else 0
+
+    async def list_hot_observations(
+        self,
+        *,
+        group_id: str | None = None,
+        status: str = "all",
+        sort: str = "seen",
+        limit: int = 100,
+        now: int | None = None,
+    ) -> tuple[list[dict[str, Any]], int, list[str]]:
+        """Aggregate hot group sticker observations with real-time status.
+
+        Read-only safe: returns ``([], 0, [])`` on legacy replay DBs lacking
+        ``sticker_observations``.
+        """
+        if not await self._has_sticker_observations():
+            return [], 0, []
+
+        gid = str(group_id or "").strip() if group_id is not None else ""
+        status_norm = str(status or "all").strip().lower()
+        if status_norm not in {"all", "observing", "collected", "rejected"}:
+            status_norm = "all"
+        sort_norm = str(sort or "seen").strip().lower()
+        if sort_norm not in {"seen", "speakers", "recent"}:
+            sort_norm = "seen"
+        eff_limit = max(1, min(500, int(limit)))
+        now_ts = int(now if now is not None else self._time_fn())
+
+        has_rejected = await self._has_sticker_rejected()
+        has_img_cache = await self._has_image_cache()
+
+        group_rows = await self._db.fetchall(
+            "SELECT DISTINCT group_id FROM sticker_observations ORDER BY group_id ASC"
+        )
+        available_groups = [
+            str(r["group_id"]) for r in group_rows if str(r["group_id"] or "").strip()
+        ]
+
+        params: list[Any] = []
+        if gid:
+            speaker_subquery = (
+                "(SELECT COUNT(DISTINCT je.value) "
+                "FROM sticker_observations o2, json_each(o2.speakers_json) AS je "
+                "WHERE o2.sha256 = o.sha256 AND o2.group_id = ?)"
+            )
+            params.append(gid)
+            agg_where = "WHERE o.group_id = ?"
+            params.append(gid)
+        else:
+            speaker_subquery = (
+                "(SELECT COUNT(DISTINCT je.value) "
+                "FROM sticker_observations o2, json_each(o2.speakers_json) AS je "
+                "WHERE o2.sha256 = o.sha256)"
+            )
+            agg_where = ""
+
+        if has_rejected:
+            rej_join = (
+                "LEFT JOIN sticker_rejected rj "
+                "ON rj.sha256 = agg.sha256 "
+                "AND (rj.expires_at = 0 OR rj.expires_at > ?)"
+            )
+            params.append(now_ts)
+            rej_cols = "rj.reason AS reject_reason, rj.expires_at AS reject_expires_at"
+            status_expr = (
+                "CASE "
+                "WHEN st.sticker_id IS NOT NULL THEN 'collected' "
+                "WHEN rj.sha256 IS NOT NULL THEN 'rejected' "
+                "ELSE 'observing' "
+                "END"
+            )
+        else:
+            rej_join = ""
+            rej_cols = "'' AS reject_reason, 0 AS reject_expires_at"
+            status_expr = (
+                "CASE "
+                "WHEN st.sticker_id IS NOT NULL THEN 'collected' "
+                "ELSE 'observing' "
+                "END"
+            )
+
+        if has_img_cache:
+            ic_join = "LEFT JOIN image_cache ic ON ic.sha256 = agg.sha256"
+            ic_cols = (
+                "COALESCE(ic.caption, '') AS caption, "
+                "COALESCE(ic.ocr_text, '') AS ocr_text, "
+                "COALESCE(ic.category, '') AS category"
+            )
+        else:
+            ic_join = ""
+            ic_cols = "'' AS caption, '' AS ocr_text, '' AS category"
+
+        outer_where = ""
+        if status_norm != "all":
+            outer_where = "WHERE status = ?"
+            params.append(status_norm)
+
+        if sort_norm == "speakers":
+            order_by = "speaker_count DESC, seen_count DESC, last_seen_at DESC"
+        elif sort_norm == "recent":
+            order_by = "last_seen_at DESC, seen_count DESC, speaker_count DESC"
+        else:
+            order_by = "seen_count DESC, speaker_count DESC, last_seen_at DESC"
+
+        params.append(eff_limit)
+
+        sql = f"""
+            WITH agg AS (
+                SELECT
+                    o.sha256 AS sha256,
+                    COALESCE(SUM(o.seen_count), 0) AS seen_count,
+                    COUNT(*) AS group_count,
+                    COALESCE(MIN(o.first_seen_at), 0) AS first_seen_at,
+                    COALESCE(MAX(o.last_seen_at), 0) AS last_seen_at,
+                    MAX(o.promoted_at) AS promoted_at,
+                    COALESCE(
+                        MAX(json_array_length(o.speakers_json)), 0
+                    ) AS max_group_speakers,
+                    {speaker_subquery} AS speaker_count,
+                    json_group_array(
+                        json_object(
+                            'group_id', o.group_id,
+                            'seen_count', o.seen_count,
+                            'speaker_count', json_array_length(o.speakers_json),
+                            'last_seen_at', o.last_seen_at
+                        )
+                    ) AS groups_json
+                FROM sticker_observations o
+                {agg_where}
+                GROUP BY o.sha256
+            ),
+            joined AS (
+                SELECT
+                    agg.sha256,
+                    agg.seen_count,
+                    agg.group_count,
+                    agg.first_seen_at,
+                    agg.last_seen_at,
+                    agg.promoted_at,
+                    agg.max_group_speakers,
+                    agg.speaker_count,
+                    agg.groups_json,
+                    st.sticker_id AS sticker_id,
+                    st.sticker_enabled AS sticker_enabled,
+                    {rej_cols},
+                    {ic_cols},
+                    {status_expr} AS status
+                FROM agg
+                LEFT JOIN (
+                    SELECT
+                        sha256,
+                        MIN(id) AS sticker_id,
+                        MAX(enabled) AS sticker_enabled
+                    FROM stickers
+                    GROUP BY sha256
+                ) st ON st.sha256 = agg.sha256
+                {rej_join}
+                {ic_join}
+            )
+            SELECT
+                *,
+                COUNT(*) OVER() AS total_matched
+            FROM joined
+            {outer_where}
+            ORDER BY {order_by}
+            LIMIT ?
+        """
+        rows = await self._db.fetchall(sql, tuple(params))
+        total_count = int(rows[0]["total_matched"] or 0) if rows else 0
+        items: list[dict[str, Any]] = []
+        for r in rows:
+            raw_groups: list[dict[str, Any]] = []
+            try:
+                parsed_g = json.loads(str(r["groups_json"] or "[]"))
+                if isinstance(parsed_g, list):
+                    for g in parsed_g:
+                        if (
+                            isinstance(g, Mapping)
+                            and str(g.get("group_id") or "").strip()
+                        ):
+                            raw_groups.append(
+                                {
+                                    "group_id": str(g["group_id"]).strip(),
+                                    "seen_count": int(g.get("seen_count") or 0),
+                                    "speaker_count": int(g.get("speaker_count") or 0),
+                                    "last_seen_at": int(g.get("last_seen_at") or 0),
+                                }
+                            )
+            except json.JSONDecodeError:
+                raw_groups = []
+            raw_groups.sort(
+                key=lambda x: (-x["seen_count"], -x["last_seen_at"], x["group_id"])
+            )
+            sticker_id = int(r["sticker_id"]) if r["sticker_id"] is not None else None
+            items.append(
+                {
+                    "sha256": str(r["sha256"] or "").lower(),
+                    "seen_count": int(r["seen_count"] or 0),
+                    "speaker_count": int(r["speaker_count"] or 0),
+                    "speaker_capped": int(r["max_group_speakers"] or 0)
+                    >= _OBS_SPEAKER_CAP,
+                    "group_count": int(r["group_count"] or 0),
+                    "groups": raw_groups,
+                    "first_seen_at": int(r["first_seen_at"] or 0),
+                    "last_seen_at": int(r["last_seen_at"] or 0),
+                    "promoted_at": int(r["promoted_at"])
+                    if r["promoted_at"] is not None
+                    else None,
+                    "status": str(r["status"] or "observing"),
+                    "sticker_id": sticker_id,
+                    "sticker_enabled": bool(r["sticker_enabled"])
+                    if sticker_id is not None
+                    else None,
+                    "reject_reason": str(r["reject_reason"] or ""),
+                    "reject_expires_at": int(r["reject_expires_at"] or 0),
+                    "caption": str(r["caption"] or "").strip(),
+                    "ocr_text": str(r["ocr_text"] or "").strip(),
+                    "category": str(r["category"] or "").strip().lower(),
+                }
+            )
+        return items, total_count, available_groups
 
     async def evict_auto_stickers_if_needed(
         self,

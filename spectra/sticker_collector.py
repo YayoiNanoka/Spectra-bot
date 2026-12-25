@@ -13,6 +13,7 @@ import hashlib
 import io
 import json
 import logging
+import os
 import re
 import time
 from collections.abc import Awaitable, Callable, Mapping
@@ -34,6 +35,7 @@ from spectra.stickers import (
     StickerRecord,
     StickerStore,
     _compute_dhash64,
+    normalize_identity_sha256,
 )
 from spectra.vision import find_cached_media_file
 
@@ -235,12 +237,16 @@ class StickerCollector:
         *,
         scope: str,
         now_ts: int,
+        identity_sha256: str | None = None,
     ) -> tuple[str | None, str, str]:
         """Run Gates 2 & 3 on raw bytes. Returns ``(error_status, sha256, dhash)``."""
         max_bytes = max(1, int(self.config.auto_collect_max_bytes))
         if not raw_bytes or len(raw_bytes) > max_bytes:
             return "rejected_size", "", ""
-        digest = hashlib.sha256(raw_bytes).hexdigest()
+        digest = (
+            normalize_identity_sha256(identity_sha256)
+            or hashlib.sha256(raw_bytes).hexdigest()
+        )
         try:
             _mime, is_anim, width, height, dhash = await asyncio.to_thread(
                 _inspect_candidate_image_sync, raw_bytes
@@ -304,6 +310,7 @@ class StickerCollector:
         ocr_text: str = "",
         hint: str = "",
         now: int | None = None,
+        identity_sha256: str | None = None,
     ) -> StickerCollectOutcome:
         """Validate all four guardrails and ingest bytes into ``StickerStore``."""
         ok_cat, cat_err = self._check_category_gate(kind=kind, category=category)
@@ -330,7 +337,10 @@ class StickerCollector:
 
         scope = self._resolve_scope(group_id)
         err, digest, dhash = await self._validate_bytes_and_dedup(
-            raw_bytes, scope=scope, now_ts=now_ts
+            raw_bytes,
+            scope=scope,
+            now_ts=now_ts,
+            identity_sha256=identity_sha256,
         )
         if err is not None:
             return StickerCollectOutcome(
@@ -356,6 +366,7 @@ class StickerCollector:
             now=now_ts,
             group_id=group_id,
             daily_limit=daily_limit,
+            identity_sha256=digest,
         )
         if status == "daily_limit_reached":
             used_now = await self._store.count_auto_collected_today(now=float(now_ts))
@@ -577,10 +588,19 @@ class StickerCollector:
                 ocr_text=ocr_text,
                 hint=reason,
                 now=now_ts,
+                identity_sha256=sha,
             )
         if outcome.ok:
             self._mark_cooldown("tool", scope_key, now_f)
         return outcome
+
+    def _touch_cached_media_sync(self, sha256: str) -> None:
+        cached = find_cached_media_file(self._media_cache_dir, sha256)
+        if cached is not None:
+            try:
+                os.utime(cached[0], None)
+            except OSError:
+                pass
 
     async def observe_inbound_sticker(
         self,
@@ -596,7 +616,7 @@ class StickerCollector:
     ) -> StickerCollectOutcome:
         """Track 2: Observe an inbound group sticker and promote on social consensus."""
         cfg = self.config
-        if not cfg.enabled or not cfg.auto_collect_popular_enabled:
+        if not cfg.enabled:
             return StickerCollectOutcome(ok=False, status="disabled")
         gid = str(group_id or "").strip()
         uid = str(speaker_id or "").strip()
@@ -610,23 +630,63 @@ class StickerCollector:
 
         now_f = float(now if now is not None else self._time_fn())
         now_ts = int(now_f)
-        speakers_cnt, seen_cnt, promoted = await self._store.record_sticker_observation(
-            gid, digest, uid, now=now_ts
-        )
-        if promoted:
+        (
+            local_speakers,
+            local_seen,
+            local_promoted,
+        ) = await self._store.record_sticker_observation(gid, digest, uid, now=now_ts)
+        if self._media_cache_dir is not None:
+            await asyncio.to_thread(self._touch_cached_media_sync, digest)
+
+        if not cfg.auto_collect_popular_enabled:
+            return StickerCollectOutcome(
+                ok=False, status="popular_disabled", sha256=digest
+            )
+
+        if local_promoted:
             return StickerCollectOutcome(
                 ok=False, status="already_promoted", sha256=digest
             )
 
+        is_global_scope = cfg.auto_collect_scope == "global"
+        if is_global_scope:
+            (
+                speakers_cnt,
+                seen_cnt,
+                global_promoted,
+            ) = await self._store.get_observation_stats(digest, group_id=None)
+        else:
+            speakers_cnt, seen_cnt, global_promoted = (
+                local_speakers,
+                local_seen,
+                local_promoted,
+            )
+
         min_speakers = max(1, int(cfg.auto_collect_popular_min_speakers))
         min_count = max(1, int(cfg.auto_collect_popular_min_count))
-        if speakers_cnt < min_speakers and seen_cnt < min_count:
+        if speakers_cnt < min_speakers or seen_cnt < min_count:
             return StickerCollectOutcome(ok=False, status="observed", sha256=digest)
 
         if digest in self._inflight_shas:
             return StickerCollectOutcome(ok=False, status="inflight", sha256=digest)
         self._inflight_shas.add(digest)
         try:
+            scope = self._resolve_scope(gid)
+            if await self._store.is_rejected_candidate(digest, now=now_ts):
+                return StickerCollectOutcome(
+                    ok=False, status="rejected_blacklisted", sha256=digest
+                )
+            if await self._store.has_sticker_candidate(digest, scope=scope):
+                await self._store.mark_observation_promoted(gid, digest, now=now_ts)
+                return StickerCollectOutcome(
+                    ok=False, status="duplicate", sha256=digest
+                )
+            if global_promoted:
+                await self._store.mark_observation_promoted(gid, digest, now=now_ts)
+                return StickerCollectOutcome(
+                    ok=False, status="already_promoted", sha256=digest
+                )
+
             reached, used, limit = await self._check_daily_limit(now_f)
             if reached:
                 logger.info(
@@ -640,17 +700,6 @@ class StickerCollector:
                 return self._build_daily_limit_outcome(used, limit, sha256=digest)
             if self._check_cooldown("popular", f"group:{gid}", now_f):
                 return StickerCollectOutcome(ok=False, status="cooldown", sha256=digest)
-
-            scope = self._resolve_scope(gid)
-            if await self._store.is_rejected_candidate(digest, now=now_ts):
-                return StickerCollectOutcome(
-                    ok=False, status="rejected_blacklisted", sha256=digest
-                )
-            if await self._store.has_sticker_candidate(digest, scope=scope):
-                await self._store.mark_observation_promoted(gid, digest, now=now_ts)
-                return StickerCollectOutcome(
-                    ok=False, status="duplicate", sha256=digest
-                )
 
             cached = await asyncio.to_thread(
                 find_cached_media_file, self._media_cache_dir, digest
@@ -667,7 +716,10 @@ class StickerCollector:
                 )
 
             pre_err, actual_sha, dhash = await self._validate_bytes_and_dedup(
-                raw_bytes, scope=scope, now_ts=now_ts
+                raw_bytes,
+                scope=scope,
+                now_ts=now_ts,
+                identity_sha256=digest,
             )
             if pre_err is not None:
                 if pre_err == "duplicate":
@@ -733,9 +785,13 @@ class StickerCollector:
                     caption=eff_cap,
                     ocr_text=eff_ocr,
                     now=now_ts,
+                    identity_sha256=digest,
                 )
             if outcome.status != "daily_limit_reached":
-                await self._store.mark_observation_promoted(gid, digest, now=now_ts)
+                if is_global_scope:
+                    await self._store.mark_observation_promoted_all(digest, now=now_ts)
+                else:
+                    await self._store.mark_observation_promoted(gid, digest, now=now_ts)
             if outcome.ok:
                 self._mark_cooldown("popular", f"group:{gid}", now_f)
             return outcome

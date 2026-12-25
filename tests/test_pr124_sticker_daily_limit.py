@@ -294,7 +294,7 @@ async def test_shared_daily_limit_zero_cost_precheck_and_midnight_reset(
         assert captioner.calls == 1
         assert embedder.calls == 1
 
-        # 2) Track 2 collects sticker #1 (2/2)
+        # 2) Track 2 collects sticker #1 (2/2) under AND rule (2 speakers & 3 sightings)
         o2a = await collector.observe_inbound_sticker(
             group_id="10001", speaker_id="u1", sha256=shas[1], kind="sticker"
         )
@@ -302,8 +302,12 @@ async def test_shared_daily_limit_zero_cost_precheck_and_midnight_reset(
         o2b = await collector.observe_inbound_sticker(
             group_id="10001", speaker_id="u2", sha256=shas[1], kind="sticker"
         )
-        assert o2b.ok is True
-        assert o2b.sticker is not None and o2b.sticker.source == "auto_popular"
+        assert o2b.status == "observed"
+        o2c = await collector.observe_inbound_sticker(
+            group_id="10001", speaker_id="u1", sha256=shas[1], kind="sticker"
+        )
+        assert o2c.ok is True
+        assert o2c.sticker is not None and o2c.sticker.source == "auto_popular"
         assert await store.count_auto_collected_today() == 2
         assert jev.calls == 1
         assert captioner.calls == 2
@@ -332,8 +336,11 @@ async def test_shared_daily_limit_zero_cost_precheck_and_midnight_reset(
         await collector.observe_inbound_sticker(
             group_id="10001", speaker_id="u1", sha256=shas[3], kind="sticker"
         )
-        o4 = await collector.observe_inbound_sticker(
+        await collector.observe_inbound_sticker(
             group_id="10001", speaker_id="u2", sha256=shas[3], kind="sticker"
+        )
+        o4 = await collector.observe_inbound_sticker(
+            group_id="10001", speaker_id="u1", sha256=shas[3], kind="sticker"
         )
         assert o4.ok is False
         assert o4.status == "daily_limit_reached"

@@ -588,73 +588,124 @@
 
           <div id="sticker-workspace" class="sticker-workspace">
             <div class="sticker-library-pane">
-              <div class="sticker-toolbar">
-                <select id="sticker-category-filter" class="select-input sticker-cat-select" aria-label="按分类筛选">
-                  <option value="">全部分类</option>
-                </select>
-                <select id="sticker-source-filter" class="select-input sticker-source-select" aria-label="按来源筛选">
-                  <option value="">全部来源</option>
-                  <option value="manual">手工</option>
-                  <option value="meme_pack">图包</option>
-                  <option value="qq_favorite">QQ收藏</option>
-                  <option value="auto_tool">AI主动心动</option>
-                  <option value="auto_popular">群友高频</option>
-                </select>
-                <input
-                  id="sticker-search-input"
-                  class="text-input sticker-search-input"
-                  type="search"
-                  placeholder="搜索描述、标签、配字..."
-                  autocomplete="off"
-                  aria-label="搜索表情包"
-                />
-                <label class="sticker-toggle-label">
-                  <input id="sticker-include-disabled" type="checkbox" checked />
-                  <span>显示已禁用</span>
-                </label>
-                <button id="btn-sticker-batch-mode" class="btn btn-secondary" type="button">批量管理</button>
+              <div class="sticker-subtabs" role="tablist" aria-label="表情包视图切换">
+                <button
+                  id="btn-sticker-tab-library"
+                  class="sticker-subtab is-active"
+                  type="button"
+                  role="tab"
+                  aria-selected="true"
+                  data-sticker-tab="library"
+                >
+                  表情包库 (0)
+                </button>
+                <button
+                  id="btn-sticker-tab-hot"
+                  class="sticker-subtab"
+                  type="button"
+                  role="tab"
+                  aria-selected="false"
+                  data-sticker-tab="hot"
+                >
+                  群聊热门榜 (0)
+                </button>
               </div>
 
-              <div id="sticker-batch-bar" class="sticker-batch-bar hidden" role="region" aria-label="表情包批量操作">
-                <span id="sticker-batch-count" class="persona-badge persona-badge-accent">已选 0 张</span>
-                <div class="sticker-batch-actions">
-                  <button id="btn-sticker-select-all" class="btn btn-secondary btn-sm" type="button">全选当前已加载（0 张）</button>
-                  <button id="btn-sticker-select-all-filtered" class="btn btn-secondary btn-sm" type="button">全选全部筛选结果（0 张）</button>
-                  <button id="btn-sticker-deselect-all" class="btn btn-secondary btn-sm" type="button">取消全选</button>
-                  <button id="btn-sticker-batch-copilot" class="btn btn-primary btn-sm" type="button" disabled>发给助手 (0 张)</button>
-                  <button id="btn-sticker-batch-delete" class="btn btn-danger btn-sm" type="button" disabled>批量删除已选</button>
-                  <button id="btn-sticker-batch-cancel" class="btn btn-secondary btn-sm" type="button">完成</button>
+              <div id="sticker-library-panel" class="sticker-tab-panel">
+                <div class="sticker-toolbar">
+                  <select id="sticker-category-filter" class="select-input sticker-cat-select" aria-label="按分类筛选">
+                    <option value="">全部分类</option>
+                  </select>
+                  <select id="sticker-source-filter" class="select-input sticker-source-select" aria-label="按来源筛选">
+                    <option value="">全部来源</option>
+                    <option value="manual">手工</option>
+                    <option value="meme_pack">图包</option>
+                    <option value="qq_favorite">QQ收藏</option>
+                    <option value="auto_tool">AI主动心动</option>
+                    <option value="auto_popular">群友高频</option>
+                  </select>
+                  <input
+                    id="sticker-search-input"
+                    class="text-input sticker-search-input"
+                    type="search"
+                    placeholder="搜索描述、标签、配字..."
+                    autocomplete="off"
+                    aria-label="搜索表情包"
+                  />
+                  <label class="sticker-toggle-label">
+                    <input id="sticker-include-disabled" type="checkbox" checked />
+                    <span>显示已禁用</span>
+                  </label>
+                  <button id="btn-sticker-batch-mode" class="btn btn-secondary" type="button">批量管理</button>
+                </div>
+
+                <div id="sticker-batch-bar" class="sticker-batch-bar hidden" role="region" aria-label="表情包批量操作">
+                  <span id="sticker-batch-count" class="persona-badge persona-badge-accent">已选 0 张</span>
+                  <div class="sticker-batch-actions">
+                    <button id="btn-sticker-select-all" class="btn btn-secondary btn-sm" type="button">全选当前已加载（0 张）</button>
+                    <button id="btn-sticker-select-all-filtered" class="btn btn-secondary btn-sm" type="button">全选全部筛选结果（0 张）</button>
+                    <button id="btn-sticker-deselect-all" class="btn btn-secondary btn-sm" type="button">取消全选</button>
+                    <button id="btn-sticker-batch-copilot" class="btn btn-primary btn-sm" type="button" disabled>发给助手 (0 张)</button>
+                    <button id="btn-sticker-batch-delete" class="btn btn-danger btn-sm" type="button" disabled>批量删除已选</button>
+                    <button id="btn-sticker-batch-cancel" class="btn btn-secondary btn-sm" type="button">完成</button>
+                  </div>
+                </div>
+
+                <div class="sticker-import-bar">
+                  <input
+                    id="sticker-pack-dir"
+                    class="text-input mono sticker-pack-input"
+                    type="text"
+                    value="data/server_meme_packs/blue-fat-fish-meme-pack"
+                    placeholder="输入服务器本地表情包目录路径..."
+                    aria-label="表情包目录路径"
+                  />
+                  <button id="btn-sticker-import" class="btn btn-primary" type="button">导入并识图向量化</button>
+                  <button id="btn-sticker-sync-qq" class="btn btn-secondary" type="button">同步 QQ 收藏</button>
+                </div>
+
+                <div id="sticker-import-progress" class="sticker-progress hidden" role="status">
+                  <div class="sticker-progress-top">
+                    <span id="sticker-import-text">正在导入...</span>
+                    <span id="sticker-import-pct" class="mono">0%</span>
+                  </div>
+                  <div class="sticker-progress-track">
+                    <div id="sticker-import-bar" class="sticker-progress-fill" style="width: 0%"></div>
+                  </div>
+                </div>
+
+                <div id="sticker-grid" class="sticker-grid">
+                  <div class="loading-state">正在加载表情包图库...</div>
+                </div>
+                <div id="sticker-load-more-wrap" class="sticker-load-more-wrap hidden">
+                  <button id="btn-sticker-load-more" class="btn btn-secondary" type="button">加载更多</button>
                 </div>
               </div>
 
-              <div class="sticker-import-bar">
-                <input
-                  id="sticker-pack-dir"
-                  class="text-input mono sticker-pack-input"
-                  type="text"
-                  value="data/server_meme_packs/blue-fat-fish-meme-pack"
-                  placeholder="输入服务器本地表情包目录路径..."
-                  aria-label="表情包目录路径"
-                />
-                <button id="btn-sticker-import" class="btn btn-primary" type="button">导入并识图向量化</button>
-                <button id="btn-sticker-sync-qq" class="btn btn-secondary" type="button">同步 QQ 收藏</button>
-              </div>
-
-              <div id="sticker-import-progress" class="sticker-progress hidden" role="status">
-                <div class="sticker-progress-top">
-                  <span id="sticker-import-text">正在导入...</span>
-                  <span id="sticker-import-pct" class="mono">0%</span>
+              <div id="sticker-hot-panel" class="sticker-tab-panel hidden">
+                <div class="sticker-hot-toolbar">
+                  <select id="sticker-hot-group-filter" class="select-input sticker-hot-group-select" aria-label="按群筛选">
+                    <option value="">全部群</option>
+                  </select>
+                  <div id="sticker-hot-status-pills" class="sticker-hot-status-pills" role="group" aria-label="按状态筛选">
+                    <button class="sticker-hot-pill is-active" type="button" data-hot-status="all">全部</button>
+                    <button class="sticker-hot-pill" type="button" data-hot-status="observing">观察中</button>
+                    <button class="sticker-hot-pill" type="button" data-hot-status="collected">已入库</button>
+                    <button class="sticker-hot-pill" type="button" data-hot-status="rejected">已拉黑</button>
+                  </div>
+                  <select id="sticker-hot-sort-select" class="select-input sticker-hot-sort-select" aria-label="排序方式">
+                    <option value="seen">按出现次数</option>
+                    <option value="speakers">按使用人数</option>
+                    <option value="recent">按最近出现</option>
+                  </select>
+                  <button id="btn-sticker-hot-refresh" class="btn btn-secondary btn-sm" type="button">刷新</button>
                 </div>
-                <div class="sticker-progress-track">
-                  <div id="sticker-import-bar" class="sticker-progress-fill" style="width: 0%"></div>
-                </div>
-              </div>
 
-              <div id="sticker-grid" class="sticker-grid">
-                <div class="loading-state">正在加载表情包图库...</div>
-              </div>
-              <div id="sticker-load-more-wrap" class="sticker-load-more-wrap hidden">
-                <button id="btn-sticker-load-more" class="btn btn-secondary" type="button">加载更多</button>
+                <div id="sticker-hot-banner" class="sticker-hot-banner hidden" role="status"></div>
+
+                <div id="sticker-hot-grid" class="sticker-grid sticker-hot-grid">
+                  <div class="loading-state">正在加载群聊热门表情...</div>
+                </div>
               </div>
             </div>
 

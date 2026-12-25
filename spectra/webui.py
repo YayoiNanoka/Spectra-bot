@@ -12,6 +12,7 @@ import ipaddress
 import json
 import logging
 import math
+import os
 import re
 import shutil
 import socket
@@ -115,9 +116,11 @@ from spectra.stickers import (
     PREVIEW_VERSION,
     StickerRecord,
     StickerStore,
+    _inspect_image_sync,
     build_sticker_retrieval_text,
     compute_sticker_metadata_revision,
     get_or_create_sticker_preview_ex_sync,
+    normalize_identity_sha256,
     resolve_sticker_file_path,
     sticker_preview_path,
 )
@@ -1731,8 +1734,31 @@ def _sticker_image_version(rec: StickerRecord) -> str:
     return f"{PREVIEW_VERSION}-{token}"
 
 
-def _serialize_sticker(rec: StickerRecord) -> dict[str, Any]:
+def _scan_media_cache_shas_sync(cache_dir: Path | None) -> set[str]:
+    """Scan ``media_cache`` once via ``os.scandir`` for 64-hex stems."""
+    if cache_dir is None or not cache_dir.is_dir():
+        return set()
+    shas: set[str] = set()
+    try:
+        with os.scandir(cache_dir) as it:
+            for entry in it:
+                if not entry.is_file():
+                    continue
+                stem = Path(entry.name).stem.lower()
+                if normalize_identity_sha256(stem) is not None:
+                    shas.add(stem)
+    except OSError:
+        return shas
+    return shas
+
+
+def _serialize_sticker(
+    rec: StickerRecord,
+    *,
+    obs_counts: Mapping[str, Mapping[str, int]] | None = None,
+) -> dict[str, Any]:
     """Serialize a :class:`StickerRecord` into the WebUI API JSON payload."""
+    obs = obs_counts.get(rec.sha256.lower()) if obs_counts is not None else None
     return {
         "id": rec.id,
         "sha256": rec.sha256,
@@ -1756,6 +1782,8 @@ def _serialize_sticker(rec: StickerRecord) -> dict[str, Any]:
         "created_at": rec.created_at,
         "updated_at": rec.updated_at,
         "revision": compute_sticker_metadata_revision(rec),
+        "group_seen_count": int(obs.get("seen_count", 0)) if obs else 0,
+        "group_speaker_count": int(obs.get("speaker_count", 0)) if obs else 0,
     }
 
 
@@ -2801,8 +2829,10 @@ def create_webui_app(
             message_store,
             session_store,
             character_kb,
+            sticker_store,
             owned_message_store,
             owned_character_kb,
+            owned_sticker_store,
         ):
             st_db = getattr(st, "_db", None)
             st_path = getattr(st_db, "db_path", None)
@@ -4768,15 +4798,367 @@ def create_webui_app(
             if latest_cfg is not None
             else int(store._config.auto_collect_daily_limit)
         )
+        popular_enabled = (
+            bool(latest_cfg.stickers.auto_collect_popular_enabled)
+            if latest_cfg is not None
+            else bool(store._config.auto_collect_popular_enabled)
+        )
+        obs_counts = await store.get_observation_counts_for_shas(
+            [r.sha256 for r in records]
+        )
+        hot_observations_count = await store.count_hot_observations()
         return (
             jsonify(
                 {
-                    "stickers": [_serialize_sticker(r) for r in records],
+                    "stickers": [
+                        _serialize_sticker(r, obs_counts=obs_counts) for r in records
+                    ],
                     "categories": categories,
                     "import_job": dict(import_job),
                     "vision_available": vision_available,
                     "auto_collect_daily_used": daily_used,
                     "auto_collect_daily_limit": daily_limit,
+                    "auto_collect_popular_enabled": popular_enabled,
+                    "hot_observations_count": hot_observations_count,
+                }
+            ),
+            200,
+        )
+
+    @app.get("/api/stickers/hot")
+    async def _list_hot_stickers() -> Response | tuple[Response, int]:
+        denied = _check_auth()
+        if denied is not None:
+            return denied
+        replay_handle, replay_err = await _resolve_replay_handle()
+        if replay_err is not None:
+            return replay_err
+
+        group_id = request.args.get("group_id", "").strip()
+        status_filter = request.args.get("status", "all").strip().lower() or "all"
+        if status_filter not in {"all", "observing", "collected", "rejected"}:
+            status_filter = "all"
+        sort_by = request.args.get("sort", "seen").strip().lower() or "seen"
+        if sort_by not in {"seen", "speakers", "recent"}:
+            sort_by = "seen"
+        try:
+            limit = int(request.args.get("limit", "100").strip() or "100")
+        except ValueError:
+            limit = 100
+        limit = max(1, min(500, limit))
+
+        store = (
+            replay_handle.sticker_store
+            if replay_handle is not None
+            else await _get_sticker_store()
+        )
+        items, total_count, raw_group_ids = await store.list_hot_observations(
+            group_id=group_id or None,
+            status=status_filter,
+            sort=sort_by,
+            limit=limit,
+        )
+
+        available_shas: set[str] = set()
+        if (
+            replay_handle is not None
+            and replay_handle.dataset_media_cache_dir is not None
+        ):
+            available_shas |= await asyncio.to_thread(
+                _scan_media_cache_shas_sync, replay_handle.dataset_media_cache_dir
+            )
+        live_cache_dir = await _resolve_media_cache_dir()
+        if live_cache_dir is not None:
+            available_shas |= await asyncio.to_thread(
+                _scan_media_cache_shas_sync, live_cache_dir
+            )
+
+        all_gids: set[str] = set(raw_group_ids)
+        for item in items:
+            for grp in item.get("groups") or ():
+                gid_str = str(grp.get("group_id") or "").strip()
+                if gid_str:
+                    all_gids.add(gid_str)
+        group_name_map: dict[str, str] = {}
+        for gid_str in sorted(all_gids):
+            group_name_map[gid_str] = await _resolve_group_display_name(
+                gid_str, replay_handle=replay_handle
+            )
+
+        enriched_items: list[dict[str, Any]] = []
+        for item in items:
+            sha = str(item["sha256"])
+            sid = item.get("sticker_id")
+            groups_out = [
+                {
+                    **g,
+                    "group_name": group_name_map.get(str(g["group_id"]), ""),
+                }
+                for g in (item.get("groups") or ())
+            ]
+            enriched_items.append(
+                {
+                    **item,
+                    "groups": groups_out,
+                    "media_available": sha in available_shas,
+                    "preview_url": f"/api/media/{sha}",
+                    "sticker_preview_url": (
+                        f"/api/stickers/{int(sid)}/image?preview=1"
+                        if sid is not None
+                        else None
+                    ),
+                }
+            )
+
+        latest_cfg: AppConfig | None = None
+        if replay_handle is None:
+            try:
+                latest_cfg = await asyncio.to_thread(
+                    _load_standalone_app_config, resolved_config_path
+                )
+            except Exception:
+                latest_cfg = None
+        popular_enabled = (
+            bool(latest_cfg.stickers.auto_collect_popular_enabled)
+            if latest_cfg is not None
+            else bool(store._config.auto_collect_popular_enabled)
+        )
+        vision_enabled = (
+            bool(latest_cfg.vision.enabled) if latest_cfg is not None else True
+        )
+        available_groups = [
+            {
+                "group_id": gid_str,
+                "group_name": group_name_map.get(gid_str, ""),
+            }
+            for gid_str in raw_group_ids
+        ]
+        resp_body: dict[str, Any] = {
+            "items": enriched_items,
+            "total_count": total_count,
+            "available_groups": available_groups,
+            "popular_enabled": popular_enabled,
+            "vision_enabled": vision_enabled,
+        }
+        if replay_handle is not None:
+            resp_body["read_only"] = True
+            resp_body["run_id"] = replay_handle.run_id
+        return jsonify(resp_body), 200
+
+    @app.post("/api/stickers/hot/<sha256>/collect")
+    async def _collect_hot_sticker(sha256: str) -> Response | tuple[Response, int]:
+        csrf_denied = _check_same_origin()
+        if csrf_denied is not None:
+            return csrf_denied
+        denied = _check_auth()
+        if denied is not None:
+            return denied
+        sha = normalize_identity_sha256(sha256)
+        if sha is None:
+            return _json_err(
+                400,
+                "Bad Request",
+                "无效的媒体哈希，必须为 64 位十六进制 SHA-256。",
+            )
+
+        cache_dir = await _resolve_media_cache_dir()
+        found = await asyncio.to_thread(find_cached_media_file, cache_dir, sha)
+        if found is None:
+            return _json_err(
+                404,
+                "Not Found",
+                "原图缓存已过期，下次群里再出现会自动恢复",
+            )
+        try:
+            raw_bytes = await asyncio.to_thread(found[0].read_bytes)
+        except OSError:
+            return _json_err(
+                404,
+                "Not Found",
+                "原图缓存已过期，下次群里再出现会自动恢复",
+            )
+        if not raw_bytes:
+            return _json_err(
+                404,
+                "Not Found",
+                "原图缓存已过期，下次群里再出现会自动恢复",
+            )
+
+        store = await _get_sticker_store()
+        caption = ""
+        ocr_text = ""
+        if await store._has_image_cache():
+            try:
+                ic_row = await store._db.fetchone(
+                    "SELECT caption, ocr_text FROM image_cache WHERE sha256 = ?",
+                    (sha,),
+                )
+                if ic_row is not None:
+                    caption = str(ic_row["caption"] or "").strip()
+                    ocr_text = str(ic_row["ocr_text"] or "").strip()
+            except Exception:
+                caption, ocr_text = "", ""
+
+        hint_parts = [p for p in (caption, ocr_text) if p]
+        hint = " / ".join(dict.fromkeys(hint_parts))
+
+        latest_cfg: AppConfig | None = None
+        try:
+            latest_cfg = await asyncio.to_thread(
+                _load_standalone_app_config, resolved_config_path
+            )
+        except Exception:
+            latest_cfg = None
+        auto_scope = (
+            latest_cfg.stickers.auto_collect_scope
+            if latest_cfg is not None
+            else store._config.auto_collect_scope
+        )
+        payload = await request.get_json(silent=True)
+        req_gid = (
+            str(payload.get("group_id") or "").strip()
+            if isinstance(payload, dict)
+            else ""
+        )
+        scope = f"group:{req_gid}" if (auto_scope == "group" and req_gid) else "global"
+
+        rec, status = await store.add_sticker_bytes(
+            raw_bytes,
+            scope=scope,
+            source="manual",
+            ocr_text=ocr_text or None,
+            hint=hint,
+            use_vlm=True,
+            trusted=True,
+            enabled=True,
+            identity_sha256=sha,
+        )
+        if status == "skipped":
+            existing = await store.get_sticker_by_sha256(
+                sha, scope=scope
+            ) or await store.get_sticker_by_sha256(sha)
+            await store.mark_observation_promoted_all(sha)
+            all_records = await store.list_stickers(include_disabled=True)
+            categories = sorted({r.category for r in all_records if r.category})
+            obs_counts = (
+                await store.get_observation_counts_for_shas([existing.sha256])
+                if existing is not None
+                else {}
+            )
+            return (
+                jsonify(
+                    {
+                        "ok": True,
+                        "status": "already_exists",
+                        "sticker": (
+                            _serialize_sticker(existing, obs_counts=obs_counts)
+                            if existing is not None
+                            else None
+                        ),
+                        "categories": categories,
+                    }
+                ),
+                200,
+            )
+        if status != "added" or rec is None:
+            return _json_err(
+                400,
+                "Bad Request",
+                f"收入表情包库失败（{status}）。",
+            )
+
+        await store.mark_observation_promoted_all(sha)
+        try:
+            store.start_prewarm_task()
+        except Exception:
+            pass
+        all_records = await store.list_stickers(include_disabled=True)
+        categories = sorted({r.category for r in all_records if r.category})
+        obs_counts = await store.get_observation_counts_for_shas([rec.sha256])
+        return (
+            jsonify(
+                {
+                    "ok": True,
+                    "status": "added",
+                    "sticker": _serialize_sticker(rec, obs_counts=obs_counts),
+                    "categories": categories,
+                }
+            ),
+            200,
+        )
+
+    @app.post("/api/stickers/hot/<sha256>/reject")
+    async def _reject_hot_sticker(sha256: str) -> Response | tuple[Response, int]:
+        csrf_denied = _check_same_origin()
+        if csrf_denied is not None:
+            return csrf_denied
+        denied = _check_auth()
+        if denied is not None:
+            return denied
+        sha = normalize_identity_sha256(sha256)
+        if sha is None:
+            return _json_err(
+                400,
+                "Bad Request",
+                "无效的媒体哈希，必须为 64 位十六进制 SHA-256。",
+            )
+
+        dhash = ""
+        cache_dir = await _resolve_media_cache_dir()
+        found = await asyncio.to_thread(find_cached_media_file, cache_dir, sha)
+        if found is not None:
+            try:
+                raw_bytes = await asyncio.to_thread(found[0].read_bytes)
+                if raw_bytes:
+                    _mime, _ext, _is_anim, dhash = await asyncio.to_thread(
+                        _inspect_image_sync, raw_bytes
+                    )
+            except Exception:
+                dhash = ""
+
+        store = await _get_sticker_store()
+        await store.record_rejected_candidate(
+            sha,
+            dhash=dhash,
+            reason="manual_blacklist",
+            expires_at=0,
+        )
+        return (
+            jsonify(
+                {
+                    "ok": True,
+                    "sha256": sha,
+                    "status": "rejected",
+                    "reject_reason": "manual_blacklist",
+                    "reject_expires_at": 0,
+                }
+            ),
+            200,
+        )
+
+    @app.delete("/api/stickers/rejected/<sha256>")
+    async def _unreject_sticker(sha256: str) -> Response | tuple[Response, int]:
+        csrf_denied = _check_same_origin()
+        if csrf_denied is not None:
+            return csrf_denied
+        denied = _check_auth()
+        if denied is not None:
+            return denied
+        sha = normalize_identity_sha256(sha256)
+        if sha is None:
+            return _json_err(
+                400,
+                "Bad Request",
+                "无效的媒体哈希，必须为 64 位十六进制 SHA-256。",
+            )
+        store = await _get_sticker_store()
+        removed = await store.unreject_candidate(sha)
+        return (
+            jsonify(
+                {
+                    "ok": True,
+                    "sha256": sha,
+                    "removed": bool(removed),
                 }
             ),
             200,

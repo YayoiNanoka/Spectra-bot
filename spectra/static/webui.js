@@ -271,6 +271,8 @@ export function areStickerListsEqual(prevList, nextList) {
       (a.source || "") !== (b.source || "") ||
       (a.updated_at || 0) !== (b.updated_at || 0) ||
       (a.use_count || 0) !== (b.use_count || 0) ||
+      (a.group_seen_count || 0) !== (b.group_seen_count || 0) ||
+      (a.group_speaker_count || 0) !== (b.group_speaker_count || 0) ||
       Boolean(a.has_embedding) !== Boolean(b.has_embedding) ||
       (a.image_v || "") !== (b.image_v || "") ||
       (a.category || "") !== (b.category || "") ||
@@ -321,6 +323,58 @@ export function deriveStickerCategories(stickers) {
         .filter(Boolean)
     )
   ).sort();
+}
+
+export function formatStickerGroupHeatLabel(seenCount, speakerCount) {
+  const seen = Math.max(0, Math.trunc(Number(seenCount) || 0));
+  if (seen <= 0) return "";
+  const speakers = Math.max(0, Math.trunc(Number(speakerCount) || 0));
+  return speakers > 0
+    ? `近30天群聊 ${seen} 次（${speakers}人）`
+    : `近30天群聊 ${seen} 次`;
+}
+
+export function formatStickerHotSpeakerLabel(speakerCount, capped = false) {
+  const speakers = Math.max(0, Math.trunc(Number(speakerCount) || 0));
+  if (capped || speakers >= 64) {
+    return `${Math.max(64, speakers)}+ 人发过`;
+  }
+  return `${speakers} 人发过`;
+}
+
+export function formatStickerHotRejectReason(
+  reason,
+  expiresAt = 0,
+  nowSec = Math.floor(Date.now() / 1000)
+) {
+  const key = String(reason || "").trim().toLowerCase();
+  const labelMap = {
+    user_deleted: "手动删图",
+    manual_blacklist: "手动拉黑",
+    jev_rejected: "Jev 筛除",
+    vlm_rejected: "VLM 拒绝",
+  };
+  const base = labelMap[key] || (key ? key : "已拉黑");
+  const exp = Math.trunc(Number(expiresAt) || 0);
+  if (exp <= 0) {
+    return `${base} · 永久`;
+  }
+  const remainDays = Math.max(1, Math.ceil((exp - nowSec) / 86400));
+  return `${base} · 剩余约 ${remainDays} 天`;
+}
+
+export function formatStickerHotRelativeTime(
+  epochSec,
+  nowSec = Math.floor(Date.now() / 1000)
+) {
+  const ts = Math.trunc(Number(epochSec) || 0);
+  if (ts <= 0) return "未知";
+  const diff = Math.max(0, Math.trunc(Number(nowSec) || 0) - ts);
+  if (diff < 60) return "刚刚";
+  if (diff < 3600) return `${Math.floor(diff / 60)} 分钟前`;
+  if (diff < 86400) return `${Math.floor(diff / 3600)} 小时前`;
+  const days = Math.floor(diff / 86400);
+  return `${days} 天前`;
 }
 
 export const STICKER_AI_TEXT_BATCH_SIZE = 16;
@@ -1602,6 +1656,20 @@ const state = {
   stickerLoadMoreObserver: null,
   stickerBatchMode: false,
   stickerSelectedIds: new Set(),
+  stickerActiveTab: "library",
+  stickerHotItems: [],
+  stickerHotTotalCount: 0,
+  stickerHotObsCount: null,
+  stickerHotLoaded: false,
+  stickerHotLoading: false,
+  stickerHotGroupId: "",
+  stickerHotStatus: "all",
+  stickerHotSort: "seen",
+  stickerHotAvailableGroups: [],
+  stickerHotPopularEnabled: true,
+  stickerHotVisionEnabled: true,
+  stickerHotInflightShas: new Set(),
+  stickerHotReqSeq: 0,
   diaries: [],
   diariesLoaded: false,
   diariesReqSeq: 0,
@@ -2035,6 +2103,16 @@ function initElements() {
     stickerGrid: document.getElementById("sticker-grid"),
     stickerLoadMoreWrap: document.getElementById("sticker-load-more-wrap"),
     btnStickerLoadMore: document.getElementById("btn-sticker-load-more"),
+    btnStickerTabLibrary: document.getElementById("btn-sticker-tab-library"),
+    btnStickerTabHot: document.getElementById("btn-sticker-tab-hot"),
+    stickerLibraryPanel: document.getElementById("sticker-library-panel"),
+    stickerHotPanel: document.getElementById("sticker-hot-panel"),
+    stickerHotGroupFilter: document.getElementById("sticker-hot-group-filter"),
+    stickerHotStatusPills: document.getElementById("sticker-hot-status-pills"),
+    stickerHotSortSelect: document.getElementById("sticker-hot-sort-select"),
+    btnStickerHotRefresh: document.getElementById("btn-sticker-hot-refresh"),
+    stickerHotBanner: document.getElementById("sticker-hot-banner"),
+    stickerHotGrid: document.getElementById("sticker-hot-grid"),
     stickerModal: document.getElementById("sticker-modal"),
     stickerModalPreview: document.getElementById("sticker-modal-preview"),
     stickerModalQuoteBtn: document.getElementById("sticker-modal-quote-btn"),
@@ -5444,6 +5522,15 @@ function updateStickerCountBadge() {
   if (els.stickerCountBadge) {
     els.stickerCountBadge.textContent = `共 ${total} 张 · 已启用 ${enabledCount} 张`;
   }
+  if (els.btnStickerTabLibrary) {
+    els.btnStickerTabLibrary.textContent = `表情包库 (${total})`;
+  }
+  if (els.btnStickerTabHot) {
+    const hotCount = Number.isFinite(state.stickerHotObsCount)
+      ? Math.max(0, Math.trunc(state.stickerHotObsCount))
+      : state.stickerHotTotalCount;
+    els.btnStickerTabHot.textContent = `群聊热门榜 (${hotCount})`;
+  }
   if (els.stickerDailyQuotaBadge) {
     const hasQuota =
       Number.isFinite(state.stickerAutoCollectDailyUsed) &&
@@ -5661,9 +5748,22 @@ function buildStickerCard(item, { imageSignal = null } = {}) {
 
   const foot = document.createElement("div");
   foot.className = "sticker-foot";
+  const statsWrap = document.createElement("div");
+  statsWrap.className = "sticker-foot-stats";
   const count = document.createElement("span");
   count.className = "sticker-use-count";
   count.textContent = `使用 ${item.use_count || 0} 次`;
+  statsWrap.appendChild(count);
+  const heatText = formatStickerGroupHeatLabel(
+    item.group_seen_count,
+    item.group_speaker_count
+  );
+  if (heatText) {
+    const heatEl = document.createElement("span");
+    heatEl.className = "sticker-group-heat";
+    heatEl.textContent = heatText;
+    statsWrap.appendChild(heatEl);
+  }
 
   const actions = document.createElement("div");
   actions.className = "sticker-actions";
@@ -5717,7 +5817,7 @@ function buildStickerCard(item, { imageSignal = null } = {}) {
   });
 
   actions.append(quoteBtn, pinBtn, toggleBtn, editBtn, delBtn);
-  foot.append(count, actions);
+  foot.append(statsWrap, actions);
   card.appendChild(foot);
   return card;
 }
@@ -5897,6 +5997,15 @@ async function loadStickers({ silent = false, prefetchedRes = null } = {}) {
     ) {
       state.stickerAutoCollectDailyLimit = res.data.auto_collect_daily_limit;
     }
+    if (typeof res.data.auto_collect_popular_enabled === "boolean") {
+      state.stickerHotPopularEnabled = res.data.auto_collect_popular_enabled;
+    }
+    if (
+      typeof res.data.hot_observations_count === "number" &&
+      Number.isFinite(res.data.hot_observations_count)
+    ) {
+      state.stickerHotObsCount = res.data.hot_observations_count;
+    }
     state.stickerLastFilterKey = filterKey;
     state.stickerCategories = Array.isArray(res.data.categories)
       ? res.data.categories
@@ -5967,6 +6076,548 @@ function setStickerModalError(msg) {
   if (!els.stickerModalError) return;
   els.stickerModalError.textContent = msg || "";
   els.stickerModalError.classList.toggle("hidden", !msg);
+}
+
+function bindHotMediaImageSrc(imgEl, mediaUrl, fallbackEl) {
+  const resolvedUrl = withReplayRunIdUrl(mediaUrl);
+  const cacheKey = `hot:${resolvedUrl}`;
+  const token = getAuthToken();
+  imgEl.dataset.stickerCacheKey = cacheKey;
+  const showFallback = () => {
+    imgEl.classList.add("hidden");
+    if (fallbackEl) fallbackEl.classList.remove("hidden");
+  };
+  imgEl.addEventListener("error", showFallback, { once: true });
+  if (!token) {
+    imgEl.src = resolvedUrl;
+    return;
+  }
+  const cached = state.stickerImageCache.get(cacheKey);
+  if (cached) {
+    imgEl.src = cached;
+    return;
+  }
+  let inflight = state.stickerImageInflight.get(cacheKey);
+  if (!inflight) {
+    const authSnapshot = token;
+    inflight = fetch(resolvedUrl, {
+      headers: { Authorization: `Bearer ${authSnapshot}` },
+    })
+      .then((resp) => (resp.ok ? resp.blob() : null))
+      .then((blob) => {
+        if (!blob || getAuthToken() !== authSnapshot) return null;
+        const objUrl = URL.createObjectURL(blob);
+        state.stickerImageCache.set(cacheKey, objUrl);
+        while (state.stickerImageCache.size > STICKER_IMAGE_CACHE_MAX_SIZE) {
+          const oldestKey = state.stickerImageCache.keys().next().value;
+          const oldestUrl = state.stickerImageCache.get(oldestKey);
+          state.stickerImageCache.delete(oldestKey);
+          if (oldestUrl) URL.revokeObjectURL(oldestUrl);
+        }
+        return objUrl;
+      })
+      .catch(() => null)
+      .finally(() => {
+        if (state.stickerImageInflight.get(cacheKey) === inflight) {
+          state.stickerImageInflight.delete(cacheKey);
+        }
+      });
+    state.stickerImageInflight.set(cacheKey, inflight);
+  }
+  inflight.then((objUrl) => {
+    if (imgEl.dataset.stickerCacheKey !== cacheKey) return;
+    if (!objUrl) {
+      showFallback();
+      return;
+    }
+    imgEl.src = objUrl;
+  });
+}
+
+function renderHotGroupFilter() {
+  if (!els.stickerHotGroupFilter) return;
+  const prev = state.stickerHotGroupId;
+  els.stickerHotGroupFilter.textContent = "";
+  const allOpt = document.createElement("option");
+  allOpt.value = "";
+  allOpt.textContent = "全部群";
+  els.stickerHotGroupFilter.appendChild(allOpt);
+  for (const grp of state.stickerHotAvailableGroups) {
+    const opt = document.createElement("option");
+    opt.value = grp.group_id;
+    opt.textContent = grp.group_name
+      ? `${grp.group_name} (${grp.group_id})`
+      : grp.group_id;
+    els.stickerHotGroupFilter.appendChild(opt);
+  }
+  const hasPrev = state.stickerHotAvailableGroups.some(
+    (g) => g.group_id === prev
+  );
+  els.stickerHotGroupFilter.value = hasPrev ? prev : "";
+}
+
+function renderHotBanner() {
+  if (!els.stickerHotBanner) return;
+  const messages = [];
+  if (state.stickerHotVisionEnabled === false) {
+    messages.push("未开启识图，无法统计群聊表情热度");
+  } else if (state.stickerHotPopularEnabled === false) {
+    messages.push("自动收图已关闭，当前仅统计群聊热度");
+  }
+  if (messages.length === 0) {
+    els.stickerHotBanner.textContent = "";
+    els.stickerHotBanner.classList.add("hidden");
+  } else {
+    els.stickerHotBanner.textContent = messages.join(" · ");
+    els.stickerHotBanner.classList.remove("hidden");
+  }
+}
+
+function jumpToLibrarySticker(stickerId) {
+  const sid = Number(stickerId);
+  if (!Number.isSafeInteger(sid) || sid <= 0) return;
+  setStickerSubTab("library");
+  const focusCard = () => {
+    const idx = state.stickers.findIndex((s) => Number(s.id) === sid);
+    if (idx >= 0 && idx >= state.stickerRenderedCount) {
+      while (state.stickerRenderedCount <= idx) {
+        appendMoreStickers();
+      }
+    }
+    const card = els.stickerGrid?.querySelector(
+      `.sticker-card[data-sticker-id="${String(sid)}"]`
+    );
+    if (!card) return false;
+    card.scrollIntoView({ behavior: "smooth", block: "center" });
+    card.classList.add("is-highlight");
+    window.setTimeout(() => {
+      card.classList.remove("is-highlight");
+    }, 2200);
+    return true;
+  };
+  if (focusCard()) return;
+  state.stickerCategory = "";
+  state.stickerSource = "";
+  state.stickerSearch = "";
+  state.stickerIncludeDisabled = true;
+  if (els.stickerCategoryFilter) els.stickerCategoryFilter.value = "";
+  if (els.stickerSourceFilter) els.stickerSourceFilter.value = "";
+  if (els.stickerSearchInput) els.stickerSearchInput.value = "";
+  if (els.stickerIncludeDisabled) els.stickerIncludeDisabled.checked = true;
+  void loadStickers().then(() => {
+    focusCard();
+  });
+}
+
+function buildHotStickerCard(item) {
+  const card = document.createElement("article");
+  card.className = "sticker-card sticker-hot-card";
+  card.dataset.hotSha = item.sha256;
+
+  const isReplay = Boolean(state.chatReplayRunId);
+  const busy = state.stickerHotInflightShas.has(item.sha256);
+
+  const thumbWrap = document.createElement("div");
+  thumbWrap.className = "sticker-thumb-wrap";
+  const fallback = document.createElement("div");
+  fallback.className = "sticker-hot-placeholder";
+  const fbTitle = document.createElement("span");
+  fbTitle.textContent = "预览暂不可用";
+  fallback.appendChild(fbTitle);
+  const fallbackSummary = item.caption || item.ocr_text || "";
+  if (fallbackSummary) {
+    const fbDesc = document.createElement("span");
+    fbDesc.textContent = fallbackSummary.slice(0, 48);
+    fallback.appendChild(fbDesc);
+  }
+
+  const imgUrl = item.media_available
+    ? item.preview_url
+    : item.sticker_preview_url || "";
+  if (imgUrl) {
+    fallback.classList.add("hidden");
+    const img = document.createElement("img");
+    img.className = "sticker-thumb";
+    img.loading = "lazy";
+    img.alt = item.caption || item.ocr_text || item.sha256.slice(0, 8);
+    bindHotMediaImageSrc(img, imgUrl, fallback);
+    thumbWrap.append(img, fallback);
+  } else {
+    thumbWrap.appendChild(fallback);
+  }
+
+  const metricsRow = document.createElement("div");
+  metricsRow.className = "sticker-hot-metrics";
+  const seenPill = document.createElement("span");
+  seenPill.className = "sticker-hot-metric-pill";
+  seenPill.textContent = `出现 ${item.seen_count || 0} 次`;
+  const spkPill = document.createElement("span");
+  spkPill.className = "sticker-hot-metric-pill";
+  spkPill.textContent = formatStickerHotSpeakerLabel(
+    item.speaker_count,
+    Boolean(item.speaker_capped)
+  );
+  const timeSpan = document.createElement("span");
+  timeSpan.className = "sticker-hot-time";
+  timeSpan.textContent = formatStickerHotRelativeTime(item.last_seen_at);
+  metricsRow.append(seenPill, spkPill, timeSpan);
+
+  card.append(thumbWrap, metricsRow);
+
+  if (Array.isArray(item.groups) && item.groups.length > 0) {
+    const grpRow = document.createElement("div");
+    grpRow.className = "sticker-hot-groups";
+    for (const grp of item.groups.slice(0, 4)) {
+      const chip = document.createElement("span");
+      chip.className = "sticker-chip";
+      const label = grp.group_name || grp.group_id;
+      chip.textContent = `${label} · ${grp.seen_count}次`;
+      chip.title = `群 ${grp.group_id}`;
+      grpRow.appendChild(chip);
+    }
+    if (item.groups.length > 4) {
+      const moreChip = document.createElement("span");
+      moreChip.className = "sticker-chip";
+      moreChip.textContent = `+${item.groups.length - 4} 群`;
+      grpRow.appendChild(moreChip);
+    }
+    card.appendChild(grpRow);
+  }
+
+  if (item.caption) {
+    const desc = document.createElement("p");
+    desc.className = "sticker-desc";
+    desc.textContent = item.caption;
+    desc.title = item.caption;
+    card.appendChild(desc);
+  }
+  if (item.ocr_text) {
+    const ocr = document.createElement("div");
+    ocr.className = "sticker-ocr";
+    ocr.textContent = `配字：${item.ocr_text}`;
+    card.appendChild(ocr);
+  }
+
+  const foot = document.createElement("div");
+  foot.className = "sticker-foot";
+  const statusWrap = document.createElement("div");
+  const actions = document.createElement("div");
+  actions.className = "sticker-actions";
+
+  if (item.status === "collected") {
+    const badge = document.createElement("span");
+    badge.className = "sticker-hot-status-badge is-collected";
+    badge.textContent = "已入库";
+    statusWrap.appendChild(badge);
+    if (item.sticker_id) {
+      const viewBtn = document.createElement("button");
+      viewBtn.type = "button";
+      viewBtn.className = "btn btn-secondary btn-sm";
+      viewBtn.textContent = "去库里查看";
+      viewBtn.addEventListener("click", () => {
+        jumpToLibrarySticker(item.sticker_id);
+      });
+      actions.appendChild(viewBtn);
+    }
+  } else if (item.status === "rejected") {
+    const badge = document.createElement("span");
+    badge.className = "sticker-hot-status-badge is-rejected";
+    badge.textContent = `已拉黑（${formatStickerHotRejectReason(
+      item.reject_reason,
+      item.reject_expires_at
+    )}）`;
+    statusWrap.appendChild(badge);
+    if (!isReplay) {
+      const unrejBtn = document.createElement("button");
+      unrejBtn.type = "button";
+      unrejBtn.className = "btn btn-secondary btn-sm";
+      unrejBtn.disabled = busy;
+      unrejBtn.textContent = busy ? "处理中..." : "取消拉黑";
+      unrejBtn.addEventListener("click", () => {
+        void handleUnrejectHotSticker(item);
+      });
+      actions.appendChild(unrejBtn);
+    }
+  } else {
+    const obsLabel = document.createElement("span");
+    obsLabel.className = "sticker-use-count";
+    obsLabel.textContent = "观察中";
+    statusWrap.appendChild(obsLabel);
+    if (!isReplay) {
+      const collectBtn = document.createElement("button");
+      collectBtn.type = "button";
+      collectBtn.className = "btn btn-primary btn-sm";
+      collectBtn.disabled = busy || !item.media_available;
+      collectBtn.textContent = busy ? "收入中..." : "收入库";
+      if (!item.media_available) {
+        collectBtn.title = "原图缓存已过期，下次群里再出现会自动恢复";
+      }
+      collectBtn.addEventListener("click", () => {
+        void handleCollectHotSticker(item);
+      });
+
+      const rejectBtn = document.createElement("button");
+      rejectBtn.type = "button";
+      rejectBtn.className = "btn btn-danger-ghost btn-sm";
+      rejectBtn.disabled = busy;
+      rejectBtn.textContent = "拉黑";
+      rejectBtn.addEventListener("click", () => {
+        void handleRejectHotSticker(item);
+      });
+
+      actions.append(collectBtn, rejectBtn);
+    }
+  }
+
+  foot.append(statusWrap, actions);
+  card.appendChild(foot);
+  return card;
+}
+
+function replaceHotStickerCardInPlace(sha256) {
+  if (!els.stickerHotGrid) return;
+  const item = state.stickerHotItems.find((x) => x.sha256 === sha256);
+  const existing = els.stickerHotGrid.querySelector(
+    `.sticker-hot-card[data-hot-sha="${sha256}"]`
+  );
+  if (!item || !existing) {
+    renderHotStickersView();
+    return;
+  }
+  const nextCard = buildHotStickerCard(item);
+  existing.replaceWith(nextCard);
+}
+
+function renderHotStickersView() {
+  renderHotGroupFilter();
+  renderHotBanner();
+  updateStickerCountBadge();
+  if (els.stickerHotStatusPills) {
+    for (const btn of els.stickerHotStatusPills.querySelectorAll(
+      "[data-hot-status]"
+    )) {
+      btn.classList.toggle(
+        "is-active",
+        btn.dataset.hotStatus === state.stickerHotStatus
+      );
+    }
+  }
+  if (els.stickerHotSortSelect) {
+    els.stickerHotSortSelect.value = state.stickerHotSort;
+  }
+  if (!els.stickerHotGrid) return;
+  els.stickerHotGrid.textContent = "";
+  if (state.stickerHotItems.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "empty-search";
+    empty.textContent = "近 30 天暂无符合条件的群聊热门表情记录。";
+    els.stickerHotGrid.appendChild(empty);
+    return;
+  }
+  const frag = document.createDocumentFragment();
+  for (const item of state.stickerHotItems) {
+    frag.appendChild(buildHotStickerCard(item));
+  }
+  els.stickerHotGrid.appendChild(frag);
+}
+
+async function loadHotStickers({ silent = false } = {}) {
+  const reqSeq = ++state.stickerHotReqSeq;
+  state.stickerHotLoading = true;
+  if (!state.stickerHotLoaded && els.stickerHotGrid && !silent) {
+    els.stickerHotGrid.textContent = "";
+    const loading = document.createElement("div");
+    loading.className = "loading-state";
+    loading.textContent = "正在加载群聊热门表情...";
+    els.stickerHotGrid.appendChild(loading);
+  }
+  const params = new URLSearchParams();
+  if (state.stickerHotGroupId) params.set("group_id", state.stickerHotGroupId);
+  if (state.stickerHotStatus) params.set("status", state.stickerHotStatus);
+  if (state.stickerHotSort) params.set("sort", state.stickerHotSort);
+  params.set("limit", "100");
+  appendReplayRunIdParam(params);
+  try {
+    const res = await apiFetch(`/api/stickers/hot?${params.toString()}`);
+    if (reqSeq !== state.stickerHotReqSeq) return false;
+    if (res.status === 401) {
+      openAuthModal(getAuthToken() ? "令牌无效或已过期，请重试。" : "");
+      return false;
+    }
+    if (!res.ok || !res.data) {
+      if (!silent) {
+        showToast(res.data?.detail || "加载群聊热门榜失败。", "danger");
+      }
+      return false;
+    }
+    state.stickerHotItems = Array.isArray(res.data.items) ? res.data.items : [];
+    state.stickerHotTotalCount = Number(res.data.total_count) || 0;
+    if (
+      state.stickerHotStatus === "all" &&
+      !state.stickerHotGroupId
+    ) {
+      state.stickerHotObsCount = state.stickerHotTotalCount;
+    }
+    state.stickerHotAvailableGroups = Array.isArray(res.data.available_groups)
+      ? res.data.available_groups
+      : [];
+    if (typeof res.data.popular_enabled === "boolean") {
+      state.stickerHotPopularEnabled = res.data.popular_enabled;
+    }
+    if (typeof res.data.vision_enabled === "boolean") {
+      state.stickerHotVisionEnabled = res.data.vision_enabled;
+    }
+    state.stickerHotLoaded = true;
+    renderHotStickersView();
+    return true;
+  } catch (err) {
+    if (reqSeq !== state.stickerHotReqSeq) return false;
+    if (!silent) {
+      showToast(
+        `加载群聊热门榜失败：${err instanceof Error ? err.message : String(err)}`,
+        "danger"
+      );
+    }
+    return false;
+  } finally {
+    if (reqSeq === state.stickerHotReqSeq) {
+      state.stickerHotLoading = false;
+    }
+  }
+}
+
+async function handleCollectHotSticker(item) {
+  const sha = item.sha256;
+  if (!sha || state.stickerHotInflightShas.has(sha)) return;
+  state.stickerHotInflightShas.add(sha);
+  replaceHotStickerCardInPlace(sha);
+  try {
+    const body = {};
+    if (state.stickerHotGroupId) {
+      body.group_id = state.stickerHotGroupId;
+    } else if (Array.isArray(item.groups) && item.groups.length > 0) {
+      body.group_id = item.groups[0].group_id;
+    }
+    const res = await apiFetch(
+      `/api/stickers/hot/${encodeURIComponent(sha)}/collect`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      }
+    );
+    if (!res.ok || !res.data?.ok) {
+      showToast(res.data?.detail || "收入表情包库失败。", "danger");
+      return;
+    }
+    const sticker = res.data.sticker || null;
+    item.status = "collected";
+    if (sticker && sticker.id) {
+      item.sticker_id = sticker.id;
+      item.sticker_preview_url = `/api/stickers/${sticker.id}/image?preview=1`;
+    }
+    item.reject_reason = "";
+    item.reject_expires_at = 0;
+    if (Array.isArray(res.data.categories)) {
+      state.stickerCategories = res.data.categories;
+    }
+    showToast(
+      res.data.status === "already_exists"
+        ? "该表情包已在图库中。"
+        : "已收入表情包库。",
+      "success"
+    );
+    void loadStickers({ silent: true });
+  } catch (err) {
+    showToast(
+      `收入表情包库失败：${err instanceof Error ? err.message : String(err)}`,
+      "danger"
+    );
+  } finally {
+    state.stickerHotInflightShas.delete(sha);
+    replaceHotStickerCardInPlace(sha);
+  }
+}
+
+async function handleRejectHotSticker(item) {
+  const sha = item.sha256;
+  if (!sha || state.stickerHotInflightShas.has(sha)) return;
+  state.stickerHotInflightShas.add(sha);
+  replaceHotStickerCardInPlace(sha);
+  try {
+    const res = await apiFetch(
+      `/api/stickers/hot/${encodeURIComponent(sha)}/reject`,
+      { method: "POST" }
+    );
+    if (!res.ok || !res.data?.ok) {
+      showToast(res.data?.detail || "拉黑失败。", "danger");
+      return;
+    }
+    item.status = "rejected";
+    item.reject_reason = res.data.reject_reason || "manual_blacklist";
+    item.reject_expires_at = Number(res.data.reject_expires_at) || 0;
+    showToast("已永久拉黑，后续不再自动收藏。", "success");
+  } catch (err) {
+    showToast(
+      `拉黑失败：${err instanceof Error ? err.message : String(err)}`,
+      "danger"
+    );
+  } finally {
+    state.stickerHotInflightShas.delete(sha);
+    replaceHotStickerCardInPlace(sha);
+  }
+}
+
+async function handleUnrejectHotSticker(item) {
+  const sha = item.sha256;
+  if (!sha || state.stickerHotInflightShas.has(sha)) return;
+  state.stickerHotInflightShas.add(sha);
+  replaceHotStickerCardInPlace(sha);
+  try {
+    const res = await apiFetch(
+      `/api/stickers/rejected/${encodeURIComponent(sha)}`,
+      { method: "DELETE" }
+    );
+    if (!res.ok || !res.data?.ok) {
+      showToast(res.data?.detail || "取消拉黑失败。", "danger");
+      return;
+    }
+    item.status = item.sticker_id ? "collected" : "observing";
+    item.reject_reason = "";
+    item.reject_expires_at = 0;
+    showToast("已取消拉黑。", "success");
+  } catch (err) {
+    showToast(
+      `取消拉黑失败：${err instanceof Error ? err.message : String(err)}`,
+      "danger"
+    );
+  } finally {
+    state.stickerHotInflightShas.delete(sha);
+    replaceHotStickerCardInPlace(sha);
+  }
+}
+
+function setStickerSubTab(tab) {
+  const nextTab = tab === "hot" ? "hot" : "library";
+  state.stickerActiveTab = nextTab;
+  const isHot = nextTab === "hot";
+  if (els.btnStickerTabLibrary) {
+    els.btnStickerTabLibrary.classList.toggle("is-active", !isHot);
+    els.btnStickerTabLibrary.setAttribute("aria-selected", isHot ? "false" : "true");
+  }
+  if (els.btnStickerTabHot) {
+    els.btnStickerTabHot.classList.toggle("is-active", isHot);
+    els.btnStickerTabHot.setAttribute("aria-selected", isHot ? "true" : "false");
+  }
+  if (els.stickerLibraryPanel) {
+    els.stickerLibraryPanel.classList.toggle("hidden", isHot);
+  }
+  if (els.stickerHotPanel) {
+    els.stickerHotPanel.classList.toggle("hidden", !isHot);
+  }
+  if (isHot) {
+    void loadHotStickers();
+  }
 }
 
 function openStickerModal(sticker) {
@@ -18977,6 +19628,44 @@ function bindEvents() {
   if (els.btnDiaryGenerate) {
     els.btnDiaryGenerate.addEventListener("click", () => {
       void handleGenerateDiary();
+    });
+  }
+
+  if (els.btnStickerTabLibrary) {
+    els.btnStickerTabLibrary.addEventListener("click", () => {
+      setStickerSubTab("library");
+    });
+  }
+  if (els.btnStickerTabHot) {
+    els.btnStickerTabHot.addEventListener("click", () => {
+      setStickerSubTab("hot");
+    });
+  }
+  if (els.stickerHotGroupFilter) {
+    els.stickerHotGroupFilter.addEventListener("change", () => {
+      state.stickerHotGroupId = els.stickerHotGroupFilter.value;
+      void loadHotStickers();
+    });
+  }
+  if (els.stickerHotStatusPills) {
+    els.stickerHotStatusPills.addEventListener("click", (ev) => {
+      const btn = ev.target?.closest?.("[data-hot-status]");
+      if (!btn) return;
+      const nextStatus = btn.dataset.hotStatus || "all";
+      if (state.stickerHotStatus === nextStatus) return;
+      state.stickerHotStatus = nextStatus;
+      void loadHotStickers();
+    });
+  }
+  if (els.stickerHotSortSelect) {
+    els.stickerHotSortSelect.addEventListener("change", () => {
+      state.stickerHotSort = els.stickerHotSortSelect.value || "seen";
+      void loadHotStickers();
+    });
+  }
+  if (els.btnStickerHotRefresh) {
+    els.btnStickerHotRefresh.addEventListener("click", () => {
+      void loadHotStickers();
     });
   }
 
