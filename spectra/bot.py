@@ -114,6 +114,12 @@ from spectra.poke import (
 from spectra.proactive import ProactiveChatScheduler
 from spectra.profile_synthesis import ProfileSynthesisManager
 from spectra.prompts import DEFAULT_SPEAKER_SYSTEM_PROMPT, PromptLoader
+from spectra.reply_refs import (
+    ReplyRefHit,
+    ReplyRefStore,
+    format_reply_refs_critic_hint,
+    format_reply_refs_reminder,
+)
 from spectra.sanitizer import clean_assistant_text
 from spectra.sessions import (
     ClosedEpisode,
@@ -1067,6 +1073,7 @@ class SpectraBot:
         memory_store: MemoryStore | None = None,
         kb_store: KnowledgeBase | None = None,
         persona_store: PersonaStore | None = None,
+        reply_ref_store: ReplyRefStore | None = None,
         sticker_store: StickerStore | None = None,
         poke_manager: PokeManager | None = None,
         proactive_scheduler: ProactiveChatScheduler | None = None,
@@ -1123,6 +1130,7 @@ class SpectraBot:
         self._kb = kb_store
         self._kb_distiller: KBWebDistiller | None = None
         self._persona_store = persona_store
+        self._reply_ref_store = reply_ref_store
         self._sticker_store = sticker_store
         self._sticker_collector: StickerCollector | None = None
         self._poke_manager = poke_manager
@@ -1455,6 +1463,11 @@ class SpectraBot:
     def kb_store(self) -> KnowledgeBase | None:
         """Return the active :class:`KnowledgeBase`, if initialized."""
         return self._kb
+
+    @property
+    def reply_ref_store(self) -> ReplyRefStore | None:
+        """Return the active :class:`ReplyRefStore`, if initialized."""
+        return self._reply_ref_store
 
     @property
     def sticker_store(self) -> StickerStore | None:
@@ -1945,6 +1958,13 @@ class SpectraBot:
                     wall_clock_fn=self._wall_clock_fn,
                 )
             await self._kb.init()
+            if self._reply_ref_store is None:
+                self._reply_ref_store = ReplyRefStore(
+                    self._db,
+                    embedding_client=self._embedding_client,
+                    time_fn=self._wall_clock_fn,
+                )
+            await self._reply_ref_store.init()
             if self._kb_distiller is None:
                 self._kb_distiller = KBWebDistiller(
                     self._kb,
@@ -3635,6 +3655,22 @@ class SpectraBot:
             dir_target_seq: int | None = None
             dir_target_db_id: int | None = None
             dir_target_timestamp: int | None = None
+            dir_reply_brief_for_refs: Any = None
+            if is_director and director_ctx is not None:
+                _dr = director_ctx.get("dir_res")
+                if _dr is not None:
+                    dir_reply_brief_for_refs = _dr.decision.reply_brief
+            reply_ref_hits: list[ReplyRefHit] = await self._recall_reply_refs(
+                decision=decision,
+                persona=persona,
+                director_ctx=director_ctx,
+                reply_brief=dir_reply_brief_for_refs,
+                batch_ts=batch_ts,
+            )
+            dir_reply_refs_text = format_reply_refs_reminder(
+                reply_ref_hits, wrap_tag=False
+            )
+
             if is_director:
                 assert decision.group_id is not None
                 assert self._topic_store is not None
@@ -3710,6 +3746,22 @@ class SpectraBot:
                         target_platform_msg_id or fallback_target.message_id,
                     )
                     return False
+            dir_reply_brief_for_refs: Any = None
+            if is_director and director_ctx is not None:
+                _dr = director_ctx.get("dir_res")
+                if _dr is not None:
+                    dir_reply_brief_for_refs = _dr.decision.reply_brief
+            reply_ref_hits: list[ReplyRefHit] = await self._recall_reply_refs(
+                decision=decision,
+                persona=persona,
+                director_ctx=director_ctx,
+                reply_brief=dir_reply_brief_for_refs,
+                batch_ts=batch_ts,
+            )
+            dir_reply_refs_text = format_reply_refs_reminder(
+                reply_ref_hits, wrap_tag=False
+            )
+
             if is_director:
                 if trec is not None and trec.topic_id is not None:
                     dir_target_topic_id = trec.topic_id
@@ -4097,6 +4149,22 @@ class SpectraBot:
                         anchor, wrap_tag=not is_director
                     )
 
+            dir_reply_brief_for_refs: Any = None
+            if is_director and director_ctx is not None:
+                _dr = director_ctx.get("dir_res")
+                if _dr is not None:
+                    dir_reply_brief_for_refs = _dr.decision.reply_brief
+            reply_ref_hits: list[ReplyRefHit] = await self._recall_reply_refs(
+                decision=decision,
+                persona=persona,
+                director_ctx=director_ctx,
+                reply_brief=dir_reply_brief_for_refs,
+                batch_ts=batch_ts,
+            )
+            dir_reply_refs_text = format_reply_refs_reminder(
+                reply_ref_hits, wrap_tag=False
+            )
+
             if is_director:
                 assert decision.group_id is not None
                 dir_res: DirectorResult | None = (
@@ -4230,6 +4298,7 @@ class SpectraBot:
                             bool(dir_res.degraded) if dir_res is not None else False
                         ),
                         sticker_nudge=sticker_nudge,
+                        reply_refs_text=dir_reply_refs_text,
                     )
 
                 context_messages = (
@@ -4245,6 +4314,25 @@ class SpectraBot:
                         owner_ids=self._owner_ids(),
                     )
                 )
+            elif reply_ref_hits:
+                priv_refs_reminder = format_reply_refs_reminder(
+                    reply_ref_hits, wrap_tag=True
+                )
+                if priv_refs_reminder:
+                    appended = False
+                    for idx in range(len(context_messages) - 1, prefix_len - 1, -1):
+                        if context_messages[idx].get("role") == "user":
+                            base = str(context_messages[idx].get("content") or "")
+                            context_messages[idx] = {
+                                **context_messages[idx],
+                                "content": f"{base}\n\n{priv_refs_reminder}",
+                            }
+                            appended = True
+                            break
+                    if not appended:
+                        context_messages.append(
+                            {"role": "user", "content": priv_refs_reminder}
+                        )
 
             model_preset_id, speaker_llm = self._resolve_speaker_llm(
                 decision.session_key
@@ -4769,6 +4857,11 @@ class SpectraBot:
                         else decision.messages[-1]
                     ),
                     draft_for_check=draft_for_check,
+                    reply_refs_hint=(
+                        format_reply_refs_critic_hint(reply_ref_hits)
+                        if reply_ref_hits
+                        else ""
+                    ),
                 )
                 if critic_gate_payload.get("verdict") == "DROP":
                     skip_reason = "cancelled_critic"
@@ -5221,6 +5314,9 @@ class SpectraBot:
                             "skip_reason": skip_reason,
                             "stale_check": stale_check_payload,
                             "critic_gate": critic_gate_payload,
+                            "reply_refs_matched": [
+                                h.to_trace_dict() for h in reply_ref_hits
+                            ],
                             "sticker_nudge": sticker_nudge,
                             "turns_since_last_sticker": turns_since_last_sticker,
                             "sticker_queries": sticker_queries,
@@ -5263,6 +5359,91 @@ class SpectraBot:
                             exc_info=True,
                         )
 
+    async def _recall_reply_refs(
+        self,
+        *,
+        decision: GateDecision,
+        persona: EffectivePersona,
+        director_ctx: Mapping[str, Any] | None,
+        reply_brief: Any,
+        batch_ts: int,
+    ) -> list[ReplyRefHit]:
+        """Recall situational reply references for the Speaker turn only."""
+        if self._reply_ref_store is None:
+            return []
+        target_msg: Any = (
+            director_ctx.get("target_msg")
+            if isinstance(director_ctx, Mapping) and "target_msg" in director_ctx
+            else (decision.messages[-1] if decision.messages else None)
+        )
+        query_parts: list[str] = []
+        if target_msg is not None:
+            t_content = str(getattr(target_msg, "content", "") or "").strip()
+            if t_content:
+                query_parts.append(t_content)
+        if not query_parts and decision.messages:
+            batch_txt = "\n".join(
+                str(m.content or "").strip()
+                for m in decision.messages
+                if str(m.content or "").strip()
+            )
+            if batch_txt:
+                query_parts.append(batch_txt)
+        base_query = "\n".join(query_parts).strip()
+        if len(base_query) < 8 and reply_brief is not None:
+            focus = (
+                str(reply_brief.get("focus") or "").strip()
+                if isinstance(reply_brief, Mapping)
+                else str(getattr(reply_brief, "focus", "") or "").strip()
+            )
+            if focus:
+                base_query = f"{base_query}\n{focus}".strip() if base_query else focus
+        precomputed_vec = (
+            director_ctx.get("focus_query_vec")
+            if isinstance(director_ctx, Mapping)
+            else None
+        )
+        if not base_query and precomputed_vec is None:
+            return []
+
+        bot_name = str(getattr(persona, "name", "") or "").strip()
+        user_name = (
+            str(getattr(target_msg, "sender_name", "") or "").strip()
+            if target_msg is not None
+            else ""
+        )
+        owner_name = ""
+        try:
+            owner_id_info = await self._resolve_owner_identity()
+            owner_name = str(owner_id_info.display_name or "").strip()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            owner_name = ""
+        if not owner_name:
+            owner_name = "主人"
+
+        try:
+            return await self._reply_ref_store.recall(
+                base_query,
+                persona_id=str(getattr(persona, "persona_id", "") or "").strip(),
+                session_key=decision.session_key,
+                bot_name=bot_name,
+                user_name=user_name,
+                owner_name=owner_name,
+                precomputed_query_vec=precomputed_vec,
+                now=float(batch_ts) if batch_ts > 0 else None,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning(
+                "Reply reference recall failed (session=%s).",
+                decision.session_key,
+                exc_info=True,
+            )
+            return []
+
     async def _run_pre_send_critic_gate(
         self,
         *,
@@ -5272,6 +5453,7 @@ class SpectraBot:
         session_dry_run: bool,
         target_msg: Any,
         draft_for_check: str,
+        reply_refs_hint: str = "",
     ) -> dict[str, Any]:
         """Run the strict, persona-free LLM Critic Gate on an initiation draft.
 
@@ -5357,15 +5539,18 @@ class SpectraBot:
         system_prompt = (cfg.critic_gate_prompt or "").strip() or (
             DEFAULT_CRITIC_GATE_PROMPT
         )
+        critic_user_content = (
+            f"【最近群聊消息】\n{recent_text}\n\n"
+            f"【目标消息】\n{target_line}\n\n"
+            f"【准备发出的草稿】\n{draft_for_check}"
+        )
+        if reply_refs_hint and reply_refs_hint.strip():
+            critic_user_content = f"{critic_user_content}\n\n{reply_refs_hint.strip()}"
         critic_messages = [
             {"role": "system", "content": system_prompt},
             {
                 "role": "user",
-                "content": (
-                    f"【最近群聊消息】\n{recent_text}\n\n"
-                    f"【目标消息】\n{target_line}\n\n"
-                    f"【准备发出的草稿】\n{draft_for_check}"
-                ),
+                "content": critic_user_content,
             },
         ]
 
@@ -7048,6 +7233,7 @@ class SpectraBot:
                 "reply_kind": reply_kind,
                 "would_backoff": would_backoff,
                 "kb_recall": kb_recall,
+                "focus_query_vec": focus_query_vec,
                 "mentioned_other_names": list(target_mentioned_others),
                 "active_other_bots": list(active_other_bots),
                 "target_is_bot": target_is_bot,
@@ -7916,6 +8102,10 @@ class SpectraBot:
             steps.append(("consolidator", self._consolidator.close))
         if self._sticker_store is not None and hasattr(self._sticker_store, "close"):
             steps.append(("sticker_store", self._sticker_store.close))
+        if self._reply_ref_store is not None and hasattr(
+            self._reply_ref_store, "close"
+        ):
+            steps.append(("reply_ref_store", self._reply_ref_store.close))
         if self._memory_store is not None and hasattr(self._memory_store, "close"):
             steps.append(("memory_store", self._memory_store.close))
         if self._owns_captioner and self._captioner is not None:

@@ -630,6 +630,7 @@ def format_director_dynamic_reminder(
     active_other_bots: Sequence[str] = (),
     director_degraded: bool = False,
     sticker_nudge: bool = False,
+    reply_refs_text: str = "",
 ) -> str:
     """Assemble the Stage D dynamic ``<system-reminder>`` block for the last turn."""
     del reply_aspects  # Legacy parameter kept for call-site compatibility; never fed.
@@ -740,6 +741,8 @@ def format_director_dynamic_reminder(
             "相关记忆（仅背景参考，勿把他人特点套到自己头上）：\n"
             + "\n".join(f"- {m}" for m in mems)
         )
+    if reply_refs_section := _strip_outer_reminder_tag(reply_refs_text):
+        sections.append(reply_refs_section)
     budget_lines: list[str] = []
     if reply_kind is not None:
         solicited = reply_kind in {"mentioned", "continuation"}

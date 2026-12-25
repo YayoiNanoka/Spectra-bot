@@ -85,6 +85,7 @@ from spectra.personas import (
 )
 from spectra.prompts import PromptLoader
 from spectra.qrcode_gen import render_qr_png
+from spectra.reply_refs import MAX_IMPORT_ITEMS, ReplyRefStore
 from spectra.sessions import SessionStore
 from spectra.stickers import (
     PREVIEW_VERSION,
@@ -2320,6 +2321,7 @@ def create_webui_app(
     bot_running: bool = False,
     max_body_bytes: int = MAX_CONFIG_BODY_BYTES,
     persona_store: PersonaStore | None = None,
+    reply_ref_store: ReplyRefStore | None = None,
     sticker_store: StickerStore | None = None,
     diary_store: DiaryStore | None = None,
     diary_manager: DiaryManager | None = None,
@@ -2377,6 +2379,7 @@ def create_webui_app(
     store_lock = asyncio.Lock()
     owned_db: Database | None = None
     owned_persona_store: PersonaStore | None = None
+    owned_reply_ref_store: ReplyRefStore | None = None
     owned_captioner: ImageCaptioner | None = None
     owned_embedding_client: EmbeddingClient | None = None
     owned_sticker_store: StickerStore | None = None
@@ -2524,6 +2527,56 @@ def create_webui_app(
             store = PersonaStore(db, prompts_dir=prompts_dir)
             await store.init()
             owned_persona_store = store
+            return store
+
+    async def _get_reply_ref_store() -> ReplyRefStore:
+        nonlocal owned_reply_ref_store, owned_embedding_client
+        if reply_ref_store is not None:
+            return reply_ref_store
+        if owned_reply_ref_store is not None:
+            return owned_reply_ref_store
+        async with store_lock:
+            if owned_reply_ref_store is not None:
+                return owned_reply_ref_store
+            shared_db: Database | None = None
+            for candidate in (
+                persona_store,
+                sticker_store,
+                diary_store,
+                memory_store,
+                message_store,
+                session_store,
+                trace_payload_store,
+                kb_store,
+            ):
+                cand_db = getattr(candidate, "_db", None)
+                if isinstance(cand_db, Database):
+                    shared_db = cand_db
+                    break
+            cfg = await asyncio.to_thread(
+                _load_standalone_app_config,
+                resolved_config_path,
+            )
+            if shared_db is not None:
+                db = shared_db
+            else:
+                db_path = _resolve_relative_path(
+                    cfg.db.path, resolved_config_path.parent
+                )
+                db = await _ensure_owned_db(db_path)
+            emb_client: EmbeddingClient | None = owned_embedding_client
+            if emb_client is None:
+                for candidate in (memory_store, kb_store, sticker_store):
+                    cand_emb = getattr(candidate, "_embedding_client", None)
+                    if cand_emb is not None:
+                        emb_client = cand_emb
+                        break
+            if emb_client is None and cfg.embedding.is_configured:
+                owned_embedding_client = EmbeddingClient(cfg.embedding)
+                emb_client = owned_embedding_client
+            store = ReplyRefStore(db, embedding_client=emb_client)
+            await store.init()
+            owned_reply_ref_store = store
             return store
 
     async def _get_sticker_store() -> StickerStore:
@@ -2942,7 +2995,7 @@ def create_webui_app(
         }
 
     async def _close_owned_resources() -> None:
-        nonlocal owned_db, owned_persona_store, owned_captioner
+        nonlocal owned_db, owned_persona_store, owned_reply_ref_store, owned_captioner
         nonlocal owned_embedding_client, owned_sticker_store, owned_diary_store
         nonlocal owned_memory_store, owned_message_store, owned_session_store
         nonlocal owned_trace_payload_store, owned_usage_store, owned_avatar_client
@@ -2964,6 +3017,7 @@ def create_webui_app(
             avatar_client = owned_avatar_client
             nc_webui = owned_napcat_webui
             s_store = owned_sticker_store
+            rr_store = owned_reply_ref_store
             db = owned_db
             owned_captioner = None
             owned_embedding_client = None
@@ -2982,11 +3036,14 @@ def create_webui_app(
             owned_character_kb = None
             owned_kb_store = None
             owned_persona_store = None
+            owned_reply_ref_store = None
             owned_db = None
             avatar_cache.clear()
         await replay_registry.close_all()
         if s_store is not None:
             await s_store.close()
+        if rr_store is not None:
+            await rr_store.close()
         if mc_store is not None:
             mc_store.close()
         if nc_webui is not None:
@@ -8702,6 +8759,202 @@ def create_webui_app(
             200,
         )
 
+    # Reply Reference Library
+
+    @app.get("/api/reply-refs")
+    async def api_list_reply_refs() -> tuple[Response, int]:
+        auth_err = _check_auth()
+        if auth_err is not None:
+            return auth_err
+        replay_handle, replay_err = await _resolve_replay_handle()
+        if replay_err is not None:
+            return replay_err
+
+        raw_pid = request.args.get("persona_id", "").strip()
+        persona_filter: str | None
+        if raw_pid == "__global__":
+            persona_filter = ""
+        elif raw_pid and raw_pid != "__all__":
+            persona_filter = raw_pid
+        else:
+            persona_filter = None
+        query = request.args.get("q", "").strip() or None
+
+        if replay_handle is not None:
+            store = ReplyRefStore(replay_handle.db)
+            await store.init()
+            items = await store.list_refs(persona_id=persona_filter, q=query)
+        else:
+            store = await _get_reply_ref_store()
+            items = await store.list_refs(persona_id=persona_filter, q=query)
+        return (
+            jsonify(
+                {
+                    "items": [r.to_dict() for r in items],
+                    "total": len(items),
+                    "read_only": replay_handle is not None,
+                }
+            ),
+            200,
+        )
+
+    @app.post("/api/reply-refs")
+    async def api_create_reply_ref() -> tuple[Response, int]:
+        auth_err = _check_auth()
+        if auth_err is not None:
+            return auth_err
+        origin_err = _check_same_origin()
+        if origin_err is not None:
+            return origin_err
+        payload, err_resp, err_status = await _parse_json_object()
+        if err_resp is not None or payload is None:
+            return err_resp or _json_err(
+                400, "Bad Request", "无效的 JSON 请求体。"
+            ), err_status
+        store = await _get_reply_ref_store()
+        try:
+            created = await store.create_ref(payload)
+        except ValueError as exc:
+            return _json_err(400, "Bad Request", str(exc))
+        return jsonify({"item": created.to_dict()}), 201
+
+    @app.put("/api/reply-refs/<int:ref_id>")
+    async def api_update_reply_ref(ref_id: int) -> tuple[Response, int]:
+        auth_err = _check_auth()
+        if auth_err is not None:
+            return auth_err
+        origin_err = _check_same_origin()
+        if origin_err is not None:
+            return origin_err
+        payload, err_resp, err_status = await _parse_json_object()
+        if err_resp is not None or payload is None:
+            return err_resp or _json_err(
+                400, "Bad Request", "无效的 JSON 请求体。"
+            ), err_status
+        store = await _get_reply_ref_store()
+        try:
+            updated = await store.update_ref(ref_id, payload)
+        except ValueError as exc:
+            return _json_err(400, "Bad Request", str(exc))
+        if updated is None:
+            return _json_err(404, "Not Found", f"未找到回复参考条目 #{ref_id}。")
+        return jsonify({"item": updated.to_dict()}), 200
+
+    @app.delete("/api/reply-refs/<int:ref_id>")
+    async def api_delete_reply_ref(ref_id: int) -> tuple[Response, int]:
+        auth_err = _check_auth()
+        if auth_err is not None:
+            return auth_err
+        origin_err = _check_same_origin()
+        if origin_err is not None:
+            return origin_err
+        store = await _get_reply_ref_store()
+        deleted = await store.delete_ref(ref_id)
+        if not deleted:
+            return _json_err(404, "Not Found", f"未找到回复参考条目 #{ref_id}。")
+        return jsonify({"deleted": True, "id": ref_id}), 200
+
+    @app.post("/api/reply-refs/import")
+    async def api_import_reply_refs() -> tuple[Response, int]:
+        auth_err = _check_auth()
+        if auth_err is not None:
+            return auth_err
+        origin_err = _check_same_origin()
+        if origin_err is not None:
+            return origin_err
+        if not request.is_json:
+            return _json_err(
+                415,
+                "Unsupported Media Type",
+                "请求的 Content-Type 必须为 application/json。",
+            )
+        raw_bytes = await request.get_data(cache=False, as_text=False)
+        if len(raw_bytes) > max_body_bytes:
+            return _json_err(
+                413,
+                "Payload Too Large",
+                f"请求体超出最大允许大小（{max_body_bytes} 字节）。",
+            )
+        try:
+            parsed = json.loads(
+                raw_bytes.decode("utf-8"),
+                parse_constant=_reject_json_constant,
+            )
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+            return _json_err(400, "Invalid JSON", f"请求体无法解析为有效 JSON：{exc}")
+
+        if isinstance(parsed, dict):
+            raw_items = parsed.get("items")
+        elif isinstance(parsed, list):
+            raw_items = parsed
+        else:
+            raw_items = None
+
+        if not isinstance(raw_items, list):
+            return _json_err(
+                400,
+                "Bad Request",
+                '导入数据必须为 JSON 数组或包含 "items" 数组的对象。',
+            )
+        if len(raw_items) > MAX_IMPORT_ITEMS:
+            return _json_err(
+                400,
+                "Bad Request",
+                f"单次最多导入 {MAX_IMPORT_ITEMS} 条参考模板。",
+            )
+
+        store = await _get_reply_ref_store()
+        try:
+            created = await store.import_refs(raw_items)
+        except ValueError as exc:
+            return _json_err(400, "Bad Request", str(exc))
+        return (
+            jsonify(
+                {
+                    "imported": len(created),
+                    "items": [r.to_dict() for r in created],
+                }
+            ),
+            201,
+        )
+
+    @app.get("/api/reply-refs/export")
+    async def api_export_reply_refs() -> tuple[Response, int]:
+        auth_err = _check_auth()
+        if auth_err is not None:
+            return auth_err
+        replay_handle, replay_err = await _resolve_replay_handle()
+        if replay_err is not None:
+            return replay_err
+
+        raw_pid = request.args.get("persona_id", "").strip()
+        persona_filter: str | None
+        if raw_pid == "__global__":
+            persona_filter = ""
+        elif raw_pid and raw_pid != "__all__":
+            persona_filter = raw_pid
+        else:
+            persona_filter = None
+
+        if replay_handle is not None:
+            store = ReplyRefStore(replay_handle.db)
+            await store.init()
+            items = await store.list_refs(persona_id=persona_filter)
+        else:
+            store = await _get_reply_ref_store()
+            items = await store.list_refs(persona_id=persona_filter)
+
+        return (
+            jsonify(
+                {
+                    "version": 1,
+                    "count": len(items),
+                    "items": [r.to_export_dict() for r in items],
+                }
+            ),
+            200,
+        )
+
     return app
 
 
@@ -8729,6 +8982,7 @@ class WebUIServer:
         host: str | None = None,
         port: int | None = None,
         persona_store: PersonaStore | None = None,
+        reply_ref_store: ReplyRefStore | None = None,
         sticker_store: StickerStore | None = None,
         diary_store: DiaryStore | None = None,
         diary_manager: DiaryManager | None = None,
@@ -8767,6 +9021,7 @@ class WebUIServer:
             config_path=self._config_path,
             bot_running=bot_running,
             persona_store=persona_store,
+            reply_ref_store=reply_ref_store,
             sticker_store=sticker_store,
             diary_store=diary_store,
             diary_manager=diary_manager,

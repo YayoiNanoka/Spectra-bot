@@ -241,6 +241,11 @@ async def _run_bot(
                 config_path=config_path,
                 bot_running=True,
                 persona_store=bot.persona_store,
+                **(
+                    {"reply_ref_store": rr_store}
+                    if (rr_store := getattr(bot, "reply_ref_store", None)) is not None
+                    else {}
+                ),
                 sticker_store=bot.sticker_store,
                 diary_store=bot.diary_store,
                 diary_manager=bot.diary_manager,
