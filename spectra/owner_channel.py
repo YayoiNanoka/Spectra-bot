@@ -24,6 +24,7 @@ from spectra.messages import MessageStore
 from spectra.napcat import (
     NapCatAdapter,
     OutboundSticker,
+    SendResult,
     sanitize_outbound_reply_text,
 )
 from spectra.sessions import SessionStore
@@ -78,6 +79,11 @@ class OwnerDeliveryResult:
     dry_run: bool = False
     skipped: bool = False
     used_fallback: bool = False
+    sent_text: bool = False
+    sent_sticker_ids: tuple[int, ...] = ()
+    failed_sticker_ids: tuple[int, ...] = ()
+    sent_sticker_indices: tuple[int, ...] | None = None
+    failed_sticker_indices: tuple[int, ...] = ()
 
 
 @dataclass(slots=True, frozen=True)
@@ -226,6 +232,9 @@ class QQOwnerTransport:
             kwargs["persist"] = False
         if _accepts_kwarg(send_fn, "platform_ids_out"):
             kwargs["platform_ids_out"] = platform_ids
+        use_send_result = _accepts_kwarg(send_fn, "return_result")
+        if use_send_result:
+            kwargs["return_result"] = True
 
         try:
             sent_res = await send_fn(msg.text, **kwargs)
@@ -239,6 +248,36 @@ class QQOwnerTransport:
                 dry_run=dry_run,
             )
 
+        if isinstance(sent_res, SendResult):
+            if not sent_res.delivered:
+                return OwnerDeliveryResult(
+                    ok=False,
+                    transport=self.name,
+                    platform_message_ids=sent_res.platform_message_ids
+                    or tuple(platform_ids),
+                    message_db_id=sent_res.message_db_id,
+                    error="sticker delivery failed",
+                    dry_run=sent_res.dry_run,
+                    sent_text=False,
+                    sent_sticker_ids=(),
+                    failed_sticker_ids=sent_res.failed_sticker_ids,
+                    sent_sticker_indices=(),
+                    failed_sticker_indices=sent_res.failed_sticker_indices,
+                )
+            return OwnerDeliveryResult(
+                ok=True,
+                transport=self.name,
+                platform_message_ids=sent_res.platform_message_ids
+                or tuple(platform_ids),
+                message_db_id=sent_res.message_db_id,
+                dry_run=sent_res.dry_run,
+                sent_text=sent_res.sent_text,
+                sent_sticker_ids=sent_res.sent_sticker_ids,
+                failed_sticker_ids=sent_res.failed_sticker_ids,
+                sent_sticker_indices=sent_res.sent_sticker_indices,
+                failed_sticker_indices=sent_res.failed_sticker_indices,
+            )
+
         db_id = (
             sent_res
             if isinstance(sent_res, int) and not isinstance(sent_res, bool)
@@ -250,6 +289,13 @@ class QQOwnerTransport:
             platform_message_ids=tuple(platform_ids),
             message_db_id=db_id,
             dry_run=dry_run,
+            sent_text=bool(
+                sanitize_outbound_reply_text(msg.text, has_stickers=bool(msg.stickers))
+            ),
+            sent_sticker_ids=tuple(
+                int(s.sticker_id) for s in msg.stickers if s.sticker_id is not None
+            ),
+            sent_sticker_indices=tuple(range(len(msg.stickers))),
         )
 
 
@@ -523,6 +569,11 @@ class OwnerChannel:
                 ok=True,
                 transport=transport.name,
                 dry_run=True,
+                sent_text=bool(cleaned),
+                sent_sticker_ids=tuple(
+                    int(s.sticker_id) for s in sticker_list if s.sticker_id is not None
+                ),
+                sent_sticker_indices=tuple(range(len(sticker_list))),
             )
         else:
             try:
@@ -545,45 +596,60 @@ class OwnerChannel:
                 and self._message_store is not None
                 and db_id is None
             ):
-                persisted_content = (
-                    cleaned
-                    if cleaned
-                    else " ".join(
-                        f"[动画表情: {s.description}]"
-                        if s.description
-                        else "[动画表情]"
+                if delivery.sent_sticker_indices is not None:
+                    sent_idx_set = set(delivery.sent_sticker_indices)
+                    persisted_stickers = [
+                        s for idx, s in enumerate(sticker_list) if idx in sent_idx_set
+                    ]
+                elif delivery.failed_sticker_ids:
+                    sent_id_set = set(delivery.sent_sticker_ids)
+                    persisted_stickers = [
+                        s
                         for s in sticker_list
+                        if s.sticker_id is not None and int(s.sticker_id) in sent_id_set
+                    ]
+                else:
+                    persisted_stickers = list(sticker_list)
+                if cleaned or persisted_stickers:
+                    persisted_content = (
+                        cleaned
+                        if cleaned
+                        else " ".join(
+                            f"[动画表情: {s.description}]"
+                            if s.description
+                            else "[动画表情]"
+                            for s in persisted_stickers
+                        )
                     )
-                )
-                outbound_media: list[dict[str, Any]] = []
-                for s in sticker_list:
-                    media_entry: dict[str, Any] = {
-                        "kind": "sticker",
-                        "caption": (s.description or s.summary or "").strip(),
-                        "category": "sticker",
-                    }
-                    if s.sticker_id is not None:
-                        media_entry["sticker_id"] = int(s.sticker_id)
-                    outbound_media.append(media_entry)
-                bot_name = (
-                    self._config.napcat.bot_name
-                    if self._config is not None
-                    else "Spectra"
-                )
-                collected_ids = list(delivery.platform_message_ids)
-                db_id = await self._message_store.append_message(
-                    group_id=None,
-                    user_id=owner_qq or "owner",
-                    sender_name=bot_name,
-                    role="assistant",
-                    content=persisted_content,
-                    created_at=now_ts,
-                    platform_message_id=collected_ids[0] if collected_ids else None,
-                    extra_platform_ids=collected_ids,
-                    media=outbound_media or None,
-                    is_dry_run=delivery.dry_run,
-                )
-                delivery = replace(delivery, message_db_id=db_id)
+                    outbound_media: list[dict[str, Any]] = []
+                    for s in persisted_stickers:
+                        media_entry: dict[str, Any] = {
+                            "kind": "sticker",
+                            "caption": (s.description or s.summary or "").strip(),
+                            "category": "sticker",
+                        }
+                        if s.sticker_id is not None:
+                            media_entry["sticker_id"] = int(s.sticker_id)
+                        outbound_media.append(media_entry)
+                    bot_name = (
+                        self._config.napcat.bot_name
+                        if self._config is not None
+                        else "Spectra"
+                    )
+                    collected_ids = list(delivery.platform_message_ids)
+                    db_id = await self._message_store.append_message(
+                        group_id=None,
+                        user_id=owner_qq or "owner",
+                        sender_name=bot_name,
+                        role="assistant",
+                        content=persisted_content,
+                        created_at=now_ts,
+                        platform_message_id=collected_ids[0] if collected_ids else None,
+                        extra_platform_ids=collected_ids,
+                        media=outbound_media or None,
+                        is_dry_run=delivery.dry_run,
+                    )
+                    delivery = replace(delivery, message_db_id=db_id)
 
             if msg.sync_session and self._session_store is not None and owner_qq:
                 await self._session_store.record_proactive_turn(

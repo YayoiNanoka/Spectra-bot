@@ -87,9 +87,12 @@ from spectra.prompts import PromptLoader
 from spectra.qrcode_gen import render_qr_png
 from spectra.sessions import SessionStore
 from spectra.stickers import (
+    PREVIEW_VERSION,
     StickerRecord,
     StickerStore,
-    get_or_create_sticker_preview_sync,
+    get_or_create_sticker_preview_ex_sync,
+    resolve_sticker_file_path,
+    sticker_preview_path,
 )
 from spectra.topics import TopicStore
 from spectra.trace import TracePayloadStore, read_recent_traces
@@ -1681,9 +1684,10 @@ def _load_standalone_app_config(config_path: Path) -> AppConfig:
 
 
 def _sticker_image_version(rec: StickerRecord) -> str:
-    """Return a short cache-busting content fingerprint for a sticker image."""
+    """Return a versioned cache-busting content fingerprint for a sticker image."""
     digest = (rec.sha256 or "").strip()
-    return digest[:12] if digest else str(rec.updated_at or rec.id)
+    token = digest[:12] if digest else str(rec.updated_at or rec.id)
+    return f"{PREVIEW_VERSION}-{token}"
 
 
 def _serialize_sticker(rec: StickerRecord) -> dict[str, Any]:
@@ -1716,20 +1720,7 @@ def _resolve_sticker_file_path(
     file_path: Path, fallback_dir: Path | None
 ) -> Path | None:
     """Resolve sticker file path strictly within ``fallback_dir`` when set."""
-    resolved_root = fallback_dir.resolve() if fallback_dir is not None else None
-    candidates: list[Path] = [file_path]
-    if fallback_dir is not None:
-        candidates.append(fallback_dir / file_path.name)
-    for candidate in candidates:
-        try:
-            resolved = candidate.resolve()
-        except OSError:
-            continue
-        if resolved_root is not None and not resolved.is_relative_to(resolved_root):
-            continue
-        if resolved.is_file():
-            return resolved
-    return None
+    return resolve_sticker_file_path(file_path, fallback_dir)
 
 
 def _read_sticker_bytes(file_path: Path, fallback_dir: Path | None) -> bytes | None:
@@ -2566,6 +2557,7 @@ def create_webui_app(
                     embedding_client=embedding_client,
                 )
                 await store.init()
+                store.start_prewarm_task()
             except BaseException:
                 if captioner is not None:
                     await captioner.close()
@@ -4488,22 +4480,7 @@ def create_webui_app(
         use_preview = preview_raw in {"1", "true", "yes"}
         v_token = request.args.get("v", "").strip()
         image_v = _sticker_image_version(rec)
-        mode_tag = "preview" if use_preview else "orig"
-        etag_seed = f"{rec.sha256 or rec.id}:{mode_tag}"
-        etag = f'"{hashlib.sha256(etag_seed.encode("utf-8")).hexdigest()[:24]}"'
-        cache_control = (
-            "private, max-age=31536000, immutable"
-            if (v_token and v_token == image_v)
-            else "private, max-age=86400"
-        )
-        base_headers = {
-            "ETag": etag,
-            "Cache-Control": cache_control,
-            "Content-Security-Policy": _SANDBOX_MEDIA_CSP,
-            "X-Content-Type-Options": "nosniff",
-        }
-        if _if_none_match_matches(request.headers.get("If-None-Match"), etag):
-            return Response(b"", status=304, headers=base_headers)
+        if_none_match = request.headers.get("If-None-Match")
 
         fallback_dir = getattr(getattr(store, "_config", None), "storage_dir", None)
         if fallback_dir is None:
@@ -4515,7 +4492,39 @@ def create_webui_app(
             Path(fallback_dir), resolved_config_path.parent
         )
 
+        def _make_headers(etag_val: str, cache_ctrl: str) -> dict[str, str]:
+            return {
+                "ETag": etag_val,
+                "Cache-Control": cache_ctrl,
+                "Content-Security-Policy": _SANDBOX_MEDIA_CSP,
+                "X-Content-Type-Options": "nosniff",
+            }
+
+        def _build_etag(seed: str) -> str:
+            return f'"{hashlib.sha256(seed.encode("utf-8")).hexdigest()[:24]}"'
+
+        immutable_or_day = (
+            "private, max-age=31536000, immutable"
+            if (v_token and v_token == image_v)
+            else "private, max-age=86400"
+        )
+
         if use_preview:
+            preview_etag = _build_etag(
+                f"{rec.sha256 or rec.id}:preview:v{PREVIEW_VERSION}:image/webp"
+            )
+            thumb_file = sticker_preview_path(fallback_dir, rec.sha256)
+            if (
+                thumb_file is not None
+                and _if_none_match_matches(if_none_match, preview_etag)
+                and await asyncio.to_thread(thumb_file.is_file)
+            ):
+                return Response(
+                    b"",
+                    status=304,
+                    headers=_make_headers(preview_etag, immutable_or_day),
+                )
+
             resolved_path = await asyncio.to_thread(
                 _resolve_sticker_file_path, Path(rec.file_path), fallback_dir
             )
@@ -4530,7 +4539,7 @@ def create_webui_app(
                     404,
                 )
             preview_res = await asyncio.to_thread(
-                get_or_create_sticker_preview_sync,
+                get_or_create_sticker_preview_ex_sync,
                 resolved_path,
                 fallback_dir,
                 rec.sha256,
@@ -4546,8 +4555,24 @@ def create_webui_app(
                     ),
                     404,
                 )
-            out_bytes, out_mime = preview_res
+            out_bytes, out_mime, is_preview = preview_res
+            if is_preview:
+                etag = _build_etag(
+                    f"{rec.sha256 or rec.id}:preview:v{PREVIEW_VERSION}:{out_mime}"
+                )
+                resp_headers = _make_headers(etag, immutable_or_day)
+                if _if_none_match_matches(if_none_match, etag):
+                    return Response(b"", status=304, headers=resp_headers)
+            else:
+                # Transcoding failed and fell back to original bytes: never
+                # emit preview ETag or long-term immutable caching.
+                etag = _build_etag(f"{rec.sha256 or rec.id}:fallback:{out_mime}")
+                resp_headers = _make_headers(etag, "private, no-cache")
         else:
+            orig_etag = _build_etag(f"{rec.sha256 or rec.id}:orig:{mime_type}")
+            resp_headers = _make_headers(orig_etag, immutable_or_day)
+            if _if_none_match_matches(if_none_match, orig_etag):
+                return Response(b"", status=304, headers=resp_headers)
             raw_bytes = await asyncio.to_thread(
                 _read_sticker_bytes, Path(rec.file_path), fallback_dir
             )
@@ -4567,7 +4592,7 @@ def create_webui_app(
             out_bytes,
             status=200,
             content_type=out_mime,
-            headers=base_headers,
+            headers=resp_headers,
         )
 
     @app.put("/api/stickers/<int:sticker_id>")
@@ -4627,7 +4652,12 @@ def create_webui_app(
                 ),
                 404,
             )
-        return jsonify({"sticker": _serialize_sticker(updated)}), 200
+        all_records = await store.list_stickers(include_disabled=True)
+        categories = sorted({r.category for r in all_records if r.category})
+        return (
+            jsonify({"sticker": _serialize_sticker(updated), "categories": categories}),
+            200,
+        )
 
     @app.delete("/api/stickers/<int:sticker_id>")
     async def _delete_sticker(sticker_id: int) -> Response | tuple[Response, int]:
@@ -4646,7 +4676,12 @@ def create_webui_app(
                 ),
                 404,
             )
-        return jsonify({"deleted": True, "id": sticker_id}), 200
+        all_records = await store.list_stickers(include_disabled=True)
+        categories = sorted({r.category for r in all_records if r.category})
+        return (
+            jsonify({"deleted": True, "id": sticker_id, "categories": categories}),
+            200,
+        )
 
     @app.post("/api/stickers/batch-delete")
     async def _batch_delete_stickers() -> Response | tuple[Response, int]:
@@ -4681,11 +4716,14 @@ def create_webui_app(
             )
         store = await _get_sticker_store()
         deleted_ids = await store.delete_stickers_batch(raw_ids)
+        all_records = await store.list_stickers(include_disabled=True)
+        categories = sorted({r.category for r in all_records if r.category})
         return (
             jsonify(
                 {
                     "deleted_ids": deleted_ids,
                     "deleted_count": len(deleted_ids),
+                    "categories": categories,
                 }
             ),
             200,
@@ -4799,6 +4837,8 @@ def create_webui_app(
                     "rejected": res.rejected,
                     "failed": res.failed,
                 }
+                if res.added > 0:
+                    store.start_prewarm_task()
             except asyncio.CancelledError:
                 import_job["error"] = "导入任务已取消。"
                 raise
@@ -4846,6 +4886,8 @@ def create_webui_app(
                 ),
                 500,
             )
+        if res.added > 0:
+            store.start_prewarm_task()
         return (
             jsonify(
                 {

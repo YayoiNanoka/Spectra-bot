@@ -1968,6 +1968,7 @@ async def test_bot_stickers_mixed_standalone_and_probability_gate(
             storage_dir=tmp_path / "stickers",
             send_probability=1.0,
             jev_select_enabled=False,
+            cooldown_seconds=0,
             min_similarity=0.1,
         ),
     )

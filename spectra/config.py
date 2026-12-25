@@ -439,20 +439,31 @@ DEFAULT_STICKER_TAGGING_PROMPT = (
     "请分析这张表情包（若为动图，画面为按时间顺序排列的 4×4 帧网格图），"
     "结合可能提供的分类与文件名提示，仅输出一个合法 JSON 对象，"
     "不要包含 Markdown 代码块或任何额外解释：\n"
-    '{"is_sticker": true, "reject_reason": "", "description": "25字内画面与动作描述", '
-    '"emotion_tags": ["标签1", "标签2"], "usage_scenarios": ["场景1", "场景2"], '
-    '"ocr_text": "图中文字"}\n'
+    '{"is_sticker": true, "reject_reason": "", '
+    '"description": "25~40字画面动作与神态描述", '
+    '"emotion_tags": ["中文短标签1", "中文短标签2"], '
+    '"usage_scenarios": ["具体使用场景1", "具体使用场景2"], '
+    '"ocr_text": "图中原文字幕"}\n'
+    "要求：\n"
+    "1. description 须为 25~40 字，聚焦角色此刻的核心动作、表情与神态，"
+    "不要每张图反复赘述固定的角色外观前缀。\n"
+    "2. emotion_tags 必须是 2~5 个中文短标签，严禁使用英文标签。\n"
+    "3. usage_scenarios 填写 1~3 个具体聊天使用场景。\n"
+    '4. ocr_text 如实保留图中原文字幕，无文字时填 ""。\n'
     "若图片明显不是表情包（如长截图、普通风景照、纯文字文档等），"
     "将 is_sticker 设为 false 并简述 reject_reason。"
 )
 
 DEFAULT_STICKER_JEV_SELECT_INSTRUCTIONS = (
     "结合对话上下文 recent_messages、角色回复 reply_text 与配图意图 query，"
-    "从候选表情 candidates 中选出最贴切的一张；若均不贴切或配图多余则选择 none。"
+    "逐项核对候选表情的实际画面、动作、神态与配字是否与回复者当前态度一致，"
+    "选出最贴切的一张；若仅有宽泛情绪标签相似、动作不符、语气强度明显偏差、"
+    "配字冲突或容易曲解语气，必须选择 none，宁可不发，也不勉强凑数。"
 )
 DEFAULT_STICKER_JEV_NONE_CRITERIA = (
-    "仅当所有候选表情的画面、配字或情绪均与当前回复明显不贴切或完全跑偏时选 none；"
-    "只要候选中有情绪贴合的表情就选出最合适的一张，切勿以“纯文字已足够自然”为由轻易否决。"
+    "当没有候选表情的实际画面、动作或配字与当前回复态度精准契合时选择 none；"
+    "凡是仅有宽泛情绪标签相近、动作/神态不符、语气过重或过轻、"
+    "配字与回复语义冲突或可能引起误解的候选均应放弃，宁可不发，也不勉强凑数。"
 )
 
 DEFAULT_PROACTIVE_TURN_PROMPT = (
@@ -3422,11 +3433,13 @@ class StickerConfig(BaseModel):
         ),
     )
     recall_top_k: int = Field(
-        default=5,
+        default=16,
         ge=1,
-        le=20,
+        le=32,
         title="向量召回候选数",
-        description="单次表情检索初筛保留送入精挑或发送的最大候选数量（1~20）。",
+        description=(
+            "大表情库触发向量召回时保留送入精挑或发送的最大候选数量（1~32，默认 16）。"
+        ),
     )
     min_similarity: float = Field(
         default=0.20,

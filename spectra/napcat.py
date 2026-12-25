@@ -183,6 +183,81 @@ class OutboundSticker:
 
 
 @dataclass(slots=True, frozen=True)
+class SendResult:
+    """Structured delivery outcome returned by ``send_reply``."""
+
+    message_db_id: int | None = None
+    sent_text: bool = False
+    sent_sticker_ids: tuple[int, ...] = ()
+    failed_sticker_ids: tuple[int, ...] = ()
+    sent_sticker_indices: tuple[int, ...] = ()
+    failed_sticker_indices: tuple[int, ...] = ()
+    dry_run: bool = False
+    platform_message_ids: tuple[str, ...] = ()
+
+    @property
+    def delivered(self) -> bool:
+        """Return ``True`` iff at least text or one sticker was actually sent."""
+        return (
+            self.sent_text
+            or bool(self.sent_sticker_indices)
+            or bool(self.sent_sticker_ids)
+        )
+
+
+def _estimate_sticker_uri_bytes(file_uri: str) -> int:
+    if file_uri.startswith("base64://"):
+        return max(0, (len(file_uri) - 9) * 3 // 4)
+    return len(file_uri.encode("utf-8", errors="ignore"))
+
+
+def _send_fn_accepts_return_result(fn: Callable[..., Any]) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.name == "return_result" and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return True
+    return False
+
+
+async def send_reply_with_result(
+    adapter: Any,
+    text: str,
+    *,
+    stickers: Sequence[OutboundSticker] = (),
+    **kwargs: Any,
+) -> SendResult:
+    """Invoke ``adapter.send_reply`` and return a normalized :class:`SendResult`."""
+    sticker_list = list(stickers)
+    call_kwargs = dict(kwargs)
+    if sticker_list:
+        call_kwargs["stickers"] = sticker_list
+    send_fn = adapter.send_reply
+    if _send_fn_accepts_return_result(send_fn):
+        call_kwargs["return_result"] = True
+    res = await send_fn(text, **call_kwargs)
+    if isinstance(res, SendResult):
+        return res
+    db_id = res if isinstance(res, int) and not isinstance(res, bool) else None
+    cleaned = sanitize_outbound_reply_text(text, has_stickers=bool(sticker_list))
+    return SendResult(
+        message_db_id=db_id,
+        sent_text=bool(cleaned),
+        sent_sticker_ids=tuple(
+            int(s.sticker_id) for s in sticker_list if s.sticker_id is not None
+        ),
+        failed_sticker_ids=(),
+        sent_sticker_indices=tuple(range(len(sticker_list))),
+        failed_sticker_indices=(),
+    )
+
+
+@dataclass(slots=True, frozen=True)
 class InboundPokeEvent:
     """Normalized inbound OneBot v11 poke notice event."""
 
@@ -2990,7 +3065,8 @@ class NapCatAdapter:
         stickers: Sequence[OutboundSticker] = (),
         persist: bool = True,
         platform_ids_out: list[str] | None = None,
-    ) -> int | None:
+        return_result: bool = False,
+    ) -> int | None | SendResult:
         """Send an outbound reply via NapCat and optionally persist one assistant row.
 
         Args:
@@ -3021,7 +3097,7 @@ class NapCatAdapter:
         sticker_list = list(stickers)
         cleaned = sanitize_outbound_reply_text(text, has_stickers=bool(sticker_list))
         if not cleaned and not sticker_list:
-            return None
+            return SendResult() if return_result else None
 
         resolved_self_id, routing = self._build_routing(self_id)
         napcat_cfg = self._config.napcat
@@ -3082,110 +3158,89 @@ class NapCatAdapter:
                 len(sticker_list),
                 preview,
             )
-        else:
-            self._ensure_group_not_muted(group_id)
-            seg_cfg = napcat_cfg.segmented_reply
-            use_segmented = seg_cfg.enable if segmented is None else segmented
-            sent_any = False
-            sent_pieces: list[str] = []
-            sent_stickers: list[OutboundSticker] = []
+            persisted_id = await _persist_outbound(cleaned, sticker_list)
+            if return_result:
+                return SendResult(
+                    message_db_id=persisted_id,
+                    sent_text=bool(cleaned),
+                    sent_sticker_ids=tuple(
+                        int(s.sticker_id)
+                        for s in sticker_list
+                        if s.sticker_id is not None
+                    ),
+                    failed_sticker_ids=(),
+                    sent_sticker_indices=tuple(range(len(sticker_list))),
+                    failed_sticker_indices=(),
+                    dry_run=True,
+                    platform_message_ids=tuple(collected_ids),
+                )
+            return persisted_id
 
-            try:
-                if cleaned:
-                    if len(cleaned) > napcat_cfg.forward_threshold:
-                        uin = (
-                            resolved_self_id
-                            if resolved_self_id and resolved_self_id.isdigit()
-                            else "10000"
+        self._ensure_group_not_muted(group_id)
+        seg_cfg = napcat_cfg.segmented_reply
+        use_segmented = seg_cfg.enable if segmented is None else segmented
+        sent_any = False
+        sent_text = False
+        sent_pieces: list[str] = []
+        sent_stickers: list[OutboundSticker] = []
+        failed_sticker_ids: list[int] = []
+        sent_sticker_indices: list[int] = []
+        failed_sticker_indices: list[int] = []
+
+        try:
+            if cleaned:
+                if len(cleaned) > napcat_cfg.forward_threshold:
+                    uin = (
+                        resolved_self_id
+                        if resolved_self_id and resolved_self_id.isdigit()
+                        else "10000"
+                    )
+                    nodes = [
+                        {
+                            "type": "node",
+                            "data": {
+                                "name": napcat_cfg.bot_name,
+                                "uin": uin,
+                                "content": [
+                                    {"type": "text", "data": {"text": cleaned}}
+                                ],
+                            },
+                        }
+                    ]
+                    try:
+                        if group_id is not None:
+                            resp = await self._call_action(
+                                "send_group_forward_msg",
+                                group_id=_maybe_int(group_id),
+                                messages=nodes,
+                                **routing,
+                            )
+                        else:
+                            resp = await self._call_action(
+                                "send_private_forward_msg",
+                                user_id=_maybe_int(user_id),
+                                messages=nodes,
+                                **routing,
+                            )
+                        sent_id = _extract_platform_message_id(resp)
+                        if sent_id is not None:
+                            collected_ids.append(sent_id)
+                    except Exception as exc:
+                        if group_id is not None and _is_mute_action_error(exc):
+                            state = await self._sync_group_mute_from_api(
+                                group_id,
+                                resolved_self_id,
+                            )
+                            raise GroupMutedError(
+                                group_id,
+                                state.muted_until,
+                            ) from exc
+                        logger.warning(
+                            "Forward message failed (%s); "
+                            "falling back to single message.",
+                            exc,
                         )
-                        nodes = [
-                            {
-                                "type": "node",
-                                "data": {
-                                    "name": napcat_cfg.bot_name,
-                                    "uin": uin,
-                                    "content": [
-                                        {"type": "text", "data": {"text": cleaned}}
-                                    ],
-                                },
-                            }
-                        ]
-                        try:
-                            if group_id is not None:
-                                resp = await self._call_action(
-                                    "send_group_forward_msg",
-                                    group_id=_maybe_int(group_id),
-                                    messages=nodes,
-                                    **routing,
-                                )
-                            else:
-                                resp = await self._call_action(
-                                    "send_private_forward_msg",
-                                    user_id=_maybe_int(user_id),
-                                    messages=nodes,
-                                    **routing,
-                                )
-                            sent_id = _extract_platform_message_id(resp)
-                            if sent_id is not None:
-                                collected_ids.append(sent_id)
-                        except Exception as exc:
-                            if group_id is not None and _is_mute_action_error(exc):
-                                state = await self._sync_group_mute_from_api(
-                                    group_id,
-                                    resolved_self_id,
-                                )
-                                raise GroupMutedError(
-                                    group_id,
-                                    state.muted_until,
-                                ) from exc
-                            logger.warning(
-                                "Forward message failed (%s); "
-                                "falling back to single message.",
-                                exc,
-                            )
-                            fallback_id = await self._send_segments(
-                                group_id=group_id,
-                                user_id=user_id,
-                                segments=self._build_text_segments(
-                                    cleaned,
-                                    reply_to_msg_id=reply_to_msg_id,
-                                ),
-                                routing=routing,
-                            )
-                            if fallback_id is not None:
-                                collected_ids.append(fallback_id)
-                        sent_pieces.append(cleaned)
-                    elif (
-                        should_segment_reply_text(cleaned, seg_cfg)
-                        if segmented is None
-                        else (
-                            bool(use_segmented)
-                            and len(cleaned) <= seg_cfg.words_count_threshold
-                            and "```" not in cleaned
-                        )
-                    ):
-                        pieces = self._split_reply_text(cleaned)
-                        for idx, piece in enumerate(pieces):
-                            if idx > 0:
-                                delay = _calc_segment_interval(piece, seg_cfg)
-                                await self._sleep(delay)
-                                self._ensure_group_not_muted(group_id)
-                            sent_id = await self._send_segments(
-                                group_id=group_id,
-                                user_id=user_id,
-                                segments=self._build_text_segments(
-                                    piece,
-                                    reply_to_msg_id=reply_to_msg_id
-                                    if idx == 0
-                                    else None,
-                                ),
-                                routing=routing,
-                            )
-                            if sent_id is not None:
-                                collected_ids.append(sent_id)
-                            sent_pieces.append(piece)
-                    else:
-                        sent_id = await self._send_segments(
+                        fallback_id = await self._send_segments(
                             group_id=group_id,
                             user_id=user_id,
                             segments=self._build_text_segments(
@@ -3194,19 +3249,63 @@ class NapCatAdapter:
                             ),
                             routing=routing,
                         )
+                        if fallback_id is not None:
+                            collected_ids.append(fallback_id)
+                    sent_pieces.append(cleaned)
+                elif (
+                    should_segment_reply_text(cleaned, seg_cfg)
+                    if segmented is None
+                    else (
+                        bool(use_segmented)
+                        and len(cleaned) <= seg_cfg.words_count_threshold
+                        and "```" not in cleaned
+                    )
+                ):
+                    pieces = self._split_reply_text(cleaned)
+                    for idx, piece in enumerate(pieces):
+                        if idx > 0:
+                            delay = _calc_segment_interval(piece, seg_cfg)
+                            await self._sleep(delay)
+                            self._ensure_group_not_muted(group_id)
+                        sent_id = await self._send_segments(
+                            group_id=group_id,
+                            user_id=user_id,
+                            segments=self._build_text_segments(
+                                piece,
+                                reply_to_msg_id=reply_to_msg_id if idx == 0 else None,
+                            ),
+                            routing=routing,
+                        )
                         if sent_id is not None:
                             collected_ids.append(sent_id)
-                        sent_pieces.append(cleaned)
-                    sent_any = True
+                        sent_pieces.append(piece)
+                else:
+                    sent_id = await self._send_segments(
+                        group_id=group_id,
+                        user_id=user_id,
+                        segments=self._build_text_segments(
+                            cleaned,
+                            reply_to_msg_id=reply_to_msg_id,
+                        ),
+                        routing=routing,
+                    )
+                    if sent_id is not None:
+                        collected_ids.append(sent_id)
+                    sent_pieces.append(cleaned)
+                sent_text = True
+                sent_any = True
 
-                for sticker in sticker_list:
-                    if use_segmented and sent_any:
-                        delay = _calc_segment_interval(
-                            sticker.description or sticker.summary,
-                            seg_cfg,
-                        )
-                        await self._sleep(delay)
-                    self._ensure_group_not_muted(group_id)
+            for s_idx, sticker in enumerate(sticker_list):
+                if use_segmented and sent_any:
+                    delay = _calc_segment_interval(
+                        sticker.description or sticker.summary,
+                        seg_cfg,
+                    )
+                    await self._sleep(delay)
+                self._ensure_group_not_muted(group_id)
+                started_at = time.monotonic()
+                approx_bytes = _estimate_sticker_uri_bytes(sticker.file_uri)
+                try:
                     sent_id = await self._send_segments(
                         group_id=group_id,
                         user_id=user_id,
@@ -3218,34 +3317,91 @@ class NapCatAdapter:
                         ],
                         routing=routing,
                     )
-                    if sent_id is not None:
-                        collected_ids.append(sent_id)
-                    sent_stickers.append(sticker)
-                    sent_any = True
-            except Exception as exc:
-                if sent_pieces or sent_stickers:
-                    if platform_ids_out is not None and collected_ids:
-                        platform_ids_out.extend(collected_ids)
-                    try:
-                        await _persist_outbound(
-                            "\n".join(sent_pieces),
-                            sent_stickers,
-                        )
-                    except Exception:
-                        logger.warning(
-                            "Failed to persist partially sent outbound reply "
-                            "(group=%s, user=%s).",
+                except asyncio.CancelledError:
+                    raise
+                except GroupMutedError:
+                    raise
+                except Exception as exc:
+                    if group_id is not None and _is_mute_action_error(exc):
+                        state = await self._sync_group_mute_from_api(
                             group_id,
-                            user_id,
-                            exc_info=True,
+                            resolved_self_id,
                         )
-                    with contextlib.suppress(Exception):
-                        exc.partial_sent = True  # type: ignore[attr-defined]
-                raise
+                        raise GroupMutedError(
+                            group_id,
+                            state.muted_until,
+                        ) from exc
+                    elapsed_ms = (time.monotonic() - started_at) * 1000.0
+                    logger.warning(
+                        "Failed to send sticker "
+                        "(group=%s, user=%s, sticker_id=%s, bytes=%d, "
+                        "latency_ms=%.1f, error_type=%s): %s",
+                        group_id,
+                        user_id,
+                        sticker.sticker_id,
+                        approx_bytes,
+                        elapsed_ms,
+                        type(exc).__name__,
+                        exc,
+                    )
+                    if sticker.sticker_id is not None:
+                        failed_sticker_ids.append(int(sticker.sticker_id))
+                    failed_sticker_indices.append(s_idx)
+                    continue
+                elapsed_ms = (time.monotonic() - started_at) * 1000.0
+                logger.debug(
+                    "Sent sticker (group=%s, user=%s, sticker_id=%s, "
+                    "bytes=%d, latency_ms=%.1f).",
+                    group_id,
+                    user_id,
+                    sticker.sticker_id,
+                    approx_bytes,
+                    elapsed_ms,
+                )
+                if sent_id is not None:
+                    collected_ids.append(sent_id)
+                sent_stickers.append(sticker)
+                sent_sticker_indices.append(s_idx)
+                sent_any = True
+        except Exception as exc:
+            if sent_pieces or sent_stickers:
+                if platform_ids_out is not None and collected_ids:
+                    platform_ids_out.extend(collected_ids)
+                try:
+                    await _persist_outbound(
+                        "\n".join(sent_pieces),
+                        sent_stickers,
+                    )
+                except Exception:
+                    logger.warning(
+                        "Failed to persist partially sent outbound reply "
+                        "(group=%s, user=%s).",
+                        group_id,
+                        user_id,
+                        exc_info=True,
+                    )
+                with contextlib.suppress(Exception):
+                    exc.partial_sent = True  # type: ignore[attr-defined]
+            raise
 
         if platform_ids_out is not None and collected_ids:
             platform_ids_out.extend(collected_ids)
-        return await _persist_outbound(cleaned, sticker_list)
+        persisted_text = cleaned if sent_text else ""
+        persisted_id = await _persist_outbound(persisted_text, sent_stickers)
+        if return_result:
+            return SendResult(
+                message_db_id=persisted_id,
+                sent_text=sent_text,
+                sent_sticker_ids=tuple(
+                    int(s.sticker_id) for s in sent_stickers if s.sticker_id is not None
+                ),
+                failed_sticker_ids=tuple(failed_sticker_ids),
+                sent_sticker_indices=tuple(sent_sticker_indices),
+                failed_sticker_indices=tuple(failed_sticker_indices),
+                dry_run=False,
+                platform_message_ids=tuple(collected_ids),
+            )
+        return persisted_id
 
     async def handle_heartbeat_event(self, event: Mapping[str, Any]) -> None:
         """Process OneBot v11 ``meta_event.heartbeat`` payloads."""

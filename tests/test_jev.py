@@ -1326,10 +1326,11 @@ async def test_select_sticker_choice_none_and_degraded() -> None:
         res_deg = await JevClient(s1_cfg, http_client=http).select_sticker(
             query="抱抱", reply_text="摸摸头", candidates=cands
         )
-        assert res_deg.selected_index == 0 and res_deg.selected_key == "c0"
+        assert res_deg.selected_index is None and res_deg.selected_key == "none"
         assert res_deg.degraded is True
 
     res_unconf = await JevClient(JevConfig(api_key="")).select_sticker(
         query="抱抱", reply_text="摸摸头", candidates=cands
     )
-    assert res_unconf.selected_index == 0 and res_unconf.degraded is True
+    assert res_unconf.selected_index is None and res_unconf.selected_key == "none"
+    assert res_unconf.degraded is True

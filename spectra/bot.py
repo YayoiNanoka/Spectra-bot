@@ -87,9 +87,11 @@ from spectra.napcat import (
     InboundPokeEvent,
     NapCatAdapter,
     OutboundSticker,
+    SendResult,
     UnmuteAnchor,
     resolve_outbound_reply_segments,
     sanitize_outbound_reply_text,
+    send_reply_with_result,
 )
 from spectra.napcat_webui import NapCatWebUIClient
 from spectra.owner_channel import (
@@ -872,7 +874,6 @@ _SERVICE_TAIL_RE = re.compile(
 )
 _EITHER_OR_TAIL_RE = re.compile(r"是[^，。！？?\n]{1,12}还是[^，。！？?\n]{1,12}")
 _SHADOW_TAIL_QUESTION_RE = re.compile(r"[？?][~～!！…\s]*$")
-_INLINE_STICKER_MARKER_RE = re.compile(r"&&[^&\r\n]{1,60}&&")
 _RHETORICAL_TRAIL_RE = re.compile(r"[~～!！…\s]+$")
 _FORBIDDEN_RHETORICAL_RE = re.compile(
     r"要不要|准备|打算|什么时候|哪里|哪个|哪种|怎么[做办搞弄]|几[点个天]|"
@@ -880,11 +881,18 @@ _FORBIDDEN_RHETORICAL_RE = re.compile(
 )
 
 
+def _strip_sticker_markers(text: str) -> str:
+    if not text:
+        return ""
+    cleaned, _ = extract_sticker_queries(text, max_queries=0)
+    return cleaned
+
+
 def is_allowed_rhetorical_question(text: str) -> bool:
     """Return True iff ``text`` is a natural rhetorical banter/teasing question."""
     if not text:
         return False
-    cleaned = _INLINE_STICKER_MARKER_RE.sub("", text).strip()
+    cleaned = _strip_sticker_markers(text)
     cleaned = _RHETORICAL_TRAIL_RE.sub("", cleaned).strip()
     if not cleaned or cleaned[-1] not in {"?", "？"}:
         return False
@@ -907,7 +915,7 @@ def trim_initiation_tail_bubbles(
     Never deletes the first bubble and stops at the first non-matching tail bubble.
     """
     if not text or "```" in text:
-        stripped = _INLINE_STICKER_MARKER_RE.sub("", text).strip() if text else ""
+        stripped = _strip_sticker_markers(text) if text else ""
         return text, [], bool(stripped and _SHADOW_TAIL_QUESTION_RE.search(stripped))
     segments = resolve_outbound_reply_segments(
         text, seg_cfg, forward_threshold=forward_threshold
@@ -922,7 +930,7 @@ def trim_initiation_tail_bubbles(
         raw_tail, clean_tail = segments[-1]
         matched = bool(_SERVICE_TAIL_RE.search(clean_tail))
         if not matched:
-            stripped_raw = _INLINE_STICKER_MARKER_RE.sub("", raw_tail).strip()
+            stripped_raw = _strip_sticker_markers(raw_tail)
             if _SHADOW_TAIL_QUESTION_RE.search(stripped_raw):
                 matched = not (
                     rhetorical_allowed and is_allowed_rhetorical_question(raw_tail)
@@ -935,7 +943,7 @@ def trim_initiation_tail_bubbles(
         trimmed_rev.append(clean_tail)
     trimmed = list(reversed(trimmed_rev))
     final_text = "".join(raw for raw, _ in segments).strip() if trimmed else text
-    tail_stripped = _INLINE_STICKER_MARKER_RE.sub("", final_text).strip()
+    tail_stripped = _strip_sticker_markers(final_text)
     shadow_q = bool(_SHADOW_TAIL_QUESTION_RE.search(tail_stripped))
     return final_text, trimmed, shadow_q
 
@@ -2815,6 +2823,7 @@ class SpectraBot:
 
                 resolved_stickers: list[StickerRecord] = []
                 outbound_stickers: list[OutboundSticker] = []
+                sticker_load_failed_ids: list[int] = []
                 sticker_debug: list[dict[str, Any]] = []
                 if (
                     sticker_queries
@@ -2850,7 +2859,8 @@ class SpectraBot:
                             )
                         )
                         for rec in resolved_stickers:
-                            uri = load_sticker_base64_uri(
+                            uri = await asyncio.to_thread(
+                                load_sticker_base64_uri,
                                 rec,
                                 storage_dir=self._config.stickers.storage_dir,
                             )
@@ -2862,6 +2872,8 @@ class SpectraBot:
                                         sticker_id=rec.id,
                                     )
                                 )
+                            else:
+                                sticker_load_failed_ids.append(rec.id)
 
             if not reply_text and not outbound_stickers:
                 return OwnerDeliveryResult(
@@ -2890,16 +2902,21 @@ class SpectraBot:
                     metadata=metadata,
                 )
             )
+            sent_sticker_ids = list(delivery.sent_sticker_ids) if delivery.ok else []
+            failed_sticker_ids = [
+                *sticker_load_failed_ids,
+                *list(delivery.failed_sticker_ids),
+            ]
             if (
                 delivery.ok
                 and not delivery.dry_run
-                and resolved_stickers
+                and sent_sticker_ids
                 and self._sticker_store is not None
             ):
                 try:
-                    await self._sticker_store.record_used(
-                        [r.id for r in resolved_stickers]
-                    )
+                    await self._sticker_store.record_used(sent_sticker_ids)
+                except asyncio.CancelledError:
+                    raise
                 except Exception:
                     logger.warning(
                         "Failed to record sticker usage after owner_notify delivery.",
@@ -2996,6 +3013,16 @@ class SpectraBot:
                                     "category": r.category,
                                 }
                                 for r in resolved_stickers
+                                if r.id in sent_sticker_ids
+                            ],
+                            "stickers_failed": [
+                                {
+                                    "id": r.id,
+                                    "description": r.description,
+                                    "category": r.category,
+                                }
+                                for r in resolved_stickers
+                                if r.id in failed_sticker_ids
                             ],
                             "error": delivery.error,
                         },
@@ -3488,6 +3515,8 @@ class SpectraBot:
         sticker_queries: list[str] = []
         sticker_debug: list[dict[str, Any]] = []
         resolved_stickers: list[StickerRecord] = []
+        sent_sticker_ids: list[int] = []
+        failed_sticker_ids: list[int] = []
         sticker_nudge = False
         turns_since_last_sticker: int | None = None
         poke_sent_targets: list[str] = []
@@ -4721,29 +4750,7 @@ class SpectraBot:
                     return False
 
             outbound_stickers: list[OutboundSticker] = []
-            if (
-                is_director
-                and reply_kind == "initiation"
-                and reply_text
-                and sticker_queries
-                and len(
-                    resolve_outbound_reply_segments(
-                        reply_text,
-                        self._config.napcat.segmented_reply,
-                        forward_threshold=self._config.napcat.forward_threshold,
-                    )
-                )
-                >= 2
-            ):
-                if self._config.trace.capture_payloads:
-                    sticker_debug.append(
-                        {
-                            "suppressed": True,
-                            "reason": "initiation_bubble_budget",
-                            "queries": list(sticker_queries),
-                        }
-                    )
-                sticker_queries = []
+            sticker_load_failed_ids: list[int] = []
             if (
                 sticker_queries
                 and self._config.stickers.enabled
@@ -4767,7 +4774,8 @@ class SpectraBot:
                         )
                     )
                     for rec in resolved_stickers:
-                        uri = load_sticker_base64_uri(
+                        uri = await asyncio.to_thread(
+                            load_sticker_base64_uri,
                             rec,
                             storage_dir=self._config.stickers.storage_dir,
                         )
@@ -4779,6 +4787,10 @@ class SpectraBot:
                                     sticker_id=rec.id,
                                 )
                             )
+                        else:
+                            sticker_load_failed_ids.append(rec.id)
+                    if sticker_load_failed_ids:
+                        failed_sticker_ids = list(sticker_load_failed_ids)
 
             reply_chars = len(reply_text)
             if not reply_text and not outbound_stickers:
@@ -4890,29 +4902,57 @@ class SpectraBot:
                     )
                 )
                 if not delivery.ok:
+                    if not reply_text and delivery.failed_sticker_ids:
+                        sent_sticker_ids = []
+                        failed_sticker_ids = [
+                            *sticker_load_failed_ids,
+                            *list(delivery.failed_sticker_ids),
+                        ]
+                        return False
                     raise RuntimeError(
                         delivery.error or "OwnerChannel delivery failed."
                     )
                 reply_db_id = delivery.message_db_id
+                sent_sticker_ids = list(delivery.sent_sticker_ids)
+                failed_sticker_ids = [
+                    *sticker_load_failed_ids,
+                    *list(delivery.failed_sticker_ids),
+                ]
             else:
-                send_kwargs: dict[str, Any] = {
-                    "group_id": decision.group_id,
-                    "user_id": decision.user_id,
-                    "reply_to_msg_id": reply_to,
-                    "self_id": decision.self_id,
-                }
-                if outbound_stickers:
-                    send_kwargs["stickers"] = outbound_stickers
-                sent_res = await self._adapter.send_reply(reply_text, **send_kwargs)
-                if isinstance(sent_res, int) and not isinstance(sent_res, bool):
-                    reply_db_id = sent_res
+                send_res: SendResult = await send_reply_with_result(
+                    self._adapter,
+                    reply_text,
+                    stickers=outbound_stickers,
+                    group_id=decision.group_id,
+                    user_id=decision.user_id,
+                    reply_to_msg_id=reply_to,
+                    self_id=decision.self_id,
+                )
+                sent_sticker_ids = list(send_res.sent_sticker_ids)
+                failed_sticker_ids = [
+                    *sticker_load_failed_ids,
+                    *list(send_res.failed_sticker_ids),
+                ]
+                if not send_res.delivered:
+                    return False
+                reply_db_id = send_res.message_db_id
             reply_sent = True
             if (
-                resolved_stickers
+                sent_sticker_ids
                 and self._sticker_store is not None
                 and not session_dry_run
             ):
-                await self._sticker_store.record_used([r.id for r in resolved_stickers])
+                try:
+                    await self._sticker_store.record_used(sent_sticker_ids)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.warning(
+                        "Failed to record sticker usage after reply delivery "
+                        "(session=%s).",
+                        decision.session_key,
+                        exc_info=True,
+                    )
 
             await self._session_store.record_turn(
                 decision.session_key,
@@ -5145,6 +5185,16 @@ class SpectraBot:
                                     "category": r.category,
                                 }
                                 for r in resolved_stickers
+                                if r.id in sent_sticker_ids
+                            ],
+                            "stickers_failed": [
+                                {
+                                    "id": r.id,
+                                    "description": r.description,
+                                    "category": r.category,
+                                }
+                                for r in resolved_stickers
+                                if r.id in failed_sticker_ids
                             ],
                             "poke_sent_targets": poke_sent_targets,
                             "trimmed_tail": trimmed_tail,
@@ -7015,6 +7065,9 @@ class SpectraBot:
             llm_started = self._clock_fn()
             resolved_stickers: list[StickerRecord] = []
             outbound_stickers: list[OutboundSticker] = []
+            goodnight_load_failed_ids: list[int] = []
+            sent_sticker_ids: list[int] = []
+            failed_sticker_ids: list[int] = []
             sticker_queries: list[str] = []
             sticker_debug: list[dict[str, Any]] = []
             with model_call_scope(
@@ -7068,8 +7121,10 @@ class SpectraBot:
                         )
                     )
                     for rec in resolved_stickers:
-                        uri = load_sticker_base64_uri(
-                            rec, storage_dir=self._config.stickers.storage_dir
+                        uri = await asyncio.to_thread(
+                            load_sticker_base64_uri,
+                            rec,
+                            storage_dir=self._config.stickers.storage_dir,
                         )
                         if uri is not None:
                             outbound_stickers.append(
@@ -7079,6 +7134,8 @@ class SpectraBot:
                                     sticker_id=rec.id,
                                 )
                             )
+                        else:
+                            goodnight_load_failed_ids.append(rec.id)
             reply_text = sanitize_outbound_reply_text(
                 reply_text, has_stickers=bool(outbound_stickers)
             )
@@ -7091,12 +7148,13 @@ class SpectraBot:
                 return False
 
             try:
-                sent_res = await self._adapter.send_reply(
+                send_res = await send_reply_with_result(
+                    self._adapter,
                     reply_text,
+                    stickers=outbound_stickers,
                     group_id=gid,
                     user_id=bot_name,
                     reply_to_msg_id=None,
-                    stickers=outbound_stickers,
                 )
             except GroupMutedError as exc:
                 logger.warning(
@@ -7106,16 +7164,20 @@ class SpectraBot:
                 )
                 return False
 
-            reply_db_id = (
-                sent_res
-                if isinstance(sent_res, int) and not isinstance(sent_res, bool)
-                else None
-            )
-            if not dry_run and resolved_stickers and self._sticker_store is not None:
+            sent_sticker_ids = list(send_res.sent_sticker_ids)
+            failed_sticker_ids = [
+                *goodnight_load_failed_ids,
+                *list(send_res.failed_sticker_ids),
+            ]
+            if not send_res.delivered:
+                return False
+
+            reply_db_id = send_res.message_db_id
+            if not dry_run and sent_sticker_ids and self._sticker_store is not None:
                 try:
-                    await self._sticker_store.record_used(
-                        [r.id for r in resolved_stickers]
-                    )
+                    await self._sticker_store.record_used(sent_sticker_ids)
+                except asyncio.CancelledError:
+                    raise
                 except Exception:
                     logger.warning("Failed to record goodnight sticker usage.")
 
@@ -7227,6 +7289,16 @@ class SpectraBot:
                                     "category": r.category,
                                 }
                                 for r in resolved_stickers
+                                if r.id in sent_sticker_ids
+                            ],
+                            "stickers_failed": [
+                                {
+                                    "id": r.id,
+                                    "description": r.description,
+                                    "category": r.category,
+                                }
+                                for r in resolved_stickers
+                                if r.id in failed_sticker_ids
                             ],
                             "error": None,
                         },

@@ -51,6 +51,7 @@ from spectra.messages import MessageStore
 from spectra.napcat import (
     InboundMessage,
     OutboundSticker,
+    SendResult,
     sanitize_outbound_reply_text,
 )
 from spectra.vision import find_cached_media_file, resolve_media_cache_dir
@@ -1017,12 +1018,13 @@ class ReplayNapCatAdapter:
         stickers: Sequence[OutboundSticker] = (),
         persist: bool = True,
         platform_ids_out: list[str] | None = None,
-    ) -> int | None:
+        return_result: bool = False,
+    ) -> int | None | SendResult:
         del segmented
         sticker_list = list(stickers)
         cleaned = sanitize_outbound_reply_text(text, has_stickers=bool(sticker_list))
         if not cleaned and not sticker_list:
-            return None
+            return SendResult() if return_result else None
 
         self._next_platform_seq += 1
         synthetic_pid = f"replay_msg_{self._next_platform_seq}"
@@ -1079,6 +1081,19 @@ class ReplayNapCatAdapter:
                 "platform_message_id": synthetic_pid,
             }
         )
+        if return_result:
+            return SendResult(
+                message_db_id=db_id,
+                sent_text=bool(cleaned),
+                sent_sticker_ids=tuple(
+                    int(s.sticker_id) for s in sticker_list if s.sticker_id is not None
+                ),
+                failed_sticker_ids=(),
+                sent_sticker_indices=tuple(range(len(sticker_list))),
+                failed_sticker_indices=(),
+                dry_run=False,
+                platform_message_ids=(synthetic_pid,),
+            )
         return db_id
 
     async def send_poke(

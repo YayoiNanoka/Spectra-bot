@@ -1080,7 +1080,8 @@ async def test_initiation_sticker_budget_and_trace_fields(
         bot._sticker_store = fake_ss  # type: ignore[assignment]
         adapter._ms = bot.message_store
 
-        # Turn 1: 2 text bubbles -> sticker suppressed.
+        # Turn 1: 2 text bubbles -> PR #117 no longer suppresses sticker for
+        # initiation_bubble_budget; sticker is preserved and trace keeps queries.
         m1 = await bot.message_store.append_message(
             group_id="g1",
             user_id="u1",
@@ -1092,8 +1093,11 @@ async def test_initiation_sticker_budget_and_trace_fields(
         await bot._process_director_batch_body(
             "g1", (_msg(m1, "g1", "u1", "消息1"),), trace_id="tr_stk_2"
         )
-        assert fake_ss.resolved_calls == 0
-        assert "stickers" not in adapter.sent[0]
+        assert fake_ss.resolved_calls == 1
+        assert len(adapter.sent[0]["stickers"]) == 1
+        saved1 = await bot.trace_payload_store.get_payload("tr_stk_2")
+        assert saved1 is not None
+        assert saved1["payload"]["delivery"]["sticker_queries"] == ["开心"]
 
         # Turn 2: advance past 15min & 90s; 2nd bubble trimmed -> keep sticker.
         clock.now += 1000.0
@@ -1110,7 +1114,7 @@ async def test_initiation_sticker_budget_and_trace_fields(
         await bot._process_director_batch_body(
             "g1", (_msg(m2, "g1", "u1", "消息2"),), trace_id="tr_stk_1"
         )
-        assert fake_ss.resolved_calls == 1
+        assert fake_ss.resolved_calls == 2
         assert len(adapter.sent[1]["stickers"]) == 1
         assert adapter.sent[1]["text"] == "只有一句。"
         saved = await bot.trace_payload_store.get_payload("tr_stk_1")

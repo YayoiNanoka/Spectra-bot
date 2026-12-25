@@ -1915,7 +1915,10 @@ async def test_sticker_api_crud_image_import_sync_auth_and_csrf(tmp_path: Path) 
         # 8. DELETE /api/stickers/<id>.
         del_resp = await client.delete(f"/api/stickers/{rec2.id}", headers=headers)
         assert del_resp.status_code == 200
-        assert await del_resp.get_json() == {"deleted": True, "id": rec2.id}
+        del_body = await del_resp.get_json()
+        assert del_body["deleted"] is True
+        assert del_body["id"] == rec2.id
+        assert del_body["categories"] == ["funny", "rage"]
         assert (
             await client.delete(f"/api/stickers/{rec2.id}", headers=headers)
         ).status_code == 404

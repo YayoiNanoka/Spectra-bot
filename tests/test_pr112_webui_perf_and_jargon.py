@@ -155,7 +155,7 @@ async def test_sticker_preview_endpoint_etag_immutable_and_no_brotli(
         stickers = list_data["stickers"]
         assert len(stickers) == 1
         image_v = stickers[0]["image_v"]
-        assert image_v == rec.sha256[:12]
+        assert image_v == f"2-{rec.sha256[:12]}"
 
         # Preview with matching ?v=<image_v> -> animated WebP + immutable + no br
         resp = await client.get(

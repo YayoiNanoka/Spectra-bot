@@ -607,16 +607,21 @@ async def test_e2e_sticker_pack_import_inline_recall_and_sanitizer(
         body = json.loads(request.content.decode("utf-8"))
         jev_requests.append(body)
         if "selected" in body.get("questions", {}):
-            candidates = body["state"]["candidates"]
-            chosen = next(
-                (i for i, c in enumerate(candidates) if "摇尾巴" in str(c)), 0
+            criteria = body["questions"]["selected"]["criteria"]
+            chosen_key = next(
+                (
+                    k
+                    for k, desc in criteria.items()
+                    if k != "none" and "摇尾巴" in str(desc)
+                ),
+                "c0",
             )
             return _jev_ok(
                 cfg.jev.model,
                 {
                     "selected": {
-                        "choice": f"c{chosen}",
-                        "probabilities": {f"c{chosen}": 0.96, "none": 0.04},
+                        "choice": chosen_key,
+                        "probabilities": {chosen_key: 0.96, "none": 0.04},
                     }
                 },
             )

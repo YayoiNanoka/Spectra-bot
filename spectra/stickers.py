@@ -77,17 +77,26 @@ _FORMAT_MIME_EXT = {
     "JPG": ("image/jpeg", ".jpg"),
 }
 _CODE_SPAN_RE = re.compile(r"```[\s\S]*?```|`[^`\r\n]*`")
-_OWN_LINE_MARKER_RE = re.compile(r"(?m)^[ \t]*&&([^&\r\n]{1,60})&&[ \t]*(?:\r?\n)?")
-_TRAILING_MARKER_RE = re.compile(r"[ \t]*&&([^&\r\n]{1,60})&&[ \t]*\Z")
+_STICKER_DELIM = r"(?:&&|＆＆)"
+_SINGLE_STICKER_MARKER_RE = re.compile(
+    rf"{_STICKER_DELIM}([^&＆\r\n]{{1,60}}){_STICKER_DELIM}"
+)
+_LINE_TRAILING_MARKERS_RE = re.compile(
+    rf"(?:[ \t]*{_STICKER_DELIM}[^&＆\r\n]{{1,60}}{_STICKER_DELIM}"
+    r"[ \t]*[。！？!?.~～…]*)+[ \t]*$"
+)
 _ASCII_TOKEN_RE = re.compile(r"[a-z0-9_+#.-]{2,}")
 _CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]{2,}")
 _JSON_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
 _DEFAULT_REEMBED_BATCH_SIZE = 10
 _DEFAULT_REEMBED_CONCURRENCY = 2
+STICKER_FULL_JEV_THRESHOLD = 48
+STICKER_EMBEDDING_VERSION = "sticker-v2"
+PREVIEW_VERSION = 2
 _PREVIEW_DIR_NAME = ".thumbs"
 _PREVIEW_MAX_SIDE = 200
 _PREVIEW_MAX_FRAMES = 36
-_PREVIEW_MIN_FRAME_MS = 40
+_PREVIEW_MIN_FRAME_MS = 20
 _PREVIEW_ANIM_QUALITY = 60
 _PREVIEW_ANIM_METHOD = 2
 _PREVIEW_STATIC_QUALITY = 78
@@ -123,6 +132,41 @@ def _join_searchable(
         category,
     )
     return " ".join(p.strip() for p in parts if p and p.strip())
+
+
+def _join_retrieval_text(
+    description: str,
+    emotion_tags: Sequence[str],
+    usage_scenarios: Sequence[str],
+    ocr_text: str,
+) -> str:
+    """Build focused vector-retrieval text (action/scene + tags + scenarios + OCR)."""
+    parts = (
+        description,
+        " ".join(emotion_tags),
+        " ".join(usage_scenarios),
+        ocr_text,
+    )
+    return " ".join(p.strip() for p in parts if p and p.strip())
+
+
+def build_sticker_retrieval_text(rec: StickerRecord) -> str:
+    """Pure derived retrieval text for sticker embedding and recall scoring."""
+    return _join_retrieval_text(
+        rec.description,
+        rec.emotion_tags,
+        rec.usage_scenarios,
+        rec.ocr_text,
+    )
+
+
+def sticker_embedding_model_tag(base_model_tag: str) -> str:
+    """Append the ``:sticker-v2`` version suffix to a base embedding model tag."""
+    tag = (base_model_tag or "").strip()
+    if not tag:
+        return ""
+    suffix = f":{STICKER_EMBEDDING_VERSION}"
+    return tag if tag.endswith(suffix) else f"{tag}{suffix}"
 
 
 @dataclass(slots=True, frozen=True)
@@ -311,11 +355,47 @@ def _get_preview_lock(key: str) -> threading.Lock:
 
 
 def sticker_preview_path(storage_dir: Path, sha256: str) -> Path | None:
-    """Return the disk cache path ``storage_dir/.thumbs/<sha256>.webp``."""
+    """Return disk cache path ``storage_dir/.thumbs/v<ver>/<sha256>.webp``."""
+    digest = (sha256 or "").strip()
+    if not _SAFE_SHA256_RE.match(digest):
+        return None
+    return storage_dir / _PREVIEW_DIR_NAME / f"v{PREVIEW_VERSION}" / f"{digest}.webp"
+
+
+def _legacy_sticker_preview_path(storage_dir: Path, sha256: str) -> Path | None:
     digest = (sha256 or "").strip()
     if not _SAFE_SHA256_RE.match(digest):
         return None
     return storage_dir / _PREVIEW_DIR_NAME / f"{digest}.webp"
+
+
+def resolve_sticker_file_path(
+    file_path: str | Path, storage_dir: Path | None
+) -> Path | None:
+    """Resolve a sticker file path strictly inside ``storage_dir`` when set.
+
+    Handles relative DB paths when the process starts outside the project root
+    by falling back to ``storage_dir / Path(file_path).name`` while enforcing
+    directory containment.
+    """
+    raw = str(file_path or "").strip()
+    if not raw:
+        return None
+    path_obj = Path(raw)
+    resolved_root = storage_dir.resolve() if storage_dir is not None else None
+    candidates: list[Path] = [path_obj]
+    if storage_dir is not None and path_obj.name:
+        candidates.append(storage_dir / path_obj.name)
+    for candidate in candidates:
+        try:
+            resolved = candidate.resolve()
+        except OSError:
+            continue
+        if resolved_root is not None and not resolved.is_relative_to(resolved_root):
+            continue
+        if resolved.is_file():
+            return resolved
+    return None
 
 
 def _fit_dimensions(width: int, height: int, max_side: int) -> tuple[int, int]:
@@ -352,11 +432,13 @@ def generate_sticker_preview_webp_sync(
             if is_anim and n_frames > 1:
                 step = max(1, (n_frames + max_frames - 1) // max_frames)
                 frames: list[Image.Image] = []
-                durations: list[int] = []
+                source_durations: list[int] = []
+                sampled_starts: list[int] = []
                 try:
-                    for idx in range(0, n_frames, step):
+                    for idx in range(n_frames):
                         img.seek(idx)
-                        rgba = img.convert("RGBA")
+                        if fmt == "WEBP":
+                            img.load()
                         raw_dur = img.info.get("duration", 100)
                         try:
                             dur_ms = int(raw_dur) if raw_dur else 100
@@ -364,8 +446,12 @@ def generate_sticker_preview_webp_sync(
                             dur_ms = 100
                         if dur_ms <= 0:
                             dur_ms = 100
-                        durations.append(max(_PREVIEW_MIN_FRAME_MS, dur_ms * step))
+                        source_durations.append(dur_ms)
 
+                        if idx % step != 0:
+                            continue
+                        sampled_starts.append(idx)
+                        rgba = img.convert("RGBA")
                         w, h = rgba.size
                         nw, nh = _fit_dimensions(w, h, max_side)
                         if (nw, nh) != (w, h):
@@ -377,6 +463,21 @@ def generate_sticker_preview_webp_sync(
 
                     if not frames:
                         return None
+                    durations = [
+                        max(
+                            _PREVIEW_MIN_FRAME_MS,
+                            sum(
+                                source_durations[
+                                    start : (
+                                        sampled_starts[pos + 1]
+                                        if pos + 1 < len(sampled_starts)
+                                        else n_frames
+                                    )
+                                ]
+                            ),
+                        )
+                        for pos, start in enumerate(sampled_starts)
+                    ]
                     out = io.BytesIO()
                     frames[0].save(
                         out,
@@ -442,26 +543,26 @@ def generate_sticker_preview_webp_sync(
         return None
 
 
-def get_or_create_sticker_preview_sync(
+def get_or_create_sticker_preview_ex_sync(
     file_path: Path,
     storage_dir: Path,
     sha256: str,
     orig_mime: str,
     *,
     raw_bytes: bytes | None = None,
-) -> tuple[bytes, str] | None:
-    """Return cached or freshly generated WebP preview bytes and MIME type.
+) -> tuple[bytes, str, bool] | None:
+    """Return ``(bytes, mime_type, is_preview)`` for a sticker preview.
 
-    Uses a per-``sha256`` lock and atomic temp-file + ``os.replace`` write so
-    concurrent requests never duplicate transcoding or observe partial files.
-    Gracefully falls back to original image bytes if transcoding fails.
+    ``is_preview`` is ``True`` only when a cached or freshly encoded WebP
+    preview is returned, and ``False`` when transcoding failed and original
+    bytes are returned as fallback.
     """
     thumb_path = sticker_preview_path(storage_dir, sha256)
     if thumb_path is not None and thumb_path.is_file():
         try:
             cached = thumb_path.read_bytes()
             if cached:
-                return cached, "image/webp"
+                return cached, "image/webp", True
         except OSError:
             pass
 
@@ -472,7 +573,7 @@ def get_or_create_sticker_preview_sync(
             try:
                 cached = thumb_path.read_bytes()
                 if cached:
-                    return cached, "image/webp"
+                    return cached, "image/webp", True
             except OSError:
                 pass
 
@@ -495,21 +596,37 @@ def get_or_create_sticker_preview_sync(
                     logger.warning(
                         "Failed to persist sticker preview %s: %s", thumb_path, exc
                     )
-            return preview_bytes, "image/webp"
+            return preview_bytes, "image/webp", True
 
-        return source_bytes, orig_mime
+        return source_bytes, orig_mime, False
+
+
+def get_or_create_sticker_preview_sync(
+    file_path: Path,
+    storage_dir: Path,
+    sha256: str,
+    orig_mime: str,
+    *,
+    raw_bytes: bytes | None = None,
+) -> tuple[bytes, str] | None:
+    """Return cached or freshly generated WebP preview bytes and MIME type.
+
+    Uses a per-``sha256`` lock and atomic temp-file + ``os.replace`` write so
+    concurrent requests never duplicate transcoding or observe partial files.
+    Gracefully falls back to original image bytes if transcoding fails.
+    """
+    res = get_or_create_sticker_preview_ex_sync(
+        file_path, storage_dir, sha256, orig_mime, raw_bytes=raw_bytes
+    )
+    return (res[0], res[1]) if res is not None else None
 
 
 def load_sticker_base64_uri(
     record: StickerRecord, *, storage_dir: Path | None = None
 ) -> str | None:
     """Read a sticker file from disk and return a OneBot ``base64://`` URI."""
-    path = Path(record.file_path)
-    if not path.is_file() and storage_dir is not None:
-        fallback = storage_dir / path.name
-        if fallback.is_file():
-            path = fallback
-    if not path.is_file():
+    path = resolve_sticker_file_path(record.file_path, storage_dir)
+    if path is None:
         return None
     try:
         raw = path.read_bytes()
@@ -529,7 +646,14 @@ def clean_meme_stem(stem: str) -> str:
 def extract_sticker_queries(
     text: str, *, max_queries: int = 1
 ) -> tuple[str, list[str]]:
-    """Safely extract inline ``&&query&&`` markers outside code spans."""
+    """Safely extract inline ``&&query&&`` markers outside code spans.
+
+    Matches own-line and end-of-line markers (including full-width ``＆＆`` at
+    marker boundaries and optional trailing punctuation such as ``。！？!?.~～…``),
+    strips all valid markers even beyond ``max_queries`` so raw delimiters never
+    leak to chat, and preserves fenced/inline code spans as well as mid-sentence
+    logical ``A && B && C`` expressions.
+    """
     if not text:
         return "", []
     stashed: list[str] = []
@@ -545,14 +669,23 @@ def extract_sticker_queries(
         if (q := raw.strip()) and q not in found:
             found.append(q)
 
-    def _on_line(m: re.Match[str]) -> str:
-        _collect(m.group(1))
-        return ""
+    out_lines: list[str] = []
+    for line in protected.split("\n"):
+        had_cr = line.endswith("\r")
+        body = line[:-1] if had_cr else line
+        match = _LINE_TRAILING_MARKERS_RE.search(body)
+        if match is None:
+            out_lines.append(line)
+            continue
+        matched_seg = match.group(0)
+        for m in _SINGLE_STICKER_MARKER_RE.finditer(matched_seg):
+            _collect(m.group(1))
+        prefix = body[: match.start()].rstrip(" \t")
+        if prefix:
+            out_lines.append(f"{prefix}\r" if had_cr else prefix)
+        # If prefix is empty, the entire line was marker(s) (+ trailing punct): drop it.
 
-    stripped = _OWN_LINE_MARKER_RE.sub(_on_line, protected)
-    while (tail := _TRAILING_MARKER_RE.search(stripped)) is not None:
-        _collect(tail.group(1))
-        stripped = stripped[: tail.start()]
+    stripped = "\n".join(out_lines)
     for idx, orig in enumerate(stashed):
         stripped = stripped.replace(f"\x00SPEC_CODE_{idx}\x00", orig)
     return re.sub(r"\n{3,}", "\n\n", stripped).strip(), found[: max(0, max_queries)]
@@ -700,7 +833,8 @@ class StickerStore:
         resolver = getattr(client, "resolve_target_model_tag", None)
         if callable(resolver):
             tag = resolver(asymmetric=True)
-            return str(tag) if isinstance(tag, str) and tag else None
+            if isinstance(tag, str) and tag:
+                return sticker_embedding_model_tag(tag)
         return None
 
     def _resolve_target_dimensions(self) -> int | None:
@@ -765,7 +899,8 @@ class StickerStore:
         """
         if not self._config.enabled or self._embedding_client is None:
             return (0, 0)
-        resolved_tag = target_model_tag or self._resolve_target_model_tag()
+        raw_tag = target_model_tag or self._resolve_target_model_tag()
+        resolved_tag = sticker_embedding_model_tag(raw_tag) if raw_tag else None
         if not resolved_tag:
             return (0, 0)
 
@@ -794,20 +929,19 @@ class StickerStore:
         batches: list[list[tuple[int, str, str | None]]] = []
         current: list[tuple[int, str, str | None]] = []
         for row in rows:
-            searchable = _join_searchable(
+            retrieval_text = _join_retrieval_text(
                 str(row["description"] or ""),
                 _parse_str_tuple(row["emotion_tags"]),
                 _parse_str_tuple(row["usage_scenarios"]),
                 str(row["ocr_text"] or ""),
-                str(row["category"] or ""),
             )
-            if not searchable:
+            if not retrieval_text:
                 continue
             old_model = row["embedding_model"]
             current.append(
                 (
                     int(row["id"]),
-                    searchable,
+                    retrieval_text,
                     str(old_model) if old_model is not None else None,
                 )
             )
@@ -868,7 +1002,12 @@ class StickerStore:
                         WHERE id = ?
                           AND embedding_model IS ?
                         """,
-                        (emb.blob, emb.model_tag, sticker_id, old_model),
+                        (
+                            emb.blob,
+                            sticker_embedding_model_tag(emb.model_tag),
+                            sticker_id,
+                            old_model,
+                        ),
                     )
                     if res.rowcount == 1:
                         batch_updated += 1
@@ -966,7 +1105,11 @@ class StickerStore:
             text_type="document",
             dimensions=self._resolve_target_dimensions(),
         )
-        return (res.blob, res.model_tag) if res is not None else (None, "")
+        return (
+            (res.blob, sticker_embedding_model_tag(res.model_tag))
+            if res is not None
+            else (None, "")
+        )
 
     async def add_sticker_bytes(
         self,
@@ -1035,7 +1178,7 @@ class StickerStore:
         file_path = self._config.storage_dir / f"{digest}{ext}"
         await asyncio.to_thread(_write_file_atomic, file_path, raw_bytes)
         emb_blob, emb_model = await self._embed(
-            _join_searchable(desc, tags, scenarios, ocr, category)
+            _join_retrieval_text(desc, tags, scenarios, ocr)
         )
         ts = int(now if now is not None else self._time_fn())
         res = await self._db.execute(
@@ -1100,16 +1243,17 @@ class StickerStore:
         new_en = cur.enabled if enabled is None else bool(enabled)
 
         emb_blob, emb_model = cur.embedding, cur.embedding_model
-        new_fields = (new_desc, new_tags, new_sc, new_ocr, new_cat)
-        old_fields = (
+        new_retrieval_fields = (new_desc, new_tags, new_sc, new_ocr)
+        old_retrieval_fields = (
             cur.description,
             cur.emotion_tags,
             cur.usage_scenarios,
             cur.ocr_text,
-            cur.category,
         )
-        if new_fields != old_fields:
-            emb_blob, emb_model = await self._embed(_join_searchable(*new_fields))
+        if new_retrieval_fields != old_retrieval_fields or cur.embedding is None:
+            emb_blob, emb_model = await self._embed(
+                _join_retrieval_text(*new_retrieval_fields)
+            )
         await self._db.execute(
             "UPDATE stickers SET description=?, emotion_tags=?, usage_scenarios=?, "
             "ocr_text=?, category=?, enabled=?, embedding=?, embedding_model=?, "
@@ -1130,18 +1274,35 @@ class StickerStore:
         return await self.get_sticker(sticker_id)
 
     async def _unlink_preview_if_unreferenced(self, sha256: str) -> None:
-        thumb_path = sticker_preview_path(self._config.storage_dir, sha256)
-        if thumb_path is None:
-            return
-        if not await self._db.fetchone(
+        if await self._db.fetchone(
             "SELECT 1 FROM stickers WHERE sha256 = ? LIMIT 1", (sha256,)
         ):
+            return
+        for thumb_path in (
+            sticker_preview_path(self._config.storage_dir, sha256),
+            _legacy_sticker_preview_path(self._config.storage_dir, sha256),
+        ):
+            if thumb_path is None:
+                continue
             try:
                 await asyncio.to_thread(thumb_path.unlink, missing_ok=True)
             except OSError as exc:
                 logger.warning(
                     "Failed to unlink sticker preview %s: %s", thumb_path, exc
                 )
+
+    async def _unlink_sticker_file_safely(self, raw_file_path: str) -> None:
+        if not raw_file_path:
+            return
+        resolved = await asyncio.to_thread(
+            resolve_sticker_file_path, raw_file_path, self._config.storage_dir
+        )
+        if resolved is None:
+            return
+        try:
+            await asyncio.to_thread(resolved.unlink, missing_ok=True)
+        except OSError as exc:
+            logger.warning("Failed to unlink sticker file %s: %s", resolved, exc)
 
     async def delete_sticker(
         self, sticker_id: int, *, remove_file_if_unreferenced: bool = True
@@ -1156,16 +1317,22 @@ class StickerStore:
         if res.rowcount == 0:
             return False
         if remove_file_if_unreferenced:
-            if cur.file_path and not await self._db.fetchone(
-                "SELECT 1 FROM stickers WHERE file_path = ? LIMIT 1", (cur.file_path,)
+            sha_referenced = bool(
+                cur.sha256
+                and await self._db.fetchone(
+                    "SELECT 1 FROM stickers WHERE sha256 = ? LIMIT 1", (cur.sha256,)
+                )
+            )
+            if (
+                cur.file_path
+                and not sha_referenced
+                and not await self._db.fetchone(
+                    "SELECT 1 FROM stickers WHERE file_path = ? LIMIT 1",
+                    (cur.file_path,),
+                )
             ):
-                try:
-                    await asyncio.to_thread(Path(cur.file_path).unlink, missing_ok=True)
-                except OSError as exc:
-                    logger.warning(
-                        "Failed to unlink sticker file %s: %s", cur.file_path, exc
-                    )
-            if cur.sha256:
+                await self._unlink_sticker_file_safely(cur.file_path)
+            if cur.sha256 and not sha_referenced:
                 await self._unlink_preview_if_unreferenced(cur.sha256)
         return True
 
@@ -1194,21 +1361,27 @@ class StickerStore:
             tuple(deleted_ids),
         )
         if remove_file_if_unreferenced:
-            unique_paths = list(
+            unique_file_pairs = list(
                 dict.fromkeys(
-                    str(found_by_id[sid]["file_path"] or "")
+                    (
+                        str(found_by_id[sid]["file_path"] or ""),
+                        str(found_by_id[sid]["sha256"] or ""),
+                    )
                     for sid in deleted_ids
                     if found_by_id[sid]["file_path"]
                 )
             )
-            for fp in unique_paths:
-                if not await self._db.fetchone(
+            for fp, sha in unique_file_pairs:
+                sha_referenced = bool(
+                    sha
+                    and await self._db.fetchone(
+                        "SELECT 1 FROM stickers WHERE sha256 = ? LIMIT 1", (sha,)
+                    )
+                )
+                if not sha_referenced and not await self._db.fetchone(
                     "SELECT 1 FROM stickers WHERE file_path = ? LIMIT 1", (fp,)
                 ):
-                    try:
-                        await asyncio.to_thread(Path(fp).unlink, missing_ok=True)
-                    except OSError as exc:
-                        logger.warning("Failed to unlink sticker file %s: %s", fp, exc)
+                    await self._unlink_sticker_file_safely(fp)
 
             unique_shas = list(
                 dict.fromkeys(
@@ -1234,13 +1407,9 @@ class StickerStore:
             thumb = sticker_preview_path(storage_dir, rec.sha256)
             if thumb is None or thumb.is_file():
                 continue
-            src_path = Path(rec.file_path)
-            if not src_path.is_file():
-                alt = storage_dir / src_path.name
-                if alt.is_file():
-                    src_path = alt
-                else:
-                    continue
+            src_path = resolve_sticker_file_path(rec.file_path, storage_dir)
+            if src_path is None:
+                continue
             todo.append((src_path, rec.sha256, rec.mime_type or "image/png"))
         return todo
 
@@ -1432,6 +1601,29 @@ class StickerStore:
                 await http_client.aclose()
         return StickerSyncResult(total=len(items), **counts)
 
+    async def _load_visible_stickers(
+        self, *, group_id: str | None, user_id: str
+    ) -> list[StickerRecord]:
+        """Load enabled stickers visible in this chat, SHA-deduplicated."""
+        rows = await self._db.fetchall(
+            f"SELECT {_SELECT_COLS} FROM stickers "
+            "WHERE enabled = 1 AND scope IN (?, ?) ORDER BY id ASC",
+            self._scopes(group_id, user_id),
+        )
+        by_sha: dict[str, StickerRecord] = {}
+        for row in rows:
+            rec = _row_to_record(row)
+            prev = by_sha.get(rec.sha256)
+            if prev is None or (prev.scope == "global" and rec.scope != "global"):
+                by_sha[rec.sha256] = rec
+        return list(by_sha.values())
+
+    def _is_in_cooldown(self, rec: StickerRecord, now_ts: int) -> bool:
+        cd_sec = self._config.cooldown_seconds
+        return (
+            cd_sec > 0 and rec.last_used_at > 0 and (now_ts - rec.last_used_at) < cd_sec
+        )
+
     async def search_stickers(
         self,
         query: str,
@@ -1440,25 +1632,21 @@ class StickerStore:
         user_id: str,
         top_k: int | None = None,
         now: int | None = None,
+        exclude_cooldown: bool = False,
     ) -> list[StickerSearchHit]:
         """Recall enabled stickers using hybrid scoring and cooldown decay."""
         cleaned = query.strip()
         if not cleaned:
             return []
-        rows = await self._db.fetchall(
-            f"SELECT {_SELECT_COLS} FROM stickers "
-            "WHERE enabled = 1 AND scope IN (?, ?)",
-            self._scopes(group_id, user_id),
-        )
-        if not rows:
+        visible = await self._load_visible_stickers(group_id=group_id, user_id=user_id)
+        if not visible:
             return []
 
-        by_sha: dict[str, StickerRecord] = {}
-        for row in rows:
-            rec = _row_to_record(row)
-            prev = by_sha.get(rec.sha256)
-            if prev is None or (prev.scope == "global" and rec.scope != "global"):
-                by_sha[rec.sha256] = rec
+        now_ts = int(now if now is not None else self._time_fn())
+        if exclude_cooldown:
+            visible = [rec for rec in visible if not self._is_in_cooldown(rec, now_ts)]
+            if not visible:
+                return []
 
         q_emb = (
             await self._embedding_client.embed_one(
@@ -1471,14 +1659,15 @@ class StickerStore:
             else None
         )
         q_vec = unpack_vector(q_emb.blob) if q_emb is not None else None
-        q_model = q_emb.model_tag if q_emb is not None else ""
+        q_model = (
+            sticker_embedding_model_tag(q_emb.model_tag) if q_emb is not None else ""
+        )
         min_sim = max(0.01, self._config.min_similarity)
-        now_ts = int(now if now is not None else self._time_fn())
         cd_sec, cd_min = self._config.cooldown_seconds, self._config.cooldown_min_factor
 
         hits: list[StickerSearchHit] = []
-        for rec in by_sha.values():
-            lex = _lexical_score(cleaned, rec.searchable_text)
+        for rec in visible:
+            lex = _lexical_score(cleaned, build_sticker_retrieval_text(rec))
             if (
                 q_vec is not None
                 and rec.embedding is not None
@@ -1519,72 +1708,172 @@ class StickerStore:
         now: int | None = None,
         debug_out: list[dict[str, Any]] | None = None,
     ) -> list[StickerRecord]:
-        """Resolve extracted ``&&query&&`` intents into stickers via recall + Jev."""
+        """Resolve extracted ``&&query&&`` intents into stickers via adaptive Jev.
+
+        - Hard-excludes stickers still within ``cooldown_seconds``.
+        - When ``jev_select_enabled=True`` and ``jev_client is not None``:
+          - If available pool size ``<= STICKER_FULL_JEV_THRESHOLD`` (48),
+            skips vector search and sends the entire available pool directly to
+            a single Jev Choice call.
+          - Otherwise runs wide recall (``top_k=max(16, recall_top_k)``) and
+            passes those candidates to a single Jev Choice call.
+          - On Jev degradation / ``none`` / missing ``jev_client``, safely
+            returns no sticker instead of blindly picking Top-1.
+        - Only when ``jev_select_enabled=False`` does it pick recall Top-1.
+        """
         cap = (
             max_stickers
             if max_stickers is not None
             else self._config.max_stickers_per_turn
         )
+        if cap <= 0 or not queries:
+            return []
+
+        now_ts = int(now if now is not None else self._time_fn())
+        visible_pool = await self._load_visible_stickers(
+            group_id=group_id, user_id=user_id
+        )
+        non_cooldown_pool = [
+            rec for rec in visible_pool if not self._is_in_cooldown(rec, now_ts)
+        ]
+
         chosen: list[StickerRecord] = []
         seen_shas: set[str] = set()
+        wide_top_k = max(16, self._config.recall_top_k)
 
         for query in queries:
             if len(chosen) >= cap:
                 break
-            hits = [
-                h
-                for h in await self.search_stickers(
-                    query, group_id=group_id, user_id=user_id, now=now
-                )
-                if h.record.sha256 not in seen_shas
-            ]
-            if not hits:
+            available = [r for r in non_cooldown_pool if r.sha256 not in seen_shas]
+            if not available:
                 if debug_out is not None:
                     debug_out.append(
-                        {"query": query, "candidates": [], "selected": None}
+                        {
+                            "query": query,
+                            "mode": "empty",
+                            "candidates": [],
+                            "selected_id": None,
+                        }
                     )
                 continue
-            jev_debug: dict[str, Any] = {}
-            if self._config.jev_select_enabled and jev_client is not None:
+
+            if self._config.jev_select_enabled:
+                if jev_client is None:
+                    if debug_out is not None:
+                        debug_out.append(
+                            {
+                                "query": query,
+                                "mode": "jev_unavailable",
+                                "candidates": [],
+                                "selected_key": "none",
+                                "selected_id": None,
+                                "degraded": True,
+                            }
+                        )
+                    continue
+
+                if len(available) <= STICKER_FULL_JEV_THRESHOLD:
+                    mode = "full_jev"
+                    cand_records = available
+                    cand_scores: dict[int, float | None] = {
+                        r.id: None for r in cand_records
+                    }
+                else:
+                    mode = "recall_jev"
+                    hits = [
+                        h
+                        for h in await self.search_stickers(
+                            query,
+                            group_id=group_id,
+                            user_id=user_id,
+                            top_k=wide_top_k,
+                            now=now_ts,
+                            exclude_cooldown=True,
+                        )
+                        if h.record.sha256 not in seen_shas
+                    ]
+                    if not hits:
+                        if debug_out is not None:
+                            debug_out.append(
+                                {
+                                    "query": query,
+                                    "mode": mode,
+                                    "candidates": [],
+                                    "selected_key": "none",
+                                    "selected_id": None,
+                                }
+                            )
+                        continue
+                    cand_records = [h.record for h in hits]
+                    cand_scores = {h.record.id: round(h.score, 4) for h in hits}
+
+                jev_debug: dict[str, Any] = {}
                 sel = await jev_client.select_sticker(
                     query=query,
                     reply_text=reply_text,
-                    candidates=[h.record.to_jev_candidate() for h in hits],
+                    candidates=[r.to_jev_candidate() for r in cand_records],
                     recent_messages=recent_messages,
                     instructions=self._config.prompts.jev_select_instructions,
                     none_criteria=self._config.prompts.jev_none_criteria,
                     debug_out=jev_debug if debug_out is not None else None,
                 )
                 rec = (
-                    hits[sel.selected_index].record
-                    if sel.selected_index is not None
-                    and 0 <= sel.selected_index < len(hits)
+                    cand_records[sel.selected_index]
+                    if not sel.degraded
+                    and sel.selected_index is not None
+                    and 0 <= sel.selected_index < len(cand_records)
                     else None
                 )
                 if debug_out is not None:
                     debug_out.append(
                         {
                             "query": query,
+                            "mode": mode,
                             "candidates": [
                                 {
-                                    "id": h.record.id,
-                                    "description": h.record.description,
-                                    "score": round(h.score, 4),
+                                    "id": r.id,
+                                    "description": r.description,
+                                    "score": cand_scores.get(r.id),
                                 }
-                                for h in hits
+                                for r in cand_records
                             ],
                             "selected_key": sel.selected_key,
                             "probability": sel.probability,
+                            "degraded": sel.degraded,
                             "selected_id": rec.id if rec is not None else None,
                             "jev": jev_debug,
                         }
                     )
             else:
+                hits = [
+                    h
+                    for h in await self.search_stickers(
+                        query,
+                        group_id=group_id,
+                        user_id=user_id,
+                        top_k=wide_top_k,
+                        now=now_ts,
+                        exclude_cooldown=True,
+                    )
+                    if h.record.sha256 not in seen_shas
+                ]
+                if not hits:
+                    if debug_out is not None:
+                        debug_out.append(
+                            {
+                                "query": query,
+                                "mode": "recall_top1",
+                                "candidates": [],
+                                "selected_id": None,
+                            }
+                        )
+                    continue
                 rec = hits[0].record
                 if debug_out is not None:
                     debug_out.append(
                         {
                             "query": query,
+                            "mode": "recall_top1",
                             "candidates": [
                                 {
                                     "id": h.record.id,
@@ -1597,6 +1886,7 @@ class StickerStore:
                             "jev": None,
                         }
                     )
+
             if rec is not None:
                 seen_shas.add(rec.sha256)
                 chosen.append(rec)

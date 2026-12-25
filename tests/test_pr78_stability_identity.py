@@ -525,7 +525,10 @@ async def test_sticker_reembed_cas_and_query_alignment(tmp_path: Path) -> None:
 
         r1 = await store.get_sticker(rec1.id)
         r2 = await store.get_sticker(rec2.id)
-        assert r1 is not None and r1.embedding_model == "text-embedding-v4:512:asym"
+        assert (
+            r1 is not None
+            and r1.embedding_model == "text-embedding-v4:512:asym:sticker-v2"
+        )
         assert r2 is not None and r2.embedding_model == "concurrent-new:512:asym"
 
         # Query side passes text_type="query" and dimensions=512 and finds rec1.

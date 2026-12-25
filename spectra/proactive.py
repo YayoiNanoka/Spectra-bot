@@ -42,6 +42,7 @@ from spectra.napcat import (
     NapCatAdapter,
     OutboundSticker,
     sanitize_outbound_reply_text,
+    send_reply_with_result,
 )
 from spectra.owner_channel import OwnerChannel, OwnerOutboundMessage
 from spectra.owner_identity import resolve_owner_identity
@@ -814,6 +815,9 @@ class ProactiveChatScheduler:
 
         resolved_stickers: list[StickerRecord] = []
         outbound_stickers: list[OutboundSticker] = []
+        sticker_load_failed_ids: list[int] = []
+        sent_sticker_ids: list[int] = []
+        failed_sticker_ids: list[int] = []
         sticker_debug: list[dict[str, Any]] = []
         if (
             sticker_queries
@@ -843,7 +847,8 @@ class ProactiveChatScheduler:
                     )
                 )
                 for rec in resolved_stickers:
-                    uri = load_sticker_base64_uri(
+                    uri = await asyncio.to_thread(
+                        load_sticker_base64_uri,
                         rec,
                         storage_dir=self._config.stickers.storage_dir,
                     )
@@ -855,6 +860,8 @@ class ProactiveChatScheduler:
                                 sticker_id=rec.id,
                             )
                         )
+                    else:
+                        sticker_load_failed_ids.append(rec.id)
 
         pre_send = await self.get_state(uid)
         if pre_send is not None and pre_send.last_user_msg_at > state.last_user_msg_at:
@@ -901,22 +908,43 @@ class ProactiveChatScheduler:
                         },
                     )
                 )
+                sent_sticker_ids = (
+                    list(delivery.sent_sticker_ids) if delivery.ok else []
+                )
+                failed_sticker_ids = [
+                    *sticker_load_failed_ids,
+                    *list(delivery.failed_sticker_ids),
+                ]
                 if not delivery.ok:
                     return False
                 reply_db_id = delivery.message_db_id
             else:
                 assert self._adapter is not None
-                send_kwargs: dict[str, Any] = {
-                    "group_id": None,
-                    "user_id": uid,
-                }
-                if outbound_stickers:
-                    send_kwargs["stickers"] = outbound_stickers
-                sent_res = await self._adapter.send_reply(reply_text, **send_kwargs)
-                if isinstance(sent_res, int) and not isinstance(sent_res, bool):
-                    reply_db_id = sent_res
-            if not dry_run and resolved_stickers and self._sticker_store is not None:
-                await self._sticker_store.record_used([r.id for r in resolved_stickers])
+                send_res = await send_reply_with_result(
+                    self._adapter,
+                    reply_text,
+                    stickers=outbound_stickers,
+                    group_id=None,
+                    user_id=uid,
+                )
+                sent_sticker_ids = list(send_res.sent_sticker_ids)
+                failed_sticker_ids = [
+                    *sticker_load_failed_ids,
+                    *list(send_res.failed_sticker_ids),
+                ]
+                if not send_res.delivered:
+                    return False
+                reply_db_id = send_res.message_db_id
+            if not dry_run and sent_sticker_ids and self._sticker_store is not None:
+                try:
+                    await self._sticker_store.record_used(sent_sticker_ids)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.warning(
+                        "Failed to record sticker usage after proactive delivery.",
+                        exc_info=True,
+                    )
             await self._session_store.record_proactive_turn(
                 session_key,
                 message_id=reply_db_id,
@@ -1007,6 +1035,16 @@ class ProactiveChatScheduler:
                                 "category": r.category,
                             }
                             for r in resolved_stickers
+                            if r.id in sent_sticker_ids
+                        ],
+                        "stickers_failed": [
+                            {
+                                "id": r.id,
+                                "description": r.description,
+                                "category": r.category,
+                            }
+                            for r in resolved_stickers
+                            if r.id in failed_sticker_ids
                         ],
                         "poke_sent_targets": poke_sent_targets,
                         "error": None,

@@ -573,23 +573,75 @@ def _degraded_continuity() -> JevContinuityResult:
     return JevContinuityResult(should_continue=False, degraded=True)
 
 
+_STICKER_CANDIDATE_MAX_CHARS = 60
+_STICKER_RECENT_MSG_MAX_CHARS = 120
+_STICKER_RECENT_MSG_LIMIT = 6
+_STICKER_REPLY_MAX_CHARS = 300
+_STICKER_QUERY_MAX_CHARS = 80
+
+
 def _degraded_sticker_select() -> JevStickerSelectResult:
-    return JevStickerSelectResult(selected_index=0, selected_key="c0", degraded=True)
+    return JevStickerSelectResult(
+        selected_index=None,
+        selected_key="none",
+        degraded=True,
+    )
 
 
 def _format_sticker_candidate(index: int, cand: Mapping[str, Any]) -> str:
-    parts = [s for s in (str(cand.get("description") or "").strip(),) if s]
-    if ocr := str(cand.get("ocr_text") or "").strip():
-        parts.append(f"配字:{ocr}")
+    """Format a compact 40~60 char candidate summary for Jev criteria.
+
+    Priority: core action/scene description > OCR text > usage scenarios >
+    emotion tags. Never includes DB IDs, file paths, similarity scores, or use
+    counts.
+    """
+    parts: list[str] = []
+    budget = _STICKER_CANDIDATE_MAX_CHARS
+
+    def _append_part(piece: str, *, allow_truncate: bool = False) -> None:
+        nonlocal budget
+        text = piece.strip()
+        if not text:
+            return
+        sep_cost = 1 if parts else 0
+        if len(text) + sep_cost <= budget:
+            parts.append(text)
+            budget -= len(text) + sep_cost
+        elif allow_truncate and budget > sep_cost + 4:
+            allowed = budget - sep_cost
+            parts.append(text[:allowed].rstrip("，、； "))
+            budget = 0
+
+    desc = str(cand.get("description") or "").strip()
+    if desc:
+        _append_part(desc[:36], allow_truncate=True)
+
+    ocr = str(cand.get("ocr_text") or "").strip()
+    if ocr:
+        _append_part(f"配字:{ocr[:16]}", allow_truncate=True)
+
     for field, label, cap in (
-        ("emotion_tags", "情绪", 4),
-        ("usage_scenarios", "场景", 3),
+        ("usage_scenarios", "场景", 2),
+        ("emotion_tags", "情绪", 3),
     ):
+        if budget <= 4:
+            break
         vals = cand.get(field)
         if isinstance(vals, Sequence) and not isinstance(vals, str | bytes):
             clean = [str(v).strip() for v in vals if str(v).strip()][:cap]
-            if clean:
-                parts.append(f"{label}:{'/'.join(clean)}")
+            if not clean:
+                continue
+            sep_cost = 1 if parts else 0
+            chosen_vals: list[str] = []
+            for item in clean:
+                candidate_piece = f"{label}:{'/'.join([*chosen_vals, item])}"
+                if len(candidate_piece) + sep_cost <= budget:
+                    chosen_vals.append(item)
+                else:
+                    break
+            if chosen_vals:
+                _append_part(f"{label}:{'/'.join(chosen_vals)}", allow_truncate=False)
+
     return "；".join(parts) if parts else f"候选表情 {index}"
 
 
@@ -605,32 +657,68 @@ def _parse_sticker_choice(
         return None
     valid_set = set(valid_keys)
 
+    raw_choice = raw_selected.get("choice")
+    choice_valid = isinstance(raw_choice, str) and raw_choice in valid_set
+    if raw_choice is not None and not choice_valid:
+        return None
+
     probs = raw_selected.get("probabilities")
     if probs is not None:
         if not isinstance(probs, Mapping):
             return None
-        scored: list[tuple[str, float]] = []
-        for key in valid_keys:
-            if key in probs:
-                p = _parse_probability(probs[key])
-                if p is None:
-                    return None
-                scored.append((key, p))
-        if not scored:
+        prob_map: dict[str, float] = {}
+        for k, raw_p in probs.items():
+            if not isinstance(k, str) or k not in valid_set:
+                return None
+            if isinstance(raw_p, bool) or not isinstance(raw_p, int | float):
+                return None
+            val = float(raw_p)
+            if not math.isfinite(val) or val < 0.0 or val > 1.0:
+                return None
+            prob_map[k] = val
+        if not prob_map:
             return None
-        best_key, best_prob = max(scored, key=lambda item: item[1])
-        return best_key, best_prob
+        if sum(prob_map.values()) <= 0.0:
+            return "none", prob_map.get("none", 0.0)
 
-    choice = raw_selected.get("choice")
-    if not isinstance(choice, str) or choice not in valid_set:
+        prob_none = prob_map.get("none")
+        cand_scores = [(k, p) for k, p in prob_map.items() if k != "none"]
+        best_cand_key: str | None = None
+        best_cand_prob = -1.0
+        if cand_scores:
+            best_cand_key, best_cand_prob = max(cand_scores, key=lambda item: item[1])
+
+        # Whenever ``none`` wins or ties with the best candidate, return ``none``.
+        if prob_none is not None and prob_none >= best_cand_prob:
+            return "none", prob_none
+
+        if choice_valid:
+            assert isinstance(raw_choice, str)
+            if raw_choice == "none":
+                return "none", prob_none
+            choice_prob = prob_map.get(raw_choice)
+            if choice_prob is None:
+                return "none", None
+            if prob_none is not None and prob_none >= choice_prob:
+                return "none", prob_none
+            if best_cand_key is not None and best_cand_prob > choice_prob + 1e-6:
+                return "none", None
+            return raw_choice, choice_prob
+
+        if best_cand_key is None:
+            return "none", prob_none
+        return best_cand_key, best_cand_prob
+
+    if not choice_valid:
         return None
+    assert isinstance(raw_choice, str)
     raw_conf = raw_selected.get("confidence")
     if raw_conf is not None:
         conf = _parse_probability(raw_conf)
         if conf is None:
             return None
-        return choice, conf
-    return choice, None
+        return raw_choice, conf
+    return raw_choice, None
 
 
 @dataclass(slots=True, frozen=True)
@@ -1299,11 +1387,15 @@ class JevClient:
         )
         valid_keys = tuple(criteria.keys())
 
+        recent_trimmed = [
+            trimmed[:_STICKER_RECENT_MSG_MAX_CHARS]
+            for m in recent_messages
+            if (trimmed := str(m).strip())
+        ][-_STICKER_RECENT_MSG_LIMIT:]
         state = {
-            "query": query.strip(),
-            "reply_text": reply_text.strip(),
-            "recent_messages": [str(m) for m in recent_messages if str(m).strip()],
-            "candidates": [dict(c) for c in candidates],
+            "query": query.strip()[:_STICKER_QUERY_MAX_CHARS],
+            "reply_text": reply_text.strip()[:_STICKER_REPLY_MAX_CHARS],
+            "recent_messages": recent_trimmed,
         }
         questions = {
             "selected": {
