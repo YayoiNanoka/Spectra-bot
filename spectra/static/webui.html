@@ -549,13 +549,16 @@
               <span>显示已禁用</span>
             </label>
             <button id="btn-sticker-batch-mode" class="btn btn-secondary" type="button">批量管理</button>
+            <button id="btn-sticker-ai-all" class="btn btn-secondary" type="button">全库 AI 纠错</button>
           </div>
 
           <div id="sticker-batch-bar" class="sticker-batch-bar hidden" role="region" aria-label="表情包批量操作">
             <span id="sticker-batch-count" class="persona-badge persona-badge-accent">已选 0 张</span>
             <div class="sticker-batch-actions">
-              <button id="btn-sticker-select-all" class="btn btn-secondary btn-sm" type="button">全选当前页</button>
+              <button id="btn-sticker-select-all" class="btn btn-secondary btn-sm" type="button">全选当前已加载（0 张）</button>
+              <button id="btn-sticker-select-all-filtered" class="btn btn-secondary btn-sm" type="button">全选全部筛选结果（0 张）</button>
               <button id="btn-sticker-deselect-all" class="btn btn-secondary btn-sm" type="button">取消全选</button>
+              <button id="btn-sticker-batch-ai" class="btn btn-primary btn-sm" type="button" disabled>AI 纠错</button>
               <button id="btn-sticker-batch-delete" class="btn btn-danger btn-sm" type="button" disabled>批量删除已选</button>
               <button id="btn-sticker-batch-cancel" class="btn btn-secondary btn-sm" type="button">完成</button>
             </div>
@@ -1372,6 +1375,24 @@
       </div>
       <form id="sticker-form" class="persona-modal-form" novalidate>
         <div class="persona-modal-scroll">
+          <div id="sticker-modal-ai-bar" class="sticker-modal-ai-bar">
+            <div class="sticker-modal-ai-row">
+              <input
+                id="sticker-modal-ai-input"
+                class="text-input sticker-modal-ai-input"
+                type="text"
+                placeholder="一句话让 AI 纠错（例如：把主角名改为小猫、补全吐槽标签）..."
+                autocomplete="off"
+                aria-label="单张表情包 AI 纠错指令"
+              />
+              <label class="sticker-toggle-label sticker-modal-ai-vision-label">
+                <input id="sticker-modal-ai-vision" type="checkbox" />
+                <span>附带看图</span>
+              </label>
+              <button id="sticker-modal-ai-btn" class="btn btn-secondary btn-sm" type="button">生成建议</button>
+            </div>
+            <div id="sticker-modal-ai-preview" class="sticker-modal-ai-preview hidden"></div>
+          </div>
           <div class="persona-form-field">
             <label class="field-label" for="sticker-field-desc">画面与含义描述</label>
             <textarea id="sticker-field-desc" class="textarea-input" rows="3" placeholder="描述表情包画面内容、人物动作和情绪表达..."></textarea>
@@ -1800,6 +1821,70 @@
     role="dialog"
     aria-label="群友画像资料卡"
   ></div>
+
+  <div id="sticker-ai-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="sticker-ai-modal-title">
+    <div class="modal-card modal-card-wide sticker-ai-modal-card">
+      <div class="sticker-ai-modal-header">
+        <div>
+          <h2 id="sticker-ai-modal-title" class="modal-title">AI 批量纠错</h2>
+          <p id="sticker-ai-modal-subtitle" class="modal-desc">输入自然语言纠错要求，先生成字段级 Diff 预览，确认后再应用并重算语义向量。</p>
+        </div>
+        <button id="sticker-ai-close" class="icon-btn" type="button" title="关闭 (Esc)" aria-label="关闭">&times;</button>
+      </div>
+
+      <div class="sticker-ai-controls">
+        <div class="sticker-ai-input-row">
+          <input
+            id="sticker-ai-instruction"
+            class="text-input sticker-ai-instruction-input"
+            type="text"
+            placeholder="例如：统一把描述里的“狗子”改成“柴犬”，情绪标签精简为 2~3 个中文短词..."
+            autocomplete="off"
+            aria-label="AI 纠错指令"
+          />
+          <label class="sticker-toggle-label">
+            <input id="sticker-ai-vision" type="checkbox" />
+            <span>附带看图重识</span>
+          </label>
+          <button id="sticker-ai-generate" class="btn btn-primary btn-sm" type="button">生成修改建议</button>
+          <button id="sticker-ai-stop" class="btn btn-danger btn-sm hidden" type="button">停止</button>
+        </div>
+        <div id="sticker-ai-progress-wrap" class="sticker-ai-progress-wrap hidden" role="status">
+          <div class="sticker-progress-top">
+            <span id="sticker-ai-progress-text">正在生成建议...</span>
+            <span id="sticker-ai-progress-pct" class="mono">0%</span>
+          </div>
+          <div class="sticker-progress-track">
+            <div id="sticker-ai-progress-bar" class="sticker-progress-fill" style="width: 0%"></div>
+          </div>
+        </div>
+        <div id="sticker-ai-error" class="inline-error hidden" role="alert"></div>
+      </div>
+
+      <div id="sticker-ai-results" class="sticker-ai-results">
+        <div class="sticker-ai-empty">请输入纠错指令并点击「生成修改建议」。</div>
+      </div>
+
+      <div class="sticker-ai-footer">
+        <div class="sticker-ai-followup-row">
+          <input
+            id="sticker-ai-followup"
+            class="text-input sticker-ai-followup-input"
+            type="text"
+            placeholder="对当前预览不满意？输入追问微调要求（如：描述再简短一点、不要改分类）..."
+            autocomplete="off"
+            aria-label="追问微调指令"
+            disabled
+          />
+          <button id="sticker-ai-followup-btn" class="btn btn-secondary btn-sm" type="button" disabled>追问微调</button>
+        </div>
+        <div class="sticker-ai-footer-actions">
+          <button id="sticker-ai-cancel" class="btn btn-secondary" type="button">关闭</button>
+          <button id="sticker-ai-apply" class="btn btn-primary" type="button" disabled>确认应用所选（0 张）并重算向量</button>
+        </div>
+      </div>
+    </div>
+  </div>
 
   <div id="toast-container" class="toast-container" aria-live="polite"></div>
 

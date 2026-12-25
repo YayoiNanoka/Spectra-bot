@@ -17,6 +17,7 @@ import shutil
 import socket
 import sqlite3
 import time
+import uuid
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
@@ -71,6 +72,7 @@ from spectra.log_system import RingBufferLogHandler, read_log_file_tail, redact_
 from spectra.memory import MemoryStore
 from spectra.messages import MessageStore
 from spectra.model_calls import ModelCallStore
+from spectra.model_transport import get_global_model_call_observer, model_call_scope
 from spectra.napcat_webui import (
     NapCatQRRefreshStuckError,
     NapCatWebUIClient,
@@ -86,10 +88,18 @@ from spectra.personas import (
 from spectra.prompts import PromptLoader
 from spectra.qrcode_gen import render_qr_png
 from spectra.sessions import SessionStore
+from spectra.sticker_ai_editor import (
+    StickerAIApplyRequest,
+    StickerAIEditor,
+    StickerAIEditorError,
+    StickerAIPreviewRequest,
+)
 from spectra.stickers import (
     PREVIEW_VERSION,
     StickerRecord,
     StickerStore,
+    build_sticker_retrieval_text,
+    compute_sticker_metadata_revision,
     get_or_create_sticker_preview_ex_sync,
     resolve_sticker_file_path,
     sticker_preview_path,
@@ -1713,6 +1723,7 @@ def _serialize_sticker(rec: StickerRecord) -> dict[str, Any]:
         "last_used_at": rec.last_used_at,
         "created_at": rec.created_at,
         "updated_at": rec.updated_at,
+        "revision": compute_sticker_metadata_revision(rec),
     }
 
 
@@ -2342,6 +2353,7 @@ def create_webui_app(
     on_config_saved: Callable[[AppConfig], Awaitable[None]] | None = None,
     bind_host: str | None = None,
     allowed_import_roots: Sequence[Path | str] | None = None,
+    llm_client: LLMClient | None = None,
 ) -> Quart:
     """Build the Quart ASGI application for the Spectra-bot Config WebUI.
 
@@ -2531,6 +2543,7 @@ def create_webui_app(
             return sticker_store
         if owned_sticker_store is not None:
             return owned_sticker_store
+        u_store = await _get_usage_store()
         async with store_lock:
             if owned_sticker_store is not None:
                 return owned_sticker_store
@@ -2547,9 +2560,13 @@ def create_webui_app(
             embedding_client: EmbeddingClient | None = None
             try:
                 if cfg.vision.enabled:
-                    captioner = ImageCaptioner(db, cfg.vision)
+                    captioner = ImageCaptioner(
+                        db, cfg.vision, usage_callback=u_store.record
+                    )
                     await captioner.init()
-                embedding_client = EmbeddingClient(cfg.embedding)
+                embedding_client = EmbeddingClient(
+                    cfg.embedding, usage_callback=u_store.record
+                )
                 store = StickerStore(
                     db,
                     sticker_cfg,
@@ -4723,6 +4740,181 @@ def create_webui_app(
                 {
                     "deleted_ids": deleted_ids,
                     "deleted_count": len(deleted_ids),
+                    "categories": categories,
+                }
+            ),
+            200,
+        )
+
+    @app.post("/api/stickers/ai/preview")
+    async def _preview_sticker_ai_edits() -> Response | tuple[Response, int]:
+        csrf_denied = _check_same_origin()
+        if csrf_denied is not None:
+            return csrf_denied
+        denied = _check_auth()
+        if denied is not None:
+            return denied
+        payload, err_resp, err_status = await _parse_json_object()
+        if err_resp is not None or payload is None:
+            assert err_resp is not None
+            return err_resp, err_status
+
+        try:
+            req_model = StickerAIPreviewRequest.model_validate(payload)
+        except ValidationError as exc:
+            first_err = exc.errors()[0] if exc.errors() else {}
+            detail = str(first_err.get("msg") or exc)
+            return _json_err(422, "Validation Error", detail)
+
+        store = await _get_sticker_store()
+        mc_store = await _get_model_call_store()
+        u_store = await _get_usage_store()
+        storage_dir = getattr(getattr(store, "_config", None), "storage_dir", None)
+        standalone_cfg: AppConfig | None = None
+        if storage_dir is None:
+            standalone_cfg = await asyncio.to_thread(
+                _load_standalone_app_config, resolved_config_path
+            )
+            storage_dir = standalone_cfg.stickers.storage_dir
+        resolved_storage_dir = _resolve_relative_path(
+            Path(storage_dir), resolved_config_path.parent
+        )
+        captioner = getattr(store, "_captioner", None) or owned_captioner
+
+        active_llm: LLMClient | None = llm_client
+        temp_llm: LLMClient | None = None
+        try:
+            if not req_model.vision and active_llm is None:
+                if standalone_cfg is None:
+                    standalone_cfg = await asyncio.to_thread(
+                        _load_standalone_app_config, resolved_config_path
+                    )
+                if not standalone_cfg.llm.api_key.strip():
+                    return _json_err(
+                        503,
+                        "Service Unavailable",
+                        "主语言模型未配置 API Key，无法使用 AI 纠错。",
+                    )
+                temp_llm = LLMClient(standalone_cfg.llm, usage_callback=u_store.record)
+                active_llm = temp_llm
+
+            editor = StickerAIEditor(
+                store,
+                llm_client=active_llm,
+                captioner=captioner,
+                storage_dir=resolved_storage_dir,
+            )
+            short_id = uuid.uuid4().hex[:12]
+            scope_sink = (
+                mc_store.record
+                if mc_store is not None and get_global_model_call_observer() is None
+                else None
+            )
+            with model_call_scope(
+                trace_id=f"sticker_ai:{short_id}",
+                session_key="stickers:ai_edit",
+                sink=scope_sink,
+            ):
+                result = await editor.preview_edits(
+                    ids=req_model.ids,
+                    instruction=req_model.instruction,
+                    vision=req_model.vision,
+                    previous_patches=req_model.previous_patches,
+                    followup_instruction=req_model.followup_instruction,
+                )
+            return jsonify(result.to_dict()), 200
+        except StickerAIEditorError as exc:
+            return _json_err(exc.status_code, "AI Edit Error", exc.detail)
+        finally:
+            if temp_llm is not None:
+                await temp_llm.close()
+
+    @app.post("/api/stickers/ai/apply")
+    async def _apply_sticker_ai_edits() -> Response | tuple[Response, int]:
+        csrf_denied = _check_same_origin()
+        if csrf_denied is not None:
+            return csrf_denied
+        denied = _check_auth()
+        if denied is not None:
+            return denied
+        payload, err_resp, err_status = await _parse_json_object()
+        if err_resp is not None or payload is None:
+            assert err_resp is not None
+            return err_resp, err_status
+
+        try:
+            req_model = StickerAIApplyRequest.model_validate(payload)
+        except ValidationError as exc:
+            first_err = exc.errors()[0] if exc.errors() else {}
+            detail = str(first_err.get("msg") or exc)
+            return _json_err(422, "Validation Error", detail)
+
+        store = await _get_sticker_store()
+        mc_store = await _get_model_call_store()
+        applied: list[int] = []
+        unchanged: list[int] = []
+        conflicts: list[int] = []
+        failed: list[dict[str, Any]] = []
+        embedding_pending: list[int] = []
+        stickers_out: list[dict[str, Any]] = []
+
+        short_id = uuid.uuid4().hex[:12]
+        scope_sink = (
+            mc_store.record
+            if mc_store is not None and get_global_model_call_observer() is None
+            else None
+        )
+        with model_call_scope(
+            trace_id=f"sticker_ai:{short_id}",
+            session_key="stickers:ai_edit",
+            sink=scope_sink,
+        ):
+            for item in req_model.items:
+                try:
+                    rec, status = await store.apply_metadata_patch(
+                        item.id,
+                        patch=item.patch.to_patch_dict(),
+                        expected_revision=item.revision,
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to apply AI metadata patch for sticker #%d: %s",
+                        item.id,
+                        exc,
+                    )
+                    failed.append({"id": item.id, "detail": f"保存失败：{exc}"})
+                    continue
+
+                if status == "applied":
+                    applied.append(item.id)
+                    if rec is not None:
+                        stickers_out.append(_serialize_sticker(rec))
+                        if rec.embedding is None and build_sticker_retrieval_text(rec):
+                            embedding_pending.append(item.id)
+                elif status == "unchanged":
+                    unchanged.append(item.id)
+                    if rec is not None:
+                        stickers_out.append(_serialize_sticker(rec))
+                elif status == "conflict":
+                    conflicts.append(item.id)
+                    if rec is not None:
+                        stickers_out.append(_serialize_sticker(rec))
+                else:
+                    failed.append(
+                        {"id": item.id, "detail": f"表情包 #{item.id} 不存在。"}
+                    )
+
+        all_records = await store.list_stickers(include_disabled=True)
+        categories = sorted({r.category for r in all_records if r.category})
+        return (
+            jsonify(
+                {
+                    "applied": applied,
+                    "unchanged": unchanged,
+                    "conflicts": conflicts,
+                    "failed": failed,
+                    "embedding_pending": embedding_pending,
+                    "stickers": stickers_out,
                     "categories": categories,
                 }
             ),
@@ -8716,6 +8908,7 @@ class WebUIServer:
         eval_dir: Path | str | None = None,
         on_config_saved: Callable[[AppConfig], Awaitable[None]] | None = None,
         allowed_import_roots: Sequence[Path | str] | None = None,
+        llm_client: LLMClient | None = None,
     ) -> None:
         self._config = config
         self._config_path = Path(config_path)
@@ -8755,6 +8948,7 @@ class WebUIServer:
             on_config_saved=on_config_saved,
             bind_host=self._bind_host,
             allowed_import_roots=allowed_import_roots,
+            llm_client=llm_client,
         )
         self._shutdown_event = asyncio.Event()
         self._ready_event = asyncio.Event()

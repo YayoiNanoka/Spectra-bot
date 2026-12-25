@@ -1,0 +1,1011 @@
+"""Tests for PR #118: concurrent-safe sticker metadata patch, CAS re-embed,
+stateless AI sticker editor, WebUI AI endpoints, and frontend ESM helpers.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import io
+import json
+import shutil
+import struct
+import subprocess
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+from PIL import Image
+from pydantic import ValidationError
+
+from spectra.config import AppConfig, StickerConfig, VisionConfig, WebUIConfig
+from spectra.db import Database
+from spectra.embedding import EmbeddingResult
+from spectra.llm import LLMResponse
+from spectra.model_calls import (
+    PROTECTED_BACKGROUND_SCENES,
+    ModelCallStore,
+    is_background_trace_id,
+)
+from spectra.model_transport import ModelCallEvent, TokenUsage, emit_model_call
+from spectra.sticker_ai_editor import (
+    StickerAIEditor,
+    StickerAIEditorError,
+    StickerMetadataPatch,
+)
+from spectra.stickers import (
+    StickerStore,
+    compute_sticker_metadata_revision,
+)
+from spectra.usage import UsageStore, resolve_usage_agent
+from spectra.webui import create_webui_app
+
+
+def _make_png_bytes(color: tuple[int, int, int] = (200, 120, 80)) -> bytes:
+    buf = io.BytesIO()
+    img = Image.new("RGB", (32, 32), color=(0, 0, 0))
+    px = img.load()
+    assert px is not None
+    seed = color[0] * 131 + color[1] * 17 + color[2] * 3
+    for gy in range(8):
+        for gx in range(8):
+            bit = (seed >> ((gy * 8 + gx) % 16)) ^ (gx * 3 + gy * 5 + color[0])
+            val = 240 if (bit & 1) else 15
+            for dy in range(4):
+                for dx in range(4):
+                    px[gx * 4 + dx, gy * 4 + dy] = (val, val, val)
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+class _FakeEmbeddingClient:
+    """Deterministic fake EmbeddingClient with optional failure / delay hooks."""
+
+    def __init__(
+        self,
+        *,
+        model_tag: str = "fake-emb-v1",
+        fail_texts: set[str] | None = None,
+        delay_by_substring: dict[str, asyncio.Event] | None = None,
+        started_by_substring: dict[str, asyncio.Event] | None = None,
+    ) -> None:
+        self._model_tag = model_tag
+        self.fail_texts = fail_texts or set()
+        self.delay_by_substring = delay_by_substring or {}
+        self.started_by_substring = started_by_substring or {}
+        self.calls: list[str] = []
+        self.batch_calls: list[list[str]] = []
+
+    def resolve_target_model_tag(self, *, asymmetric: bool = True) -> str:
+        _ = asymmetric
+        return self._model_tag
+
+    @staticmethod
+    def _vec_for(text: str) -> bytes:
+        h = sum(ord(c) for c in text) % 100
+        return struct.pack("<4f", 1.0, float(h) / 100.0, 0.5, 0.25)
+
+    async def embed_one(
+        self,
+        text: str,
+        *,
+        scene: str = "",
+        text_type: str = "document",
+        dimensions: int | None = None,
+    ) -> EmbeddingResult | None:
+        _ = (scene, text_type, dimensions)
+        self.calls.append(text)
+        for sub, ev in self.started_by_substring.items():
+            if sub in text:
+                ev.set()
+        for sub, gate in self.delay_by_substring.items():
+            if sub in text:
+                await gate.wait()
+        if any(f in text for f in self.fail_texts):
+            raise RuntimeError("embedding service unavailable")
+        return EmbeddingResult(
+            blob=self._vec_for(text),
+            model_tag=self._model_tag,
+            dimension=4,
+        )
+
+    async def embed_texts(
+        self,
+        texts: list[str],
+        *,
+        scene: str = "",
+        text_type: str = "document",
+        dimensions: int | None = None,
+    ) -> list[EmbeddingResult | None]:
+        _ = (scene, text_type, dimensions)
+        self.batch_calls.append(list(texts))
+        out: list[EmbeddingResult | None] = []
+        for t in texts:
+            if any(f in t for f in self.fail_texts):
+                out.append(None)
+            else:
+                out.append(
+                    EmbeddingResult(
+                        blob=self._vec_for(t),
+                        model_tag=self._model_tag,
+                        dimension=4,
+                    )
+                )
+        return out
+
+
+class _FakeLLMClient:
+    """Fake LLMClient returning scripted JSON responses."""
+
+    def __init__(self, responses: list[str]) -> None:
+        self._responses = list(responses)
+        self.calls: list[dict[str, Any]] = []
+        self._config = SimpleNamespace(api_key="test-key")
+
+    async def complete(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        scene: str = "",
+        role_label: str = "",
+        temperature: float | None = None,
+        **kwargs: Any,
+    ) -> LLMResponse:
+        self.calls.append(
+            {
+                "messages": messages,
+                "scene": scene,
+                "role_label": role_label,
+                "temperature": temperature,
+                "kwargs": kwargs,
+            }
+        )
+        content = self._responses.pop(0) if self._responses else '{"items": []}'
+        return LLMResponse(content=content, model="fake-llm")
+
+
+class _FakeCaptioner:
+    """Fake ImageCaptioner for vision preview testing."""
+
+    def __init__(
+        self,
+        responses: list[str | None],
+        *,
+        enabled: bool = True,
+        api_key: str = "fake-vision-key",
+    ) -> None:
+        self._responses = list(responses)
+        self._config = VisionConfig(enabled=enabled, api_key=api_key)
+        self.calls: list[dict[str, Any]] = []
+
+    async def analyze_image_bytes(
+        self,
+        raw_bytes: bytes,
+        *,
+        prompt: str,
+        include_montage_note: bool = True,
+        scene: str = "vision_sticker",
+    ) -> str | None:
+        self.calls.append(
+            {
+                "size": len(raw_bytes),
+                "prompt": prompt,
+                "include_montage_note": include_montage_note,
+                "scene": scene,
+            }
+        )
+        return self._responses.pop(0) if self._responses else None
+
+
+# ---------------------------------------------------------------------------
+# 1. Revision determinism + concurrent-safe apply_metadata_patch & CAS
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_revision_ignores_usage_timestamps_and_enabled(tmp_path: Path) -> None:
+    async with Database(tmp_path / "rev.db") as db:
+        store = StickerStore(
+            db,
+            StickerConfig(enabled=True, storage_dir=tmp_path / "stickers"),
+        )
+        await store.init()
+        rec, status = await store.add_sticker_bytes(
+            _make_png_bytes((10, 20, 30)),
+            description="猫猫翻白眼",
+            emotion_tags=["无语", "翻白眼"],
+            usage_scenarios=["吐槽"],
+            ocr_text="就这？",
+            category="funny",
+            use_vlm=False,
+            now=1000,
+        )
+        assert status == "added" and rec is not None
+        rev0 = compute_sticker_metadata_revision(rec)
+        assert len(rev0) == 16
+
+        # record_used increments use_count/last_used_at/updated_at -> revision unchanged
+        await store.record_used([rec.id], now=2000)
+        after_use = await store.get_sticker(rec.id)
+        assert after_use is not None
+        assert after_use.use_count == 1
+        assert after_use.updated_at == 2000
+        assert compute_sticker_metadata_revision(after_use) == rev0
+
+        # Toggling enabled -> revision unchanged
+        toggled = await store.update_sticker(rec.id, enabled=False)
+        assert toggled is not None and toggled.enabled is False
+        assert compute_sticker_metadata_revision(toggled) == rev0
+
+        # Editing editable metadata -> revision changes
+        edited, patch_status = await store.apply_metadata_patch(
+            rec.id,
+            patch={"description": "橘猫翻白眼"},
+            expected_revision=rev0,
+        )
+        assert patch_status == "applied" and edited is not None
+        assert compute_sticker_metadata_revision(edited) != rev0
+
+
+@pytest.mark.asyncio
+async def test_apply_metadata_patch_conflict_and_no_reembed_on_category_only(
+    tmp_path: Path,
+) -> None:
+    emb = _FakeEmbeddingClient()
+    async with Database(tmp_path / "patch.db") as db:
+        store = StickerStore(
+            db,
+            StickerConfig(enabled=True, storage_dir=tmp_path / "stickers"),
+            embedding_client=emb,
+        )
+        await store.init()
+        rec, _ = await store.add_sticker_bytes(
+            _make_png_bytes((11, 22, 33)),
+            description="狗子捂脸笑",
+            emotion_tags=["偷笑"],
+            category="happy",
+            use_vlm=False,
+        )
+        assert rec is not None and rec.embedding is not None
+        orig_emb = rec.embedding
+        rev0 = compute_sticker_metadata_revision(rec)
+        emb.calls.clear()
+
+        # Stale revision -> conflict, DB untouched
+        cur, st = await store.apply_metadata_patch(
+            rec.id,
+            patch={"description": "不应写入"},
+            expected_revision="0000000000000000",
+        )
+        assert st == "conflict" and cur is not None
+        assert cur.description == "狗子捂脸笑"
+        assert emb.calls == []
+
+        # Category-only edit: retrieval_text unchanged -> keep existing embedding!
+        updated, st2 = await store.apply_metadata_patch(
+            rec.id,
+            patch={"category": "meme"},
+            expected_revision=rev0,
+        )
+        assert st2 == "applied" and updated is not None
+        assert updated.category == "meme"
+        assert updated.embedding == orig_emb
+        assert emb.calls == []
+
+
+@pytest.mark.asyncio
+async def test_apply_metadata_patch_concurrent_enabled_and_cas_stale_embedding(
+    tmp_path: Path,
+) -> None:
+    started_a = asyncio.Event()
+    gate_a = asyncio.Event()
+    emb = _FakeEmbeddingClient(
+        delay_by_substring={"第一版描述": gate_a},
+        started_by_substring={"第一版描述": started_a},
+    )
+    async with Database(tmp_path / "cas.db") as db:
+        store = StickerStore(
+            db,
+            StickerConfig(enabled=True, storage_dir=tmp_path / "stickers"),
+            embedding_client=emb,
+        )
+        await store.init()
+        rec, _ = await store.add_sticker_bytes(
+            _make_png_bytes((44, 55, 66)),
+            description="初始描述",
+            use_vlm=False,
+        )
+        assert rec is not None
+
+        # Start slow edit A ("第一版描述")
+        task_a = asyncio.create_task(
+            store.apply_metadata_patch(rec.id, patch={"description": "第一版描述"})
+        )
+        await started_a.wait()
+
+        # While A is awaiting embedding HTTP, concurrently toggle enabled=False
+        # AND apply a newer edit B ("第二版最新描述")
+        toggled = await store.update_sticker(rec.id, enabled=False)
+        assert toggled is not None and toggled.enabled is False
+
+        rec_b, st_b = await store.apply_metadata_patch(
+            rec.id, patch={"description": "第二版最新描述"}
+        )
+        assert st_b == "applied" and rec_b is not None
+        assert rec_b.enabled is False
+        assert rec_b.embedding == _FakeEmbeddingClient._vec_for("第二版最新描述")
+
+        # Now release slow embedding A -> CAS MUST NOT overwrite B's vector or enabled!
+        gate_a.set()
+        await task_a
+
+        final = await store.get_sticker(rec.id)
+        assert final is not None
+        assert final.description == "第二版最新描述"
+        assert final.enabled is False
+        assert final.embedding == _FakeEmbeddingClient._vec_for("第二版最新描述")
+
+
+@pytest.mark.asyncio
+async def test_embedding_failure_leaves_pending_and_reembed_recovers(
+    tmp_path: Path,
+) -> None:
+    emb = _FakeEmbeddingClient(fail_texts={"待补算描述"})
+    async with Database(tmp_path / "pending.db") as db:
+        store = StickerStore(
+            db,
+            StickerConfig(enabled=True, storage_dir=tmp_path / "stickers"),
+            embedding_client=emb,
+        )
+        await store.init()
+        rec, _ = await store.add_sticker_bytes(
+            _make_png_bytes((77, 88, 99)),
+            description="原始描述",
+            use_vlm=False,
+        )
+        assert rec is not None and rec.embedding is not None
+
+        updated, st = await store.apply_metadata_patch(
+            rec.id,
+            patch={"description": "待补算描述"},
+        )
+        assert st == "applied" and updated is not None
+        assert updated.description == "待补算描述"
+        assert updated.embedding is None
+        assert updated.embedding_model == ""
+
+        # Recover embedding service and run reembed_stale_stickers
+        emb.fail_texts.clear()
+        upd_cnt, fail_cnt = await store.reembed_stale_stickers()
+        assert upd_cnt == 1 and fail_cnt == 0
+        recovered = await store.get_sticker(rec.id)
+        assert recovered is not None and recovered.embedding is not None
+        assert recovered.embedding_model == "fake-emb-v1:sticker-v2"
+
+
+# ---------------------------------------------------------------------------
+# 2. StickerAIEditor: text, vision, followup, strict schema, unauthorized IDs
+# ---------------------------------------------------------------------------
+
+
+def test_metadata_patch_forbids_extra_and_enforces_limits() -> None:
+    with pytest.raises(ValidationError):
+        StickerMetadataPatch.model_validate({"enabled": False})
+    with pytest.raises(ValidationError):
+        StickerMetadataPatch.model_validate({"scope": "group:1"})
+    with pytest.raises(ValidationError):
+        StickerMetadataPatch.model_validate({"description": "x" * 81})
+    with pytest.raises(ValidationError):
+        StickerMetadataPatch.model_validate(
+            {"emotion_tags": ["a", "b", "c", "d", "e", "f", "g"]}
+        )
+
+    ok = StickerMetadataPatch.model_validate(
+        {
+            "description": "  小猫震惊  ",
+            "emotion_tags": ["震惊", "震惊", "  无语  ", ""],
+            "usage_scenarios": ["吃瓜"],
+        }
+    )
+    assert ok.to_patch_dict() == {
+        "description": "小猫震惊",
+        "emotion_tags": ["震惊", "无语"],
+        "usage_scenarios": ["吃瓜"],
+    }
+
+
+@pytest.mark.asyncio
+async def test_ai_editor_text_followup_rejects_bad_fields_and_unauth_ids(
+    tmp_path: Path,
+) -> None:
+    async with Database(tmp_path / "ai_text.db") as db:
+        store = StickerStore(
+            db,
+            StickerConfig(enabled=True, storage_dir=tmp_path / "stickers"),
+        )
+        await store.init()
+        r1, _ = await store.add_sticker_bytes(
+            _make_png_bytes((1, 2, 3)),
+            description="狗子大笑",
+            emotion_tags=["开心"],
+            category="happy",
+            use_vlm=False,
+        )
+        r2, _ = await store.add_sticker_bytes(
+            _make_png_bytes((4, 5, 6)),
+            description="猫猫睡觉",
+            emotion_tags=["困"],
+            category="sleep",
+            use_vlm=False,
+        )
+        assert r1 is not None and r2 is not None
+
+        llm = _FakeLLMClient(
+            [
+                json.dumps(
+                    {
+                        "items": [
+                            {
+                                "id": r1.id,
+                                "patch": {
+                                    "description": "柴犬大笑",
+                                    "emotion_tags": ["开心"],  # unchanged -> stripped
+                                },
+                                "reason": "按要求把狗子改为柴犬",
+                            },
+                            {
+                                "id": r2.id,
+                                "patch": {"enabled": False},  # forbidden field!
+                                "reason": "越权修改",
+                            },
+                            {
+                                "id": 999999,  # unauthorized ID!
+                                "patch": {"description": "越权ID"},
+                                "reason": "越权",
+                            },
+                        ]
+                    },
+                    ensure_ascii=False,
+                ),
+                json.dumps(
+                    {
+                        "items": [
+                            {
+                                "id": r1.id,
+                                "patch": {"description": "柴犬开心大笑"},
+                                "reason": "按追问补充情绪词",
+                            }
+                        ]
+                    },
+                    ensure_ascii=False,
+                ),
+            ]
+        )
+
+        editor = StickerAIEditor(store, llm_client=llm)
+        res = await editor.preview_edits(
+            ids=[r1.id, r2.id],
+            instruction="把狗子改成柴犬",
+            vision=False,
+        )
+        assert res.vision_used is False
+        assert llm.calls[0]["scene"] == "sticker_ai_edit"
+        assert len(res.items) == 1
+        assert res.items[0].id == r1.id
+        assert res.items[0].patch == {"description": "柴犬大笑"}
+        assert res.items[0].unchanged is False
+        assert len(res.errors) == 2
+        assert any(e.id == r2.id for e in res.errors)
+        assert any(e.id == 999999 for e in res.errors)
+
+        # Verify strictly read-only (DB unchanged)
+        still_r1 = await store.get_sticker(r1.id)
+        assert still_r1 is not None and still_r1.description == "狗子大笑"
+
+        # Follow-up refinement passes previous_patches + followup_instruction
+        res2 = await editor.preview_edits(
+            ids=[r1.id],
+            instruction="把狗子改成柴犬",
+            vision=False,
+            previous_patches={str(r1.id): {"description": "柴犬大笑"}},
+            followup_instruction="再加个开心",
+        )
+        assert res2.items[0].patch == {"description": "柴犬开心大笑"}
+        user_msg = llm.calls[1]["messages"][1]["content"]
+        assert "previous_patch" in user_msg
+        assert "再加个开心" in user_msg
+
+
+@pytest.mark.asyncio
+async def test_ai_editor_vision_mode_and_unavailable_error(tmp_path: Path) -> None:
+    async with Database(tmp_path / "ai_vis.db") as db:
+        storage_dir = tmp_path / "stickers"
+        store = StickerStore(
+            db,
+            StickerConfig(enabled=True, storage_dir=storage_dir),
+        )
+        await store.init()
+        r1, _ = await store.add_sticker_bytes(
+            _make_png_bytes((20, 40, 60)),
+            description="旧描述",
+            use_vlm=False,
+        )
+        assert r1 is not None
+
+        # Disabled / missing captioner -> explicit error, never silent fallback
+        editor_no_vis = StickerAIEditor(
+            store,
+            captioner=_FakeCaptioner([], enabled=False),
+            storage_dir=storage_dir,
+        )
+        with pytest.raises(StickerAIEditorError) as exc_info:
+            await editor_no_vis.preview_edits(
+                ids=[r1.id], instruction="看图重识", vision=True
+            )
+        assert exc_info.value.status_code == 400
+
+        # Working captioner
+        cap = _FakeCaptioner(
+            [
+                json.dumps(
+                    {
+                        "patch": {
+                            "description": "蓝色方块表情",
+                            "emotion_tags": ["冷静"],
+                        },
+                        "reason": "根据实际画面修正",
+                    },
+                    ensure_ascii=False,
+                )
+            ]
+        )
+        editor_vis = StickerAIEditor(store, captioner=cap, storage_dir=storage_dir)
+        res = await editor_vis.preview_edits(
+            ids=[r1.id], instruction="看图修正描述", vision=True
+        )
+        assert res.vision_used is True
+        assert len(cap.calls) == 1
+        assert cap.calls[0]["include_montage_note"] is True
+        assert res.items[0].patch == {
+            "description": "蓝色方块表情",
+            "emotion_tags": ["冷静"],
+        }
+
+
+# ---------------------------------------------------------------------------
+# 3. WebUI API: /api/stickers/ai/preview & /api/stickers/ai/apply
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_webui_ai_endpoints_auth_csrf_replay_limits_and_roundtrip(
+    tmp_path: Path,
+) -> None:
+    cfg_path = tmp_path / "config.json"
+    cfg = AppConfig()
+    cfg_path.write_text(cfg.model_dump_json(indent=2), encoding="utf-8")
+
+    emb = _FakeEmbeddingClient()
+    async with Database(tmp_path / "webui_ai.db") as db:
+        store = StickerStore(
+            db,
+            StickerConfig(enabled=True, storage_dir=tmp_path / "stickers"),
+            embedding_client=emb,
+        )
+        await store.init()
+        r1, _ = await store.add_sticker_bytes(
+            _make_png_bytes((100, 110, 120)),
+            description="原描述一",
+            emotion_tags=["无语"],
+            category="daily",
+            use_vlm=False,
+        )
+        r2, _ = await store.add_sticker_bytes(
+            _make_png_bytes((130, 140, 150)),
+            description="原描述二",
+            emotion_tags=["开心"],
+            category="daily",
+            use_vlm=False,
+        )
+        assert r1 is not None and r2 is not None
+
+        llm = _FakeLLMClient(
+            [
+                json.dumps(
+                    {
+                        "items": [
+                            {
+                                "id": r1.id,
+                                "patch": {"description": "AI纠错后描述一"},
+                                "reason": "统一表述",
+                            },
+                            {
+                                "id": r2.id,
+                                "patch": {"description": "待补算失败向量"},
+                                "reason": "测试向量降级",
+                            },
+                        ]
+                    },
+                    ensure_ascii=False,
+                )
+            ]
+        )
+
+        app = create_webui_app(
+            WebUIConfig(auth_token="secret-token-118"),
+            config_path=cfg_path,
+            sticker_store=store,
+            llm_client=llm,
+        )
+        client = app.test_client()
+        auth_headers = {"Authorization": "Bearer secret-token-118"}
+
+        # 1) Auth check (401)
+        r_unauth = await client.post(
+            "/api/stickers/ai/preview",
+            json={"ids": [r1.id], "instruction": "修改"},
+        )
+        assert r_unauth.status_code == 401
+
+        # 2) CSRF cross-origin check (403)
+        r_csrf = await client.post(
+            "/api/stickers/ai/apply",
+            headers={**auth_headers, "Origin": "https://evil.example"},
+            json={"items": [{"id": r1.id, "revision": "abc", "patch": {}}]},
+        )
+        assert r_csrf.status_code == 403
+
+        # 3) Replay read-only guard (403)
+        r_replay = await client.post(
+            "/api/stickers/ai/preview?run_id=eval_20260101_000000_abcd",
+            headers=auth_headers,
+            json={"ids": [r1.id], "instruction": "修改"},
+        )
+        assert r_replay.status_code == 403
+
+        r_replay_apply = await client.post(
+            "/api/stickers/ai/apply",
+            headers=auth_headers,
+            json={
+                "run_id": "eval_20260101_000000_abcd",
+                "items": [{"id": r1.id, "revision": "abc", "patch": {}}],
+            },
+        )
+        assert r_replay_apply.status_code == 403
+
+        # 4) Validation limits (422)
+        r_too_many_text = await client.post(
+            "/api/stickers/ai/preview",
+            headers=auth_headers,
+            json={"ids": list(range(1, 18)), "instruction": "修改", "vision": False},
+        )
+        assert r_too_many_text.status_code == 422
+
+        r_too_many_vis = await client.post(
+            "/api/stickers/ai/preview",
+            headers=auth_headers,
+            json={"ids": [1, 2, 3, 4, 5], "instruction": "修改", "vision": True},
+        )
+        assert r_too_many_vis.status_code == 422
+
+        r_extra_field = await client.post(
+            "/api/stickers/ai/apply",
+            headers=auth_headers,
+            json={
+                "items": [
+                    {
+                        "id": r1.id,
+                        "revision": compute_sticker_metadata_revision(r1),
+                        "patch": {"enabled": False},
+                    }
+                ]
+            },
+        )
+        assert r_extra_field.status_code == 422
+
+        # 5) GET /api/stickers exposes revision
+        r_list = await client.get("/api/stickers", headers=auth_headers)
+        assert r_list.status_code == 200
+        list_data = await r_list.get_json()
+        assert all(
+            "revision" in s and len(s["revision"]) == 16 for s in list_data["stickers"]
+        )
+
+        # 6) Full preview -> apply roundtrip (conflict + pending + not_found)
+        r_prev = await client.post(
+            "/api/stickers/ai/preview",
+            headers=auth_headers,
+            json={"ids": [r1.id, r2.id], "instruction": "润色描述", "vision": False},
+        )
+        assert r_prev.status_code == 200
+        prev_data = await r_prev.get_json()
+        assert len(prev_data["items"]) == 2
+        llm_calls_after_preview = len(llm.calls)
+
+        # Make r2's embedding fail to verify embedding_pending reporting
+        emb.fail_texts.add("待补算失败向量")
+
+        r_apply = await client.post(
+            "/api/stickers/ai/apply",
+            headers=auth_headers,
+            json={
+                "items": [
+                    {
+                        "id": r1.id,
+                        "revision": prev_data["items"][0]["revision"],
+                        "patch": prev_data["items"][0]["patch"],
+                    },
+                    {
+                        "id": r2.id,
+                        "revision": prev_data["items"][1]["revision"],
+                        "patch": prev_data["items"][1]["patch"],
+                    },
+                    {
+                        "id": 99999,
+                        "revision": "deadbeef12345678",
+                        "patch": {"description": "不存在"},
+                    },
+                ]
+            },
+        )
+        assert r_apply.status_code == 200
+        apply_data = await r_apply.get_json()
+        # Apply must never call LLM
+        assert len(llm.calls) == llm_calls_after_preview
+        assert apply_data["applied"] == [r1.id, r2.id]
+        assert apply_data["embedding_pending"] == [r2.id]
+        assert apply_data["conflicts"] == []
+        assert len(apply_data["failed"]) == 1 and apply_data["failed"][0]["id"] == 99999
+        assert len(apply_data["stickers"]) == 2
+
+        # Re-applying with stale revision reports conflict
+        r_conflict = await client.post(
+            "/api/stickers/ai/apply",
+            headers=auth_headers,
+            json={
+                "items": [
+                    {
+                        "id": r1.id,
+                        "revision": prev_data["items"][0]["revision"],
+                        "patch": {"description": "再次覆盖"},
+                    }
+                ]
+            },
+        )
+        assert r_conflict.status_code == 200
+        conflict_data = await r_conflict.get_json()
+        assert conflict_data["conflicts"] == [r1.id]
+        assert conflict_data["applied"] == []
+
+
+# ---------------------------------------------------------------------------
+# 4. Frontend static checks & Node ESM runtime tests
+# ---------------------------------------------------------------------------
+
+
+def test_pr118_webui_static_and_node_esm() -> None:
+    repo_root = Path(__file__).resolve().parent.parent
+    webui_js = repo_root / "spectra" / "static" / "webui.js"
+    webui_html = repo_root / "spectra" / "static" / "webui.html"
+
+    js_src = webui_js.read_text(encoding="utf-8")
+    html_src = webui_html.read_text(encoding="utf-8")
+
+    # Zero innerHTML in PR #118 section
+    marker = "/* ---------- Sticker AI Editor (PR #118) ---------- */"
+    ai_section_idx = js_src.index(marker)
+    assert "innerHTML" not in js_src[ai_section_idx:]
+
+    # Structural HTML assertions
+    for dom_id in (
+        'id="sticker-ai-modal"',
+        'id="btn-sticker-select-all-filtered"',
+        'id="btn-sticker-batch-ai"',
+        'id="btn-sticker-ai-all"',
+        'id="sticker-modal-ai-bar"',
+        'id="sticker-modal-ai-input"',
+        'id="sticker-modal-ai-vision"',
+        'id="sticker-modal-ai-btn"',
+    ):
+        assert dom_id in html_src, f"Missing {dom_id} in webui.html"
+
+    node_bin = shutil.which("node")
+    assert node_bin is not None, "node is required for WebUI ESM tests"
+
+    chk = subprocess.run(
+        [node_bin, "--check", str(webui_js)],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=15,
+    )
+    assert chk.returncode == 0, f"node --check failed: {chk.stderr}"
+
+    esm_script = f"""
+import assert from "node:assert/strict";
+import {{
+  STICKER_AI_TEXT_BATCH_SIZE,
+  STICKER_AI_VISION_BATCH_SIZE,
+  chunkStickerAiIds,
+  selectAllFilteredStickerIds,
+  buildStickerAiDiffEntries,
+  applyStickerAiUpdatesInPlace,
+}} from {json.dumps(webui_js.as_uri())};
+
+assert.equal(STICKER_AI_TEXT_BATCH_SIZE, 16);
+assert.equal(STICKER_AI_VISION_BATCH_SIZE, 4);
+
+// 1) Select all filtered stickers (not truncated to first page of 36)
+const filtered60 = Array.from({{ length: 60 }}, (_, i) => ({{
+  id: i + 1,
+  description: `desc-${{i + 1}}`,
+  category: "catA",
+  enabled: true,
+}}));
+const allFilteredIds = selectAllFilteredStickerIds(filtered60);
+assert.equal(allFilteredIds.length, 60);
+assert.equal(allFilteredIds[0], 1);
+assert.equal(allFilteredIds[59], 60);
+
+// 2) Chunking for text (<= 16) and vision (<= 4) with dedup
+const ids35 = Array.from({{ length: 35 }}, (_, i) => i + 1);
+const textChunks = chunkStickerAiIds([...ids35, 1, -2, 0], false);
+assert.deepEqual(textChunks.map((c) => c.length), [16, 16, 3]);
+const ids10 = Array.from({{ length: 10 }}, (_, i) => i + 1);
+const visionChunks = chunkStickerAiIds(ids10, true);
+assert.deepEqual(visionChunks.map((c) => c.length), [4, 4, 2]);
+
+// 3) Field-level diff entries
+const diffs = buildStickerAiDiffEntries(
+  {{ description: "旧描述", emotion_tags: ["无语"], category: "catA" }},
+  {{ description: "新描述", emotion_tags: ["无语", "吐槽"] }}
+);
+assert.equal(diffs.length, 2);
+assert.equal(diffs[0].field, "description");
+assert.equal(diffs[0].beforeText, "旧描述");
+assert.equal(diffs[0].afterText, "新描述");
+assert.equal(diffs[1].field, "emotion_tags");
+assert.equal(diffs[1].afterText, "无语、吐槽");
+
+// 4) In-place update respecting active filter
+const current = [
+  {{ id: 1, description: "a", category: "catA", enabled: true }},
+  {{ id: 2, description: "b", category: "catA", enabled: true }},
+  {{ id: 3, description: "c", category: "catA", enabled: true }},
+];
+const applied = applyStickerAiUpdatesInPlace(
+  current,
+  [
+    {{ id: 1, description: "a-new", category: "catA", enabled: true }},
+    {{ id: 2, description: "b-moved", category: "catB", enabled: true }},
+  ],
+  {{ category: "catA", q: "", includeDisabled: true }}
+);
+assert.deepEqual(applied.updatedIds, [1]);
+assert.deepEqual(applied.removedIds, [2]);
+assert.deepEqual(applied.stickers.map((s) => s.id), [1, 3]);
+assert.equal(applied.stickers[0].description, "a-new");
+
+console.log("PR118_ESM_OK");
+"""
+    proc = subprocess.run(
+        [node_bin, "--input-type=module", "-e", esm_script],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=15,
+    )
+    assert proc.returncode == 0, f"Node ESM failed: {proc.stderr}\n{proc.stdout}"
+    assert "PR118_ESM_OK" in proc.stdout
+
+
+@pytest.mark.asyncio
+async def test_webui_ai_preview_records_model_calls_and_usage_trace(
+    tmp_path: Path,
+) -> None:
+    assert is_background_trace_id("sticker_ai:abcdef123456") is True
+    assert "sticker_ai_edit" in PROTECTED_BACKGROUND_SCENES
+    assert "sticker_ai_edit_vision" in PROTECTED_BACKGROUND_SCENES
+    assert resolve_usage_agent("sticker_ai_edit") == "embedding_kb"
+    assert resolve_usage_agent("sticker_ai_edit_vision") == "vision"
+
+    cfg_path = tmp_path / "config.json"
+    cfg = AppConfig()
+    cfg_path.write_text(cfg.model_dump_json(indent=2), encoding="utf-8")
+
+    class _TracingFakeLLM(_FakeLLMClient):
+        async def complete(
+            self,
+            messages: list[dict[str, Any]],
+            *,
+            scene: str = "",
+            role_label: str = "",
+            temperature: float | None = None,
+            **kwargs: Any,
+        ) -> LLMResponse:
+            await emit_model_call(
+                ModelCallEvent(
+                    scene=scene,
+                    role_label=role_label or scene,
+                    protocol="openai_chat",
+                    provider_host="fake.local",
+                    endpoint_path="/v1/chat/completions",
+                    model="fake-llm",
+                    status="ok",
+                    http_status=200,
+                    started_at=1700000000.0,
+                    latency_ms=12.5,
+                    usage=TokenUsage(input_tokens=100, output_tokens=40),
+                    request_payload={"messages": messages},
+                    response_payload={"ok": True},
+                    reasoning_content="",
+                    output_text="ok",
+                    error_code="",
+                    error_body="",
+                )
+            )
+            return await super().complete(
+                messages,
+                scene=scene,
+                role_label=role_label,
+                temperature=temperature,
+                **kwargs,
+            )
+
+    mc_store = ModelCallStore(tmp_path / "mc.db")
+    try:
+        async with Database(tmp_path / "trace_ai.db") as db:
+            u_store = UsageStore(db)
+            await u_store.init()
+            store = StickerStore(
+                db,
+                StickerConfig(enabled=True, storage_dir=tmp_path / "stickers"),
+            )
+            await store.init()
+            r1, _ = await store.add_sticker_bytes(
+                _make_png_bytes((5, 15, 25)),
+                description="原描述",
+                use_vlm=False,
+            )
+            assert r1 is not None
+
+            llm = _TracingFakeLLM(
+                [
+                    json.dumps(
+                        {
+                            "items": [
+                                {
+                                    "id": r1.id,
+                                    "patch": {"description": "新描述"},
+                                    "reason": "测试追踪",
+                                }
+                            ]
+                        },
+                        ensure_ascii=False,
+                    )
+                ]
+            )
+            app = create_webui_app(
+                WebUIConfig(auth_token="trace-token"),
+                config_path=cfg_path,
+                sticker_store=store,
+                model_call_store=mc_store,
+                usage_store=u_store,
+                llm_client=llm,
+            )
+            client = app.test_client()
+            resp = await client.post(
+                "/api/stickers/ai/preview",
+                headers={"Authorization": "Bearer trace-token"},
+                json={"ids": [r1.id], "instruction": "修改描述", "vision": False},
+            )
+            assert resp.status_code == 200
+            mc_store.flush()
+            rows = mc_store.list_calls(background_only=True, limit=10)
+            assert len(rows) == 1
+            assert rows[0]["scene"] == "sticker_ai_edit"
+            assert rows[0]["session_key"] == "stickers:ai_edit"
+            assert str(rows[0]["trace_id"]).startswith("sticker_ai:")
+            assert is_background_trace_id(rows[0]["trace_id"]) is True
+    finally:
+        mc_store.close()

@@ -286,6 +286,110 @@ export function deriveStickerCategories(stickers) {
   ).sort();
 }
 
+export const STICKER_AI_TEXT_BATCH_SIZE = 16;
+export const STICKER_AI_VISION_BATCH_SIZE = 4;
+export const STICKER_AI_APPLY_BATCH_SIZE = 50;
+
+const STICKER_AI_FIELD_LABELS = {
+  description: "描述",
+  emotion_tags: "情绪标签",
+  usage_scenarios: "适用场景",
+  ocr_text: "图内配字",
+  category: "分类",
+};
+
+export function chunkStickerAiIds(ids, vision = false) {
+  const chunkSize = vision
+    ? STICKER_AI_VISION_BATCH_SIZE
+    : STICKER_AI_TEXT_BATCH_SIZE;
+  const deduped = [];
+  const seen = new Set();
+  if (Array.isArray(ids)) {
+    for (const raw of ids) {
+      const id = Number(raw);
+      if (!Number.isInteger(id) || id <= 0 || seen.has(id)) continue;
+      seen.add(id);
+      deduped.push(id);
+    }
+  }
+  const chunks = [];
+  for (let i = 0; i < deduped.length; i += chunkSize) {
+    chunks.push(deduped.slice(i, i + chunkSize));
+  }
+  return chunks;
+}
+
+export function selectAllFilteredStickerIds(stickers) {
+  if (!Array.isArray(stickers)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const item of stickers) {
+    const id = Number(item?.id);
+    if (!Number.isInteger(id) || id <= 0 || seen.has(id)) continue;
+    seen.add(id);
+    out.push(id);
+  }
+  return out;
+}
+
+function formatStickerAiFieldValue(val) {
+  if (Array.isArray(val)) {
+    return val.length > 0 ? val.join("、") : "（空）";
+  }
+  const s = String(val ?? "").trim();
+  return s || "（空）";
+}
+
+export function buildStickerAiDiffEntries(before, patch) {
+  const entries = [];
+  if (!patch || typeof patch !== "object") return entries;
+  const beforeObj = before && typeof before === "object" ? before : {};
+  for (const field of Object.keys(STICKER_AI_FIELD_LABELS)) {
+    if (!Object.prototype.hasOwnProperty.call(patch, field)) continue;
+    if (patch[field] === undefined || patch[field] === null) continue;
+    entries.push({
+      field,
+      label: STICKER_AI_FIELD_LABELS[field],
+      beforeText: formatStickerAiFieldValue(beforeObj[field]),
+      afterText: formatStickerAiFieldValue(patch[field]),
+    });
+  }
+  return entries;
+}
+
+export function applyStickerAiUpdatesInPlace(
+  currentStickers,
+  updatedStickers,
+  filterSnap = null
+) {
+  const list = Array.isArray(currentStickers) ? currentStickers.slice() : [];
+  const updatedById = new Map();
+  if (Array.isArray(updatedStickers)) {
+    for (const item of updatedStickers) {
+      if (item && Number.isInteger(item.id)) {
+        updatedById.set(item.id, item);
+      }
+    }
+  }
+  const updatedIds = [];
+  const removedIds = [];
+  const next = [];
+  for (const existing of list) {
+    const replacement = updatedById.get(existing.id);
+    if (!replacement) {
+      next.push(existing);
+      continue;
+    }
+    if (filterSnap && !matchesStickerFilter(replacement, filterSnap)) {
+      removedIds.push(replacement.id);
+    } else {
+      next.push(replacement);
+      updatedIds.push(replacement.id);
+    }
+  }
+  return { stickers: next, updatedIds, removedIds };
+}
+
 const JARGON_KB_BASIS_LABELS = {
   usage: "群内复用",
   anchor: "原话锚点",
@@ -1537,10 +1641,13 @@ function initElements() {
     stickerSearchInput: document.getElementById("sticker-search-input"),
     stickerIncludeDisabled: document.getElementById("sticker-include-disabled"),
     btnStickerBatchMode: document.getElementById("btn-sticker-batch-mode"),
+    btnStickerAiAll: document.getElementById("btn-sticker-ai-all"),
     stickerBatchBar: document.getElementById("sticker-batch-bar"),
     stickerBatchCount: document.getElementById("sticker-batch-count"),
     btnStickerSelectAll: document.getElementById("btn-sticker-select-all"),
+    btnStickerSelectAllFiltered: document.getElementById("btn-sticker-select-all-filtered"),
     btnStickerDeselectAll: document.getElementById("btn-sticker-deselect-all"),
+    btnStickerBatchAi: document.getElementById("btn-sticker-batch-ai"),
     btnStickerBatchDelete: document.getElementById("btn-sticker-batch-delete"),
     btnStickerBatchCancel: document.getElementById("btn-sticker-batch-cancel"),
     stickerPackDir: document.getElementById("sticker-pack-dir"),
@@ -4973,6 +5080,16 @@ function syncStickerBatchBarDom() {
   if (els.stickerBatchCount) {
     els.stickerBatchCount.textContent = `已选 ${selectedCount} 张`;
   }
+  const loadedCount = Math.min(state.stickers.length, state.stickerRenderedCount);
+  if (els.btnStickerSelectAll) {
+    els.btnStickerSelectAll.textContent = `全选当前已加载（${loadedCount} 张）`;
+  }
+  if (els.btnStickerSelectAllFiltered) {
+    els.btnStickerSelectAllFiltered.textContent = `全选全部筛选结果（${state.stickers.length} 张）`;
+  }
+  if (els.btnStickerBatchAi) {
+    els.btnStickerBatchAi.disabled = selectedCount === 0;
+  }
   if (els.btnStickerBatchDelete) {
     els.btnStickerBatchDelete.disabled = selectedCount === 0;
   }
@@ -5158,6 +5275,7 @@ function appendMoreStickers() {
   els.stickerGrid.appendChild(frag);
   state.stickerRenderedCount = nextEnd;
   syncStickerLoadMoreDom();
+  syncStickerBatchBarDom();
 }
 
 function setupStickerLoadMoreObserver() {
@@ -5370,12 +5488,14 @@ function openStickerModal(sticker) {
   els.stickerModalSave.disabled = false;
   els.stickerModalSave.textContent = "保存并重算向量";
   setStickerModalError("");
+  resetSingleStickerAiBar();
   els.stickerModal.classList.remove("hidden");
   els.stickerFieldDesc.focus();
 }
 
 function closeStickerModal() {
   if (!els.stickerModal) return;
+  resetSingleStickerAiBar();
   els.stickerModal.classList.add("hidden");
   if (els.stickerModalPreview) {
     els.stickerModalPreview.removeAttribute("src");
@@ -6952,6 +7072,8 @@ export const USAGE_SCENE_LABELS = {
   signature: "个性签名",
   vision_inbound: "入站识图",
   vision_sticker: "表情包打标",
+  sticker_ai_edit: "表情包 AI 纠错",
+  sticker_ai_edit_vision: "表情包看图纠错",
   embedding_memory: "记忆向量",
   embedding_sticker: "表情包向量",
   embedding_reembed: "记忆重嵌入",
@@ -17235,6 +17357,7 @@ function bindEvents() {
       switchPage("model-presets")
     );
     bindModelPresetsEvents();
+    bindStickerAiEvents();
   }
   if (els.modeStickers) {
     els.modeStickers.addEventListener("click", () => switchPage("stickers"));
@@ -18266,6 +18389,11 @@ function bindEvents() {
         ev.preventDefault();
         return;
       }
+    }
+    if (ev.key === "Escape" && stickerAiState.open) {
+      ev.preventDefault();
+      closeStickerAiModal();
+      return;
     }
     if (ev.key === "Escape" && state.stickerModal) {
       ev.preventDefault();
@@ -21084,6 +21212,857 @@ function bindModelPresetsEvents() {
       const sk = state.chatActiveSessionKey;
       if (!sk || state.chatReplayRunId) return;
       void setSessionModelPresetBinding(sk, els.chatModelPresetSelect.value);
+    });
+  }
+}
+
+/* ---------- Sticker AI Editor (PR #118) ---------- */
+
+const stickerAiState = {
+  open: false,
+  targetIds: [],
+  running: false,
+  applying: false,
+  stopRequested: false,
+  abortController: null,
+  items: [],
+  errors: [],
+  selectedIds: new Set(),
+  showUnchanged: false,
+  visionUsed: false,
+  lastInstruction: "",
+  eventsBound: false,
+  singlePreviewItem: null,
+  singleLastInstruction: "",
+  singleRunning: false,
+  singleAbortController: null,
+};
+
+function _getStickerAiEls() {
+  return {
+    modal: document.getElementById("sticker-ai-modal"),
+    title: document.getElementById("sticker-ai-modal-title"),
+    subtitle: document.getElementById("sticker-ai-modal-subtitle"),
+    closeBtn: document.getElementById("sticker-ai-close"),
+    instruction: document.getElementById("sticker-ai-instruction"),
+    vision: document.getElementById("sticker-ai-vision"),
+    generateBtn: document.getElementById("sticker-ai-generate"),
+    stopBtn: document.getElementById("sticker-ai-stop"),
+    progressWrap: document.getElementById("sticker-ai-progress-wrap"),
+    progressText: document.getElementById("sticker-ai-progress-text"),
+    progressPct: document.getElementById("sticker-ai-progress-pct"),
+    progressBar: document.getElementById("sticker-ai-progress-bar"),
+    errorBox: document.getElementById("sticker-ai-error"),
+    results: document.getElementById("sticker-ai-results"),
+    followupInput: document.getElementById("sticker-ai-followup"),
+    followupBtn: document.getElementById("sticker-ai-followup-btn"),
+    cancelBtn: document.getElementById("sticker-ai-cancel"),
+    applyBtn: document.getElementById("sticker-ai-apply"),
+    singleInput: document.getElementById("sticker-modal-ai-input"),
+    singleVision: document.getElementById("sticker-modal-ai-vision"),
+    singleBtn: document.getElementById("sticker-modal-ai-btn"),
+    singlePreview: document.getElementById("sticker-modal-ai-preview"),
+  };
+}
+
+function _setStickerAiError(msg) {
+  const ui = _getStickerAiEls();
+  if (!ui.errorBox) return;
+  ui.errorBox.textContent = msg || "";
+  ui.errorBox.classList.toggle("hidden", !msg);
+}
+
+function _updateStickerAiProgress(done, total, label = "") {
+  const ui = _getStickerAiEls();
+  if (!ui.progressWrap) return;
+  if (total <= 0) {
+    ui.progressWrap.classList.add("hidden");
+    return;
+  }
+  ui.progressWrap.classList.remove("hidden");
+  const clamped = Math.min(total, Math.max(0, done));
+  const pct = Math.min(100, Math.round((clamped / total) * 100));
+  if (ui.progressText) {
+    ui.progressText.textContent =
+      label || `已完成 ${clamped} / ${total} 张`;
+  }
+  if (ui.progressPct) {
+    ui.progressPct.textContent = `${pct}%`;
+  }
+  if (ui.progressBar) {
+    ui.progressBar.style.width = `${pct}%`;
+  }
+}
+
+function _syncStickerAiButtons() {
+  const ui = _getStickerAiEls();
+  const changedCount = stickerAiState.items.filter((it) => !it.unchanged).length;
+  const selectedChangedCount = stickerAiState.items.filter(
+    (it) => !it.unchanged && stickerAiState.selectedIds.has(it.id)
+  ).length;
+  const busy = stickerAiState.running || stickerAiState.applying;
+
+  if (ui.generateBtn) {
+    ui.generateBtn.disabled = busy || stickerAiState.targetIds.length === 0;
+    ui.generateBtn.textContent = stickerAiState.running
+      ? "生成中..."
+      : "生成修改建议";
+  }
+  if (ui.stopBtn) {
+    ui.stopBtn.classList.toggle("hidden", !stickerAiState.running);
+    ui.stopBtn.disabled = !stickerAiState.running || stickerAiState.stopRequested;
+  }
+  const canFollowup = !busy && stickerAiState.items.length > 0;
+  if (ui.followupInput) {
+    ui.followupInput.disabled = !canFollowup;
+  }
+  if (ui.followupBtn) {
+    ui.followupBtn.disabled = !canFollowup;
+  }
+  if (ui.applyBtn) {
+    ui.applyBtn.disabled = busy || selectedChangedCount === 0;
+    ui.applyBtn.textContent = stickerAiState.applying
+      ? "正在应用并重算向量..."
+      : `确认应用所选（${selectedChangedCount} 张）并重算向量`;
+  }
+  if (ui.subtitle) {
+    const countText = `本次目标 ${stickerAiState.targetIds.length} 张`;
+    ui.subtitle.textContent =
+      changedCount > 0
+        ? `${countText} · 发现 ${changedCount} 张待修改，确认后再应用并重算语义向量。`
+        : `${countText} · 输入自然语言纠错要求，先生成字段级 Diff 预览，确认后再应用并重算语义向量。`;
+  }
+}
+
+function _buildStickerAiDiffListDom(before, patch) {
+  const list = document.createElement("div");
+  list.className = "sticker-ai-diff-list";
+  const entries = buildStickerAiDiffEntries(before, patch);
+  for (const entry of entries) {
+    const row = document.createElement("div");
+    row.className = "sticker-ai-diff-row";
+
+    const label = document.createElement("span");
+    label.className = "sticker-ai-diff-label";
+    label.textContent = `${entry.label}：`;
+
+    const beforeEl = document.createElement("span");
+    beforeEl.className = "sticker-ai-diff-before";
+    beforeEl.textContent = entry.beforeText;
+
+    const arrow = document.createElement("span");
+    arrow.className = "sticker-ai-diff-arrow";
+    arrow.textContent = "→";
+
+    const afterEl = document.createElement("span");
+    afterEl.className = "sticker-ai-diff-after";
+    afterEl.textContent = entry.afterText;
+
+    row.append(label, beforeEl, arrow, afterEl);
+    list.appendChild(row);
+  }
+  return list;
+}
+
+function _renderStickerAiResults() {
+  const ui = _getStickerAiEls();
+  if (!ui.results) return;
+  ui.results.textContent = "";
+
+  const changedItems = stickerAiState.items.filter((it) => !it.unchanged);
+  const unchangedItems = stickerAiState.items.filter((it) => it.unchanged);
+  const byId = new Map(state.stickers.map((s) => [s.id, s]));
+
+  if (stickerAiState.errors.length > 0) {
+    const errBox = document.createElement("div");
+    errBox.className = "sticker-ai-errors-box";
+    for (const err of stickerAiState.errors) {
+      const line = document.createElement("div");
+      line.textContent =
+        err.id != null ? `#${err.id}：${err.detail}` : String(err.detail || "");
+      errBox.appendChild(line);
+    }
+    ui.results.appendChild(errBox);
+  }
+
+  if (changedItems.length === 0 && unchangedItems.length === 0) {
+    if (stickerAiState.errors.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "sticker-ai-empty";
+      empty.textContent = stickerAiState.running
+        ? "正在等待 AI 返回第一批建议..."
+        : "请输入纠错指令并点击「生成修改建议」。";
+      ui.results.appendChild(empty);
+    }
+    _syncStickerAiButtons();
+    return;
+  }
+
+  if (changedItems.length === 0 && unchangedItems.length > 0) {
+    const noChange = document.createElement("div");
+    noChange.className = "sticker-ai-empty";
+    noChange.textContent = `全部 ${unchangedItems.length} 张表情包均无需修改。`;
+    ui.results.appendChild(noChange);
+  }
+
+  for (const item of changedItems) {
+    const checked = stickerAiState.selectedIds.has(item.id);
+    const card = document.createElement("div");
+    card.className = `sticker-ai-card${checked ? "" : " is-unchecked"}`;
+    card.dataset.stickerId = String(item.id);
+
+    const checkbox = document.createElement("input");
+    checkbox.type = "checkbox";
+    checkbox.className = "sticker-ai-card-check";
+    checkbox.checked = checked;
+    checkbox.setAttribute("aria-label", `选择应用表情包 #${item.id}`);
+    checkbox.addEventListener("change", () => {
+      if (checkbox.checked) {
+        stickerAiState.selectedIds.add(item.id);
+      } else {
+        stickerAiState.selectedIds.delete(item.id);
+      }
+      card.classList.toggle("is-unchecked", !checkbox.checked);
+      _syncStickerAiButtons();
+    });
+
+    const thumb = document.createElement("img");
+    thumb.className = "sticker-ai-card-thumb";
+    thumb.alt = `表情包 #${item.id}`;
+    const localRec = byId.get(item.id);
+    bindStickerImageSrc(thumb, item.id, {
+      preview: true,
+      imageV: localRec?.image_v || "",
+    });
+
+    const body = document.createElement("div");
+    body.className = "sticker-ai-card-body";
+
+    const head = document.createElement("div");
+    head.className = "sticker-ai-card-head";
+
+    const idSpan = document.createElement("span");
+    idSpan.className = "sticker-ai-card-id mono";
+    idSpan.textContent = `#${item.id}`;
+    head.appendChild(idSpan);
+
+    if (item.reason) {
+      const reasonSpan = document.createElement("span");
+      reasonSpan.className = "sticker-ai-card-reason";
+      reasonSpan.textContent = `理由：${item.reason}`;
+      head.appendChild(reasonSpan);
+    }
+
+    body.appendChild(head);
+    body.appendChild(_buildStickerAiDiffListDom(item.before, item.patch));
+    card.append(checkbox, thumb, body);
+    ui.results.appendChild(card);
+  }
+
+  if (unchangedItems.length > 0) {
+    const toggleBtn = document.createElement("button");
+    toggleBtn.type = "button";
+    toggleBtn.className = "btn btn-secondary btn-sm sticker-ai-unchanged-toggle";
+    toggleBtn.textContent = stickerAiState.showUnchanged
+      ? `收起无需修改的 ${unchangedItems.length} 张`
+      : `另有 ${unchangedItems.length} 张无需修改（点击展开）`;
+    toggleBtn.addEventListener("click", () => {
+      stickerAiState.showUnchanged = !stickerAiState.showUnchanged;
+      _renderStickerAiResults();
+    });
+    ui.results.appendChild(toggleBtn);
+
+    if (stickerAiState.showUnchanged) {
+      const box = document.createElement("div");
+      box.className = "sticker-ai-unchanged-list";
+      for (const item of unchangedItems) {
+        const pill = document.createElement("span");
+        pill.className = "persona-badge mono";
+        pill.textContent = `#${item.id}`;
+        box.appendChild(pill);
+      }
+      ui.results.appendChild(box);
+    }
+  }
+
+  _syncStickerAiButtons();
+}
+
+function openStickerAiModal(targetIds, { title = "AI 批量纠错" } = {}) {
+  const ui = _getStickerAiEls();
+  if (!ui.modal) return;
+  const frozenIds = Array.from(
+    new Set(
+      (Array.isArray(targetIds) ? targetIds : [])
+        .map((x) => Number(x))
+        .filter((x) => Number.isInteger(x) && x > 0)
+    )
+  );
+  if (frozenIds.length === 0) {
+    showToast("当前没有可纠错的表情包。", "warning");
+    return;
+  }
+  stickerAiState.open = true;
+  stickerAiState.targetIds = frozenIds;
+  stickerAiState.running = false;
+  stickerAiState.applying = false;
+  stickerAiState.stopRequested = false;
+  stickerAiState.abortController = null;
+  stickerAiState.items = [];
+  stickerAiState.errors = [];
+  stickerAiState.selectedIds = new Set();
+  stickerAiState.showUnchanged = false;
+  stickerAiState.visionUsed = false;
+  stickerAiState.lastInstruction = "";
+
+  if (ui.title) {
+    ui.title.textContent = `${title}（共 ${frozenIds.length} 张）`;
+  }
+  if (ui.followupInput) ui.followupInput.value = "";
+  _setStickerAiError("");
+  _updateStickerAiProgress(0, 0);
+  _renderStickerAiResults();
+  ui.modal.classList.remove("hidden");
+  if (ui.instruction) ui.instruction.focus();
+}
+
+function stopStickerAiPreview() {
+  stickerAiState.stopRequested = true;
+  if (stickerAiState.abortController) {
+    try {
+      stickerAiState.abortController.abort();
+    } catch {
+      // ignore
+    }
+  }
+  _syncStickerAiButtons();
+}
+
+function closeStickerAiModal() {
+  const ui = _getStickerAiEls();
+  stopStickerAiPreview();
+  stickerAiState.open = false;
+  stickerAiState.running = false;
+  stickerAiState.applying = false;
+  if (ui.modal) {
+    ui.modal.classList.add("hidden");
+  }
+}
+
+async function runStickerAiPreview({ isFollowup = false } = {}) {
+  const ui = _getStickerAiEls();
+  if (stickerAiState.running || stickerAiState.applying) return;
+
+  const instruction = String(ui.instruction?.value || "").trim();
+  if (!instruction) {
+    _setStickerAiError("请先输入自然语言纠错指令。");
+    return;
+  }
+  const followupInstruction = isFollowup
+    ? String(ui.followupInput?.value || "").trim()
+    : "";
+  if (isFollowup && !followupInstruction) {
+    _setStickerAiError("请输入追问微调要求。");
+    return;
+  }
+
+  const vision = Boolean(ui.vision?.checked);
+  const prevPatchesById = {};
+  if (isFollowup) {
+    for (const it of stickerAiState.items) {
+      if (it && it.patch && Object.keys(it.patch).length > 0) {
+        prevPatchesById[String(it.id)] = it.patch;
+      }
+    }
+  }
+
+  const chunks = chunkStickerAiIds(stickerAiState.targetIds, vision);
+  const totalCount = stickerAiState.targetIds.length;
+  stickerAiState.running = true;
+  stickerAiState.stopRequested = false;
+  stickerAiState.items = [];
+  stickerAiState.errors = [];
+  stickerAiState.selectedIds = new Set();
+  stickerAiState.visionUsed = vision;
+  stickerAiState.lastInstruction = instruction;
+  _setStickerAiError("");
+  _updateStickerAiProgress(0, totalCount, `已完成 0 / ${totalCount} 张`);
+  _renderStickerAiResults();
+
+  let doneCount = 0;
+  try {
+    for (const chunk of chunks) {
+      if (stickerAiState.stopRequested || !stickerAiState.open) break;
+      const controller =
+        typeof AbortController !== "undefined" ? new AbortController() : null;
+      stickerAiState.abortController = controller;
+
+      const bodyObj = {
+        ids: chunk,
+        instruction,
+        vision,
+      };
+      if (isFollowup) {
+        bodyObj.followup_instruction = followupInstruction;
+        const chunkPrev = {};
+        for (const sid of chunk) {
+          const key = String(sid);
+          if (prevPatchesById[key]) {
+            chunkPrev[key] = prevPatchesById[key];
+          }
+        }
+        if (Object.keys(chunkPrev).length > 0) {
+          bodyObj.previous_patches = chunkPrev;
+        }
+      }
+
+      const fetchOpts = {
+        method: "POST",
+        body: JSON.stringify(bodyObj),
+      };
+      if (controller) fetchOpts.signal = controller.signal;
+
+      const res = await apiFetch("/api/stickers/ai/preview", fetchOpts);
+      if (res.status === 401) {
+        openAuthModal("访问令牌无效，请重新输入。");
+        break;
+      }
+      if (!res.ok || !res.data) {
+        _setStickerAiError(res.data?.detail || "生成 AI 纠错建议失败。");
+        break;
+      }
+
+      const batchItems = Array.isArray(res.data.items) ? res.data.items : [];
+      const batchErrors = Array.isArray(res.data.errors) ? res.data.errors : [];
+      for (const item of batchItems) {
+        stickerAiState.items.push(item);
+        if (!item.unchanged) {
+          stickerAiState.selectedIds.add(item.id);
+        }
+      }
+      for (const err of batchErrors) {
+        stickerAiState.errors.push(err);
+      }
+
+      doneCount += chunk.length;
+      _updateStickerAiProgress(doneCount, totalCount);
+      _renderStickerAiResults();
+    }
+    if (stickerAiState.stopRequested) {
+      _updateStickerAiProgress(
+        doneCount,
+        totalCount,
+        `已停止（已完成 ${doneCount} / ${totalCount} 张）`
+      );
+    }
+    if (isFollowup && ui.followupInput) {
+      ui.followupInput.value = "";
+    }
+  } catch (err) {
+    if (err?.name === "AbortError" || stickerAiState.stopRequested) {
+      _updateStickerAiProgress(
+        doneCount,
+        totalCount,
+        `已停止（已完成 ${doneCount} / ${totalCount} 张）`
+      );
+    } else {
+      _setStickerAiError(
+        `生成建议时发生网络错误：${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+  } finally {
+    stickerAiState.running = false;
+    stickerAiState.abortController = null;
+    _renderStickerAiResults();
+  }
+}
+
+function _applyUpdatedStickersToGrid(updatedStickers, resCategories) {
+  if (!Array.isArray(updatedStickers) || updatedStickers.length === 0) return;
+  invalidateStickerLoads();
+  const filterSnap = getStickerFilterSnapshot();
+  const { stickers: nextList, updatedIds, removedIds } =
+    applyStickerAiUpdatesInPlace(state.stickers, updatedStickers, filterSnap);
+  state.stickers = nextList;
+
+  const updatedById = new Map(updatedStickers.map((s) => [s.id, s]));
+  const signal = state.stickerImageAbortController?.signal || null;
+
+  for (const id of updatedIds) {
+    const rec = updatedById.get(id);
+    const card = els.stickerGrid?.querySelector(
+      `.sticker-card[data-sticker-id="${String(id)}"]`
+    );
+    if (rec && card && typeof card.replaceWith === "function") {
+      card.replaceWith(buildStickerCard(rec, { imageSignal: signal }));
+    }
+  }
+  for (const id of removedIds) {
+    state.stickerSelectedIds.delete(id);
+    const card = els.stickerGrid?.querySelector(
+      `.sticker-card[data-sticker-id="${String(id)}"]`
+    );
+    if (card) {
+      card.remove();
+      state.stickerRenderedCount = Math.max(0, state.stickerRenderedCount - 1);
+    }
+  }
+  if (state.stickers.length === 0) {
+    renderStickersView();
+  } else {
+    updateStickerCountBadge();
+    syncStickerBatchBarDom();
+    syncStickerLoadMoreDom();
+  }
+  const activeCategoryCleared = applyStickerCategoriesFromResponse(resCategories);
+  if (activeCategoryCleared) {
+    void loadStickers();
+  }
+}
+
+async function handleApplyStickerAiEdits() {
+  if (stickerAiState.running || stickerAiState.applying) return;
+  const selectedItems = stickerAiState.items.filter(
+    (it) => !it.unchanged && stickerAiState.selectedIds.has(it.id)
+  );
+  if (selectedItems.length === 0) return;
+
+  stickerAiState.applying = true;
+  _setStickerAiError("");
+  _syncStickerAiButtons();
+
+  const totalApplied = [];
+  const totalUnchanged = [];
+  const totalConflicts = [];
+  const totalFailed = [];
+  const totalPending = [];
+  const allReturnedStickers = [];
+  let latestCategories = null;
+
+  try {
+    for (let i = 0; i < selectedItems.length; i += STICKER_AI_APPLY_BATCH_SIZE) {
+      const slice = selectedItems.slice(i, i + STICKER_AI_APPLY_BATCH_SIZE);
+      const res = await apiFetch("/api/stickers/ai/apply", {
+        method: "POST",
+        body: JSON.stringify({
+          items: slice.map((it) => ({
+            id: it.id,
+            revision: it.revision,
+            patch: it.patch,
+          })),
+        }),
+      });
+      if (res.status === 401) {
+        openAuthModal("访问令牌无效，请重新输入。");
+        return;
+      }
+      if (!res.ok || !res.data) {
+        _setStickerAiError(res.data?.detail || "应用 AI 纠错修改失败。");
+        return;
+      }
+      if (Array.isArray(res.data.applied)) totalApplied.push(...res.data.applied);
+      if (Array.isArray(res.data.unchanged)) totalUnchanged.push(...res.data.unchanged);
+      if (Array.isArray(res.data.conflicts)) totalConflicts.push(...res.data.conflicts);
+      if (Array.isArray(res.data.failed)) totalFailed.push(...res.data.failed);
+      if (Array.isArray(res.data.embedding_pending)) {
+        totalPending.push(...res.data.embedding_pending);
+      }
+      if (Array.isArray(res.data.stickers)) {
+        allReturnedStickers.push(...res.data.stickers);
+      }
+      if (Array.isArray(res.data.categories)) {
+        latestCategories = res.data.categories;
+      }
+    }
+
+    _applyUpdatedStickersToGrid(allReturnedStickers, latestCategories);
+
+    if (totalConflicts.length > 0) {
+      const conflictStr = totalConflicts.map((id) => `#${id}`).join("、");
+      showToast(
+        `以下表情包期间被其他操作修改过，已跳过防覆盖：${conflictStr}`,
+        "warning",
+        6500
+      );
+    }
+    if (totalFailed.length > 0) {
+      showToast(
+        `有 ${totalFailed.length} 张表情包应用失败，请刷新后重试。`,
+        "danger",
+        5500
+      );
+    }
+    if (totalApplied.length > 0) {
+      if (totalPending.length > 0) {
+        showToast(
+          `已应用 ${totalApplied.length} 张修改（其中 ${totalPending.length} 张已保存元数据，后台重算向量中）。`,
+          "warning",
+          5500
+        );
+      } else {
+        showToast(
+          `已成功应用 ${totalApplied.length} 张表情包修改并重算向量。`,
+          "success"
+        );
+      }
+    } else if (totalConflicts.length === 0 && totalFailed.length === 0) {
+      showToast("所选表情包元数据无变化。", "info");
+    }
+
+    if (totalConflicts.length === 0 && totalFailed.length === 0) {
+      closeStickerAiModal();
+    }
+  } catch (err) {
+    _setStickerAiError(
+      `应用修改时发生网络错误：${err instanceof Error ? err.message : String(err)}`
+    );
+  } finally {
+    stickerAiState.applying = false;
+    _syncStickerAiButtons();
+  }
+}
+
+function resetSingleStickerAiBar() {
+  if (stickerAiState.singleAbortController) {
+    try {
+      stickerAiState.singleAbortController.abort();
+    } catch {
+      // ignore
+    }
+    stickerAiState.singleAbortController = null;
+  }
+  stickerAiState.singlePreviewItem = null;
+  stickerAiState.singleLastInstruction = "";
+  stickerAiState.singleRunning = false;
+  const ui = _getStickerAiEls();
+  if (ui.singleInput) ui.singleInput.value = "";
+  if (ui.singleVision) ui.singleVision.checked = false;
+  if (ui.singleBtn) {
+    ui.singleBtn.disabled = false;
+    ui.singleBtn.textContent = "生成建议";
+  }
+  if (ui.singlePreview) {
+    ui.singlePreview.textContent = "";
+    ui.singlePreview.classList.add("hidden");
+  }
+}
+
+function _renderSingleStickerAiPreview(item) {
+  const ui = _getStickerAiEls();
+  if (!ui.singlePreview) return;
+  ui.singlePreview.textContent = "";
+  if (!item) {
+    ui.singlePreview.classList.add("hidden");
+    return;
+  }
+  ui.singlePreview.classList.remove("hidden");
+
+  if (item.unchanged) {
+    const msg = document.createElement("div");
+    msg.className = "sticker-ai-card-reason";
+    msg.textContent = "AI 认为当前元数据已符合要求，无需修改。";
+    ui.singlePreview.appendChild(msg);
+    return;
+  }
+
+  if (item.reason) {
+    const reason = document.createElement("div");
+    reason.className = "sticker-ai-card-reason";
+    reason.textContent = `AI 建议理由：${item.reason}`;
+    ui.singlePreview.appendChild(reason);
+  }
+
+  ui.singlePreview.appendChild(_buildStickerAiDiffListDom(item.before, item.patch));
+
+  const actions = document.createElement("div");
+  actions.className = "sticker-modal-ai-preview-actions";
+
+  const fillBtn = document.createElement("button");
+  fillBtn.type = "button";
+  fillBtn.id = "sticker-modal-ai-fill";
+  fillBtn.className = "btn btn-primary btn-sm";
+  fillBtn.textContent = "填入表单（再点保存）";
+  fillBtn.addEventListener("click", () => {
+    const patch = item.patch || {};
+    if (typeof patch.description === "string" && els.stickerFieldDesc) {
+      els.stickerFieldDesc.value = patch.description;
+    }
+    if (typeof patch.category === "string" && els.stickerFieldCategory) {
+      els.stickerFieldCategory.value = patch.category;
+    }
+    if (typeof patch.ocr_text === "string" && els.stickerFieldOcr) {
+      els.stickerFieldOcr.value = patch.ocr_text;
+    }
+    if (Array.isArray(patch.emotion_tags) && els.stickerFieldTags) {
+      els.stickerFieldTags.value = patch.emotion_tags.join("、");
+    }
+    if (Array.isArray(patch.usage_scenarios) && els.stickerFieldScenarios) {
+      els.stickerFieldScenarios.value = patch.usage_scenarios.join("、");
+    }
+    showToast("已将 AI 建议填入表单，核对后点击「保存并重算向量」即可。", "success");
+  });
+
+  const refineBtn = document.createElement("button");
+  refineBtn.type = "button";
+  refineBtn.id = "sticker-modal-ai-refine";
+  refineBtn.className = "btn btn-secondary btn-sm";
+  refineBtn.textContent = "重新微调";
+  refineBtn.addEventListener("click", () => {
+    void handleSingleStickerAiPreview({ isFollowup: true });
+  });
+
+  actions.append(fillBtn, refineBtn);
+  ui.singlePreview.appendChild(actions);
+}
+
+async function handleSingleStickerAiPreview({ isFollowup = false } = {}) {
+  if (!state.stickerModal || stickerAiState.singleRunning) return;
+  const ui = _getStickerAiEls();
+  const inputVal = String(ui.singleInput?.value || "").trim();
+  const baseInstruction = isFollowup
+    ? stickerAiState.singleLastInstruction || inputVal
+    : inputVal;
+  if (!baseInstruction) {
+    setStickerModalError("请先输入一句话纠错要求。");
+    return;
+  }
+
+  const stickerId = state.stickerModal.id;
+  const vision = Boolean(ui.singleVision?.checked);
+  const controller =
+    typeof AbortController !== "undefined" ? new AbortController() : null;
+  stickerAiState.singleAbortController = controller;
+  stickerAiState.singleRunning = true;
+  setStickerModalError("");
+  if (ui.singleBtn) {
+    ui.singleBtn.disabled = true;
+    ui.singleBtn.textContent = "生成中...";
+  }
+
+  const bodyObj = {
+    ids: [stickerId],
+    instruction: baseInstruction,
+    vision,
+  };
+  if (isFollowup && stickerAiState.singlePreviewItem) {
+    bodyObj.previous_patches = {
+      [String(stickerId)]: stickerAiState.singlePreviewItem.patch || {},
+    };
+    if (inputVal && inputVal !== baseInstruction) {
+      bodyObj.followup_instruction = inputVal;
+    } else {
+      bodyObj.followup_instruction = "请结合原指令重新优化一版更准确的修改建议。";
+    }
+  } else {
+    stickerAiState.singleLastInstruction = baseInstruction;
+  }
+
+  try {
+    const fetchOpts = {
+      method: "POST",
+      body: JSON.stringify(bodyObj),
+    };
+    if (controller) fetchOpts.signal = controller.signal;
+    const res = await apiFetch("/api/stickers/ai/preview", fetchOpts);
+    if (!state.stickerModal || state.stickerModal.id !== stickerId) return;
+    if (res.status === 401) {
+      openAuthModal("访问令牌无效，请重新输入。");
+      return;
+    }
+    if (!res.ok || !res.data) {
+      setStickerModalError(res.data?.detail || "生成 AI 纠错建议失败。");
+      return;
+    }
+    const items = Array.isArray(res.data.items) ? res.data.items : [];
+    const errors = Array.isArray(res.data.errors) ? res.data.errors : [];
+    if (errors.length > 0 && items.length === 0) {
+      setStickerModalError(errors[0].detail || "生成 AI 纠错建议失败。");
+      return;
+    }
+    stickerAiState.singlePreviewItem = items[0] || null;
+    _renderSingleStickerAiPreview(stickerAiState.singlePreviewItem);
+  } catch (err) {
+    if (err?.name !== "AbortError") {
+      setStickerModalError(
+        `生成建议失败：${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+  } finally {
+    stickerAiState.singleRunning = false;
+    stickerAiState.singleAbortController = null;
+    if (ui.singleBtn) {
+      ui.singleBtn.disabled = false;
+      ui.singleBtn.textContent = "生成建议";
+    }
+  }
+}
+
+function bindStickerAiEvents() {
+  if (stickerAiState.eventsBound) return;
+  stickerAiState.eventsBound = true;
+  const ui = _getStickerAiEls();
+
+  if (els.btnStickerSelectAllFiltered) {
+    els.btnStickerSelectAllFiltered.addEventListener("click", () => {
+      const allIds = selectAllFilteredStickerIds(state.stickers);
+      for (const sid of allIds) {
+        state.stickerSelectedIds.add(sid);
+      }
+      if (els.stickerGrid && typeof els.stickerGrid.querySelectorAll === "function") {
+        for (const card of els.stickerGrid.querySelectorAll(".sticker-card")) {
+          card.classList.add("is-selected");
+        }
+      }
+      syncStickerBatchBarDom();
+    });
+  }
+
+  if (els.btnStickerBatchAi) {
+    els.btnStickerBatchAi.addEventListener("click", () => {
+      const ids = Array.from(state.stickerSelectedIds);
+      openStickerAiModal(ids, { title: "AI 批量纠错" });
+    });
+  }
+
+  if (els.btnStickerAiAll) {
+    els.btnStickerAiAll.addEventListener("click", () => {
+      const ids = selectAllFilteredStickerIds(state.stickers);
+      openStickerAiModal(ids, { title: "全库 / 当前筛选 AI 纠错" });
+    });
+  }
+
+  if (ui.closeBtn) {
+    ui.closeBtn.addEventListener("click", closeStickerAiModal);
+  }
+  if (ui.cancelBtn) {
+    ui.cancelBtn.addEventListener("click", closeStickerAiModal);
+  }
+  if (ui.modal) {
+    ui.modal.addEventListener("click", (ev) => {
+      if (ev.target === ui.modal) closeStickerAiModal();
+    });
+  }
+  if (ui.generateBtn) {
+    ui.generateBtn.addEventListener("click", () => {
+      void runStickerAiPreview({ isFollowup: false });
+    });
+  }
+  if (ui.stopBtn) {
+    ui.stopBtn.addEventListener("click", stopStickerAiPreview);
+  }
+  if (ui.followupBtn) {
+    ui.followupBtn.addEventListener("click", () => {
+      void runStickerAiPreview({ isFollowup: true });
+    });
+  }
+  if (ui.applyBtn) {
+    ui.applyBtn.addEventListener("click", () => {
+      void handleApplyStickerAiEdits();
+    });
+  }
+  if (ui.singleBtn) {
+    ui.singleBtn.addEventListener("click", () => {
+      void handleSingleStickerAiPreview({ isFollowup: false });
     });
   }
 }

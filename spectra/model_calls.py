@@ -74,6 +74,8 @@ PROTECTED_BACKGROUND_SCENES: frozenset[str] = frozenset(
         "profile_synthesis",
         "profile_compress",
         "memory_extract",
+        "sticker_ai_edit",
+        "sticker_ai_edit_vision",
     }
 )
 _PROTECTED_SCENES_TUPLE: tuple[str, ...] = tuple(sorted(PROTECTED_BACKGROUND_SCENES))
@@ -85,7 +87,12 @@ _PROFILE_TRACE_SCENES: tuple[str, ...] = (
     "memory_extract",
 )
 _PROFILE_TRACE_SCENES_PH: str = ",".join("?" for _ in _PROFILE_TRACE_SCENES)
-BACKGROUND_TRACE_PREFIXES: tuple[str, ...] = ("diary:", "profile:", "memory:")
+BACKGROUND_TRACE_PREFIXES: tuple[str, ...] = (
+    "diary:",
+    "profile:",
+    "memory:",
+    "sticker_ai:",
+)
 _LEGACY_DIARY_WINDOW_SEC = 600.0
 _CAPTURED_CALL_IDS_VAR: ContextVar[list[int] | None] = ContextVar(
     "spectra_captured_model_call_ids", default=None
@@ -744,12 +751,10 @@ class ModelCallStore:
                 clauses.append(f"{col} = ?")
                 params.append(val.strip())
         if background_only:
-            clauses.append(
-                "(trace_id IS NULL OR trace_id = '' "
-                "OR trace_id LIKE 'diary:%' "
-                "OR trace_id LIKE 'profile:%' "
-                "OR trace_id LIKE 'memory:%')"
+            like_clauses = " OR ".join(
+                f"trace_id LIKE '{prefix}%'" for prefix in BACKGROUND_TRACE_PREFIXES
             )
+            clauses.append(f"(trace_id IS NULL OR trace_id = '' OR {like_clauses})")
         if errors_only:
             clauses.append("status != 'ok'")
         if before_id is not None:

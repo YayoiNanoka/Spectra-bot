@@ -57,7 +57,7 @@ _SPEAKER_SCENES: frozenset[str] = frozenset(
     }
 )
 _VISION_SCENES: frozenset[str] = frozenset(
-    {"vision_inbound", "vision_sticker", "vision"}
+    {"vision_inbound", "vision_sticker", "vision", "sticker_ai_edit_vision"}
 )
 _MEMORY_SCENES: frozenset[str] = frozenset({"memory_extract", "consolidate_topic"})
 _PROFILE_SCENES: frozenset[str] = frozenset(
@@ -88,6 +88,7 @@ _EMBEDDING_KB_SCENES: frozenset[str] = frozenset(
         "character_detective",
         "detective_extract",
         "detective_verify",
+        "sticker_ai_edit",
     }
 )
 
