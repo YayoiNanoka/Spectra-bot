@@ -150,6 +150,7 @@ def test_model_call_store_roundtrip_sanitize_prune_badges_and_filters(
     assert store.get_call_detail(cid1) is None
     assert store.get_call_detail(cid2) is not None
     assert store.get_call_detail(cid3) is not None
+    store.close()
 
 
 async def test_llm_tool_loop_deepseek_cache_and_error_events() -> None:

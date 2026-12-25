@@ -1419,3 +1419,392 @@ async def test_p2_4_owner_notify_success_and_empty_abort_trace_linkage(
         assert written_traces[0].error == "empty agent reply for owner notify"
     finally:
         await bot.close()
+
+
+# ---------------------------------------------------------------------------
+# 9. Codex Round 2 Regressions: P1-1, P2-1, P2-2, P2-3, P2-4
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_r2_p1_1_injected_store_records_even_with_unrelated_global_observer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When an unrelated global observer is active, injected model_call_store
+    still receives events via local sink without clobbering the global observer.
+    """
+    prev_observer = get_global_model_call_observer()
+    unrelated_events: list[ModelCallEvent] = []
+
+    def _unrelated_observer(ev: ModelCallEvent) -> None:
+        unrelated_events.append(ev)
+
+    set_global_model_call_observer(_unrelated_observer)
+    created_clients: list[httpx.AsyncClient] = []
+    injected_store = ModelCallStore(tmp_path / "injected_r2.db")
+    try:
+        cfg_path = tmp_path / "config.json"
+        cfg = AppConfig()
+        cfg = cfg.model_copy(
+            update={
+                "db": cfg.db.model_copy(update={"path": str(tmp_path / "app.db")}),
+                "llm": cfg.llm.model_copy(
+                    update={
+                        "api_key": "sk-test",
+                        "base_url": "https://mock.example/v1",
+                        "model": "mock-m",
+                        "presets": {
+                            "p1": ModelPresetConfig(
+                                name="P1",
+                                model="mock-p1",
+                                base_url="https://mock.example/v1",
+                                api_key="sk-p1",
+                            )
+                        },
+                    }
+                ),
+            }
+        )
+        save_config(cfg, cfg_path)
+
+        def _handler(req: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={
+                    "id": "cmpl-r2",
+                    "model": "mock-p1",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {"role": "assistant", "content": "OK"},
+                            "finish_reason": "stop",
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 6, "completion_tokens": 2},
+                },
+            )
+
+        orig_llm_init = LLMClient.__init__
+
+        def _patched_llm_init(self: Any, *args: Any, **kwargs: Any) -> None:
+            from openai import AsyncOpenAI
+
+            hc = httpx.AsyncClient(transport=httpx.MockTransport(_handler))
+            created_clients.append(hc)
+            kwargs["openai_client"] = AsyncOpenAI(
+                api_key="sk-p1",
+                base_url="https://mock.example/v1",
+                http_client=hc,
+            )
+            orig_llm_init(self, *args, **kwargs)
+
+        monkeypatch.setattr("spectra.webui.LLMClient.__init__", _patched_llm_init)
+
+        app = create_webui_app(
+            WebUIConfig(),
+            config_path=cfg_path,
+            model_call_store=injected_store,
+        )
+        async with app.test_app() as test_app:
+            client = test_app.test_client()
+            resp = await client.post(
+                "/api/model-presets/p1/test",
+                headers={"Origin": "http://localhost"},
+            )
+            assert resp.status_code == 200
+            assert (await resp.get_json())["ok"] is True
+
+        # Unrelated global observer preserved AND injected store recorded 1 call!
+        assert get_global_model_call_observer() is _unrelated_observer
+        assert len(unrelated_events) == 1
+        calls = injected_store.list_calls(scene="preset_test", limit=10)
+        assert len(calls) == 1
+        assert calls[0]["trace_id"].startswith("preset_test:p1:")
+    finally:
+        injected_store.close()
+        for hc in created_clients:
+            await hc.aclose()
+        set_global_model_call_observer(prev_observer)
+
+
+@pytest.mark.asyncio
+async def test_r2_p2_1_bot_start_stop_restores_external_observer(
+    tmp_path: Path,
+) -> None:
+    """external observer -> Bot start -> Bot close restores external observer."""
+    from spectra.bot import SpectraBot
+
+    prev = get_global_model_call_observer()
+    ext_cb = lambda ev: None  # noqa: E731
+    set_global_model_call_observer(ext_cb)
+    try:
+        cfg = AppConfig()
+        cfg = cfg.model_copy(
+            update={"db": cfg.db.model_copy(update={"path": str(tmp_path / "b.db")})}
+        )
+        bot = SpectraBot(cfg, disable_background_schedulers=True)
+        await bot.start()
+        try:
+            assert get_global_model_call_observer() is not ext_cb
+        finally:
+            await bot.close()
+        assert get_global_model_call_observer() is ext_cb
+    finally:
+        set_global_model_call_observer(prev)
+
+
+@pytest.mark.asyncio
+async def test_r2_p2_2_cancelled_first_waiter_then_retry_gets_live_store(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """First waiter cancelled mid-init, second waiter retries -> gets live store."""
+    import asyncio
+    import threading
+
+    prev_observer = get_global_model_call_observer()
+    set_global_model_call_observer(None)
+    started_ev = threading.Event()
+    release_ev = threading.Event()
+    orig_mc_store = ModelCallStore
+
+    def _slow_mc_store(db_path: Any, *args: Any, **kwargs: Any) -> ModelCallStore:
+        started_ev.set()
+        release_ev.wait(timeout=5.0)
+        return orig_mc_store(db_path, *args, **kwargs)
+
+    try:
+        cfg_path = tmp_path / "config.json"
+        cfg = AppConfig()
+        cfg = cfg.model_copy(
+            update={"db": cfg.db.model_copy(update={"path": str(tmp_path / "r2.db")})}
+        )
+        save_config(cfg, cfg_path)
+
+        monkeypatch.setattr("spectra.webui.ModelCallStore", _slow_mc_store)
+        app = create_webui_app(WebUIConfig(), config_path=cfg_path)
+
+        async def _trigger_init() -> None:
+            for fn in app.before_serving_funcs:
+                await fn()
+
+        # First waiter starts and gets cancelled mid-init
+        t1 = asyncio.create_task(_trigger_init())
+        assert await asyncio.to_thread(started_ev.wait, 2.0) is True
+        t1.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await t1
+
+        # Second waiter retries before constructor finishes
+        t2 = asyncio.create_task(_trigger_init())
+        await asyncio.sleep(0.02)
+        release_ev.set()
+        await t2
+
+        # Registered observer must point to a LIVE, unclosed store!
+        obs = get_global_model_call_observer()
+        assert obs is not None
+        row_id = obs(_ev(scene="preset_test", trace_id="preset_test:p1:abcd1234"))
+        assert isinstance(row_id, int) and row_id > 0
+
+        await app.config["_close_owned_persona_store"]()
+        assert get_global_model_call_observer() is None
+    finally:
+        release_ev.set()
+        set_global_model_call_observer(prev_observer)
+
+
+@pytest.mark.asyncio
+async def test_r2_p2_3_exception_paths_close_traces_in_proactive_and_owner_notify(
+    tmp_path: Path,
+) -> None:
+    """Exceptions during LLM or delivery still write TraceEntry with same trace_id."""
+    from datetime import datetime
+    from types import SimpleNamespace
+    from zoneinfo import ZoneInfo
+
+    from spectra.bot import SpectraBot
+    from spectra.config import ProactiveConfig
+    from spectra.llm import TokenUsage as LLMTokenUsage
+    from spectra.personas import PersonaStore
+    from spectra.proactive import ProactiveChatScheduler, ProactiveStateRecord
+    from spectra.sessions import SessionStore
+    from spectra.trace import TraceEntry
+
+    # 1) Proactive: NapCat send_reply raises RuntimeError
+    pro_tids: list[str | None] = []
+    pro_traces: list[TraceEntry] = []
+
+    class _ProLLM:
+        config = LLMConfig(model="pro-m")
+
+        async def run_tool_loop(self, *args: Any, **kwargs: Any) -> Any:
+            pro_tids.append(get_current_trace_id())
+            return SimpleNamespace(
+                content="嗨！",
+                model="pro-m",
+                steps=1,
+                messages=list(args[0]) if args else [],
+                usage=LLMTokenUsage(input_other=5, input_cached=0, output=2),
+            )
+
+    class _ExplodingAdapter:
+        async def send_reply(self, *args: Any, **kwargs: Any) -> Any:
+            raise RuntimeError("napcat connection reset")
+
+    class _CaptureLogger:
+        def __init__(self, bucket: list[TraceEntry]) -> None:
+            self._bucket = bucket
+
+        async def write(self, entry: TraceEntry) -> None:
+            self._bucket.append(entry)
+
+    async with Database(tmp_path / "pro_err.db") as db:
+        msg_store = MessageStore(db)
+        await msg_store.init()
+        cfg = AppConfig()
+        cfg = cfg.model_copy(update={"proactive": ProactiveConfig(enabled=True)})
+        sess_store = SessionStore(db, msg_store, cfg.session)
+        await sess_store.init()
+        persona_store = PersonaStore(db)
+        await persona_store.init()
+        sched = ProactiveChatScheduler(
+            db,
+            cfg,
+            message_store=msg_store,
+            session_store=sess_store,
+            persona_store=persona_store,
+            llm_client=_ProLLM(),  # type: ignore[arg-type]
+            adapter=_ExplodingAdapter(),  # type: ignore[arg-type]
+            trace_logger=_CaptureLogger(pro_traces),  # type: ignore[arg-type]
+        )
+        await sched.init()
+        st = ProactiveStateRecord(
+            user_id="10001",
+            unanswered_count=0,
+            last_user_msg_at=1000,
+            last_proactive_at=0,
+            next_trigger_at=4000,
+            updated_at=1000,
+        )
+        with pytest.raises(RuntimeError, match="napcat connection reset"):
+            await sched._trigger_for_user(
+                "10001",
+                state=st,
+                now_ts=5000,
+                local_dt=datetime(
+                    2026, 12, 25, 12, 0, tzinfo=ZoneInfo("Asia/Shanghai")
+                ),
+            )
+        assert len(pro_tids) == 1 and len(pro_traces) == 1
+        assert pro_tids[0] == pro_traces[0].trace_id
+        assert pro_traces[0].reply_sent is False
+        assert "napcat connection reset" in pro_traces[0].error
+
+    # 2) Owner notify: LLM raises HTTP 401 error
+    own_tids: list[str | None] = []
+    own_traces: list[TraceEntry] = []
+
+    class _FailLLM:
+        config = LLMConfig(model="owner-m")
+
+        async def run_tool_loop(self, *args: Any, **kwargs: Any) -> Any:
+            own_tids.append(get_current_trace_id())
+            raise RuntimeError("HTTP 401 unauthorized")
+
+    bot_cfg = AppConfig()
+    bot_cfg = bot_cfg.model_copy(
+        update={
+            "db": bot_cfg.db.model_copy(update={"path": str(tmp_path / "own_err.db")}),
+            "access": bot_cfg.access.model_copy(update={"owner_qq": "90001"}),
+        }
+    )
+    bot = SpectraBot(
+        bot_cfg,
+        llm_client=_FailLLM(),  # type: ignore[arg-type]
+        disable_background_schedulers=True,
+    )
+    await bot.start()
+    try:
+        bot._trace_logger = _CaptureLogger(own_traces)  # type: ignore[assignment]
+        with pytest.raises(RuntimeError, match="HTTP 401"):
+            await bot._run_owner_notify_turn(
+                "daily_report",
+                "日报",
+                "notification",
+                {"priority": "normal"},
+            )
+        assert len(own_tids) == 1 and len(own_traces) == 1
+        assert own_tids[0] == own_traces[0].trace_id
+        assert own_traces[0].reply_sent is False
+        assert "HTTP 401" in own_traces[0].error
+    finally:
+        await bot.close()
+
+
+@pytest.mark.asyncio
+async def test_r2_p2_4_manual_webui_route_preserves_parent_trace_scope(
+    tmp_path: Path,
+) -> None:
+    """POST /api/kb/entities preserves parent trace_id/session_key when present."""
+    seen: list[tuple[str | None, str | None]] = []
+
+    class _SpyEmb:
+        def __init__(self) -> None:
+            self._config = EmbeddingConfig(
+                model="emb-kb", dimensions=4, api_key="sk-test"
+            )
+
+        def resolve_target_model_tag(self, **kwargs: Any) -> str:
+            return "emb-kb:4"
+
+        async def embed_one(self, text: str, **kwargs: Any) -> EmbeddingResult:
+            import struct
+
+            seen.append((get_current_trace_id(), get_current_session_key()))
+            return EmbeddingResult(
+                blob=struct.pack("<4f", 1.0, 0.0, 0.0, 0.0),
+                dimension=4,
+                model_tag="emb-kb:4",
+            )
+
+    cfg_path = tmp_path / "config.json"
+    db_path = tmp_path / "kb_parent.db"
+    cfg = AppConfig()
+    cfg = cfg.model_copy(
+        update={"db": cfg.db.model_copy(update={"path": str(db_path)})}
+    )
+    save_config(cfg, cfg_path)
+
+    async with Database(db_path) as db:
+        kb = KnowledgeBase(
+            db,
+            KBConfig(enabled=True),
+            embedding_client=_SpyEmb(),  # type: ignore[arg-type]
+        )
+        await kb.init()
+        mc_store = ModelCallStore(tmp_path / "mc_parent.db")
+        try:
+            app = create_webui_app(
+                WebUIConfig(),
+                config_path=cfg_path,
+                kb_store=kb,
+                model_call_store=mc_store,
+            )
+            async with app.test_app() as test_app:
+                client = test_app.test_client()
+                with model_call_scope(trace_id="parent-tr-99", session_key="group:99"):
+                    resp = await client.post(
+                        "/api/kb/entities",
+                        headers={"Origin": "http://localhost"},
+                        json={
+                            "scope": "group:1001",
+                            "name": "新词条",
+                            "card": "新卡片内容",
+                            "verified": True,
+                        },
+                    )
+                    assert resp.status_code in (200, 201)
+            assert len(seen) == 1
+            assert seen[0] == ("parent-tr-99", "group:99")
+        finally:
+            mc_store.close()

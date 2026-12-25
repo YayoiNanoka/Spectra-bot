@@ -59,6 +59,7 @@ from spectra.kb import (
     KnowledgeBase,
 )
 from spectra.llm import LLMClient, LLMClientPool, ToolSpec
+from spectra.log_system import redact_secrets
 from spectra.memory import (
     MemorySearchHit,
     MemoryStore,
@@ -1181,7 +1182,7 @@ class SpectraBot:
         self._trace_payload_store: TracePayloadStore | None = None
         self._model_call_store: ModelCallStore | None = None
         self._registered_model_call_observer: Any = None
-        self._prev_model_call_observer: Any = None
+        self._registered_model_call_observer_token: int | None = None
         self._gate: EntryGate | None = None
         self._started_at: float | None = None
         self._owner_turn_lock = asyncio.Lock()
@@ -2837,102 +2838,184 @@ class SpectraBot:
             )
             llm_started = self._clock_fn()
             trace_id = new_trace_id()
-            with model_call_scope(
-                trace_id=trace_id,
-                session_key=session_key,
-                persona_id=persona.persona_id,
-            ):
-                result = await owner_llm.run_tool_loop(
-                    context_messages,
-                    tools=turn_tools,
-                    effort="default",
+            llm_latency_ms = 0.0
+            result: Any = None
+            tool_calls: list[str] = []
+            reply_text = ""
+            owner_trace_written = False
+            try:
+                with model_call_scope(
+                    trace_id=trace_id,
                     session_key=session_key,
-                    scene="owner_notify",
-                )
-                if getattr(result, "model", ""):
-                    owner_llm_model = result.model
-                llm_latency_ms = max(0.0, (self._clock_fn() - llm_started) * 1000.0)
-                tool_calls = _extract_tool_call_names(
-                    result.messages,
-                    start_index=len(context_messages),
-                )
-                tool_steps = extract_tool_steps(
-                    result.messages,
-                    start_index=len(context_messages),
-                )
-
-                raw_reply = clean_assistant_text(result.content)
-                sticker_queries: list[str] = []
-                if self._config.stickers.enabled and raw_reply:
-                    reply_text, sticker_queries = extract_sticker_queries(
-                        raw_reply,
-                        max_queries=self._config.stickers.max_stickers_per_turn,
-                    )
-                else:
-                    reply_text = raw_reply
-                reply_text = sanitize_outbound_reply_text(reply_text)
-
-                resolved_stickers: list[StickerRecord] = []
-                outbound_stickers: list[OutboundSticker] = []
-                sticker_load_failed_ids: list[int] = []
-                sticker_debug: list[dict[str, Any]] = []
-                if (
-                    sticker_queries
-                    and self._config.stickers.enabled
-                    and self._sticker_store is not None
+                    persona_id=persona.persona_id,
                 ):
-                    prob_hit = (not reply_text) or (
-                        self._rand_fn() < self._config.stickers.send_probability
+                    result = await owner_llm.run_tool_loop(
+                        context_messages,
+                        tools=turn_tools,
+                        effort="default",
+                        session_key=session_key,
+                        scene="owner_notify",
                     )
-                    if prob_hit:
-                        recent_rows = (
-                            await self._message_store.get_private_messages(
-                                owner_qq,
-                                limit=4,
-                                include_dry_run=self._is_dry_run(
-                                    None, user_id=owner_qq
-                                ),
-                            )
-                            if self._message_store is not None
-                            else []
+                    if getattr(result, "model", ""):
+                        owner_llm_model = result.model
+                    llm_latency_ms = max(0.0, (self._clock_fn() - llm_started) * 1000.0)
+                    tool_calls = _extract_tool_call_names(
+                        result.messages,
+                        start_index=len(context_messages),
+                    )
+                    tool_steps = extract_tool_steps(
+                        result.messages,
+                        start_index=len(context_messages),
+                    )
+
+                    raw_reply = clean_assistant_text(result.content)
+                    sticker_queries: list[str] = []
+                    if self._config.stickers.enabled and raw_reply:
+                        reply_text, sticker_queries = extract_sticker_queries(
+                            raw_reply,
+                            max_queries=self._config.stickers.max_stickers_per_turn,
                         )
-                        resolved_stickers = (
-                            await self._sticker_store.resolve_stickers_for_queries(
-                                sticker_queries,
-                                group_id=None,
-                                user_id=owner_qq,
-                                jev_client=self._jev_client,
-                                reply_text=reply_text,
-                                recent_messages=[r.content for r in recent_rows],
-                                debug_out=sticker_debug
-                                if self._config.trace.capture_payloads
-                                else None,
-                            )
+                    else:
+                        reply_text = raw_reply
+                    reply_text = sanitize_outbound_reply_text(reply_text)
+
+                    resolved_stickers: list[StickerRecord] = []
+                    outbound_stickers: list[OutboundSticker] = []
+                    sticker_load_failed_ids: list[int] = []
+                    sticker_debug: list[dict[str, Any]] = []
+                    if (
+                        sticker_queries
+                        and self._config.stickers.enabled
+                        and self._sticker_store is not None
+                    ):
+                        prob_hit = (not reply_text) or (
+                            self._rand_fn() < self._config.stickers.send_probability
                         )
-                        for rec in resolved_stickers:
-                            uri = await asyncio.to_thread(
-                                load_sticker_base64_uri,
-                                rec,
-                                storage_dir=self._config.stickers.storage_dir,
-                            )
-                            if uri is not None:
-                                outbound_stickers.append(
-                                    OutboundSticker(
-                                        file_uri=uri,
-                                        description=rec.description,
-                                        sticker_id=rec.id,
-                                    )
+                        if prob_hit:
+                            recent_rows = (
+                                await self._message_store.get_private_messages(
+                                    owner_qq,
+                                    limit=4,
+                                    include_dry_run=self._is_dry_run(
+                                        None, user_id=owner_qq
+                                    ),
                                 )
-                            else:
-                                sticker_load_failed_ids.append(rec.id)
+                                if self._message_store is not None
+                                else []
+                            )
+                            resolved_stickers = (
+                                await self._sticker_store.resolve_stickers_for_queries(
+                                    sticker_queries,
+                                    group_id=None,
+                                    user_id=owner_qq,
+                                    jev_client=self._jev_client,
+                                    reply_text=reply_text,
+                                    recent_messages=[r.content for r in recent_rows],
+                                    debug_out=sticker_debug
+                                    if self._config.trace.capture_payloads
+                                    else None,
+                                )
+                            )
+                            for rec in resolved_stickers:
+                                uri = await asyncio.to_thread(
+                                    load_sticker_base64_uri,
+                                    rec,
+                                    storage_dir=self._config.stickers.storage_dir,
+                                )
+                                if uri is not None:
+                                    outbound_stickers.append(
+                                        OutboundSticker(
+                                            file_uri=uri,
+                                            description=rec.description,
+                                            sticker_id=rec.id,
+                                        )
+                                    )
+                                else:
+                                    sticker_load_failed_ids.append(rec.id)
 
-            if not reply_text and not outbound_stickers:
-                abort_err = "empty agent reply for owner notify"
-                if (
-                    self._trace_logger is not None
-                    or self._trace_payload_store is not None
-                ):
-                    abort_entry = TraceEntry(
+                if not reply_text and not outbound_stickers:
+                    abort_err = "empty agent reply for owner notify"
+                    owner_trace_written = True
+                    if (
+                        self._trace_logger is not None
+                        or self._trace_payload_store is not None
+                    ):
+                        abort_entry = TraceEntry(
+                            timestamp=datetime.fromtimestamp(
+                                now_ts, tz=ZoneInfo("UTC")
+                            ).isoformat(timespec="milliseconds"),
+                            session_key=session_key,
+                            group_id=None,
+                            user_id=owner_qq,
+                            batch_size=0,
+                            batch_db_ids=[],
+                            batch_mentioned=False,
+                            should_reply=True,
+                            shadow=False,
+                            reason=kind,
+                            effort="default",
+                            decision_latency_ms=0.0,
+                            llm_model=owner_llm_model,
+                            steps=result.steps,
+                            tool_calls=tool_calls,
+                            input_other_tokens=result.usage.input_other,
+                            input_cached_tokens=result.usage.input_cached,
+                            output_tokens=result.usage.output,
+                            reply_chars=0,
+                            reply_sent=False,
+                            llm_latency_ms=round(llm_latency_ms, 3),
+                            total_latency_ms=round(
+                                max(0.0, (self._clock_fn() - started) * 1000.0), 3
+                            ),
+                            error=abort_err,
+                            dry_run=self._is_dry_run(None, user_id=owner_qq),
+                            trace_id=trace_id,
+                            reply_db_id=None,
+                            persona_id=persona.persona_id,
+                            has_payload=False,
+                            source="owner_channel",
+                        )
+                        if self._trace_logger is not None:
+                            try:
+                                await self._trace_logger.write(abort_entry)
+                            except Exception:
+                                logger.warning(
+                                    "Failed to write owner_notify abort trace.",
+                                    exc_info=True,
+                                )
+                    return OwnerDeliveryResult(
+                        ok=False,
+                        transport="",
+                        error=abort_err,
+                    )
+
+                raw_priority = str(metadata.get("priority") or "normal")
+                priority: OwnerPriority = (
+                    raw_priority
+                    if raw_priority in ("low", "normal", "high")
+                    else "normal"
+                )  # type: ignore[assignment]
+                channel_hint = metadata.get("channel_hint")
+                delivery = await self._owner_channel.send_direct(
+                    OwnerOutboundMessage(
+                        kind=kind,
+                        text=reply_text,
+                        stickers=tuple(outbound_stickers),
+                        priority=priority,
+                        channel_hint=str(channel_hint)
+                        if isinstance(channel_hint, str) and channel_hint
+                        else None,
+                        persist_to_history=True,
+                        sync_session=True,
+                        record_trace=False,
+                        metadata=metadata,
+                    )
+                )
+            except Exception as exc:
+                if not owner_trace_written and self._trace_logger is not None:
+                    owner_trace_written = True
+                    err_msg = redact_secrets(f"{type(exc).__name__}: {exc}")[:500]
+                    err_entry = TraceEntry(
                         timestamp=datetime.fromtimestamp(
                             now_ts, tz=ZoneInfo("UTC")
                         ).isoformat(timespec="milliseconds"),
@@ -2948,18 +3031,24 @@ class SpectraBot:
                         effort="default",
                         decision_latency_ms=0.0,
                         llm_model=owner_llm_model,
-                        steps=result.steps,
+                        steps=getattr(result, "steps", 0),
                         tool_calls=tool_calls,
-                        input_other_tokens=result.usage.input_other,
-                        input_cached_tokens=result.usage.input_cached,
-                        output_tokens=result.usage.output,
-                        reply_chars=0,
+                        input_other_tokens=(
+                            result.usage.input_other if result is not None else 0
+                        ),
+                        input_cached_tokens=(
+                            result.usage.input_cached if result is not None else 0
+                        ),
+                        output_tokens=(
+                            result.usage.output if result is not None else 0
+                        ),
+                        reply_chars=len(reply_text),
                         reply_sent=False,
                         llm_latency_ms=round(llm_latency_ms, 3),
                         total_latency_ms=round(
                             max(0.0, (self._clock_fn() - started) * 1000.0), 3
                         ),
-                        error=abort_err,
+                        error=err_msg,
                         dry_run=self._is_dry_run(None, user_id=owner_qq),
                         trace_id=trace_id,
                         reply_db_id=None,
@@ -2967,40 +3056,14 @@ class SpectraBot:
                         has_payload=False,
                         source="owner_channel",
                     )
-                    if self._trace_logger is not None:
-                        try:
-                            await self._trace_logger.write(abort_entry)
-                        except Exception:
-                            logger.warning(
-                                "Failed to write abort trace entry for owner_notify.",
-                                exc_info=True,
-                            )
-                return OwnerDeliveryResult(
-                    ok=False,
-                    transport="",
-                    error=abort_err,
-                )
-
-            raw_priority = str(metadata.get("priority") or "normal")
-            priority: OwnerPriority = (
-                raw_priority if raw_priority in ("low", "normal", "high") else "normal"
-            )  # type: ignore[assignment]
-            channel_hint = metadata.get("channel_hint")
-            delivery = await self._owner_channel.send_direct(
-                OwnerOutboundMessage(
-                    kind=kind,
-                    text=reply_text,
-                    stickers=tuple(outbound_stickers),
-                    priority=priority,
-                    channel_hint=str(channel_hint)
-                    if isinstance(channel_hint, str) and channel_hint
-                    else None,
-                    persist_to_history=True,
-                    sync_session=True,
-                    record_trace=False,
-                    metadata=metadata,
-                )
-            )
+                    try:
+                        await self._trace_logger.write(err_entry)
+                    except Exception:
+                        logger.warning(
+                            "Failed to write error trace entry for owner_notify.",
+                            exc_info=True,
+                        )
+                raise
             sent_sticker_ids = list(delivery.sent_sticker_ids) if delivery.ok else []
             failed_sticker_ids = [
                 *sticker_load_failed_ids,

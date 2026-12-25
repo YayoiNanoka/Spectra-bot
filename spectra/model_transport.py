@@ -86,10 +86,6 @@ def _get(obj: Any, key: str) -> Any:
     return None
 
 
-def _first_int(*vals: Any) -> int:
-    return next((n for v in vals if (n := _non_neg_int(v)) is not None), 0)
-
-
 def _first_pos_int(*vals: Any) -> int:
     return next((n for v in vals if (n := _non_neg_int(v)) is not None and n > 0), 0)
 
@@ -321,15 +317,17 @@ def get_current_trace_id() -> str | None:
 
 _OBSERVER_LOCK = threading.Lock()
 _OBSERVER_STACK: list[tuple[int, ModelCallObserver]] = []
+_EXTERNAL_BASE_OBSERVER: ModelCallObserver | None = None
 _OBSERVER_NEXT_TOKEN = 0
 
 
 def set_global_model_call_observer(
     cb: ModelCallObserver | None,
 ) -> ModelCallObserver | None:
-    global _GLOBAL_OBSERVER
+    global _GLOBAL_OBSERVER, _EXTERNAL_BASE_OBSERVER
     with _OBSERVER_LOCK:
         prev = _GLOBAL_OBSERVER
+        _EXTERNAL_BASE_OBSERVER = cb
         _GLOBAL_OBSERVER = cb
         if cb is None:
             _OBSERVER_STACK.clear()
@@ -367,7 +365,9 @@ def unregister_global_model_call_observer(token: int | None) -> bool:
             return False
         _, removed_cb = _OBSERVER_STACK.pop(idx)
         if _GLOBAL_OBSERVER is removed_cb:
-            _GLOBAL_OBSERVER = _OBSERVER_STACK[-1][1] if _OBSERVER_STACK else None
+            _GLOBAL_OBSERVER = (
+                _OBSERVER_STACK[-1][1] if _OBSERVER_STACK else _EXTERNAL_BASE_OBSERVER
+            )
         return True
 
 

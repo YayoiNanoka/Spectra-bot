@@ -74,6 +74,7 @@ from spectra.messages import MessageStore
 from spectra.model_calls import ModelCallStore
 from spectra.model_transport import (
     ModelCallObserver,
+    get_current_trace_id,
     get_global_model_call_observer,
     model_call_scope,
     register_global_model_call_observer,
@@ -2396,6 +2397,7 @@ def create_webui_app(
     owned_model_call_store: ModelCallStore | None = None
     owned_model_call_observer_token: int | None = None
     owned_mc_init_task: asyncio.Task[ModelCallStore] | None = None
+    app_closing = False
     owned_usage_store: UsageStore | None = None
     owned_character_kb: CharacterKB | None = None
     owned_kb_store: KnowledgeBase | None = None
@@ -2716,10 +2718,29 @@ def create_webui_app(
     def _call_sink_for_store(
         mc_store: ModelCallStore | None,
     ) -> ModelCallObserver | None:
-        """Return a per-scope sink when a store exists without a global observer."""
-        if mc_store is None or get_global_model_call_observer() is not None:
+        """Return per-scope sink unless global observer targets this store."""
+        if mc_store is None:
+            return None
+        cur = get_global_model_call_observer()
+        if cur is not None and getattr(cur, "__self__", None) is mc_store:
             return None
         return mc_store.record
+
+    def _scoped_model_call(
+        mc_store: ModelCallStore | None,
+        *,
+        trace_id: str,
+        session_key: str,
+    ) -> Any:
+        """Preserve any parent trace_id/session_key while attaching mc_store sink."""
+        sink = _call_sink_for_store(mc_store)
+        if get_current_trace_id():
+            return model_call_scope(sink=sink)
+        return model_call_scope(
+            trace_id=trace_id,
+            session_key=session_key,
+            sink=sink,
+        )
 
     async def _get_model_call_store() -> ModelCallStore:
         nonlocal owned_model_call_store, owned_model_call_observer_token
@@ -2759,23 +2780,12 @@ def create_webui_app(
                     name="spectra-webui-mc-store-init",
                 )
                 owned_mc_init_task = task
-            try:
-                store = await asyncio.shield(task)
-            except asyncio.CancelledError:
-
-                def _cleanup_orphaned_store(
-                    done_task: asyncio.Task[ModelCallStore],
-                ) -> None:
-                    nonlocal owned_mc_init_task
-                    if owned_mc_init_task is done_task:
-                        owned_mc_init_task = None
-                    if not done_task.cancelled() and done_task.exception() is None:
-                        orphan = done_task.result()
-                        if owned_model_call_store is not orphan:
-                            orphan.close()
-
-                task.add_done_callback(_cleanup_orphaned_store)
-                raise
+            store = await asyncio.shield(task)
+            if app_closing:
+                if owned_mc_init_task is task:
+                    owned_mc_init_task = None
+                store.close()
+                raise asyncio.CancelledError("WebUI shutting down")
             owned_mc_init_task = None
             owned_model_call_store = store
             owned_model_call_observer_token = register_global_model_call_observer(
@@ -2999,7 +3009,8 @@ def create_webui_app(
         nonlocal owned_memory_store, owned_message_store, owned_session_store
         nonlocal owned_trace_payload_store, owned_usage_store, owned_avatar_client
         nonlocal owned_model_call_store, owned_model_call_observer_token
-        nonlocal owned_mc_init_task, owned_character_kb, owned_kb_store
+        nonlocal owned_mc_init_task, owned_character_kb, owned_kb_store, app_closing
+        app_closing = True
         nonlocal import_task, prewarm_task, owned_napcat_webui, owned_napcat_webui_sig
         task = import_task
         import_task = None
@@ -4444,10 +4455,10 @@ def create_webui_app(
         client = LLMClient(test_cfg, usage_callback=u_store.record_safe)
         started = time.monotonic()
         try:
-            with model_call_scope(
+            with _scoped_model_call(
+                mc_store,
                 trace_id=f"preset_test:{resolved_id}:{uuid4().hex[:8]}",
                 session_key=f"preset:{resolved_id}",
-                sink=_call_sink_for_store(mc_store),
             ):
                 resp = await client.complete(
                     [{"role": "user", "content": "Reply with OK"}],
@@ -4722,10 +4733,10 @@ def create_webui_app(
 
         mc_store = await _get_model_call_store()
         store = await _get_sticker_store()
-        with model_call_scope(
+        with _scoped_model_call(
+            mc_store,
             trace_id=f"sticker:{uuid4().hex[:8]}",
             session_key=f"sticker:{sticker_id}",
-            sink=_call_sink_for_store(mc_store),
         ):
             updated = await store.update_sticker(
                 sticker_id,
@@ -4911,14 +4922,21 @@ def create_webui_app(
             import_job["done"] = done
             import_job["total"] = total
 
+        mc_store = await _get_model_call_store()
+
         async def _run_import() -> None:
             try:
-                res = await store.import_meme_pack(
-                    target_dir,
-                    concurrency=4,
-                    trusted=trusted,
-                    on_progress=_on_progress,
-                )
+                with _scoped_model_call(
+                    mc_store,
+                    trace_id=f"sticker:{uuid4().hex[:8]}",
+                    session_key="sticker:import",
+                ):
+                    res = await store.import_meme_pack(
+                        target_dir,
+                        concurrency=4,
+                        trusted=trusted,
+                        on_progress=_on_progress,
+                    )
                 import_job["done"] = res.total
                 import_job["total"] = res.total
                 import_job["result"] = {
@@ -4963,9 +4981,15 @@ def create_webui_app(
                 ),
                 400,
             )
+        mc_store = await _get_model_call_store()
         store = await _get_sticker_store()
         try:
-            res = await store.sync_qq_favorites(adapter)
+            with _scoped_model_call(
+                mc_store,
+                trace_id=f"sticker:{uuid4().hex[:8]}",
+                session_key="sticker:sync_qq",
+            ):
+                res = await store.sync_qq_favorites(adapter)
         except Exception as exc:
             logger.warning("Failed to sync QQ favorite stickers: %s", exc)
             return (
@@ -8449,18 +8473,24 @@ def create_webui_app(
         if not scope or not name or not card:
             return _json_err(400, "Bad Request", "scope、name、card 不能为空。")
 
+        mc_store = await _get_model_call_store()
         store = await _get_kb_store()
         try:
-            eid, merged = await store.upsert_entity(
-                scope=scope,
-                name=name,
-                card=card,
-                basis=basis_raw,  # type: ignore[arg-type]
-                aliases=aliases,
-                verified=verified,
-                compute_embedding=verified,
-                allow_overwrite_manual=(basis_raw == "manual"),
-            )
+            with _scoped_model_call(
+                mc_store,
+                trace_id=f"kb:{uuid4().hex[:8]}",
+                session_key=f"kb:{scope}",
+            ):
+                eid, merged = await store.upsert_entity(
+                    scope=scope,
+                    name=name,
+                    card=card,
+                    basis=basis_raw,  # type: ignore[arg-type]
+                    aliases=aliases,
+                    verified=verified,
+                    compute_embedding=verified,
+                    allow_overwrite_manual=(basis_raw == "manual"),
+                )
         except ValueError as exc:
             return _json_err(400, "Bad Request", str(exc))
         ent = await store.get_entity(eid)
@@ -8503,10 +8533,10 @@ def create_webui_app(
         mc_store = await _get_model_call_store()
         store = await _get_kb_store()
         try:
-            with model_call_scope(
+            with _scoped_model_call(
+                mc_store,
                 trace_id=f"kb:{uuid4().hex[:8]}",
                 session_key=f"kb:entity:{entity_id}",
-                sink=_call_sink_for_store(mc_store),
             ):
                 ent = await store.update_entity(
                     entity_id,
@@ -8529,10 +8559,10 @@ def create_webui_app(
             return csrf_denied
         mc_store = await _get_model_call_store()
         store = await _get_kb_store()
-        with model_call_scope(
+        with _scoped_model_call(
+            mc_store,
             trace_id=f"kb:{uuid4().hex[:8]}",
             session_key=f"kb:entity:{entity_id}",
-            sink=_call_sink_for_store(mc_store),
         ):
             ent = await store.verify_entity(entity_id)
         if ent is None:
