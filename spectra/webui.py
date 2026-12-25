@@ -1703,6 +1703,7 @@ def _serialize_sticker(rec: StickerRecord) -> dict[str, Any]:
         "mime_type": rec.mime_type,
         "is_animated": rec.is_animated,
         "source": rec.source,
+        "pinned": rec.pinned,
         "description": rec.description,
         "emotion_tags": list(rec.emotion_tags),
         "usage_scenarios": list(rec.usage_scenarios),
@@ -4418,16 +4419,20 @@ def create_webui_app(
         if denied is not None:
             return denied
         category = request.args.get("category", "").strip()
+        source = request.args.get("source", "").strip()
+        if source.lower() == "all":
+            source = ""
         q = request.args.get("q", "").strip()
         inc_raw = request.args.get("include_disabled", "true").strip().lower()
         include_disabled = inc_raw not in {"false", "0", "no"}
         store = await _get_sticker_store()
         records = await store.list_stickers(
             category=category or None,
+            source=source or None,
             query=q,
             include_disabled=include_disabled,
         )
-        if category or q or not include_disabled:
+        if category or source or q or not include_disabled:
             all_records = await store.list_stickers(include_disabled=True)
         else:
             all_records = records
@@ -4902,6 +4907,36 @@ def create_webui_app(
             ),
             200,
         )
+
+    @app.post("/api/stickers/<int:sticker_id>/pin")
+    async def _pin_sticker(sticker_id: int) -> Response | tuple[Response, int]:
+        csrf_denied = _check_same_origin()
+        if csrf_denied is not None:
+            return csrf_denied
+        denied = _check_auth()
+        if denied is not None:
+            return denied
+        payload = await request.get_json(silent=True)
+        if not isinstance(payload, dict) or not isinstance(payload.get("pinned"), bool):
+            return (
+                jsonify(
+                    {
+                        "error": "Bad Request",
+                        "detail": "请求体必须包含布尔类型的 pinned 字段。",
+                    }
+                ),
+                400,
+            )
+        store = await _get_sticker_store()
+        updated = await store.set_sticker_pinned(sticker_id, payload["pinned"])
+        if updated is None:
+            return (
+                jsonify(
+                    {"error": "Not Found", "detail": f"未找到表情包 #{sticker_id}。"}
+                ),
+                404,
+            )
+        return jsonify({"sticker": _serialize_sticker(updated)}), 200
 
     @app.get("/api/diaries")
     async def _list_diaries() -> Response | tuple[Response, int]:

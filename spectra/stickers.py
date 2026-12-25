@@ -66,6 +66,30 @@ _MIGRATIONS: tuple[str, ...] = (
     CREATE INDEX idx_stickers_scope_enabled ON stickers(scope, enabled);
     CREATE INDEX idx_stickers_category ON stickers(category);
     """,
+    """
+    ALTER TABLE stickers
+        ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0, 1));
+    CREATE INDEX IF NOT EXISTS idx_stickers_source_pinned ON stickers(source, pinned);
+    CREATE TABLE IF NOT EXISTS sticker_observations (
+        group_id TEXT NOT NULL,
+        sha256 TEXT NOT NULL,
+        speakers_json TEXT NOT NULL DEFAULT '[]',
+        seen_count INTEGER NOT NULL DEFAULT 1,
+        first_seen_at INTEGER NOT NULL,
+        last_seen_at INTEGER NOT NULL,
+        promoted_at INTEGER,
+        PRIMARY KEY (group_id, sha256)
+    );
+    CREATE TABLE IF NOT EXISTS sticker_rejected (
+        sha256 TEXT PRIMARY KEY,
+        dhash TEXT NOT NULL DEFAULT '',
+        reason TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS idx_sticker_rejected_expires
+        ON sticker_rejected(expires_at);
+    """,
 )
 
 _IMAGE_EXTS = frozenset({".gif", ".png", ".jpg", ".jpeg", ".webp"})
@@ -105,11 +129,16 @@ _PREVIEW_PASSTHROUGH_MAX_SIDE = 400
 _SAFE_SHA256_RE = re.compile(r"^[0-9a-fA-F]{8,128}$")
 _PREVIEW_LOCKS_GUARD = threading.Lock()
 _PREVIEW_LOCKS: dict[str, threading.Lock] = {}
-_SELECT_COLS = (
+_SELECT_COLS_LEGACY = (
     "id, sha256, dhash, scope, enabled, pack_id, category, file_path, mime_type, "
     "is_animated, source, qq_res_id, qq_md5, description, emotion_tags, "
     "usage_scenarios, ocr_text, embedding, embedding_model, use_count, "
     "last_used_at, created_at, updated_at"
+)
+_SELECT_COLS = f"{_SELECT_COLS_LEGACY}, pinned"
+AUTO_STICKER_SOURCES: frozenset[str] = frozenset({"auto_tool", "auto_popular"})
+MANUAL_STICKER_SOURCES: frozenset[str] = frozenset(
+    {"manual", "meme_pack", "qq_favorite"}
 )
 
 
@@ -196,6 +225,7 @@ class StickerRecord:
     last_used_at: int
     created_at: int
     updated_at: int
+    pinned: bool = False
 
     @property
     def searchable_text(self) -> str:
@@ -251,6 +281,7 @@ def _parse_str_tuple(raw: Any) -> tuple[str, ...]:
 
 def _row_to_record(row: Any) -> StickerRecord:
     raw_emb = row["embedding"]
+    keys = row.keys() if hasattr(row, "keys") else ()
     return StickerRecord(
         id=int(row["id"]),
         sha256=str(row["sha256"]),
@@ -275,6 +306,7 @@ def _row_to_record(row: Any) -> StickerRecord:
         last_used_at=int(row["last_used_at"] or 0),
         created_at=int(row["created_at"] or 0),
         updated_at=int(row["updated_at"] or 0),
+        pinned=bool(row["pinned"]) if "pinned" in keys else False,
     )
 
 
@@ -816,6 +848,7 @@ class StickerStore:
         self._time_fn = time_fn
         self._reembed_task: asyncio.Task[tuple[int, int]] | None = None
         self._prewarm_task: asyncio.Task[int] | None = None
+        self._has_pinned_col: bool | None = None
 
     async def close(self) -> None:
         """Cancel and await any running background sticker tasks."""
@@ -1030,6 +1063,17 @@ class StickerStore:
     async def init(self) -> None:
         """Apply SQLite migrations for the ``stickers`` table."""
         await self._db.migrate("stickers", _MIGRATIONS)
+        self._has_pinned_col = True
+
+    async def _select_cols(self) -> str:
+        """Return SELECT columns compatible with older read-only replay DBs."""
+        if self._has_pinned_col is None:
+            try:
+                cols = await self._db.fetchall("PRAGMA table_info(stickers)")
+                self._has_pinned_col = any(str(c["name"]) == "pinned" for c in cols)
+            except Exception:
+                self._has_pinned_col = False
+        return _SELECT_COLS if self._has_pinned_col else _SELECT_COLS_LEGACY
 
     @staticmethod
     def _scopes(group_id: str | None, user_id: str) -> tuple[str, str]:
@@ -1049,8 +1093,9 @@ class StickerStore:
 
     async def get_sticker(self, sticker_id: int) -> StickerRecord | None:
         """Fetch a single sticker by primary key."""
+        cols = await self._select_cols()
         row = await self._db.fetchone(
-            f"SELECT {_SELECT_COLS} FROM stickers WHERE id = ?", (int(sticker_id),)
+            f"SELECT {cols} FROM stickers WHERE id = ?", (int(sticker_id),)
         )
         return _row_to_record(row) if row is not None else None
 
@@ -1059,10 +1104,11 @@ class StickerStore:
         *,
         scope: str | None = None,
         category: str | None = None,
+        source: str | None = None,
         query: str = "",
         include_disabled: bool = True,
     ) -> list[StickerRecord]:
-        """List stickers with optional scope, category, enabled, and text filters."""
+        """List stickers with optional scope, category, source, and text filters."""
         clauses, params = [], []
         if not include_disabled:
             clauses.append("enabled = 1")
@@ -1072,9 +1118,13 @@ class StickerStore:
         if category and category.strip():
             clauses.append("category = ?")
             params.append(category.strip())
+        if source and source.strip() and source.strip().lower() != "all":
+            clauses.append("source = ?")
+            params.append(source.strip())
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        cols = await self._select_cols()
         rows = await self._db.fetchall(
-            f"SELECT {_SELECT_COLS} FROM stickers {where} ORDER BY id DESC", params
+            f"SELECT {cols} FROM stickers {where} ORDER BY id DESC", params
         )
         records = [_row_to_record(r) for r in rows]
         if q_cf := query.strip().casefold():
@@ -1128,6 +1178,7 @@ class StickerStore:
         hint: str = "",
         use_vlm: bool = True,
         trusted: bool = False,
+        enabled: bool = True,
         now: int | None = None,
     ) -> tuple[StickerRecord | None, str]:
         """Ingest image bytes with SHA-256 + static dHash dedup, VLM, and embedding."""
@@ -1137,6 +1188,8 @@ class StickerStore:
         if await self._db.fetchone(
             "SELECT 1 FROM stickers WHERE sha256 = ? AND scope = ?", (digest, scope)
         ):
+            if source in MANUAL_STICKER_SOURCES:
+                await self.unreject_candidate(digest)
             return None, "skipped"
 
         try:
@@ -1187,11 +1240,12 @@ class StickerStore:
             "is_animated, source, qq_res_id, qq_md5, description, emotion_tags, "
             "usage_scenarios, ocr_text, embedding, embedding_model, use_count, "
             "last_used_at, created_at, updated_at"
-            ") VALUES (?,?,?,1,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,0,?,?)",
+            ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,0,?,?)",
             (
                 digest,
                 dhash,
                 scope,
+                int(bool(enabled)),
                 pack_id,
                 category,
                 str(file_path),
@@ -1212,6 +1266,8 @@ class StickerStore:
         )
         if res.rowcount == 0 or res.lastrowid is None:
             return None, "skipped"
+        if source in MANUAL_STICKER_SOURCES:
+            await self.unreject_candidate(digest)
         return await self.get_sticker(int(res.lastrowid)), "added"
 
     async def update_sticker(
@@ -1305,7 +1361,11 @@ class StickerStore:
             logger.warning("Failed to unlink sticker file %s: %s", resolved, exc)
 
     async def delete_sticker(
-        self, sticker_id: int, *, remove_file_if_unreferenced: bool = True
+        self,
+        sticker_id: int,
+        *,
+        remove_file_if_unreferenced: bool = True,
+        record_rejection: bool = True,
     ) -> bool:
         """Delete a sticker row and optionally remove its unreferenced disk file."""
         cur = await self.get_sticker(sticker_id)
@@ -1316,6 +1376,13 @@ class StickerStore:
         )
         if res.rowcount == 0:
             return False
+        if record_rejection and cur.sha256:
+            await self.record_rejected_candidate(
+                cur.sha256,
+                dhash=cur.dhash,
+                reason="user_deleted",
+                expires_at=0,
+            )
         if remove_file_if_unreferenced:
             sha_referenced = bool(
                 cur.sha256
@@ -1341,6 +1408,7 @@ class StickerStore:
         sticker_ids: Sequence[int],
         *,
         remove_file_if_unreferenced: bool = True,
+        record_rejection: bool = True,
     ) -> list[int]:
         """Delete multiple stickers and clean up unreferenced files & previews."""
         unique_ids = list(dict.fromkeys(int(sid) for sid in sticker_ids))
@@ -1348,7 +1416,8 @@ class StickerStore:
             return []
         placeholders = ",".join("?" for _ in unique_ids)
         rows = await self._db.fetchall(
-            f"SELECT id, sha256, file_path FROM stickers WHERE id IN ({placeholders})",
+            f"SELECT id, sha256, dhash, file_path "
+            f"FROM stickers WHERE id IN ({placeholders})",
             tuple(unique_ids),
         )
         if not rows:
@@ -1360,6 +1429,19 @@ class StickerStore:
             f"DELETE FROM stickers WHERE id IN ({del_placeholders})",
             tuple(deleted_ids),
         )
+        if record_rejection:
+            seen_rej: set[str] = set()
+            for sid in deleted_ids:
+                sha = str(found_by_id[sid]["sha256"] or "").strip()
+                if not sha or sha in seen_rej:
+                    continue
+                seen_rej.add(sha)
+                await self.record_rejected_candidate(
+                    sha,
+                    dhash=str(found_by_id[sid]["dhash"] or ""),
+                    reason="user_deleted",
+                    expires_at=0,
+                )
         if remove_file_if_unreferenced:
             unique_file_pairs = list(
                 dict.fromkeys(
@@ -1393,6 +1475,234 @@ class StickerStore:
             for sha in unique_shas:
                 await self._unlink_preview_if_unreferenced(sha)
         return deleted_ids
+
+    async def set_sticker_pinned(
+        self, sticker_id: int, pinned: bool
+    ) -> StickerRecord | None:
+        """Toggle the eviction-protection ``pinned`` flag on a sticker."""
+        cur = await self.get_sticker(sticker_id)
+        if cur is None:
+            return None
+        ts = int(self._time_fn())
+        await self._db.execute(
+            "UPDATE stickers SET pinned = ?, updated_at = ? WHERE id = ?",
+            (int(bool(pinned)), ts, int(sticker_id)),
+        )
+        return await self.get_sticker(sticker_id)
+
+    async def is_rejected_candidate(
+        self,
+        sha256: str,
+        dhash: str = "",
+        *,
+        now: int | None = None,
+    ) -> bool:
+        """Return ``True`` if ``sha256`` or ``dhash`` is actively rejected."""
+        digest = (sha256 or "").strip().lower()
+        dhash_clean = (dhash or "").strip().lower()
+        now_ts = int(now if now is not None else self._time_fn())
+        if digest:
+            row = await self._db.fetchone(
+                "SELECT expires_at FROM sticker_rejected "
+                "WHERE sha256 = ? AND (expires_at = 0 OR expires_at > ?)",
+                (digest, now_ts),
+            )
+            if row is not None:
+                return True
+        if dhash_clean:
+            thr = self._config.dhash_hamming_threshold
+            rows = await self._db.fetchall(
+                "SELECT dhash FROM sticker_rejected "
+                "WHERE dhash != '' AND (expires_at = 0 OR expires_at > ?)",
+                (now_ts,),
+            )
+            if any(_hamming_hex(dhash_clean, str(r["dhash"])) <= thr for r in rows):
+                return True
+        return False
+
+    async def record_rejected_candidate(
+        self,
+        sha256: str,
+        *,
+        dhash: str = "",
+        reason: str = "rejected",
+        expires_at: int = 0,
+        now: int | None = None,
+    ) -> None:
+        """Record a rejected or permanently user-deleted sticker candidate."""
+        digest = (sha256 or "").strip().lower()
+        if not digest:
+            return
+        dhash_clean = (dhash or "").strip().lower()
+        ts = int(now if now is not None else self._time_fn())
+        exp = max(0, int(expires_at))
+        await self._db.execute(
+            """
+            INSERT INTO sticker_rejected (sha256, dhash, reason, created_at, expires_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(sha256) DO UPDATE SET
+                dhash = CASE
+                    WHEN excluded.dhash != '' THEN excluded.dhash
+                    ELSE sticker_rejected.dhash
+                END,
+                reason = CASE
+                    WHEN sticker_rejected.expires_at = 0 AND excluded.expires_at != 0
+                        THEN sticker_rejected.reason
+                    ELSE excluded.reason
+                END,
+                created_at = excluded.created_at,
+                expires_at = CASE
+                    WHEN sticker_rejected.expires_at = 0 THEN 0
+                    ELSE excluded.expires_at
+                END
+            """,
+            (digest, dhash_clean, str(reason or "rejected")[:120], ts, exp),
+        )
+
+    async def unreject_candidate(self, sha256: str) -> bool:
+        """Remove a ``sha256`` from ``sticker_rejected`` (e.g. manual re-import)."""
+        digest = (sha256 or "").strip().lower()
+        if not digest:
+            return False
+        res = await self._db.execute(
+            "DELETE FROM sticker_rejected WHERE sha256 = ?", (digest,)
+        )
+        return res.rowcount > 0
+
+    async def has_sticker_candidate(
+        self,
+        sha256: str,
+        dhash: str = "",
+        *,
+        scope: str = "global",
+    ) -> bool:
+        """Return ``True`` if ``sha256`` or static ``dhash`` exists in ``scope``."""
+        digest = (sha256 or "").strip().lower()
+        if digest and await self._db.fetchone(
+            "SELECT 1 FROM stickers WHERE sha256 = ? AND scope = ? LIMIT 1",
+            (digest, scope),
+        ):
+            return True
+        if dhash and await self._is_dup_dhash(dhash.strip().lower(), scope=scope):
+            return True
+        return False
+
+    async def record_sticker_observation(
+        self,
+        group_id: str,
+        sha256: str,
+        speaker_id: str,
+        *,
+        now: int | None = None,
+    ) -> tuple[int, int, bool]:
+        """Record a group sticker sighting; return ``(speakers, count, promoted)``."""
+        gid = str(group_id or "").strip()
+        digest = (sha256 or "").strip().lower()
+        uid = str(speaker_id or "").strip()
+        if not gid or not digest or not uid:
+            return 0, 0, False
+        ts = int(now if now is not None else self._time_fn())
+        async with self._db.transaction() as tx:
+            row = await tx.fetchone(
+                "SELECT speakers_json, seen_count, promoted_at "
+                "FROM sticker_observations WHERE group_id = ? AND sha256 = ?",
+                (gid, digest),
+            )
+            if row is None:
+                speakers = [uid]
+                seen_count = 1
+                promoted = False
+                await tx.execute(
+                    "INSERT INTO sticker_observations ("
+                    "group_id, sha256, speakers_json, seen_count, "
+                    "first_seen_at, last_seen_at, promoted_at"
+                    ") VALUES (?, ?, ?, ?, ?, ?, NULL)",
+                    (gid, digest, _dumps_list(speakers), seen_count, ts, ts),
+                )
+            else:
+                speakers = list(_parse_str_tuple(row["speakers_json"]))
+                if uid not in speakers and len(speakers) < 64:
+                    speakers.append(uid)
+                seen_count = int(row["seen_count"] or 0) + 1
+                promoted = row["promoted_at"] is not None
+                await tx.execute(
+                    "UPDATE sticker_observations "
+                    "SET speakers_json = ?, seen_count = ?, last_seen_at = ? "
+                    "WHERE group_id = ? AND sha256 = ?",
+                    (_dumps_list(speakers), seen_count, ts, gid, digest),
+                )
+        return len(speakers), seen_count, promoted
+
+    async def mark_observation_promoted(
+        self,
+        group_id: str,
+        sha256: str,
+        *,
+        now: int | None = None,
+    ) -> None:
+        """Mark a group sticker observation as already evaluated/promoted."""
+        gid = str(group_id or "").strip()
+        digest = (sha256 or "").strip().lower()
+        if not gid or not digest:
+            return
+        ts = int(now if now is not None else self._time_fn())
+        await self._db.execute(
+            "UPDATE sticker_observations SET promoted_at = ? "
+            "WHERE group_id = ? AND sha256 = ?",
+            (ts, gid, digest),
+        )
+
+    async def evict_auto_stickers_if_needed(
+        self,
+        *,
+        max_auto: int | None = None,
+        grace_days: int | None = None,
+        now: int | None = None,
+    ) -> list[int]:
+        """Deterministically evict low-activity unpinned auto-collected stickers.
+
+        Only counts and evicts ``source IN ('auto_tool', 'auto_popular')`` with
+        ``pinned = 0`` that are past ``grace_days``. Never writes evicted items
+        to ``sticker_rejected`` so future re-popularity can re-collect them.
+        """
+        cap = (
+            max(1, int(max_auto))
+            if max_auto is not None
+            else max(1, int(self._config.max_auto_stickers))
+        )
+        grace = (
+            max(0, int(grace_days))
+            if grace_days is not None
+            else max(0, int(self._config.auto_collect_evict_grace_days))
+        )
+        now_ts = int(now if now is not None else self._time_fn())
+        rows = await self._db.fetchall(
+            "SELECT id, use_count, created_at FROM stickers "
+            "WHERE source IN ('auto_tool', 'auto_popular') AND pinned = 0"
+        )
+        if len(rows) <= cap:
+            return []
+        overflow = len(rows) - cap
+        grace_sec = grace * 86400
+        eligible: list[tuple[float, int, int, int]] = []
+        for r in rows:
+            created_at = int(r["created_at"] or 0)
+            age_sec = max(0, now_ts - created_at)
+            if age_sec < grace_sec:
+                continue
+            age_days = age_sec / 86400.0
+            use_count = int(r["use_count"] or 0)
+            score = use_count / (age_days + 7.0)
+            eligible.append((score, use_count, created_at, int(r["id"])))
+        if not eligible:
+            return []
+        eligible.sort()
+        evict_ids = [item[3] for item in eligible[:overflow]]
+        return await self.delete_stickers_batch(
+            evict_ids,
+            remove_file_if_unreferenced=True,
+            record_rejection=False,
+        )
 
     @staticmethod
     def _collect_missing_previews_sync(
@@ -1605,8 +1915,9 @@ class StickerStore:
         self, *, group_id: str | None, user_id: str
     ) -> list[StickerRecord]:
         """Load enabled stickers visible in this chat, SHA-deduplicated."""
+        cols = await self._select_cols()
         rows = await self._db.fetchall(
-            f"SELECT {_SELECT_COLS} FROM stickers "
+            f"SELECT {cols} FROM stickers "
             "WHERE enabled = 1 AND scope IN (?, ?) ORDER BY id ASC",
             self._scopes(group_id, user_id),
         )
@@ -1894,29 +2205,20 @@ class StickerStore:
 
 
 def build_collect_sticker_tool(
-    sticker_store: StickerStore, *, group_id: str | None, user_id: str
+    sticker_store: StickerStore,
+    *,
+    group_id: str | None,
+    user_id: str,
+    collector: Any = None,
+    on_result: Callable[[dict[str, Any]], None] | None = None,
 ) -> ToolSpec:
-    """Build the reserved ``collect_sticker`` :class:`ToolSpec` extension stub."""
-    _ = (sticker_store, group_id, user_id)
+    """Build the ``collect_sticker`` :class:`ToolSpec` for active sticker collection."""
+    from spectra.sticker_collector import build_collect_sticker_tool_impl
 
-    async def _collect_sticker(description: Any = "", **_ignored: Any) -> str:
-        _ = description
-        return json.dumps(
-            {"ok": False, "error": "表情包收集接口暂未启用实现。"}, ensure_ascii=False
-        )
-
-    return ToolSpec(
-        name="collect_sticker",
-        description="预留接口：收藏当前对话中的表情包到本地表情库（当前版本暂未启用实现）。",
-        parameters={
-            "type": "object",
-            "properties": {
-                "description": {
-                    "type": "string",
-                    "description": "可选的表情包备注描述。",
-                }
-            },
-            "required": [],
-        },
-        handler=_collect_sticker,
+    return build_collect_sticker_tool_impl(
+        sticker_store,
+        group_id=group_id,
+        user_id=user_id,
+        collector=collector,
+        on_result=on_result,
     )

@@ -198,14 +198,31 @@ export function buildStickerImageCacheKey(
   return `${stickerId}:${preview ? `p${STICKER_PREVIEW_VERSION}` : "o"}:${imageV || ""}`;
 }
 
+export const STICKER_SOURCE_LABELS = {
+  manual: "手工",
+  meme_pack: "图包",
+  qq_favorite: "QQ收藏",
+  auto_tool: "AI心动",
+  auto_popular: "群友高频",
+};
+
+export function formatStickerSourceLabel(source) {
+  const key = String(source || "manual").trim().toLowerCase();
+  return STICKER_SOURCE_LABELS[key] || key || "手工";
+}
+
 export function matchesStickerFilter(
   item,
-  { category = "", q = "", includeDisabled = true } = {}
+  { category = "", source = "", q = "", includeDisabled = true } = {}
 ) {
   if (!item || typeof item !== "object") return false;
   if (!includeDisabled && !item.enabled) return false;
   const cat = String(category || "").trim();
   if (cat && String(item.category || "").trim() !== cat) return false;
+  const src = String(source || "").trim();
+  if (src && src.toLowerCase() !== "all" && String(item.source || "manual").trim() !== src) {
+    return false;
+  }
   const qCf = String(q || "").trim().toLowerCase();
   if (qCf) {
     const hayParts = [
@@ -232,6 +249,8 @@ export function areStickerListsEqual(prevList, nextList) {
     if (
       a.id !== b.id ||
       Boolean(a.enabled) !== Boolean(b.enabled) ||
+      Boolean(a.pinned) !== Boolean(b.pinned) ||
+      (a.source || "") !== (b.source || "") ||
       (a.updated_at || 0) !== (b.updated_at || 0) ||
       (a.use_count || 0) !== (b.use_count || 0) ||
       Boolean(a.has_embedding) !== Boolean(b.has_embedding) ||
@@ -1108,6 +1127,7 @@ const state = {
   stickersLoaded: false,
   stickerCategories: [],
   stickerCategory: "",
+  stickerSource: "",
   stickerSearch: "",
   stickerIncludeDisabled: true,
   stickerImportJob: null,
@@ -1534,6 +1554,7 @@ function initElements() {
     personaModalSave: document.getElementById("persona-modal-save"),
     stickerCountBadge: document.getElementById("sticker-count-badge"),
     stickerCategoryFilter: document.getElementById("sticker-category-filter"),
+    stickerSourceFilter: document.getElementById("sticker-source-filter"),
     stickerSearchInput: document.getElementById("sticker-search-input"),
     stickerIncludeDisabled: document.getElementById("sticker-include-disabled"),
     btnStickerBatchMode: document.getElementById("btn-sticker-batch-mode"),
@@ -4765,13 +4786,19 @@ function releasePendingStickerImages() {
 function getStickerFilterSnapshot() {
   return {
     category: state.stickerCategory || "",
+    source: state.stickerSource || "",
     q: state.stickerSearch || "",
     includeDisabled: Boolean(state.stickerIncludeDisabled),
   };
 }
 
 function getStickerFilterKey(snap = getStickerFilterSnapshot()) {
-  return JSON.stringify([snap.category, snap.q, Boolean(snap.includeDisabled)]);
+  return JSON.stringify([
+    snap.category,
+    snap.source,
+    snap.q,
+    Boolean(snap.includeDisabled),
+  ]);
 }
 
 function invalidateStickerLoads() {
@@ -4792,6 +4819,7 @@ function applyStickerCategoriesFromResponse(resCategories) {
     state.stickerCategories = resCategories;
   } else if (
     !state.stickerCategory &&
+    !state.stickerSource &&
     !state.stickerSearch &&
     state.stickerIncludeDisabled
   ) {
@@ -5030,9 +5058,10 @@ function syncStickerLoadMoreDom() {
 function buildStickerCard(item, { imageSignal = null } = {}) {
   const card = document.createElement("article");
   const isSelected = state.stickerSelectedIds.has(item.id);
+  const isPinned = Boolean(item.pinned);
   card.className = `sticker-card${item.enabled ? "" : " is-disabled"}${
-    isSelected ? " is-selected" : ""
-  }`;
+    isPinned ? " is-pinned" : ""
+  }${isSelected ? " is-selected" : ""}`;
   card.dataset.stickerId = String(item.id);
 
   const selectBadge = document.createElement("span");
@@ -5067,12 +5096,18 @@ function buildStickerCard(item, { imageSignal = null } = {}) {
   const catPill = document.createElement("span");
   catPill.className = "persona-badge";
   catPill.textContent = item.category || "未分类";
+  const srcKey = String(item.source || "manual").trim().toLowerCase();
+  const srcPill = document.createElement("span");
+  srcPill.className = `persona-badge sticker-source-badge${
+    srcKey === "auto_tool" || srcKey === "auto_popular" ? " is-auto" : ""
+  }`;
+  srcPill.textContent = formatStickerSourceLabel(srcKey);
   const vecPill = document.createElement("span");
   vecPill.className = item.has_embedding
     ? "persona-badge persona-badge-default"
     : "persona-badge persona-badge-warning";
   vecPill.textContent = item.has_embedding ? "已向量化" : "仅词法";
-  metaRow.append(catPill, vecPill);
+  metaRow.append(catPill, srcPill, vecPill);
 
   const desc = document.createElement("p");
   desc.className = "sticker-desc";
@@ -5109,6 +5144,16 @@ function buildStickerCard(item, { imageSignal = null } = {}) {
   const actions = document.createElement("div");
   actions.className = "sticker-actions";
 
+  const pinBtn = document.createElement("button");
+  pinBtn.type = "button";
+  pinBtn.className = `btn btn-secondary btn-sm sticker-pin-btn${isPinned ? " is-pinned" : ""}`;
+  pinBtn.dataset.stickerAction = "pin";
+  pinBtn.setAttribute("aria-pressed", isPinned ? "true" : "false");
+  pinBtn.textContent = isPinned ? "已锁定" : "锁定";
+  pinBtn.addEventListener("click", () => {
+    void handleToggleStickerPinned(item);
+  });
+
   const toggleBtn = document.createElement("button");
   toggleBtn.type = "button";
   toggleBtn.className = "btn btn-secondary btn-sm";
@@ -5136,7 +5181,7 @@ function buildStickerCard(item, { imageSignal = null } = {}) {
     void handleDeleteSticker(item);
   });
 
-  actions.append(toggleBtn, editBtn, delBtn);
+  actions.append(pinBtn, toggleBtn, editBtn, delBtn);
   foot.append(count, actions);
   card.appendChild(foot);
   return card;
@@ -5242,6 +5287,7 @@ async function loadStickers({ silent = false, prefetchedRes = null } = {}) {
 
   const params = new URLSearchParams();
   if (filterSnap.category) params.set("category", filterSnap.category);
+  if (filterSnap.source) params.set("source", filterSnap.source);
   if (filterSnap.q) params.set("q", filterSnap.q);
   params.set("include_disabled", filterSnap.includeDisabled ? "true" : "false");
 
@@ -5476,6 +5522,73 @@ async function handleSaveSticker() {
   }
   if (needsCategoryReload && state.activePage === "stickers") {
     void loadStickers({ silent: true });
+  }
+}
+
+async function handleToggleStickerPinned(sticker) {
+  if (state.stickerInflightIds.has(sticker.id)) return;
+  state.stickerInflightIds.add(sticker.id);
+  invalidateStickerLoads();
+
+  const prevPinned = Boolean(sticker.pinned);
+  const nextPinned = !prevPinned;
+  const applyPinDom = (val, serverRecord = null) => {
+    const merged = serverRecord
+      ? { ...sticker, ...serverRecord, pinned: Boolean(serverRecord.pinned) }
+      : { ...sticker, pinned: val };
+    sticker.pinned = Boolean(merged.pinned);
+    if (serverRecord && typeof serverRecord.updated_at !== "undefined") {
+      sticker.updated_at = serverRecord.updated_at;
+    }
+    const idx = state.stickers.findIndex((s) => s.id === sticker.id);
+    if (idx >= 0) {
+      state.stickers[idx] = { ...state.stickers[idx], ...merged };
+    }
+    const card = els.stickerGrid?.querySelector(
+      `.sticker-card[data-sticker-id="${String(sticker.id)}"]`
+    );
+    if (card) {
+      card.classList.toggle("is-pinned", Boolean(merged.pinned));
+      const pinBtn = card.querySelector('[data-sticker-action="pin"]');
+      if (pinBtn) {
+        pinBtn.classList.toggle("is-pinned", Boolean(merged.pinned));
+        pinBtn.setAttribute("aria-pressed", merged.pinned ? "true" : "false");
+        pinBtn.textContent = merged.pinned ? "已锁定" : "锁定";
+      }
+    }
+  };
+
+  applyPinDom(nextPinned);
+  try {
+    const res = await apiFetch(
+      `/api/stickers/${encodeURIComponent(String(sticker.id))}/pin`,
+      {
+        method: "POST",
+        body: JSON.stringify({ pinned: nextPinned }),
+      }
+    );
+    invalidateStickerLoads();
+    if (res.status === 401) {
+      applyPinDom(prevPinned);
+      openAuthModal("需要身份验证。");
+      return;
+    }
+    if (!res.ok || !res.data?.sticker) {
+      applyPinDom(prevPinned);
+      showToast(res.data?.detail || "切换锁定状态失败。", "danger");
+      return;
+    }
+    applyPinDom(Boolean(res.data.sticker.pinned), res.data.sticker);
+    showToast(nextPinned ? "已锁定，免受自动淘汰。" : "已取消锁定。", "success");
+  } catch (err) {
+    invalidateStickerLoads();
+    applyPinDom(prevPinned);
+    showToast(
+      `切换锁定失败：${err instanceof Error ? err.message : String(err)}`,
+      "danger"
+    );
+  } finally {
+    state.stickerInflightIds.delete(sticker.id);
   }
 }
 
@@ -6967,6 +7080,7 @@ export const USAGE_SCENE_LABELS = {
   jev_continuity: "Jev 话题连续性",
   jev_rerank: "Jev 记忆重排",
   jev_sticker: "Jev 表情包选图",
+  jev_sticker_collect: "Jev 表情包收藏审核",
   jev_diary: "Jev 日记筛选",
   jev_still_fits: "Jev 发送前过时复核",
   jev_post_draft: "Jev 发前双检",
@@ -17946,6 +18060,12 @@ function bindEvents() {
   if (els.stickerCategoryFilter) {
     els.stickerCategoryFilter.addEventListener("change", () => {
       state.stickerCategory = els.stickerCategoryFilter.value;
+      void loadStickers();
+    });
+  }
+  if (els.stickerSourceFilter) {
+    els.stickerSourceFilter.addEventListener("change", () => {
+      state.stickerSource = els.stickerSourceFilter.value;
       void loadStickers();
     });
   }
