@@ -105,7 +105,12 @@
     "max_retries": 5,
     "max_tool_steps": 10,
     "custom_headers": {},
-    "extra_body": {}
+    "extra_body": {},
+    "default_temperature": null,
+    "default_max_tokens": null,
+    "presets": {},
+    "default_preset_id": "",
+    "session_preset_overrides": {}
   },
   "embedding": {
     "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",

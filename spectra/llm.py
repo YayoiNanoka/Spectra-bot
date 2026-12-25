@@ -747,6 +747,11 @@ class LLMClient:
         self._usage_callback = callback
 
     @property
+    def config(self) -> LLMConfig:
+        """Return the underlying :class:`LLMConfig`."""
+        return self._config
+
+    @property
     def compat(self) -> OpenAICompatProfile:
         """Return the resolved gateway compatibility profile."""
         return self._compat
@@ -823,9 +828,16 @@ class LLMClient:
         role_label: str = "",
         timeout_sec: float | None = None,
         max_tokens: int | None = None,
+        temperature: float | None = None,
     ) -> LLMResponse:
         resolved_timeout = (
             float(timeout_sec) if timeout_sec is not None else self._config.timeout_sec
+        )
+        resolved_max_tokens = (
+            max_tokens if max_tokens is not None else self._config.default_max_tokens
+        )
+        resolved_temperature = (
+            temperature if temperature is not None else self._config.default_temperature
         )
         kwargs: dict[str, Any] = {
             "model": model,
@@ -836,9 +848,12 @@ class LLMClient:
             "model": model,
             "messages": sanitized_messages,
         }
-        if max_tokens is not None and int(max_tokens) > 0:
-            kwargs["max_tokens"] = int(max_tokens)
-            req_payload["max_tokens"] = int(max_tokens)
+        if resolved_max_tokens is not None and int(resolved_max_tokens) > 0:
+            kwargs["max_tokens"] = int(resolved_max_tokens)
+            req_payload["max_tokens"] = int(resolved_max_tokens)
+        if resolved_temperature is not None:
+            kwargs["temperature"] = float(resolved_temperature)
+            req_payload["temperature"] = float(resolved_temperature)
         if effort_value:
             kwargs["reasoning_effort"] = effort_value
             req_payload["reasoning_effort"] = effort_value
@@ -977,6 +992,7 @@ class LLMClient:
         reasoning_effort_override: str | None = None,
         timeout_sec: float | None = None,
         max_tokens: int | None = None,
+        temperature: float | None = None,
     ) -> LLMResponse:
         """Send a chat completion request with sanitization, retries, and fallback.
 
@@ -1031,6 +1047,7 @@ class LLMClient:
                 role_label=base_role,
                 timeout_sec=timeout_sec,
                 max_tokens=max_tokens,
+                temperature=temperature,
             )
         except openai.AuthenticationError:
             raise
@@ -1055,6 +1072,7 @@ class LLMClient:
                     role_label=f"{base_role}:fallback",
                     timeout_sec=timeout_sec,
                     max_tokens=max_tokens,
+                    temperature=temperature,
                 )
             raise
 
@@ -1149,3 +1167,107 @@ class LLMClient:
             f"Tool loop exceeded max_steps={effective_max_steps} without a final "
             "response."
         )
+
+
+def _llm_config_signature(cfg: LLMConfig) -> tuple[Any, ...]:
+    """Return a hashable signature identifying an effective :class:`LLMConfig`."""
+    return (
+        cfg.base_url.strip(),
+        cfg.api_key,
+        cfg.model.strip(),
+        cfg.fallback_model.strip(),
+        cfg.default_effort.strip(),
+        cfg.high_effort.strip(),
+        float(cfg.timeout_sec),
+        int(cfg.max_retries),
+        int(cfg.max_tool_steps),
+        cfg.default_temperature,
+        cfg.default_max_tokens,
+        tuple(sorted(cfg.custom_headers.items())),
+        json.dumps(cfg.extra_body, sort_keys=True, ensure_ascii=False, default=str),
+    )
+
+
+class LLMClientPool:
+    """Per-session pool of cached :class:`LLMClient` instances for named model presets.
+
+    The pool reuses ``base_client`` whenever a session resolves to the built-in
+    ``"default"`` preset and never closes ``base_client``. Cached preset clients
+    are lazily created by resolved config signature and gracefully closed on
+    :meth:`update_config` (when no longer referenced) and :meth:`close`.
+    """
+
+    def __init__(
+        self,
+        llm_config: LLMConfig,
+        *,
+        base_client: LLMClient,
+        usage_callback: UsageCallback | None = None,
+        client_factory: Callable[[LLMConfig], LLMClient] | None = None,
+    ) -> None:
+        self._config = llm_config
+        self._base_client = base_client
+        self._usage_callback = (
+            usage_callback
+            if usage_callback is not None
+            else getattr(base_client, "_usage_callback", None)
+        )
+        self._client_factory = client_factory
+        self._clients: dict[tuple[Any, ...], LLMClient] = {}
+
+    def set_usage_callback(self, callback: UsageCallback | None) -> None:
+        """Update the usage callback for future and currently cached clients."""
+        self._usage_callback = callback
+        for client in self._clients.values():
+            if hasattr(client, "set_usage_callback"):
+                client.set_usage_callback(callback)
+
+    def resolve(self, session_key: str | None = None) -> tuple[str, LLMClient]:
+        """Resolve ``session_key`` to ``(preset_id, client)``."""
+        preset_id, resolved_cfg = self._config.resolve_effective_preset(session_key)
+        if preset_id == "default":
+            return ("default", self._base_client)
+        sig = _llm_config_signature(resolved_cfg)
+        client = self._clients.get(sig)
+        if client is None:
+            if self._client_factory is not None:
+                client = self._client_factory(resolved_cfg)
+            else:
+                client = LLMClient(
+                    resolved_cfg,
+                    usage_callback=self._usage_callback,
+                )
+            self._clients[sig] = client
+        return (preset_id, client)
+
+    async def update_config(self, new_llm_cfg: LLMConfig) -> None:
+        """Hot-reload the LLM config and close cached clients no longer referenced."""
+        self._config = new_llm_cfg
+        active_sigs: set[tuple[Any, ...]] = set()
+        for pid in new_llm_cfg.presets:
+            _, resolved_cfg = new_llm_cfg.resolve_preset_by_id(pid)
+            active_sigs.add(_llm_config_signature(resolved_cfg))
+        stale_sigs = [sig for sig in self._clients if sig not in active_sigs]
+        for sig in stale_sigs:
+            client = self._clients.pop(sig, None)
+            if client is not None:
+                try:
+                    await client.close()
+                except Exception:
+                    logger.warning(
+                        "Failed to close stale preset LLMClient during hot reload.",
+                        exc_info=True,
+                    )
+
+    async def close(self) -> None:
+        """Close all pool-owned preset clients without closing ``base_client``."""
+        clients = list(self._clients.values())
+        self._clients.clear()
+        for client in clients:
+            try:
+                await client.close()
+            except Exception:
+                logger.warning(
+                    "Failed to close cached preset LLMClient.",
+                    exc_info=True,
+                )

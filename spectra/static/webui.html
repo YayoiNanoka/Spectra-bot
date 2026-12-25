@@ -53,6 +53,10 @@
           <span class="rail-nav-icon" aria-hidden="true">&#10022;</span>
           <span class="rail-nav-label">人格预设</span>
         </button>
+        <button id="mode-model-presets" class="rail-nav-item" type="button" role="tab" aria-selected="false" data-page="model-presets">
+          <span class="rail-nav-icon" aria-hidden="true">&#9883;</span>
+          <span class="rail-nav-label">模型预设</span>
+        </button>
         <button id="mode-stickers" class="rail-nav-item" type="button" role="tab" aria-selected="false">
           <span class="rail-nav-icon" aria-hidden="true">&#9786;</span>
           <span class="rail-nav-label">表情包</span>
@@ -215,6 +219,12 @@
                   <button id="chat-subview-stream" class="toggle-btn active" type="button" role="tab" aria-selected="true" data-chat-subview="stream">消息流</button>
                   <button id="chat-subview-bg" class="toggle-btn" type="button" role="tab" aria-selected="false" data-chat-subview="bg">后台调用</button>
                 </div>
+                <select
+                  id="chat-model-preset-select"
+                  class="select-input chat-model-preset-select hidden"
+                  aria-label="当前会话主 Agent 模型预设"
+                  title="切换当前会话（群聊或私聊）的主 Agent 模型预设（即时热生效）"
+                ></select>
                 <button
                   id="chat-group-dry-run-toggle"
                   type="button"
@@ -455,6 +465,54 @@
             </form>
 
             <div id="binding-list-wrap" class="binding-list-wrap"></div>
+          </div>
+        </section>
+
+        <section id="model-presets-view" class="editor-view hidden" data-page="model-presets">
+          <div class="persona-header">
+            <div>
+              <h2 class="section-heading">模型预设管理</h2>
+              <p class="section-desc">
+                仅作用于主 Agent（群聊 / 私聊 / 早报润色 / 主动私聊）；留空接口地址或密钥自动继承全局默认。修改保存后即时热更新，无需重启。
+              </p>
+            </div>
+            <div class="persona-header-actions">
+              <button type="button" class="btn btn-secondary" data-jump-settings="llm">全局 LLM 设置</button>
+              <button id="btn-model-presets-refresh" class="btn btn-secondary" type="button">刷新</button>
+              <button id="btn-model-preset-new" class="btn btn-primary" type="button">+ 新建模型预设</button>
+            </div>
+          </div>
+
+          <div id="model-presets-grid" class="mp-grid">
+            <div class="loading-state">正在加载模型预设...</div>
+          </div>
+
+          <div class="binding-panel">
+            <div class="binding-panel-header">
+              <h3 class="binding-panel-title">按群 / 私聊模型绑定</h3>
+              <p class="section-desc">
+                为指定群聊或私聊单独覆盖主 Agent 模型预设；选择「跟随主 Agent 默认」可恢复使用全局默认。
+              </p>
+            </div>
+
+            <form id="mp-binding-form" class="binding-form">
+              <select id="mp-binding-scope" class="select-input binding-scope-select" aria-label="会话类型">
+                <option value="group">群聊 (group)</option>
+                <option value="private">私聊 (private)</option>
+              </select>
+              <input
+                id="mp-binding-target-id"
+                class="text-input binding-target-input"
+                type="text"
+                placeholder="输入群号或 QQ 号..."
+                autocomplete="off"
+                aria-label="目标群号或 QQ 号"
+              />
+              <select id="mp-binding-preset-select" class="select-input binding-persona-select" aria-label="选择绑定模型预设"></select>
+              <button id="btn-mp-bind-save" class="btn btn-primary" type="submit">保存绑定</button>
+            </form>
+
+            <div id="mp-sessions-list" class="mp-sessions-list"></div>
           </div>
         </section>
 
@@ -1580,6 +1638,159 @@
         <span><strong>彻底停用</strong>：不读不存不处理 0 Token</span>
       </div>
       <div id="session-policy-list" class="session-policy-list"></div>
+    </div>
+  </div>
+
+  <div id="model-preset-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="model-preset-modal-title">
+    <div class="modal-card modal-card-wide persona-modal-card">
+      <div class="persona-modal-header">
+        <h2 id="model-preset-modal-title" class="modal-title">新建模型预设</h2>
+        <p id="model-preset-modal-subtitle" class="modal-desc">
+          配置主 Agent 独立模型预设；留空接口地址、API 密钥或主模型时将自动继承全局 llm 配置。
+        </p>
+      </div>
+      <form id="model-preset-form" class="persona-modal-form" novalidate>
+        <div class="persona-modal-scroll">
+          <div class="mp-modal-row-2">
+            <div class="persona-form-field">
+              <label class="field-label" for="mp-field-id">预设 ID</label>
+              <input
+                id="mp-field-id"
+                class="text-input mono"
+                type="text"
+                maxlength="48"
+                autocomplete="off"
+                placeholder="例如：fast-flash、claude-sonnet（不含 default）"
+                required
+              />
+            </div>
+            <div class="persona-form-field">
+              <label class="field-label" for="mp-field-name">展示名称（可选）</label>
+              <input
+                id="mp-field-name"
+                class="text-input"
+                type="text"
+                maxlength="64"
+                autocomplete="off"
+                placeholder="例如：极速闲聊模型"
+              />
+            </div>
+          </div>
+
+          <div class="mp-modal-row-2">
+            <div class="persona-form-field">
+              <label class="field-label" for="mp-field-model">主对话模型（留空继承全局）</label>
+              <input
+                id="mp-field-model"
+                class="text-input mono"
+                type="text"
+                autocomplete="off"
+                placeholder="例如：gpt-4o-mini / deepseek-chat"
+              />
+            </div>
+            <div class="persona-form-field">
+              <label class="field-label" for="mp-field-fallback-model">备用降级模型（可选）</label>
+              <input
+                id="mp-field-fallback-model"
+                class="text-input mono"
+                type="text"
+                autocomplete="off"
+                placeholder="留空表示不启用降级"
+              />
+            </div>
+          </div>
+
+          <div class="persona-form-field">
+            <label class="field-label" for="mp-field-base-url">接口地址 Base URL（留空继承全局）</label>
+            <input
+              id="mp-field-base-url"
+              class="text-input mono"
+              type="text"
+              autocomplete="off"
+              placeholder="留空自动继承全局 llm.base_url"
+            />
+          </div>
+
+          <div class="persona-form-field">
+            <label class="field-label" for="mp-field-api-key">API 密钥（留空继承全局）</label>
+            <input
+              id="mp-field-api-key"
+              class="text-input mono"
+              type="password"
+              autocomplete="new-password"
+              placeholder="留空继承全局密钥；编辑时保留 •••••••• 即保持原密钥不变"
+            />
+          </div>
+
+          <div class="mp-modal-row-2">
+            <div class="persona-form-field">
+              <label class="field-label" for="mp-field-default-effort">常规推理强度（default_effort）</label>
+              <input
+                id="mp-field-default-effort"
+                class="text-input mono"
+                type="text"
+                autocomplete="off"
+                placeholder="留空不传（不继承全局，适合快模型）"
+              />
+            </div>
+            <div class="persona-form-field">
+              <label class="field-label" for="mp-field-high-effort">深度推理强度（high_effort）</label>
+              <input
+                id="mp-field-high-effort"
+                class="text-input mono"
+                type="text"
+                autocomplete="off"
+                placeholder="留空自动继承全局 llm.high_effort"
+              />
+            </div>
+          </div>
+
+          <div class="mp-modal-row-3">
+            <div class="persona-form-field">
+              <label class="field-label" for="mp-field-temperature">采样温度（0~2）</label>
+              <input
+                id="mp-field-temperature"
+                class="text-input mono"
+                type="number"
+                step="0.05"
+                min="0"
+                max="2"
+                placeholder="可选"
+              />
+            </div>
+            <div class="persona-form-field">
+              <label class="field-label" for="mp-field-max-tokens">最大输出 Token</label>
+              <input
+                id="mp-field-max-tokens"
+                class="text-input mono"
+                type="number"
+                step="1"
+                min="1"
+                max="131072"
+                placeholder="可选"
+              />
+            </div>
+            <div class="persona-form-field">
+              <label class="field-label" for="mp-field-timeout-sec">超时秒数</label>
+              <input
+                id="mp-field-timeout-sec"
+                class="text-input mono"
+                type="number"
+                step="1"
+                min="1"
+                placeholder="留空继承全局"
+              />
+            </div>
+          </div>
+        </div>
+
+        <div id="model-preset-modal-error" class="inline-error hidden" role="alert"></div>
+
+        <div class="modal-actions persona-modal-footer">
+          <button id="model-preset-modal-cancel" class="btn btn-secondary" type="button">取消</button>
+          <button id="model-preset-modal-save" class="btn btn-primary" type="submit">保存预设</button>
+        </div>
+      </form>
     </div>
   </div>
 

@@ -152,6 +152,9 @@ class ProactiveChatScheduler:
         session_store: SessionStore,
         persona_store: PersonaStore,
         llm_client: LLMClient,
+        llm_client_resolver: (
+            Callable[[str], tuple[str, LLMClient] | LLMClient] | None
+        ) = None,
         adapter: NapCatAdapter | None = None,
         owner_channel: OwnerChannel | None = None,
         memory_store: MemoryStore | None = None,
@@ -177,6 +180,7 @@ class ProactiveChatScheduler:
         self._session_store = session_store
         self._persona_store = persona_store
         self._llm_client = llm_client
+        self._llm_client_resolver = llm_client_resolver
         self._adapter = adapter
         self._owner_channel = owner_channel
         self._memory_store = memory_store
@@ -759,13 +763,29 @@ class ProactiveChatScheduler:
         started = time.monotonic()
         context_snapshot = list(context_messages)
         llm_started = time.monotonic()
-        result = await self._llm_client.run_tool_loop(
+        speaker_client = self._llm_client
+        model_preset_id = "default"
+        if self._llm_client_resolver is not None:
+            resolved_client = self._llm_client_resolver(session_key)
+            if isinstance(resolved_client, tuple) and len(resolved_client) == 2:
+                model_preset_id, speaker_client = resolved_client
+            else:
+                speaker_client = resolved_client  # type: ignore[assignment]
+        proactive_llm_model = (
+            speaker_client.config.model
+            if hasattr(speaker_client, "config")
+            and getattr(speaker_client, "config", None) is not None
+            else self._config.llm.model
+        )
+        result = await speaker_client.run_tool_loop(
             context_messages,
             tools=turn_tools,
             effort="default",
             session_key=session_key,
             scene="proactive",
         )
+        if getattr(result, "model", ""):
+            proactive_llm_model = result.model
         llm_latency_ms = max(0.0, (time.monotonic() - llm_started) * 1000.0)
         tool_steps = extract_tool_steps(
             result.messages,
@@ -925,7 +945,7 @@ class ProactiveChatScheduler:
                 reason="proactive_checkin",
                 effort="default",
                 decision_latency_ms=0.0,
-                llm_model=self._config.llm.model,
+                llm_model=proactive_llm_model,
                 steps=result.steps,
                 tool_calls=tool_names,
                 input_other_tokens=result.usage.input_other,
@@ -959,7 +979,8 @@ class ProactiveChatScheduler:
                         "llm_input_messages": context_snapshot,
                     },
                     "llm": {
-                        "model": self._config.llm.model,
+                        "model": proactive_llm_model,
+                        "model_preset_id": model_preset_id,
                         "effort": "default",
                         "steps": result.steps,
                         "llm_latency_ms": round(llm_latency_ms, 3),
@@ -975,6 +996,7 @@ class ProactiveChatScheduler:
                     },
                     "delivery": {
                         "dry_run": dry_run,
+                        "model_preset_id": model_preset_id,
                         "reply_db_id": reply_db_id,
                         "sticker_queries": sticker_queries,
                         "sticker_debug": sticker_debug,

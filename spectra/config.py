@@ -1409,6 +1409,153 @@ class VisionConfig(BaseModel):
     )
 
 
+_PRESET_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,48}$")
+
+
+def normalize_preset_id(raw: str) -> str:
+    """Validate and normalize a custom LLM model preset identifier.
+
+    Only ``[a-zA-Z0-9_-]{1,48}`` is permitted and the reserved name ``"default"``
+    (case-insensitive) is forbidden.
+    """
+    if not isinstance(raw, str):
+        raise ValueError("模型预设 ID 必须为字符串。")
+    cleaned = raw.strip()
+    if not cleaned:
+        raise ValueError("模型预设 ID 不能为空。")
+    if cleaned.lower() == "default":
+        raise ValueError("模型预设 ID 不能使用保留字 default。")
+    if not _PRESET_ID_RE.fullmatch(cleaned):
+        raise ValueError(
+            f"模型预设 ID 格式无效：{raw!r}，仅支持 1~48 位字母、数字、下划线或连字符。"
+        )
+    return cleaned
+
+
+def normalize_preset_session_key(session_key: str) -> str:
+    """Validate and normalize a per-session model preset override key.
+
+    Accepted format: ``group:<non-empty-id>`` or ``private:<non-empty-id>``.
+    """
+    if not isinstance(session_key, str):
+        raise ValueError("session_preset_overrides 的键必须为字符串。")
+    raw = session_key.strip()
+    if ":" not in raw:
+        raise ValueError(
+            f"session_preset_overrides 键格式无效：{session_key!r}，"
+            "仅支持 group:<群号> 或 private:<QQ号>。"
+        )
+    prefix, target = raw.split(":", 1)
+    prefix = prefix.strip().lower()
+    target = target.strip()
+    if (
+        prefix not in {"group", "private"}
+        or not target
+        or len(target) > 64
+        or any(ch.isspace() or ord(ch) < 32 for ch in target)
+    ):
+        raise ValueError(
+            f"session_preset_overrides 键格式无效：{session_key!r}，"
+            "仅支持 group:<非空群号> 或 private:<非空QQ号>。"
+        )
+    return f"{prefix}:{target}"
+
+
+class ModelPresetConfig(BaseModel):
+    """Named LLM preset configuration for main Speaker agent routing."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+        title="模型预设",
+        json_schema_extra={
+            "description": (
+                "独立命名模型预设，供主 Agent（群聊/私聊/早报润色）"
+                "全局默认或按会话路由使用。"
+            )
+        },
+    )
+
+    name: str = Field(
+        default="",
+        title="预设名称",
+        description="预设的可读展示名称（留空则展示预设 ID）。",
+    )
+    base_url: str = Field(
+        default="",
+        title="接口地址（留空继承全局）",
+        description="OpenAI 兼容接口 Base URL；留空时自动继承全局 llm.base_url。",
+    )
+    api_key: str = Field(
+        default="",
+        title="API 密钥（留空继承全局）",
+        description="接口鉴权 API Key；留空时自动继承全局 llm.api_key。",
+        json_schema_extra={"x_secret": True},
+    )
+    model: str = Field(
+        default="",
+        title="主对话模型",
+        description="该预设使用的主对话模型标识符；留空时自动继承全局 llm.model。",
+    )
+    fallback_model: str = Field(
+        default="",
+        title="备用降级模型",
+        description="可选；当该预设主模型重试耗尽失败时切换的备用模型（留空表示不启用降级）。",
+    )
+    default_effort: str = Field(
+        default="",
+        title="常规推理强度",
+        description=(
+            "常规路由（default）时传入的 reasoning_effort 值；"
+            "留空即不传入该字段（不继承全局，避免无思考快模型被全局思考强度拖累）。"
+        ),
+    )
+    high_effort: str = Field(
+        default="",
+        title="深度推理强度",
+        description=(
+            "复杂任务路由（high）时传入的 reasoning_effort 值；"
+            "留空时自动继承全局 llm.high_effort。"
+        ),
+    )
+    temperature: float | None = Field(
+        default=None,
+        ge=0.0,
+        le=2.0,
+        allow_inf_nan=False,
+        title="采样温度（可选）",
+        description="可选采样温度（0.0~2.0）；留空表示不显式覆盖。",
+    )
+    max_tokens: int | None = Field(
+        default=None,
+        ge=1,
+        le=131072,
+        title="单次最大输出 Token（可选）",
+        description="可选单次补全最大输出 Token 上限；留空表示由服务端默认决定。",
+    )
+    timeout_sec: float | None = Field(
+        default=None,
+        gt=0.0,
+        allow_inf_nan=False,
+        title="超时秒数（可选）",
+        description="可选单次请求超时秒数；留空时自动继承全局 llm.timeout_sec。",
+    )
+
+    @field_validator(
+        "name",
+        "base_url",
+        "model",
+        "fallback_model",
+        "default_effort",
+        "high_effort",
+        mode="before",
+    )
+    @classmethod
+    def _strip_text_fields(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return value.strip()
+        return value
+
+
 class LLMConfig(BaseModel):
     """OpenAI-compatible chat LLM client and agent tool-loop configuration."""
 
@@ -1485,6 +1632,161 @@ class LLMConfig(BaseModel):
         title="模型附加请求体参数",
         description="合并到对话模型 Chat Completions 请求体中的额外 JSON 参数。",
     )
+    default_temperature: float | None = Field(
+        default=None,
+        ge=0.0,
+        le=2.0,
+        allow_inf_nan=False,
+        title="默认采样温度（可选）",
+        description="可选默认采样温度（0.0~2.0）；留空时不向底层请求透传 temperature。",
+    )
+    default_max_tokens: int | None = Field(
+        default=None,
+        ge=1,
+        le=131072,
+        title="默认最大输出 Token（可选）",
+        description="可选默认单次最大输出 Token；留空时不向底层请求透传 max_tokens。",
+    )
+    presets: dict[str, ModelPresetConfig] = Field(
+        default_factory=dict,
+        title="多组模型预设",
+        description=(
+            "自定义模型预设池（键为预设 ID，仅允许 1~48 位字母、数字、下划线或连字符，"
+            "禁止保留字 default）。"
+        ),
+    )
+    default_preset_id: str = Field(
+        default="",
+        title="主 Agent 默认模型预设",
+        description=(
+            "主 Agent（群聊/私聊/早报润色）默认使用的模型预设 ID；"
+            "留空表示使用全局默认 llm 配置。"
+        ),
+    )
+    session_preset_overrides: dict[str, str] = Field(
+        default_factory=dict,
+        title="按会话主 Agent 模型覆盖",
+        description=(
+            "按会话键（group:<群号> 或 private:<QQ号>）指定主 Agent 使用的模型预设 ID。"
+        ),
+    )
+
+    @field_validator("presets", mode="before")
+    @classmethod
+    def _validate_presets(cls, value: Any) -> Any:
+        if value is None:
+            return {}
+        if not isinstance(value, dict):
+            raise ValueError("presets 必须为字典对象。")
+        normalized: dict[str, Any] = {}
+        for raw_key, raw_preset in value.items():
+            pid = normalize_preset_id(str(raw_key))
+            if pid in normalized:
+                raise ValueError(f"presets 包含重复的规范化预设 ID：{pid!r}")
+            normalized[pid] = raw_preset
+        return normalized
+
+    @field_validator("default_preset_id", mode="before")
+    @classmethod
+    def _validate_default_preset_id(cls, value: Any) -> str:
+        if value is None:
+            return ""
+        if not isinstance(value, str):
+            raise ValueError("default_preset_id 必须为字符串。")
+        cleaned = value.strip()
+        if not cleaned or cleaned.lower() == "default":
+            return ""
+        return normalize_preset_id(cleaned)
+
+    @field_validator("session_preset_overrides", mode="before")
+    @classmethod
+    def _validate_session_preset_overrides(cls, value: Any) -> dict[str, str]:
+        if value is None:
+            return {}
+        if not isinstance(value, dict):
+            raise ValueError("session_preset_overrides 必须为字典对象。")
+        normalized: dict[str, str] = {}
+        for raw_sk, raw_pid in value.items():
+            norm_sk = normalize_preset_session_key(raw_sk)
+            if raw_pid is None:
+                continue
+            if not isinstance(raw_pid, str):
+                raise ValueError(
+                    f"session_preset_overrides[{norm_sk!r}] 的预设 ID 必须为字符串。"
+                )
+            pid_str = raw_pid.strip()
+            if not pid_str or pid_str.lower() == "default":
+                continue
+            normalized[norm_sk] = normalize_preset_id(pid_str)
+        return normalized
+
+    def _merge_preset(self, preset: ModelPresetConfig) -> LLMConfig:
+        """Merge a named :class:`ModelPresetConfig` onto this top-level LLMConfig."""
+        return self.model_copy(
+            update={
+                "base_url": preset.base_url.strip() or self.base_url,
+                "api_key": preset.api_key if preset.api_key.strip() else self.api_key,
+                "model": preset.model.strip() or self.model,
+                "fallback_model": preset.fallback_model.strip(),
+                "default_effort": preset.default_effort.strip(),
+                "high_effort": preset.high_effort.strip() or self.high_effort,
+                "timeout_sec": (
+                    preset.timeout_sec
+                    if preset.timeout_sec is not None
+                    else self.timeout_sec
+                ),
+                "default_temperature": (
+                    preset.temperature
+                    if preset.temperature is not None
+                    else self.default_temperature
+                ),
+                "default_max_tokens": (
+                    preset.max_tokens
+                    if preset.max_tokens is not None
+                    else self.default_max_tokens
+                ),
+            }
+        )
+
+    def resolve_preset_by_id(self, preset_id: str) -> tuple[str, LLMConfig]:
+        """Resolve an explicit preset ID (or ``"default"``/empty) to LLMConfig."""
+        raw = str(preset_id or "").strip()
+        if not raw or raw.lower() == "default":
+            return ("default", self)
+        pid = normalize_preset_id(raw)
+        preset = self.presets.get(pid)
+        if preset is None:
+            raise KeyError(f"模型预设 {pid!r} 不存在。")
+        return (pid, self._merge_preset(preset))
+
+    def resolve_effective_preset(
+        self, session_key: str | None = None
+    ) -> tuple[str, LLMConfig]:
+        """Resolve the effective main-agent preset for ``session_key``.
+
+        Priority:
+        1. ``session_preset_overrides[norm_sk]`` (if present in ``self.presets``)
+        2. ``default_preset_id`` (if present in ``self.presets``)
+        3. Built-in ``"default"`` (top-level ``LLMConfig``)
+        """
+        if session_key:
+            try:
+                norm_sk = normalize_preset_session_key(session_key)
+            except ValueError:
+                norm_sk = ""
+            if norm_sk:
+                override_pid = self.session_preset_overrides.get(norm_sk, "")
+                if override_pid and override_pid in self.presets:
+                    return (
+                        override_pid,
+                        self._merge_preset(self.presets[override_pid]),
+                    )
+        if self.default_preset_id and self.default_preset_id in self.presets:
+            return (
+                self.default_preset_id,
+                self._merge_preset(self.presets[self.default_preset_id]),
+            )
+        return ("default", self)
 
 
 class EmbeddingConfig(BaseModel):
@@ -4570,6 +4872,13 @@ HOT_RELOAD_STICKERS_FIELDS: frozenset[str] = frozenset(
         "prompt_nudge_probability",
     }
 )
+HOT_RELOAD_LLM_FIELDS: frozenset[str] = frozenset(
+    {
+        "presets",
+        "default_preset_id",
+        "session_preset_overrides",
+    }
+)
 HOT_RELOAD_FIELDS_BY_SECTION: dict[str, frozenset[str]] = {
     "napcat": HOT_RELOAD_NAPCAT_FIELDS,
     "access": HOT_RELOAD_ACCESS_FIELDS,
@@ -4580,6 +4889,7 @@ HOT_RELOAD_FIELDS_BY_SECTION: dict[str, frozenset[str]] = {
     "sleep": HOT_RELOAD_SLEEP_FIELDS,
     "director": HOT_RELOAD_DIRECTOR_FIELDS,
     "stickers": HOT_RELOAD_STICKERS_FIELDS,
+    "llm": HOT_RELOAD_LLM_FIELDS,
 }
 
 

@@ -14,6 +14,7 @@ export const VALID_WEBUI_PAGES = Object.freeze([
   "chats",
   "eval-replay",
   "personas",
+  "model-presets",
   "stickers",
   "diaries",
   "memories",
@@ -1194,6 +1195,7 @@ function initElements() {
     modeChats: document.getElementById("mode-chats"),
     modeEvalReplay: document.getElementById("mode-eval-replay"),
     modePersonas: document.getElementById("mode-personas"),
+    modeModelPresets: document.getElementById("mode-model-presets"),
     modeStickers: document.getElementById("mode-stickers"),
     modeDiaries: document.getElementById("mode-diaries"),
     modeMemories: document.getElementById("mode-memories"),
@@ -1220,6 +1222,7 @@ function initElements() {
     chatsView: document.getElementById("chats-view"),
     evalReplayView: document.getElementById("page-eval-replay"),
     personasView: document.getElementById("personas-view"),
+    modelPresetsView: document.getElementById("model-presets-view"),
     stickersView: document.getElementById("stickers-view"),
     diariesView: document.getElementById("diaries-view"),
     memoriesView: document.getElementById("memories-view"),
@@ -1233,6 +1236,7 @@ function initElements() {
     rawView: document.getElementById("raw-view"),
     overviewDryRunToggle: document.getElementById("overview-dry-run-toggle"),
     chatDryRunToggle: document.getElementById("chat-dry-run-toggle"),
+    chatModelPresetSelect: document.getElementById("chat-model-preset-select"),
     chatGroupDryRunToggle: document.getElementById("chat-group-dry-run-toggle"),
     chatPrivateDryRunHint: document.getElementById("chat-private-dry-run-hint"),
     btnOverviewRefresh: document.getElementById("btn-overview-refresh"),
@@ -3395,6 +3399,7 @@ function applyPageDom() {
     ["chats", els.modeChats, els.chatsView],
     ["eval-replay", els.modeEvalReplay, els.evalReplayView],
     ["personas", els.modePersonas, els.personasView],
+    ["model-presets", els.modeModelPresets, els.modelPresetsView],
     ["stickers", els.modeStickers, els.stickersView],
     ["diaries", els.modeDiaries, els.diariesView],
     ["memories", els.modeMemories, els.memoriesView],
@@ -3542,6 +3547,14 @@ async function loadPageData(
     } else if (!state.dryRunLoaded) {
       void loadDryRunStatus();
     }
+    if (
+      typeof modelPresetsState !== "undefined" &&
+      !modelPresetsState.loaded &&
+      !state.chatReplayRunId &&
+      typeof loadModelPresets === "function"
+    ) {
+      void loadModelPresets({ silent: true });
+    }
     const sessionsOk = await loadChatSessions({
       keepSelection: true,
       prefetchedRes: prefetchedChatsRes,
@@ -3558,6 +3571,9 @@ async function loadPageData(
   }
   if (page === "personas") {
     return loadPersonas();
+  }
+  if (page === "model-presets") {
+    return loadModelPresets();
   }
   if (page === "stickers") {
     return loadStickers({ prefetchedRes });
@@ -12063,6 +12079,7 @@ function renderActiveChatHeader() {
     if (els.chatActiveKey) els.chatActiveKey.textContent = "";
     if (els.chatActiveBadges) els.chatActiveBadges.textContent = "";
     renderGroupDryRunToggle();
+    syncChatModelPresetSelect();
     return;
   }
   const isGrp = sess.chat_type === "group";
@@ -12105,6 +12122,7 @@ function renderActiveChatHeader() {
     }
   }
   renderGroupDryRunToggle();
+  syncChatModelPresetSelect();
 }
 
 const CHAT_AUTO_REFRESH_STORAGE_KEY = "spectra.chatAutoRefresh";
@@ -15548,16 +15566,18 @@ function renderChatTraceDrawer(summary, payloadRecord, loading = false) {
         }
         const hitStr =
           typeof hitRate === "number" ? `${(hitRate * 100).toFixed(1)}%` : "—";
-        body.appendChild(
-          createTraceKvGrid([
-            ["model", llm.model ?? sum.llm_model],
-            ["effort", llm.effort ?? sum.effort],
-            ["steps", llm.steps ?? sum.steps],
-            ["llm_latency_ms", formatLatencyShort(llm.llm_latency_ms ?? sum.llm_latency_ms)],
-            ["未命中输入 / 缓存命中", `${inOther ?? "—"} / ${inCached ?? "—"}`],
-            ["缓存命中率 / 输出", `${hitStr} / ${outTok ?? "—"}`],
-          ])
-        );
+        const presetId =
+          llm.model_preset_id || payload?.delivery?.model_preset_id || "";
+        const kvRows = [
+          ["model", llm.model ?? sum.llm_model],
+          ...(presetId ? [["model_preset", presetId]] : []),
+          ["effort", llm.effort ?? sum.effort],
+          ["steps", llm.steps ?? sum.steps],
+          ["llm_latency_ms", formatLatencyShort(llm.llm_latency_ms ?? sum.llm_latency_ms)],
+          ["未命中输入 / 缓存命中", `${inOther ?? "—"} / ${inCached ?? "—"}`],
+          ["缓存命中率 / 输出", `${hitStr} / ${outTok ?? "—"}`],
+        ];
+        body.appendChild(createTraceKvGrid(kvRows));
 
         const toolSteps = Array.isArray(llm.tool_steps) ? llm.tool_steps : [];
         if (toolSteps.length > 0) {
@@ -16856,6 +16876,12 @@ function bindEvents() {
   if (els.modePersonas) {
     els.modePersonas.addEventListener("click", () => switchPage("personas"));
   }
+  if (els.modeModelPresets) {
+    els.modeModelPresets.addEventListener("click", () =>
+      switchPage("model-presets")
+    );
+    bindModelPresetsEvents();
+  }
   if (els.modeStickers) {
     els.modeStickers.addEventListener("click", () => switchPage("stickers"));
   }
@@ -17897,6 +17923,11 @@ function bindEvents() {
       closePersonaModal();
       return;
     }
+    if (ev.key === "Escape" && modelPresetsState.modalOpen) {
+      ev.preventDefault();
+      closeModelPresetModal();
+      return;
+    }
     if (ev.key === "Escape" && state.charKbModal) {
       ev.preventDefault();
       closeCharKbModal();
@@ -18509,6 +18540,9 @@ function syncChatReplayBannerDom() {
   const policyBtn = document.getElementById("btn-session-policy-modal");
   if (policyBtn) {
     policyBtn.classList.toggle("hidden", isReplay);
+  }
+  if (els.chatModelPresetSelect && isReplay) {
+    els.chatModelPresetSelect.classList.add("hidden");
   }
   if (els.chatPrivateDryRunHint && isReplay) {
     els.chatPrivateDryRunHint.classList.add("hidden");
@@ -19930,6 +19964,772 @@ function bindSessionPolicyEvents() {
       if (!f || f === sessionPolicyState.filter) return;
       sessionPolicyState.filter = f;
       renderSessionPolicyModal();
+    });
+  }
+}
+
+// === PR #116: Model Presets Management & Chatroom Switcher ===
+const modelPresetsState = {
+  loaded: false,
+  loading: false,
+  builtinDefault: null,
+  presets: [],
+  defaultPresetId: "",
+  sessionPresetOverrides: {},
+  availableSessions: [],
+  testResults: new Map(),
+  testingIds: new Set(),
+  modalOpen: false,
+  editingId: "",
+  eventsBound: false,
+};
+
+function _getMpEls() {
+  if (typeof document === "undefined") return {};
+  return {
+    grid: document.getElementById("model-presets-grid"),
+    btnNew: document.getElementById("btn-model-preset-new"),
+    btnRefresh: document.getElementById("btn-model-presets-refresh"),
+    bindingForm: document.getElementById("mp-binding-form"),
+    bindingScope: document.getElementById("mp-binding-scope"),
+    bindingTargetId: document.getElementById("mp-binding-target-id"),
+    bindingPresetSelect: document.getElementById("mp-binding-preset-select"),
+    sessionsList: document.getElementById("mp-sessions-list"),
+    modal: document.getElementById("model-preset-modal"),
+    modalTitle: document.getElementById("model-preset-modal-title"),
+    form: document.getElementById("model-preset-form"),
+    fieldId: document.getElementById("mp-field-id"),
+    fieldName: document.getElementById("mp-field-name"),
+    fieldModel: document.getElementById("mp-field-model"),
+    fieldFallback: document.getElementById("mp-field-fallback-model"),
+    fieldBaseUrl: document.getElementById("mp-field-base-url"),
+    fieldApiKey: document.getElementById("mp-field-api-key"),
+    fieldDefaultEffort: document.getElementById("mp-field-default-effort"),
+    fieldHighEffort: document.getElementById("mp-field-high-effort"),
+    fieldTemperature: document.getElementById("mp-field-temperature"),
+    fieldMaxTokens: document.getElementById("mp-field-max-tokens"),
+    fieldTimeoutSec: document.getElementById("mp-field-timeout-sec"),
+    modalError: document.getElementById("model-preset-modal-error"),
+    modalCancel: document.getElementById("model-preset-modal-cancel"),
+    modalSave: document.getElementById("model-preset-modal-save"),
+  };
+}
+
+export function buildModelPresetSelectOptions(
+  presets,
+  defaultPresetId = "",
+  { includeFollowDefault = true, followPrefix = "跟随主 Agent 默认" } = {}
+) {
+  const list = Array.isArray(presets) ? presets : [];
+  const defId = String(defaultPresetId || "").trim();
+  const defPreset = defId ? list.find((p) => p && p.id === defId) : null;
+  const defLabel = defPreset
+    ? `${defPreset.name || defPreset.id} (${defPreset.effective_model || defPreset.model || ""})`
+    : "全局默认";
+  const opts = [];
+  if (includeFollowDefault) {
+    opts.push({ value: "", label: `${followPrefix}（${defLabel}）` });
+  }
+  for (const p of list) {
+    if (!p || !p.id) continue;
+    const title = p.name ? `${p.name} (${p.id})` : p.id;
+    const mdl = p.effective_model || p.model || "";
+    opts.push({
+      value: String(p.id),
+      label: mdl ? `${title} · ${mdl}` : title,
+    });
+  }
+  return opts;
+}
+
+export function formatModelPresetMetaRows(preset, { isBuiltin = false } = {}) {
+  if (!preset) return [];
+  const rows = [];
+  if (isBuiltin) {
+    rows.push(["主对话模型", preset.model || "—"]);
+    if (preset.fallback_model) {
+      rows.push(["备用降级", preset.fallback_model]);
+    }
+    rows.push(["接口地址", preset.base_url || "—"]);
+    rows.push(["API 密钥", preset.has_api_key ? "已配置（全局）" : "未配置"]);
+    rows.push([
+      "推理强度",
+      `常规: ${preset.default_effort || "不传"} / 深度: ${preset.high_effort || "不传"}`,
+    ]);
+    rows.push(["超时", `${preset.timeout_sec ?? 60}s`]);
+    return rows;
+  }
+  const effModel = preset.effective_model || preset.model || "—";
+  rows.push([
+    "主对话模型",
+    preset.inherits_model ? `${effModel}（继承全局）` : effModel,
+  ]);
+  if (preset.fallback_model) {
+    rows.push(["备用降级", preset.fallback_model]);
+  }
+  rows.push([
+    "接口地址",
+    preset.inherits_base_url
+      ? `继承全局（${preset.effective_base_url || "—"}）`
+      : preset.base_url || "—",
+  ]);
+  rows.push([
+    "API 密钥",
+    preset.inherits_api_key
+      ? preset.effective_has_api_key
+        ? "继承全局密钥"
+        : "继承全局（未配置）"
+      : "独立密钥（已配置）",
+  ]);
+  rows.push([
+    "推理强度",
+    `常规: ${preset.default_effort || "不传"} / 深度: ${preset.effective_high_effort || preset.high_effort || "不传"}`,
+  ]);
+  const extras = [];
+  if (preset.temperature != null) extras.push(`T=${preset.temperature}`);
+  if (preset.max_tokens != null) extras.push(`max=${preset.max_tokens}`);
+  if (preset.timeout_sec != null) extras.push(`${preset.timeout_sec}s`);
+  if (extras.length > 0) {
+    rows.push(["采样/限制", extras.join(" · ")]);
+  }
+  return rows;
+}
+
+function _populateSelectElement(selectEl, options, selectedValue) {
+  if (!selectEl) return;
+  selectEl.textContent = "";
+  for (const opt of options) {
+    const o = document.createElement("option");
+    o.value = opt.value;
+    o.textContent = opt.label;
+    selectEl.appendChild(o);
+  }
+  selectEl.value = selectedValue || "";
+}
+
+export function syncChatModelPresetSelect() {
+  const selectEl = els.chatModelPresetSelect;
+  if (!selectEl) return;
+  const isReplay = Boolean(state.chatReplayRunId);
+  const sess = state.chatActiveSession;
+  if (isReplay || !sess || !sess.session_key || !modelPresetsState.loaded) {
+    selectEl.classList.add("hidden");
+    return;
+  }
+  const opts = buildModelPresetSelectOptions(
+    modelPresetsState.presets,
+    modelPresetsState.defaultPresetId,
+    { includeFollowDefault: true, followPrefix: "模型：跟随默认" }
+  );
+  const currentOverride =
+    modelPresetsState.sessionPresetOverrides[sess.session_key] || "";
+  _populateSelectElement(selectEl, opts, currentOverride);
+  selectEl.classList.remove("hidden");
+}
+
+function _setModelPresetModalError(msg) {
+  const mpEls = _getMpEls();
+  if (!mpEls.modalError) return;
+  if (msg) {
+    mpEls.modalError.textContent = msg;
+    mpEls.modalError.classList.remove("hidden");
+  } else {
+    mpEls.modalError.textContent = "";
+    mpEls.modalError.classList.add("hidden");
+  }
+}
+
+export function openModelPresetModal(preset = null) {
+  const mpEls = _getMpEls();
+  if (!mpEls.modal) return;
+  const isEdit = Boolean(preset && preset.id);
+  modelPresetsState.modalOpen = true;
+  modelPresetsState.editingId = isEdit ? String(preset.id) : "";
+  if (mpEls.modalTitle) {
+    mpEls.modalTitle.textContent = isEdit
+      ? `编辑模型预设 · ${preset.id}`
+      : "新建模型预设";
+  }
+  if (mpEls.fieldId) {
+    mpEls.fieldId.value = isEdit ? String(preset.id) : "";
+    mpEls.fieldId.readOnly = isEdit;
+    mpEls.fieldId.disabled = isEdit;
+  }
+  if (mpEls.fieldName) mpEls.fieldName.value = isEdit ? String(preset.name || "") : "";
+  if (mpEls.fieldModel) mpEls.fieldModel.value = isEdit ? String(preset.model || "") : "";
+  if (mpEls.fieldFallback)
+    mpEls.fieldFallback.value = isEdit ? String(preset.fallback_model || "") : "";
+  if (mpEls.fieldBaseUrl)
+    mpEls.fieldBaseUrl.value = isEdit ? String(preset.base_url || "") : "";
+  if (mpEls.fieldApiKey)
+    mpEls.fieldApiKey.value = isEdit ? String(preset.api_key || "") : "";
+  if (mpEls.fieldDefaultEffort)
+    mpEls.fieldDefaultEffort.value = isEdit
+      ? String(preset.default_effort || "")
+      : "";
+  if (mpEls.fieldHighEffort)
+    mpEls.fieldHighEffort.value = isEdit ? String(preset.high_effort || "") : "";
+  if (mpEls.fieldTemperature)
+    mpEls.fieldTemperature.value =
+      isEdit && preset.temperature != null ? String(preset.temperature) : "";
+  if (mpEls.fieldMaxTokens)
+    mpEls.fieldMaxTokens.value =
+      isEdit && preset.max_tokens != null ? String(preset.max_tokens) : "";
+  if (mpEls.fieldTimeoutSec)
+    mpEls.fieldTimeoutSec.value =
+      isEdit && preset.timeout_sec != null ? String(preset.timeout_sec) : "";
+  _setModelPresetModalError("");
+  mpEls.modal.classList.remove("hidden");
+  if (!isEdit && mpEls.fieldId) {
+    mpEls.fieldId.focus();
+  } else if (mpEls.fieldName) {
+    mpEls.fieldName.focus();
+  }
+}
+
+export function closeModelPresetModal() {
+  const mpEls = _getMpEls();
+  modelPresetsState.modalOpen = false;
+  modelPresetsState.editingId = "";
+  _setModelPresetModalError("");
+  if (mpEls.modal) {
+    mpEls.modal.classList.add("hidden");
+  }
+}
+
+async function setDefaultModelPreset(presetId) {
+  try {
+    const res = await apiFetch("/api/model-presets/default", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ preset_id: presetId || "" }),
+    });
+    if (res.status === 401) {
+      openAuthModal();
+      return false;
+    }
+    const data = res.data || {};
+    if (!res.ok) {
+      showToast(data.detail || "设置默认模型预设失败", "danger");
+      return false;
+    }
+    modelPresetsState.defaultPresetId = String(data.default_preset_id || "");
+    renderModelPresetsPage();
+    syncChatModelPresetSelect();
+    showToast(
+      modelPresetsState.defaultPresetId
+        ? `主 Agent 默认模型已切换为「${modelPresetsState.defaultPresetId}」（热生效）`
+        : "主 Agent 默认模型已恢复为全局默认（热生效）",
+      "success"
+    );
+    return true;
+  } catch (err) {
+    showToast(`设置默认模型失败：${err.message || err}`, "danger");
+    return false;
+  }
+}
+
+async function setSessionModelPresetBinding(sessionKey, presetId) {
+  try {
+    const res = await apiFetch("/api/model-presets/binding", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        session_key: sessionKey,
+        preset_id: presetId || "",
+      }),
+    });
+    if (res.status === 401) {
+      openAuthModal();
+      renderModelPresetsPage();
+      syncChatModelPresetSelect();
+      return false;
+    }
+    const data = res.data || {};
+    if (!res.ok) {
+      showToast(data.detail || "更新会话模型绑定失败", "danger");
+      renderModelPresetsPage();
+      syncChatModelPresetSelect();
+      return false;
+    }
+    modelPresetsState.sessionPresetOverrides = {
+      ...(data.session_preset_overrides || {}),
+    };
+    const existing = modelPresetsState.availableSessions.find(
+      (s) => s.session_key === data.session_key
+    );
+    if (existing) {
+      existing.preset_id = String(data.preset_id || "");
+    } else if (data.session_key && data.preset_id) {
+      const [prefix, target] = String(data.session_key).split(":", 2);
+      modelPresetsState.availableSessions.push({
+        session_key: data.session_key,
+        chat_type: prefix === "group" ? "group" : "private",
+        group_id: prefix === "group" ? target : null,
+        user_id: prefix === "private" ? target : null,
+        display_name: prefix === "group" ? `群 ${target}` : target,
+        preset_id: String(data.preset_id || ""),
+      });
+    }
+    for (const p of modelPresetsState.presets) {
+      const bound = Object.entries(modelPresetsState.sessionPresetOverrides)
+        .filter(([, pid]) => pid === p.id)
+        .map(([sk]) => sk);
+      p.bound_sessions = bound;
+      p.bound_count = bound.length;
+    }
+    renderModelPresetsPage();
+    syncChatModelPresetSelect();
+    showToast(
+      data.preset_id
+        ? `已将 ${data.session_key} 绑定到模型预设「${data.preset_id}」（热生效）`
+        : `已恢复 ${data.session_key} 跟随主 Agent 默认模型`,
+      "success"
+    );
+    return true;
+  } catch (err) {
+    showToast(`更新绑定失败：${err.message || err}`, "danger");
+    renderModelPresetsPage();
+    syncChatModelPresetSelect();
+    return false;
+  }
+}
+
+async function testModelPresetConnection(presetId) {
+  const key = presetId || "default";
+  if (modelPresetsState.testingIds.has(key)) return;
+  modelPresetsState.testingIds.add(key);
+  modelPresetsState.testResults.set(key, {
+    pending: true,
+    text: "正在发送连通性测试请求...",
+  });
+  renderModelPresetsPage();
+  try {
+    const res = await apiFetch(
+      `/api/model-presets/${encodeURIComponent(key)}/test`,
+      { method: "POST" }
+    );
+    if (res.status === 401) {
+      openAuthModal();
+      return;
+    }
+    const data = res.data || {};
+    if (res.ok && data.ok) {
+      modelPresetsState.testResults.set(key, {
+        ok: true,
+        text: `连通成功 · ${data.model || ""} · ${data.latency_ms ?? 0}ms${data.reply_preview ? ` · 「${data.reply_preview}」` : ""}`,
+      });
+    } else {
+      modelPresetsState.testResults.set(key, {
+        ok: false,
+        text: `连通失败 · ${data.latency_ms ?? 0}ms · ${data.error || data.detail || "未知错误"}`,
+      });
+    }
+  } catch (err) {
+    modelPresetsState.testResults.set(key, {
+      ok: false,
+      text: `请求失败：${err.message || err}`,
+    });
+  } finally {
+    modelPresetsState.testingIds.delete(key);
+    renderModelPresetsPage();
+  }
+}
+
+async function deleteModelPreset(presetId) {
+  if (!presetId || presetId === "default") return;
+  if (
+    typeof window !== "undefined" &&
+    typeof window.confirm === "function" &&
+    !window.confirm(
+      `确定删除模型预设「${presetId}」吗？引用它的默认设置或会话绑定将自动清理。`
+    )
+  ) {
+    return;
+  }
+  try {
+    const res = await apiFetch(
+      `/api/model-presets/${encodeURIComponent(presetId)}`,
+      { method: "DELETE" }
+    );
+    if (res.status === 401) {
+      openAuthModal();
+      return;
+    }
+    const data = res.data || {};
+    if (!res.ok) {
+      showToast(data.detail || "删除模型预设失败", "danger");
+      return;
+    }
+    modelPresetsState.testResults.delete(presetId);
+    await loadModelPresets();
+    showToast(`已删除模型预设「${presetId}」（热生效）`, "success");
+  } catch (err) {
+    showToast(`删除失败：${err.message || err}`, "danger");
+  }
+}
+
+function _buildModelPresetCard(preset, { isBuiltin = false } = {}) {
+  const card = document.createElement("article");
+  const isDefault = isBuiltin
+    ? !modelPresetsState.defaultPresetId
+    : modelPresetsState.defaultPresetId === preset.id;
+  card.className = `mp-card${isDefault ? " is-default" : ""}`;
+  card.dataset.presetId = preset.id;
+
+  const head = document.createElement("div");
+  head.className = "mp-card-head";
+  const titleWrap = document.createElement("div");
+  titleWrap.className = "mp-card-title-wrap";
+  const title = document.createElement("h3");
+  title.className = "mp-card-title";
+  title.textContent = preset.name || preset.id;
+  const idEl = document.createElement("span");
+  idEl.className = "mp-card-id mono";
+  idEl.textContent = isBuiltin ? "default（只读）" : preset.id;
+  titleWrap.append(title, idEl);
+
+  const badges = document.createElement("div");
+  badges.className = "mp-card-badges";
+  if (isBuiltin) {
+    const b = document.createElement("span");
+    b.className = "mp-badge mp-badge-builtin";
+    b.textContent = "内置全局";
+    badges.appendChild(b);
+  }
+  if (isDefault) {
+    const b = document.createElement("span");
+    b.className = "mp-badge mp-badge-primary";
+    b.textContent = "当前主 Agent 默认";
+    badges.appendChild(b);
+  }
+  if (!isBuiltin && Number(preset.bound_count || 0) > 0) {
+    const b = document.createElement("span");
+    b.className = "mp-badge";
+    b.textContent = `已绑定 ${preset.bound_count} 个会话`;
+    badges.appendChild(b);
+  }
+  head.append(titleWrap, badges);
+  card.appendChild(head);
+
+  const metaGrid = document.createElement("div");
+  metaGrid.className = "mp-meta-grid";
+  for (const [k, v] of formatModelPresetMetaRows(preset, { isBuiltin })) {
+    const kEl = document.createElement("span");
+    kEl.className = "mp-meta-key";
+    kEl.textContent = k;
+    const vEl = document.createElement("span");
+    vEl.className = "mp-meta-val mono";
+    vEl.textContent = String(v ?? "—");
+    metaGrid.append(kEl, vEl);
+  }
+  card.appendChild(metaGrid);
+
+  const testKey = isBuiltin ? "default" : preset.id;
+  const testRes = modelPresetsState.testResults.get(testKey);
+  if (testRes) {
+    const box = document.createElement("div");
+    box.className = `mp-test-result${testRes.pending ? "" : testRes.ok ? " is-ok" : " is-err"}`;
+    box.textContent = testRes.text;
+    card.appendChild(box);
+  }
+
+  const actions = document.createElement("div");
+  actions.className = "mp-card-actions";
+
+  const btnDef = document.createElement("button");
+  btnDef.type = "button";
+  btnDef.className = "btn btn-secondary btn-sm";
+  btnDef.textContent = isDefault ? "已为主 Agent 默认" : "设为主 Agent 默认";
+  btnDef.disabled = isDefault;
+  btnDef.addEventListener("click", () => {
+    void setDefaultModelPreset(isBuiltin ? "" : preset.id);
+  });
+  actions.appendChild(btnDef);
+
+  const btnTest = document.createElement("button");
+  btnTest.type = "button";
+  btnTest.className = "btn btn-secondary btn-sm";
+  btnTest.textContent = modelPresetsState.testingIds.has(testKey)
+    ? "测试中..."
+    : "测试连通";
+  btnTest.disabled = modelPresetsState.testingIds.has(testKey);
+  btnTest.addEventListener("click", () => {
+    void testModelPresetConnection(testKey);
+  });
+  actions.appendChild(btnTest);
+
+  if (!isBuiltin) {
+    const btnEdit = document.createElement("button");
+    btnEdit.type = "button";
+    btnEdit.className = "btn btn-secondary btn-sm";
+    btnEdit.textContent = "编辑";
+    btnEdit.addEventListener("click", () => openModelPresetModal(preset));
+    actions.appendChild(btnEdit);
+
+    const btnDel = document.createElement("button");
+    btnDel.type = "button";
+    btnDel.className = "btn btn-danger btn-sm";
+    btnDel.textContent = "删除";
+    btnDel.addEventListener("click", () => {
+      void deleteModelPreset(preset.id);
+    });
+    actions.appendChild(btnDel);
+  }
+
+  card.appendChild(actions);
+  return card;
+}
+
+export function renderModelPresetsPage() {
+  const mpEls = _getMpEls();
+  if (mpEls.grid) {
+    mpEls.grid.textContent = "";
+    if (!modelPresetsState.loaded && modelPresetsState.loading) {
+      const loading = document.createElement("div");
+      loading.className = "loading-state";
+      loading.textContent = "正在加载模型预设...";
+      mpEls.grid.appendChild(loading);
+    } else {
+      if (modelPresetsState.builtinDefault) {
+        mpEls.grid.appendChild(
+          _buildModelPresetCard(modelPresetsState.builtinDefault, {
+            isBuiltin: true,
+          })
+        );
+      }
+      for (const preset of modelPresetsState.presets) {
+        mpEls.grid.appendChild(
+          _buildModelPresetCard(preset, { isBuiltin: false })
+        );
+      }
+    }
+  }
+
+  const selectOpts = buildModelPresetSelectOptions(
+    modelPresetsState.presets,
+    modelPresetsState.defaultPresetId,
+    { includeFollowDefault: true }
+  );
+  if (mpEls.bindingPresetSelect) {
+    const prevVal = mpEls.bindingPresetSelect.value;
+    _populateSelectElement(mpEls.bindingPresetSelect, selectOpts, prevVal);
+  }
+
+  if (mpEls.sessionsList) {
+    mpEls.sessionsList.textContent = "";
+    const sessions = Array.isArray(modelPresetsState.availableSessions)
+      ? modelPresetsState.availableSessions
+      : [];
+    if (sessions.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "loading-state";
+      empty.textContent = "暂无历史群聊或私聊会话记录，可使用上方表单手动添加绑定。";
+      mpEls.sessionsList.appendChild(empty);
+    } else {
+      for (const sess of sessions) {
+        const row = document.createElement("div");
+        row.className = "mp-session-row";
+        row.dataset.sessionKey = sess.session_key;
+
+        const info = document.createElement("div");
+        info.className = "mp-session-info";
+        const avatar = document.createElement("img");
+        avatar.className = "mp-session-avatar";
+        avatar.alt = sess.display_name || sess.session_key;
+        const isGrp = sess.chat_type === "group";
+        if (typeof bindAvatarImgSrc === "function") {
+          bindAvatarImgSrc(
+            avatar,
+            isGrp ? "group" : "user",
+            isGrp ? sess.group_id : sess.user_id
+          );
+        }
+        const textWrap = document.createElement("div");
+        textWrap.className = "mp-session-text";
+        const nameEl = document.createElement("span");
+        nameEl.className = "mp-session-name";
+        nameEl.textContent = sess.display_name || sess.session_key;
+        const keyEl = document.createElement("span");
+        keyEl.className = "mp-session-key mono";
+        keyEl.textContent = sess.session_key;
+        textWrap.append(nameEl, keyEl);
+        info.append(avatar, textWrap);
+
+        const sel = document.createElement("select");
+        sel.className = "select-input mp-session-select";
+        sel.setAttribute(
+          "aria-label",
+          `为 ${sess.display_name || sess.session_key} 选择模型预设`
+        );
+        const curVal =
+          modelPresetsState.sessionPresetOverrides[sess.session_key] || "";
+        _populateSelectElement(sel, selectOpts, curVal);
+        sel.addEventListener("change", () => {
+          void setSessionModelPresetBinding(sess.session_key, sel.value);
+        });
+
+        row.append(info, sel);
+        mpEls.sessionsList.appendChild(row);
+      }
+    }
+  }
+}
+
+export async function loadModelPresets({ silent = false } = {}) {
+  modelPresetsState.loading = true;
+  if (!silent && !modelPresetsState.loaded) {
+    renderModelPresetsPage();
+  }
+  try {
+    const res = await apiFetch("/api/model-presets", { method: "GET" });
+    if (res.status === 401) {
+      if (!silent) openAuthModal();
+      return false;
+    }
+    const data = res.data || {};
+    if (!res.ok) {
+      if (!silent) showToast(data.detail || "加载模型预设失败", "danger");
+      return false;
+    }
+    modelPresetsState.builtinDefault = data.builtin_default || null;
+    modelPresetsState.presets = Array.isArray(data.presets) ? data.presets : [];
+    modelPresetsState.defaultPresetId = String(data.default_preset_id || "");
+    modelPresetsState.sessionPresetOverrides = {
+      ...(data.session_preset_overrides || {}),
+    };
+    modelPresetsState.availableSessions = Array.isArray(data.available_sessions)
+      ? data.available_sessions
+      : [];
+    modelPresetsState.loaded = true;
+    renderModelPresetsPage();
+    syncChatModelPresetSelect();
+    return true;
+  } catch (err) {
+    if (!silent) {
+      showToast(`加载模型预设失败：${err.message || err}`, "danger");
+    }
+    return false;
+  } finally {
+    modelPresetsState.loading = false;
+  }
+}
+
+async function handleModelPresetFormSubmit(ev) {
+  ev.preventDefault();
+  const mpEls = _getMpEls();
+  const isEdit = Boolean(modelPresetsState.editingId);
+  const id = isEdit
+    ? modelPresetsState.editingId
+    : String(mpEls.fieldId?.value || "").trim();
+  if (!id) {
+    _setModelPresetModalError("请填写预设 ID（仅支持字母、数字、下划线或连字符）。");
+    return;
+  }
+  const parseOptNum = (el) => {
+    const raw = String(el?.value ?? "").trim();
+    return raw === "" ? null : Number(raw);
+  };
+  const body = {
+    id,
+    name: String(mpEls.fieldName?.value || "").trim(),
+    model: String(mpEls.fieldModel?.value || "").trim(),
+    fallback_model: String(mpEls.fieldFallback?.value || "").trim(),
+    base_url: String(mpEls.fieldBaseUrl?.value || "").trim(),
+    api_key: String(mpEls.fieldApiKey?.value || ""),
+    default_effort: String(mpEls.fieldDefaultEffort?.value || "").trim(),
+    high_effort: String(mpEls.fieldHighEffort?.value || "").trim(),
+    temperature: parseOptNum(mpEls.fieldTemperature),
+    max_tokens: parseOptNum(mpEls.fieldMaxTokens),
+    timeout_sec: parseOptNum(mpEls.fieldTimeoutSec),
+  };
+
+  if (mpEls.modalSave) mpEls.modalSave.disabled = true;
+  _setModelPresetModalError("");
+  try {
+    const url = isEdit
+      ? `/api/model-presets/${encodeURIComponent(id)}`
+      : "/api/model-presets";
+    const res = await apiFetch(url, {
+      method: isEdit ? "PUT" : "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    if (res.status === 401) {
+      openAuthModal();
+      return;
+    }
+    const data = res.data || {};
+    if (!res.ok) {
+      _setModelPresetModalError(data.detail || "保存模型预设失败");
+      return;
+    }
+    closeModelPresetModal();
+    await loadModelPresets();
+    showToast(
+      isEdit
+        ? `已更新模型预设「${id}」（热生效）`
+        : `已新建模型预设「${id}」（热生效）`,
+      "success"
+    );
+  } catch (err) {
+    _setModelPresetModalError(`保存失败：${err.message || err}`);
+  } finally {
+    if (mpEls.modalSave) mpEls.modalSave.disabled = false;
+  }
+}
+
+function bindModelPresetsEvents() {
+  if (modelPresetsState.eventsBound) return;
+  modelPresetsState.eventsBound = true;
+  const mpEls = _getMpEls();
+  if (mpEls.btnNew) {
+    mpEls.btnNew.addEventListener("click", () => openModelPresetModal(null));
+  }
+  if (mpEls.btnRefresh) {
+    mpEls.btnRefresh.addEventListener("click", () => {
+      void loadModelPresets();
+    });
+  }
+  if (mpEls.modalCancel) {
+    mpEls.modalCancel.addEventListener("click", () => closeModelPresetModal());
+  }
+  if (mpEls.modal) {
+    mpEls.modal.addEventListener("click", (ev) => {
+      if (ev.target === mpEls.modal) {
+        closeModelPresetModal();
+      }
+    });
+  }
+  if (mpEls.form) {
+    mpEls.form.addEventListener("submit", (ev) => {
+      void handleModelPresetFormSubmit(ev);
+    });
+  }
+  if (mpEls.bindingForm) {
+    mpEls.bindingForm.addEventListener("submit", (ev) => {
+      ev.preventDefault();
+      const scope = String(mpEls.bindingScope?.value || "group").trim();
+      const target = String(mpEls.bindingTargetId?.value || "").trim();
+      if (!target) {
+        showToast("请输入目标群号或 QQ 号", "danger");
+        return;
+      }
+      const presetId = String(mpEls.bindingPresetSelect?.value || "").trim();
+      void setSessionModelPresetBinding(`${scope}:${target}`, presetId).then(
+        (ok) => {
+          if (ok && mpEls.bindingTargetId) {
+            mpEls.bindingTargetId.value = "";
+          }
+        }
+      );
+    });
+  }
+  if (els.chatModelPresetSelect) {
+    els.chatModelPresetSelect.addEventListener("change", () => {
+      const sk = state.chatActiveSessionKey;
+      if (!sk || state.chatReplayRunId) return;
+      void setSessionModelPresetBinding(sk, els.chatModelPresetSelect.value);
     });
   }
 }

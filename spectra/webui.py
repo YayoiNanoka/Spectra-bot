@@ -16,6 +16,7 @@ import re
 import shutil
 import socket
 import sqlite3
+import time
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
@@ -46,10 +47,13 @@ from spectra.character_kb import (
 from spectra.config import (
     HOT_RELOAD_FIELDS_BY_SECTION,
     AppConfig,
+    ModelPresetConfig,
     WebUIConfig,
     config_change_requires_restart,
     load_config,
     normalize_dry_run_session_key,
+    normalize_preset_id,
+    normalize_preset_session_key,
     save_config,
 )
 from spectra.db import Database, build_readonly_sqlite_uri
@@ -62,6 +66,7 @@ from spectra.diary import (
 )
 from spectra.embedding import EmbeddingClient
 from spectra.kb import VALID_BASES, KnowledgeBase
+from spectra.llm import LLMClient
 from spectra.log_system import RingBufferLogHandler, read_log_file_tail, redact_secrets
 from spectra.memory import MemoryStore
 from spectra.messages import MessageStore
@@ -3798,6 +3803,622 @@ def create_webui_app(
             ),
             200,
         )
+
+    def _serialize_builtin_model_preset(cfg: AppConfig) -> dict[str, Any]:
+        llm_cfg = cfg.llm
+        return {
+            "id": "default",
+            "name": "全局默认（llm 配置）",
+            "base_url": llm_cfg.base_url,
+            "has_api_key": bool(llm_cfg.api_key.strip()),
+            "model": llm_cfg.model,
+            "fallback_model": llm_cfg.fallback_model,
+            "default_effort": llm_cfg.default_effort,
+            "high_effort": llm_cfg.high_effort,
+            "temperature": llm_cfg.default_temperature,
+            "max_tokens": llm_cfg.default_max_tokens,
+            "timeout_sec": llm_cfg.timeout_sec,
+        }
+
+    def _serialize_model_preset(
+        cfg: AppConfig,
+        preset_id: str,
+        preset: ModelPresetConfig,
+    ) -> dict[str, Any]:
+        _, resolved = cfg.llm.resolve_preset_by_id(preset_id)
+        bound_sessions = sorted(
+            sk
+            for sk, pid in cfg.llm.session_preset_overrides.items()
+            if pid == preset_id
+        )
+        has_own_key = bool(preset.api_key.strip())
+        has_own_url = bool(preset.base_url.strip())
+        has_own_model = bool(preset.model.strip())
+        return {
+            "id": preset_id,
+            "name": preset.name,
+            "base_url": preset.base_url,
+            "effective_base_url": resolved.base_url,
+            "inherits_base_url": not has_own_url,
+            "api_key": SECRET_MASK if has_own_key else "",
+            "has_api_key": has_own_key,
+            "inherits_api_key": not has_own_key,
+            "effective_has_api_key": bool(resolved.api_key.strip()),
+            "model": preset.model,
+            "effective_model": resolved.model,
+            "inherits_model": not has_own_model,
+            "fallback_model": preset.fallback_model,
+            "default_effort": preset.default_effort,
+            "high_effort": preset.high_effort,
+            "effective_high_effort": resolved.high_effort,
+            "temperature": preset.temperature,
+            "max_tokens": preset.max_tokens,
+            "timeout_sec": preset.timeout_sec,
+            "effective_timeout_sec": resolved.timeout_sec,
+            "bound_sessions": bound_sessions,
+            "bound_count": len(bound_sessions),
+        }
+
+    def _coerce_preset_payload(
+        payload: dict[str, Any],
+        *,
+        existing_api_key: str = "",
+    ) -> dict[str, Any]:
+        raw_key = payload.get("api_key", "")
+        if raw_key is None:
+            resolved_key = ""
+        elif not isinstance(raw_key, str):
+            raise ValueError("api_key 必须为字符串。")
+        elif raw_key == SECRET_MASK:
+            resolved_key = existing_api_key
+        else:
+            resolved_key = raw_key
+
+        def _opt_num(key: str, kind: type[float] | type[int]) -> Any:
+            val = payload.get(key)
+            if val is None or val == "":
+                return None
+            if isinstance(val, bool):
+                raise ValueError(f"{key} 必须为数字。")
+            try:
+                return kind(val)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"{key} 数值格式无效。") from exc
+
+        return {
+            "name": str(payload.get("name") or ""),
+            "base_url": str(payload.get("base_url") or ""),
+            "api_key": resolved_key,
+            "model": str(payload.get("model") or ""),
+            "fallback_model": str(payload.get("fallback_model") or ""),
+            "default_effort": str(payload.get("default_effort") or ""),
+            "high_effort": str(payload.get("high_effort") or ""),
+            "temperature": _opt_num("temperature", float),
+            "max_tokens": _opt_num("max_tokens", int),
+            "timeout_sec": _opt_num("timeout_sec", float),
+        }
+
+    async def _load_config_strict_for_write() -> tuple[
+        AppConfig | None, tuple[Response, int] | None
+    ]:
+        try:
+            cfg = await asyncio.to_thread(load_config, resolved_config_path)
+            return cfg, None
+        except (ValidationError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            return None, _json_err(
+                422,
+                "Config Invalid",
+                f"当前 config.json 存在语法或校验错误，已拒绝写入以防数据丢失：{exc}",
+            )
+        except OSError as exc:
+            return None, _json_err(500, "Read Error", f"无法读取配置文件：{exc}")
+
+    async def _save_and_hot_reload_llm_config(cfg: AppConfig) -> tuple[bool, bool]:
+        nonlocal runtime_baseline_cfg
+        await asyncio.to_thread(save_config, cfg, resolved_config_path)
+        restart_required = (
+            False
+            if runtime_baseline_cfg is None
+            else config_change_requires_restart(runtime_baseline_cfg, cfg)
+        )
+        hot_reloaded = False
+        if on_config_saved is not None:
+            try:
+                await on_config_saved(cfg)
+            except Exception:
+                logger.warning(
+                    "Failed to hot-reload LLM presets configuration.",
+                    exc_info=True,
+                )
+                hot_reloaded = False
+                restart_required = True
+            else:
+                if runtime_baseline_cfg is not None:
+                    runtime_baseline_cfg = _apply_hot_fields_to_baseline(
+                        runtime_baseline_cfg, cfg
+                    )
+                hot_reloaded = not restart_required
+        return hot_reloaded, restart_required
+
+    async def _collect_model_preset_sessions(
+        cfg: AppConfig,
+    ) -> list[dict[str, Any]]:
+        sessions_by_key: dict[str, dict[str, Any]] = {}
+        bot_name = cfg.napcat.bot_name.strip() or "Spectra"
+        try:
+            msg_store = await _get_message_store()
+            raw_sessions = await msg_store.list_chat_sessions(
+                chat_type="all",
+                q="",
+                limit=200,
+            )
+        except Exception:
+            raw_sessions = []
+
+        for sess in raw_sessions:
+            skey = str(sess.get("session_key") or "").strip()
+            if not skey:
+                continue
+            is_grp = sess.get("chat_type") == "group"
+            gid = str(sess.get("group_id") or "").strip() if is_grp else ""
+            uid = str(sess.get("user_id") or "").strip() if not is_grp else ""
+            sessions_by_key[skey] = {
+                "session_key": skey,
+                "chat_type": "group" if is_grp else "private",
+                "group_id": gid or None,
+                "user_id": uid or None,
+                "last_sender_name": str(sess.get("last_sender_name") or "").strip(),
+            }
+
+        for skey in cfg.llm.session_preset_overrides:
+            if skey in sessions_by_key:
+                continue
+            prefix, target = skey.split(":", 1)
+            is_grp = prefix == "group"
+            sessions_by_key[skey] = {
+                "session_key": skey,
+                "chat_type": "group" if is_grp else "private",
+                "group_id": target if is_grp else None,
+                "user_id": target if not is_grp else None,
+                "last_sender_name": "",
+            }
+
+        ordered = list(sessions_by_key.values())
+
+        async def _resolve_label(item: dict[str, Any]) -> str:
+            is_grp = item["chat_type"] == "group"
+            tid = str(item.get("group_id" if is_grp else "user_id") or "")
+            fn = getattr(
+                adapter,
+                "get_group_name" if is_grp else "get_user_nickname",
+                None,
+            )
+            if adapter is not None and tid and callable(fn):
+                try:
+                    name = await asyncio.wait_for(fn(tid), timeout=1.0)
+                    if isinstance(name, str) and name.strip():
+                        return name.strip()
+                except Exception:
+                    pass
+            if is_grp:
+                return f"群 {tid}" if tid else item["session_key"]
+            last = str(item.get("last_sender_name") or "").strip()
+            return last if (last and last != bot_name) else (tid or item["session_key"])
+
+        labels = await asyncio.gather(*(_resolve_label(item) for item in ordered))
+        result: list[dict[str, Any]] = []
+        for item, display_name in zip(ordered, labels, strict=True):
+            skey = item["session_key"]
+            result.append(
+                {
+                    "session_key": skey,
+                    "chat_type": item["chat_type"],
+                    "group_id": item["group_id"],
+                    "user_id": item["user_id"],
+                    "display_name": display_name,
+                    "preset_id": cfg.llm.session_preset_overrides.get(skey, ""),
+                }
+            )
+        return result
+
+    @app.get("/api/model-presets")
+    async def _list_model_presets() -> Response | tuple[Response, int]:
+        denied = _check_auth()
+        if denied is not None:
+            return denied
+        cfg = await asyncio.to_thread(_load_standalone_app_config, resolved_config_path)
+        available_sessions = await _collect_model_preset_sessions(cfg)
+        presets = [
+            _serialize_model_preset(cfg, pid, preset)
+            for pid, preset in cfg.llm.presets.items()
+        ]
+        return (
+            jsonify(
+                {
+                    "builtin_default": _serialize_builtin_model_preset(cfg),
+                    "presets": presets,
+                    "default_preset_id": cfg.llm.default_preset_id,
+                    "session_preset_overrides": dict(cfg.llm.session_preset_overrides),
+                    "available_sessions": available_sessions,
+                }
+            ),
+            200,
+        )
+
+    @app.post("/api/model-presets")
+    async def _create_model_preset() -> Response | tuple[Response, int]:
+        csrf_denied = _check_same_origin()
+        if csrf_denied is not None:
+            return csrf_denied
+        denied = _check_auth()
+        if denied is not None:
+            return denied
+        payload, err_resp, err_status = await _parse_json_object()
+        if err_resp is not None or payload is None:
+            assert err_resp is not None
+            return err_resp, err_status
+
+        try:
+            preset_id = normalize_preset_id(str(payload.get("id") or ""))
+            preset_data = _coerce_preset_payload(payload, existing_api_key="")
+            preset_cfg = ModelPresetConfig.model_validate(preset_data)
+        except ValidationError as exc:
+            return (
+                jsonify(
+                    {
+                        "error": "Validation Error",
+                        "detail": exc.errors()[0].get("msg", str(exc)),
+                        "errors": _serialize_validation_errors(exc),
+                    }
+                ),
+                422,
+            )
+        except ValueError as exc:
+            return jsonify({"error": "Validation Error", "detail": str(exc)}), 422
+
+        async with write_lock:
+            cfg, load_err = await _load_config_strict_for_write()
+            if load_err is not None or cfg is None:
+                assert load_err is not None
+                return load_err
+            if preset_id in cfg.llm.presets:
+                return (
+                    jsonify(
+                        {
+                            "error": "Conflict",
+                            "detail": f"模型预设「{preset_id}」已存在。",
+                        }
+                    ),
+                    409,
+                )
+            cfg.llm.presets[preset_id] = preset_cfg
+            try:
+                hot_reloaded, restart_required = await _save_and_hot_reload_llm_config(
+                    cfg
+                )
+            except OSError as exc:
+                return _json_err(500, "Write Error", f"无法保存配置文件：{exc}")
+
+        return (
+            jsonify(
+                {
+                    "preset": _serialize_model_preset(cfg, preset_id, preset_cfg),
+                    "default_preset_id": cfg.llm.default_preset_id,
+                    "session_preset_overrides": dict(cfg.llm.session_preset_overrides),
+                    "hot_reloaded": hot_reloaded,
+                    "restart_required": restart_required,
+                }
+            ),
+            201,
+        )
+
+    @app.put("/api/model-presets/<preset_id>")
+    async def _update_model_preset(preset_id: str) -> Response | tuple[Response, int]:
+        csrf_denied = _check_same_origin()
+        if csrf_denied is not None:
+            return csrf_denied
+        denied = _check_auth()
+        if denied is not None:
+            return denied
+        payload, err_resp, err_status = await _parse_json_object()
+        if err_resp is not None or payload is None:
+            assert err_resp is not None
+            return err_resp, err_status
+
+        try:
+            pid = normalize_preset_id(preset_id)
+        except ValueError as exc:
+            return jsonify({"error": "Validation Error", "detail": str(exc)}), 422
+
+        async with write_lock:
+            cfg, load_err = await _load_config_strict_for_write()
+            if load_err is not None or cfg is None:
+                assert load_err is not None
+                return load_err
+            existing = cfg.llm.presets.get(pid)
+            if existing is None:
+                return _json_err(404, "Not Found", f"模型预设「{pid}」不存在。")
+            try:
+                preset_data = _coerce_preset_payload(
+                    payload, existing_api_key=existing.api_key
+                )
+                preset_cfg = ModelPresetConfig.model_validate(preset_data)
+            except ValidationError as exc:
+                return (
+                    jsonify(
+                        {
+                            "error": "Validation Error",
+                            "detail": exc.errors()[0].get("msg", str(exc)),
+                            "errors": _serialize_validation_errors(exc),
+                        }
+                    ),
+                    422,
+                )
+            except ValueError as exc:
+                return jsonify({"error": "Validation Error", "detail": str(exc)}), 422
+
+            cfg.llm.presets[pid] = preset_cfg
+            try:
+                hot_reloaded, restart_required = await _save_and_hot_reload_llm_config(
+                    cfg
+                )
+            except OSError as exc:
+                return _json_err(500, "Write Error", f"无法保存配置文件：{exc}")
+
+        return (
+            jsonify(
+                {
+                    "preset": _serialize_model_preset(cfg, pid, preset_cfg),
+                    "default_preset_id": cfg.llm.default_preset_id,
+                    "session_preset_overrides": dict(cfg.llm.session_preset_overrides),
+                    "hot_reloaded": hot_reloaded,
+                    "restart_required": restart_required,
+                }
+            ),
+            200,
+        )
+
+    @app.delete("/api/model-presets/<preset_id>")
+    async def _delete_model_preset(preset_id: str) -> Response | tuple[Response, int]:
+        csrf_denied = _check_same_origin()
+        if csrf_denied is not None:
+            return csrf_denied
+        denied = _check_auth()
+        if denied is not None:
+            return denied
+        if preset_id.strip().lower() == "default":
+            return _json_err(
+                400, "Bad Request", "系统内置全局默认（default）不可删除。"
+            )
+        try:
+            pid = normalize_preset_id(preset_id)
+        except ValueError as exc:
+            return jsonify({"error": "Validation Error", "detail": str(exc)}), 422
+
+        async with write_lock:
+            cfg, load_err = await _load_config_strict_for_write()
+            if load_err is not None or cfg is None:
+                assert load_err is not None
+                return load_err
+            if pid not in cfg.llm.presets:
+                return _json_err(404, "Not Found", f"模型预设「{pid}」不存在。")
+            del cfg.llm.presets[pid]
+            if cfg.llm.default_preset_id == pid:
+                cfg.llm.default_preset_id = ""
+            cleared_bindings = [
+                sk
+                for sk, target_pid in list(cfg.llm.session_preset_overrides.items())
+                if target_pid == pid
+            ]
+            for sk in cleared_bindings:
+                cfg.llm.session_preset_overrides.pop(sk, None)
+            try:
+                hot_reloaded, restart_required = await _save_and_hot_reload_llm_config(
+                    cfg
+                )
+            except OSError as exc:
+                return _json_err(500, "Write Error", f"无法保存配置文件：{exc}")
+
+        return (
+            jsonify(
+                {
+                    "deleted": True,
+                    "preset_id": pid,
+                    "default_preset_id": cfg.llm.default_preset_id,
+                    "session_preset_overrides": dict(cfg.llm.session_preset_overrides),
+                    "cleared_bindings": cleared_bindings,
+                    "hot_reloaded": hot_reloaded,
+                    "restart_required": restart_required,
+                }
+            ),
+            200,
+        )
+
+    @app.post("/api/model-presets/default")
+    async def _set_default_model_preset() -> Response | tuple[Response, int]:
+        csrf_denied = _check_same_origin()
+        if csrf_denied is not None:
+            return csrf_denied
+        denied = _check_auth()
+        if denied is not None:
+            return denied
+        payload, err_resp, err_status = await _parse_json_object()
+        if err_resp is not None or payload is None:
+            assert err_resp is not None
+            return err_resp, err_status
+
+        raw_pid = payload.get("preset_id", "")
+        if raw_pid is None:
+            raw_pid = ""
+        if not isinstance(raw_pid, str):
+            return _json_err(422, "Validation Error", "preset_id 必须为字符串。")
+        cleaned = raw_pid.strip()
+        target_pid = ""
+        if cleaned and cleaned.lower() != "default":
+            try:
+                target_pid = normalize_preset_id(cleaned)
+            except ValueError as exc:
+                return _json_err(422, "Validation Error", str(exc))
+
+        async with write_lock:
+            cfg, load_err = await _load_config_strict_for_write()
+            if load_err is not None or cfg is None:
+                assert load_err is not None
+                return load_err
+            if target_pid and target_pid not in cfg.llm.presets:
+                return _json_err(404, "Not Found", f"模型预设「{target_pid}」不存在。")
+            cfg.llm.default_preset_id = target_pid
+            try:
+                hot_reloaded, restart_required = await _save_and_hot_reload_llm_config(
+                    cfg
+                )
+            except OSError as exc:
+                return _json_err(500, "Write Error", f"无法保存配置文件：{exc}")
+
+        return (
+            jsonify(
+                {
+                    "default_preset_id": cfg.llm.default_preset_id,
+                    "hot_reloaded": hot_reloaded,
+                    "restart_required": restart_required,
+                }
+            ),
+            200,
+        )
+
+    @app.post("/api/model-presets/binding")
+    async def _set_model_preset_binding() -> Response | tuple[Response, int]:
+        csrf_denied = _check_same_origin()
+        if csrf_denied is not None:
+            return csrf_denied
+        denied = _check_auth()
+        if denied is not None:
+            return denied
+        payload, err_resp, err_status = await _parse_json_object()
+        if err_resp is not None or payload is None:
+            assert err_resp is not None
+            return err_resp, err_status
+
+        try:
+            norm_sk = normalize_preset_session_key(payload.get("session_key"))  # type: ignore[arg-type]
+        except ValueError as exc:
+            return _json_err(422, "Validation Error", str(exc))
+
+        raw_pid = payload.get("preset_id", "")
+        if raw_pid is None:
+            raw_pid = ""
+        if not isinstance(raw_pid, str):
+            return _json_err(422, "Validation Error", "preset_id 必须为字符串。")
+        cleaned = raw_pid.strip()
+        target_pid = ""
+        if cleaned and cleaned.lower() != "default":
+            try:
+                target_pid = normalize_preset_id(cleaned)
+            except ValueError as exc:
+                return _json_err(422, "Validation Error", str(exc))
+
+        async with write_lock:
+            cfg, load_err = await _load_config_strict_for_write()
+            if load_err is not None or cfg is None:
+                assert load_err is not None
+                return load_err
+            if target_pid:
+                if target_pid not in cfg.llm.presets:
+                    return _json_err(
+                        404, "Not Found", f"模型预设「{target_pid}」不存在。"
+                    )
+                cfg.llm.session_preset_overrides[norm_sk] = target_pid
+            else:
+                cfg.llm.session_preset_overrides.pop(norm_sk, None)
+            try:
+                hot_reloaded, restart_required = await _save_and_hot_reload_llm_config(
+                    cfg
+                )
+            except OSError as exc:
+                return _json_err(500, "Write Error", f"无法保存配置文件：{exc}")
+
+        return (
+            jsonify(
+                {
+                    "session_key": norm_sk,
+                    "preset_id": cfg.llm.session_preset_overrides.get(norm_sk, ""),
+                    "session_preset_overrides": dict(cfg.llm.session_preset_overrides),
+                    "hot_reloaded": hot_reloaded,
+                    "restart_required": restart_required,
+                }
+            ),
+            200,
+        )
+
+    @app.post("/api/model-presets/<preset_id>/test")
+    async def _test_model_preset(preset_id: str) -> Response | tuple[Response, int]:
+        csrf_denied = _check_same_origin()
+        if csrf_denied is not None:
+            return csrf_denied
+        denied = _check_auth()
+        if denied is not None:
+            return denied
+
+        cfg = await asyncio.to_thread(_load_standalone_app_config, resolved_config_path)
+        try:
+            resolved_id, resolved_llm = cfg.llm.resolve_preset_by_id(preset_id)
+        except KeyError as exc:
+            return _json_err(404, "Not Found", str(exc))
+        except ValueError as exc:
+            return _json_err(422, "Validation Error", str(exc))
+
+        test_cfg = resolved_llm.model_copy(
+            update={
+                "max_retries": 1,
+                "timeout_sec": min(float(resolved_llm.timeout_sec), 25.0),
+            }
+        )
+        client = LLMClient(test_cfg)
+        started = time.monotonic()
+        try:
+            resp = await client.complete(
+                [{"role": "user", "content": "Reply with OK"}],
+                effort="default",
+                max_tokens=8,
+                scene="preset_test",
+                role_label="preset_test",
+            )
+            latency_ms = round(max(0.0, (time.monotonic() - started) * 1000.0), 1)
+            return (
+                jsonify(
+                    {
+                        "ok": True,
+                        "preset_id": resolved_id,
+                        "model": resp.model or test_cfg.model,
+                        "base_url": test_cfg.base_url,
+                        "latency_ms": latency_ms,
+                        "reply_preview": str(resp.content or "").strip()[:80],
+                        "error": "",
+                    }
+                ),
+                200,
+            )
+        except Exception as exc:
+            latency_ms = round(max(0.0, (time.monotonic() - started) * 1000.0), 1)
+            err_text = redact_secrets(str(exc))
+            if test_cfg.api_key.strip():
+                err_text = err_text.replace(test_cfg.api_key.strip(), SECRET_MASK)
+            return (
+                jsonify(
+                    {
+                        "ok": False,
+                        "preset_id": resolved_id,
+                        "model": test_cfg.model,
+                        "base_url": test_cfg.base_url,
+                        "latency_ms": latency_ms,
+                        "reply_preview": "",
+                        "error": err_text,
+                    }
+                ),
+                200,
+            )
+        finally:
+            await client.close()
 
     @app.get("/api/stickers")
     async def _list_stickers() -> Response | tuple[Response, int]:

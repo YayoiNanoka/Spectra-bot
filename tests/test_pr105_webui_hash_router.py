@@ -50,6 +50,7 @@ def test_webui_js_hash_router_static_contract() -> None:
         "chats",
         "eval-replay",
         "personas",
+        "model-presets",
         "stickers",
         "diaries",
         "memories",
@@ -86,6 +87,7 @@ const { pathToFileURL } = require("url");
     "chats",
     "eval-replay",
     "personas",
+    "model-presets",
     "stickers",
     "diaries",
     "memories",
@@ -530,6 +532,9 @@ function createHarness(opts = {}) {
     loadPersonas: async () => {
       loaderCalls.push("loadPersonas");
     },
+    loadModelPresets: async () => {
+      loaderCalls.push("loadModelPresets");
+    },
     loadStickers: async () => {
       loaderCalls.push("loadStickers");
     },
@@ -886,6 +891,7 @@ function createHarness(opts = {}) {
   const pageToLoader = [
     ["eval-replay", "loadEvalReplayPage"],
     ["personas", "loadPersonas"],
+    ["model-presets", "loadModelPresets"],
     ["stickers", "loadStickers"],
     ["diaries", "loadDiaries"],
     ["memories", "loadMemories"],

@@ -28,6 +28,7 @@ from spectra.config import (
     HOT_RELOAD_DIRECTOR_FIELDS,
     HOT_RELOAD_GATE_FIELDS,
     HOT_RELOAD_JEV_FIELDS,
+    HOT_RELOAD_LLM_FIELDS,
     HOT_RELOAD_NAPCAT_FIELDS,
     HOT_RELOAD_SESSION_FIELDS,
     HOT_RELOAD_SLEEP_FIELDS,
@@ -57,7 +58,7 @@ from spectra.kb import (
     KBWebDistillReport,
     KnowledgeBase,
 )
-from spectra.llm import LLMClient, ToolSpec
+from spectra.llm import LLMClient, LLMClientPool, ToolSpec
 from spectra.memory import (
     MemorySearchHit,
     MemoryStore,
@@ -1100,6 +1101,7 @@ class SpectraBot:
         self._jev_client = jev_client
         self._owns_jev_client = jev_client is None
         self._llm_client = llm_client
+        self._llm_pool: LLMClientPool | None = None
         self._owns_llm_client = llm_client is None
         self._adapter = adapter
         self._napcat_webui = napcat_webui
@@ -1381,6 +1383,30 @@ class SpectraBot:
         return self._llm_client
 
     @property
+    def llm_pool(self) -> LLMClientPool | None:
+        """Return the active :class:`LLMClientPool`, if initialized."""
+        return self._llm_pool
+
+    def _resolve_speaker_llm(self, session_key: str | None) -> tuple[str, LLMClient]:
+        """Resolve the main Speaker :class:`LLMClient` for ``session_key``.
+
+        Falls back directly to ``self._llm_client`` when resolved to the
+        built-in ``"default"`` preset so unit tests injecting or replacing a
+        mock client without preset overrides remain 100% compatible.
+        """
+        assert self._llm_client is not None
+        preset_id, _ = self._config.llm.resolve_effective_preset(session_key)
+        if preset_id == "default":
+            return ("default", self._llm_client)
+        if self._llm_pool is None:
+            self._llm_pool = LLMClientPool(
+                self._config.llm,
+                base_client=self._llm_client,
+                usage_callback=getattr(self._llm_client, "_usage_callback", None),
+            )
+        return self._llm_pool.resolve(session_key)
+
+    @property
     def gate(self) -> EntryGate | None:
         """Return the active :class:`EntryGate`, if initialized."""
         return self._gate
@@ -1653,6 +1679,15 @@ class SpectraBot:
                 field_name,
                 getattr(new_config.stickers, field_name),
             )
+        for field_name in HOT_RELOAD_LLM_FIELDS:
+            val = getattr(new_config.llm, field_name)
+            if field_name == "presets" and isinstance(val, dict):
+                val = {k: v.model_copy(deep=True) for k, v in val.items()}
+            elif isinstance(val, dict):
+                val = dict(val)
+            setattr(self._config.llm, field_name, val)
+        if self._llm_pool is not None:
+            await self._llm_pool.update_config(self._config.llm)
 
         if (
             self._config.sleep.nightly_context_reset_enabled != old_nightly_enabled
@@ -1829,6 +1864,12 @@ class SpectraBot:
                 and getattr(self._llm_client, "_usage_callback", None) is None
             ):
                 self._llm_client.set_usage_callback(usage_cb)
+            if self._llm_pool is None:
+                self._llm_pool = LLMClientPool(
+                    self._config.llm,
+                    base_client=self._llm_client,
+                    usage_callback=usage_cb,
+                )
             if self._director_client is None:
                 self._director_client = DirectorClient(
                     self._config.director,
@@ -2067,6 +2108,7 @@ class SpectraBot:
                     session_store=self._session_store,
                     persona_store=self._persona_store,
                     llm_client=self._llm_client,
+                    llm_client_resolver=self._resolve_speaker_llm,
                     adapter=self._adapter,
                     owner_channel=self._owner_channel,
                     memory_store=self._memory_store,
@@ -2728,19 +2770,28 @@ class SpectraBot:
                 )
 
             context_snapshot = list(context_messages)
+            owner_preset_id, owner_llm = self._resolve_speaker_llm(session_key)
+            owner_llm_model = (
+                owner_llm.config.model
+                if hasattr(owner_llm, "config")
+                and getattr(owner_llm, "config", None) is not None
+                else self._config.llm.model
+            )
             llm_started = self._clock_fn()
             with model_call_scope(
                 trace_id=None,
                 session_key=session_key,
                 persona_id=persona.persona_id,
             ):
-                result = await self._llm_client.run_tool_loop(
+                result = await owner_llm.run_tool_loop(
                     context_messages,
                     tools=turn_tools,
                     effort="default",
                     session_key=session_key,
                     scene="owner_notify",
                 )
+                if getattr(result, "model", ""):
+                    owner_llm_model = result.model
                 llm_latency_ms = max(0.0, (self._clock_fn() - llm_started) * 1000.0)
                 tool_calls = _extract_tool_call_names(
                     result.messages,
@@ -2875,7 +2926,7 @@ class SpectraBot:
                     reason=kind,
                     effort="default",
                     decision_latency_ms=0.0,
-                    llm_model=self._config.llm.model,
+                    llm_model=owner_llm_model,
                     steps=result.steps,
                     tool_calls=tool_calls,
                     input_other_tokens=result.usage.input_other,
@@ -2917,7 +2968,8 @@ class SpectraBot:
                             "llm_input_messages": context_snapshot,
                         },
                         "llm": {
-                            "model": self._config.llm.model,
+                            "model": owner_llm_model,
+                            "model_preset_id": owner_preset_id,
                             "effort": "default",
                             "steps": result.steps,
                             "llm_latency_ms": round(llm_latency_ms, 3),
@@ -3412,6 +3464,7 @@ class SpectraBot:
         target_platform_msg_id = str(decision.reply_to_msg_id or "").strip()
         persona: EffectivePersona | None = None
         llm_model: str | None = None
+        model_preset_id: str = "default"
         steps: int | None = None
         tool_calls: list[str] = []
         input_other_tokens: int | None = None
@@ -4117,7 +4170,15 @@ class SpectraBot:
                     )
                 )
 
-            llm_model = self._config.llm.model
+            model_preset_id, speaker_llm = self._resolve_speaker_llm(
+                decision.session_key
+            )
+            llm_model = (
+                speaker_llm.config.model
+                if hasattr(speaker_llm, "config")
+                and getattr(speaker_llm, "config", None) is not None
+                else self._config.llm.model
+            )
             llm_input_messages = list(context_messages)
             llm_started = self._clock_fn()
             ws_ctx_token = web_search_context.set(
@@ -4128,7 +4189,7 @@ class SpectraBot:
                 )
             )
             try:
-                result = await self._llm_client.run_tool_loop(
+                result = await speaker_llm.run_tool_loop(
                     context_messages,
                     tools=turn_tools,
                     effort=decision.effort,
@@ -4138,6 +4199,8 @@ class SpectraBot:
             finally:
                 web_search_context.reset(ws_ctx_token)
                 llm_latency_ms = max(0.0, (self._clock_fn() - llm_started) * 1000.0)
+            if getattr(result, "model", ""):
+                llm_model = result.model
             steps = result.steps
             tool_calls = _extract_tool_call_names(
                 result.messages,
@@ -5041,6 +5104,7 @@ class SpectraBot:
                         },
                         "llm": {
                             "model": llm_model,
+                            "model_preset_id": model_preset_id,
                             "effort": decision.effort,
                             "steps": steps,
                             "llm_latency_ms": (
@@ -5060,6 +5124,7 @@ class SpectraBot:
                         },
                         "delivery": {
                             "dry_run": dry_run,
+                            "model_preset_id": model_preset_id,
                             **(
                                 {"should_quote": should_quote_reply}
                                 if is_director
@@ -6957,7 +7022,8 @@ class SpectraBot:
                 session_key=session_key,
                 persona_id=persona.persona_id if persona is not None else None,
             ):
-                llm_resp = await self._llm_client.complete(
+                model_preset_id, goodnight_llm = self._resolve_speaker_llm(session_key)
+                llm_resp = await goodnight_llm.complete(
                     llm_messages,
                     effort="default",
                     tools=(),
@@ -7150,6 +7216,7 @@ class SpectraBot:
                         },
                         "delivery": {
                             "dry_run": dry_run,
+                            "model_preset_id": model_preset_id,
                             "reply_db_id": reply_db_id,
                             "sticker_queries": sticker_queries,
                             "sticker_debug": sticker_debug,
@@ -7653,6 +7720,8 @@ class SpectraBot:
             steps.append(("jev_client", self._jev_client.close))
         if self._owns_director_client and self._director_client is not None:
             steps.append(("director_client", self._director_client.close))
+        if self._llm_pool is not None:
+            steps.append(("llm_pool", self._llm_pool.close))
         if self._owns_llm_client and self._llm_client is not None:
             steps.append(("llm_client", self._llm_client.close))
         if self._kb is not None and hasattr(self._kb, "flush_hit_tasks"):
