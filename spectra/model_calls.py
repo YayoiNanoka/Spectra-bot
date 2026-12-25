@@ -82,6 +82,7 @@ PROTECTED_BACKGROUND_SCENES: frozenset[str] = frozenset(
         "jev_sticker",
         "jev_sticker_collect",
         "sticker_ai_edit",
+        "sticker_ai_edit_vision",
         "vision_sticker",
         "embedding_sticker",
         "embedding_sticker_reembed",
@@ -260,13 +261,11 @@ class ModelCallStore:
             else None
         )
         self._max_rows = int(max_rows)
-        self._protected_max_rows_explicit = protected_max_rows is not None
         self._protected_max_rows = (
             max(0, int(protected_max_rows))
             if protected_max_rows is not None
             else _DEFAULT_PROTECTED_MAX_ROWS
         )
-        self._embedding_max_rows_explicit = embedding_max_rows is not None
         self._embedding_max_rows = (
             max(0, int(embedding_max_rows))
             if embedding_max_rows is not None
@@ -576,18 +575,7 @@ class ModelCallStore:
                 _PROTECTED_SCENES_TUPLE,
             ).fetchone()[0]
         )
-        if (
-            self._protected_max_rows_explicit
-            or self._max_rows >= self._protected_max_rows
-        ):
-            protected_cap = self._protected_max_rows
-            normal_cap = self._max_rows
-        else:
-            protected_cap = self._max_rows
-            remaining_protected = min(protected_cnt, protected_cap)
-            normal_cap = max(0, self._max_rows - remaining_protected)
-
-        if (p_excess := protected_cnt - protected_cap) > 0:
+        if (p_excess := protected_cnt - self._protected_max_rows) > 0:
             conn.execute(
                 "DELETE FROM model_calls WHERE id IN ("
                 f"SELECT id FROM model_calls WHERE scene IN ({_PROTECTED_SCENES_PH}) "
@@ -595,45 +583,36 @@ class ModelCallStore:
                 (*_PROTECTED_SCENES_TUPLE, p_excess),
             )
 
-        use_embedding_bucket = (
-            self._embedding_max_rows_explicit
-            or self._max_rows >= self._embedding_max_rows
-        )
-        if use_embedding_bucket:
-            embedding_cnt = int(
-                conn.execute(
-                    "SELECT COUNT(*) FROM model_calls "
-                    f"WHERE scene IN ({_EMBEDDING_SCENES_PH})",
-                    _EMBEDDING_SCENES_TUPLE,
-                ).fetchone()[0]
-            )
-            if (e_excess := embedding_cnt - self._embedding_max_rows) > 0:
-                conn.execute(
-                    "DELETE FROM model_calls WHERE id IN ("
-                    "SELECT id FROM model_calls "
-                    f"WHERE scene IN ({_EMBEDDING_SCENES_PH}) "
-                    "ORDER BY id ASC LIMIT ?)",
-                    (*_EMBEDDING_SCENES_TUPLE, e_excess),
-                )
-            normal_ph = _NON_NORMAL_SCENES_PH
-            normal_scenes = _NON_NORMAL_SCENES_TUPLE
-        else:
-            normal_ph = _PROTECTED_SCENES_PH
-            normal_scenes = _PROTECTED_SCENES_TUPLE
-
-        normal_cnt = int(
+        embedding_cnt = int(
             conn.execute(
-                f"SELECT COUNT(*) FROM model_calls WHERE scene NOT IN ({normal_ph})",
-                normal_scenes,
+                "SELECT COUNT(*) FROM model_calls "
+                f"WHERE scene IN ({_EMBEDDING_SCENES_PH})",
+                _EMBEDDING_SCENES_TUPLE,
             ).fetchone()[0]
         )
-        if (n_excess := normal_cnt - normal_cap) > 0:
+        if (e_excess := embedding_cnt - self._embedding_max_rows) > 0:
             conn.execute(
                 "DELETE FROM model_calls WHERE id IN ("
                 "SELECT id FROM model_calls "
-                f"WHERE scene NOT IN ({normal_ph}) "
+                f"WHERE scene IN ({_EMBEDDING_SCENES_PH}) "
                 "ORDER BY id ASC LIMIT ?)",
-                (*normal_scenes, n_excess),
+                (*_EMBEDDING_SCENES_TUPLE, e_excess),
+            )
+
+        normal_cnt = int(
+            conn.execute(
+                "SELECT COUNT(*) FROM model_calls "
+                f"WHERE scene NOT IN ({_NON_NORMAL_SCENES_PH})",
+                _NON_NORMAL_SCENES_TUPLE,
+            ).fetchone()[0]
+        )
+        if (n_excess := normal_cnt - self._max_rows) > 0:
+            conn.execute(
+                "DELETE FROM model_calls WHERE id IN ("
+                "SELECT id FROM model_calls "
+                f"WHERE scene NOT IN ({_NON_NORMAL_SCENES_PH}) "
+                "ORDER BY id ASC LIMIT ?)",
+                (*_NON_NORMAL_SCENES_TUPLE, n_excess),
             )
 
     def _exec_attach(self, ids: list[int], tid: str, sk: str | None) -> int:
@@ -812,15 +791,12 @@ class ModelCallStore:
                 clauses.append(f"{col} = ?")
                 params.append(val.strip())
         if background_only:
-            like_clauses = " OR ".join(
-                "trace_id LIKE ? ESCAPE '\\'" for _ in BACKGROUND_TRACE_PREFIXES
+            prefix_clauses = " OR ".join(
+                "substr(trace_id, 1, ?) = ?" for _ in BACKGROUND_TRACE_PREFIXES
             )
-            clauses.append(f"(trace_id IS NULL OR trace_id = '' OR {like_clauses})")
-            params.extend(
-                prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-                + "%"
-                for prefix in BACKGROUND_TRACE_PREFIXES
-            )
+            clauses.append(f"(trace_id IS NULL OR trace_id = '' OR {prefix_clauses})")
+            for prefix in BACKGROUND_TRACE_PREFIXES:
+                params.extend((len(prefix), prefix))
         if errors_only:
             clauses.append("status != 'ok'")
         if before_id is not None:

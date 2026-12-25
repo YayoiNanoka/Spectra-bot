@@ -8,7 +8,6 @@ import logging
 import random
 import time
 from collections.abc import Awaitable, Callable, Sequence
-from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -555,14 +554,13 @@ class ProactiveChatScheduler:
         local_dt: datetime,
     ) -> bool:
         trace_id = new_trace_id()
-        with model_call_scope(trace_id=trace_id, session_key=f"private:{uid}"):
-            return await self._trigger_for_user_body(
-                uid,
-                state=state,
-                now_ts=now_ts,
-                local_dt=local_dt,
-                trace_id=trace_id,
-            )
+        return await self._trigger_for_user_body(
+            uid,
+            state=state,
+            now_ts=now_ts,
+            local_dt=local_dt,
+            trace_id=trace_id,
+        )
 
     async def _trigger_for_user_body(
         self,
@@ -584,8 +582,11 @@ class ProactiveChatScheduler:
             user_id=uid,
             default_persona_id=self._config.session.default_persona_id,
         )
-        with ExitStack() as persona_scope:
-            persona_scope.enter_context(model_call_scope(persona_id=persona.persona_id))
+        with model_call_scope(
+            trace_id=resolved_trace_id,
+            session_key=session_key,
+            persona_id=persona.persona_id,
+        ):
             return await self._trigger_for_user_with_persona(
                 uid,
                 state=state,
@@ -898,12 +899,137 @@ class ProactiveChatScheduler:
                     else:
                         sticker_load_failed_ids.append(rec.id)
 
+        sent_sticker_ids: list[int] = []
+        failed_sticker_ids: list[int] = list(sticker_load_failed_ids)
+
+        async def _write_proactive_trace(
+            *,
+            reply_sent_flag: bool,
+            msg_db_id: int | None,
+            error_text: str = "",
+        ) -> None:
+            if self._trace_logger is None and self._trace_payload_store is None:
+                return
+            capture = bool(
+                self._config.trace.capture_payloads
+                and self._trace_payload_store is not None
+            )
+            entry = TraceEntry(
+                timestamp=datetime.fromtimestamp(now_ts, tz=ZoneInfo("UTC")).isoformat(
+                    timespec="milliseconds"
+                ),
+                session_key=session_key,
+                group_id=None,
+                user_id=uid,
+                batch_size=0,
+                batch_db_ids=[],
+                batch_mentioned=False,
+                should_reply=True,
+                shadow=False,
+                reason="proactive_checkin",
+                effort="default",
+                decision_latency_ms=0.0,
+                llm_model=proactive_llm_model,
+                steps=result.steps,
+                tool_calls=tool_names,
+                input_other_tokens=result.usage.input_other,
+                input_cached_tokens=result.usage.input_cached,
+                output_tokens=result.usage.output,
+                reply_chars=len(reply_text),
+                reply_sent=reply_sent_flag,
+                llm_latency_ms=round(llm_latency_ms, 3),
+                total_latency_ms=round(
+                    max(0.0, (time.monotonic() - started) * 1000.0), 3
+                ),
+                error=error_text,
+                dry_run=dry_run,
+                trace_id=trace_id,
+                reply_db_id=msg_db_id,
+                persona_id=persona.persona_id,
+                has_payload=capture,
+                source="proactive",
+            )
+            if self._trace_logger is not None:
+                await self._trace_logger.write(entry)
+            if capture and self._trace_payload_store is not None:
+                payload = {
+                    "gate": {
+                        "source": "proactive",
+                        "reason": "proactive_checkin",
+                        "unanswered_count": state.unanswered_count,
+                    },
+                    "context": {
+                        "persona_id": persona.persona_id,
+                        "begin_dialogs_count": len(persona.begin_dialogs),
+                        "llm_input_messages": context_snapshot,
+                    },
+                    "llm": {
+                        "model": proactive_llm_model,
+                        "model_preset_id": model_preset_id,
+                        "effort": "default",
+                        "steps": result.steps,
+                        "llm_latency_ms": round(llm_latency_ms, 3),
+                        "input_other_tokens": result.usage.input_other,
+                        "input_cached_tokens": result.usage.input_cached,
+                        "output_tokens": result.usage.output,
+                        "cache_hit_rate": compute_cache_hit_rate(
+                            result.usage.input_other, result.usage.input_cached
+                        ),
+                        "tool_steps": tool_steps,
+                        "raw_reply": raw_reply,
+                        "reply_text": reply_text,
+                    },
+                    "delivery": {
+                        "dry_run": dry_run,
+                        "model_preset_id": model_preset_id,
+                        "reply_db_id": msg_db_id,
+                        "sticker_queries": sticker_queries,
+                        "sticker_debug": sticker_debug,
+                        "stickers_sent": [
+                            {
+                                "id": r.id,
+                                "description": r.description,
+                                "category": r.category,
+                            }
+                            for r in resolved_stickers
+                            if r.id in sent_sticker_ids
+                        ],
+                        "stickers_failed": [
+                            {
+                                "id": r.id,
+                                "description": r.description,
+                                "category": r.category,
+                            }
+                            for r in resolved_stickers
+                            if r.id in failed_sticker_ids
+                        ],
+                        "poke_sent_targets": poke_sent_targets,
+                        "error": error_text or None,
+                    },
+                }
+                try:
+                    await self._trace_payload_store.save_payload(
+                        entry,
+                        payload,
+                        max_entries=self._config.trace.payload_max_entries,
+                        created_at=now_ts,
+                    )
+                except Exception:
+                    logger.warning(
+                        "Failed to save proactive trace payload.", exc_info=True
+                    )
+
         pre_send = await self.get_state(uid)
         if pre_send is not None and pre_send.last_user_msg_at > state.last_user_msg_at:
             logger.info(
                 "Aborting proactive send for %s: "
                 "user activity advanced during generation.",
                 uid,
+            )
+            await _write_proactive_trace(
+                reply_sent_flag=False,
+                msg_db_id=None,
+                error_text="aborted:user_activity_advanced",
             )
             return False
 
@@ -951,6 +1077,11 @@ class ProactiveChatScheduler:
                     *list(delivery.failed_sticker_ids),
                 ]
                 if not delivery.ok:
+                    await _write_proactive_trace(
+                        reply_sent_flag=False,
+                        msg_db_id=None,
+                        error_text=delivery.error or "owner_channel_delivery_failed",
+                    )
                     return False
                 reply_db_id = delivery.message_db_id
             else:
@@ -968,6 +1099,11 @@ class ProactiveChatScheduler:
                     *list(send_res.failed_sticker_ids),
                 ]
                 if not send_res.delivered:
+                    await _write_proactive_trace(
+                        reply_sent_flag=False,
+                        msg_db_id=None,
+                        error_text="adapter_delivery_failed",
+                    )
                     return False
                 reply_db_id = send_res.message_db_id
             if not dry_run and sent_sticker_ids and self._sticker_store is not None:
@@ -988,114 +1124,10 @@ class ProactiveChatScheduler:
             )
             reply_sent = True
 
-        if self._trace_logger is not None or self._trace_payload_store is not None:
-            capture = bool(
-                self._config.trace.capture_payloads
-                and self._trace_payload_store is not None
-            )
-            entry = TraceEntry(
-                timestamp=datetime.fromtimestamp(now_ts, tz=ZoneInfo("UTC")).isoformat(
-                    timespec="milliseconds"
-                ),
-                session_key=session_key,
-                group_id=None,
-                user_id=uid,
-                batch_size=0,
-                batch_db_ids=[],
-                batch_mentioned=False,
-                should_reply=True,
-                shadow=False,
-                reason="proactive_checkin",
-                effort="default",
-                decision_latency_ms=0.0,
-                llm_model=proactive_llm_model,
-                steps=result.steps,
-                tool_calls=tool_names,
-                input_other_tokens=result.usage.input_other,
-                input_cached_tokens=result.usage.input_cached,
-                output_tokens=result.usage.output,
-                reply_chars=len(reply_text),
-                reply_sent=reply_sent,
-                llm_latency_ms=round(llm_latency_ms, 3),
-                total_latency_ms=round(
-                    max(0.0, (time.monotonic() - started) * 1000.0), 3
-                ),
-                dry_run=dry_run,
-                trace_id=trace_id,
-                reply_db_id=reply_db_id,
-                persona_id=persona.persona_id,
-                has_payload=capture,
-                source="proactive",
-            )
-            if self._trace_logger is not None:
-                await self._trace_logger.write(entry)
-            if capture and self._trace_payload_store is not None:
-                payload = {
-                    "gate": {
-                        "source": "proactive",
-                        "reason": "proactive_checkin",
-                        "unanswered_count": state.unanswered_count,
-                    },
-                    "context": {
-                        "persona_id": persona.persona_id,
-                        "begin_dialogs_count": len(persona.begin_dialogs),
-                        "llm_input_messages": context_snapshot,
-                    },
-                    "llm": {
-                        "model": proactive_llm_model,
-                        "model_preset_id": model_preset_id,
-                        "effort": "default",
-                        "steps": result.steps,
-                        "llm_latency_ms": round(llm_latency_ms, 3),
-                        "input_other_tokens": result.usage.input_other,
-                        "input_cached_tokens": result.usage.input_cached,
-                        "output_tokens": result.usage.output,
-                        "cache_hit_rate": compute_cache_hit_rate(
-                            result.usage.input_other, result.usage.input_cached
-                        ),
-                        "tool_steps": tool_steps,
-                        "raw_reply": raw_reply,
-                        "reply_text": reply_text,
-                    },
-                    "delivery": {
-                        "dry_run": dry_run,
-                        "model_preset_id": model_preset_id,
-                        "reply_db_id": reply_db_id,
-                        "sticker_queries": sticker_queries,
-                        "sticker_debug": sticker_debug,
-                        "stickers_sent": [
-                            {
-                                "id": r.id,
-                                "description": r.description,
-                                "category": r.category,
-                            }
-                            for r in resolved_stickers
-                            if r.id in sent_sticker_ids
-                        ],
-                        "stickers_failed": [
-                            {
-                                "id": r.id,
-                                "description": r.description,
-                                "category": r.category,
-                            }
-                            for r in resolved_stickers
-                            if r.id in failed_sticker_ids
-                        ],
-                        "poke_sent_targets": poke_sent_targets,
-                        "error": None,
-                    },
-                }
-                try:
-                    await self._trace_payload_store.save_payload(
-                        entry,
-                        payload,
-                        max_entries=self._config.trace.payload_max_entries,
-                        created_at=now_ts,
-                    )
-                except Exception:
-                    logger.warning(
-                        "Failed to save proactive trace payload.", exc_info=True
-                    )
+        await _write_proactive_trace(
+            reply_sent_flag=reply_sent,
+            msg_db_id=reply_db_id,
+        )
         return reply_sent
 
     def start(self) -> None:

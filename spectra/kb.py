@@ -1566,9 +1566,17 @@ class KnowledgeBase:
                 )
         self._invalidate_caches()
         if need_reembed:
-            await self._refresh_entity_embedding_cas(
-                int(entity_id), reembed_name, reembed_card, ts
-            )
+            with ExitStack() as scope_stack:
+                if not get_current_trace_id():
+                    scope_stack.enter_context(
+                        model_call_scope(
+                            trace_id=f"kb:{uuid4().hex[:8]}",
+                            session_key=f"kb:entity:{int(entity_id)}",
+                        )
+                    )
+                await self._refresh_entity_embedding_cas(
+                    int(entity_id), reembed_name, reembed_card, ts
+                )
         return await self.get_entity(int(entity_id))
 
     async def verify_entity(
@@ -1589,7 +1597,17 @@ class KnowledgeBase:
             if ent.embedding is None or (
                 target_tag is not None and ent.embedding_model != target_tag
             ):
-                await self._refresh_entity_embedding_cas(ent.id, ent.name, ent.card, ts)
+                with ExitStack() as scope_stack:
+                    if not get_current_trace_id():
+                        scope_stack.enter_context(
+                            model_call_scope(
+                                trace_id=f"kb:{uuid4().hex[:8]}",
+                                session_key=f"kb:entity:{int(entity_id)}",
+                            )
+                        )
+                    await self._refresh_entity_embedding_cas(
+                        ent.id, ent.name, ent.card, ts
+                    )
                 ent = await self.get_entity(int(entity_id))
         return ent
 
@@ -3536,19 +3554,9 @@ class KBWebDistiller:
         self, *, now: int | None = None
     ) -> KBWebDistillReport:
         """Run one bounded pass of Channel B distillation, refresh, and shadowing."""
-        ts = self._now(now)
-        attempted = 0
-        created = 0
-        merged = 0
-        refreshed = 0
-        fallback_usage = 0
-        shadowed = 0
-        skipped = 0
-        failed = 0
-        searches_used = [0]
-
         if not self._kb.config.enabled:
             return KBWebDistillReport()
+        ts = self._now(now)
 
         with ExitStack() as scope_stack:
             if not get_current_trace_id():
@@ -3558,33 +3566,18 @@ class KBWebDistiller:
                         session_key="kb:web_distill",
                     )
                 )
-            return await self._run_web_distillation_body(
-                ts=ts,
-                attempted=attempted,
-                created=created,
-                merged=merged,
-                refreshed=refreshed,
-                fallback_usage=fallback_usage,
-                shadowed=shadowed,
-                skipped=skipped,
-                failed=failed,
-                searches_used=searches_used,
-            )
+            return await self._run_web_distillation_body(ts=ts)
 
-    async def _run_web_distillation_body(
-        self,
-        *,
-        ts: int,
-        attempted: int,
-        created: int,
-        merged: int,
-        refreshed: int,
-        fallback_usage: int,
-        shadowed: int,
-        skipped: int,
-        failed: int,
-        searches_used: list[int],
-    ) -> KBWebDistillReport:
+    async def _run_web_distillation_body(self, *, ts: int) -> KBWebDistillReport:
+        attempted = 0
+        created = 0
+        merged = 0
+        refreshed = 0
+        fallback_usage = 0
+        shadowed = 0
+        skipped = 0
+        failed = 0
+        searches_used = [0]
 
         # 1. Scan search evidence grouped by (group_id, term_norm), eligible first.
         cand_rows = await self._db.fetchall(

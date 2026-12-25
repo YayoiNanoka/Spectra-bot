@@ -342,6 +342,7 @@ def test_model_call_store_three_bucket_retention_and_prefixes(tmp_path: Path) ->
         "jev_sticker",
         "jev_sticker_collect",
         "sticker_ai_edit",
+        "sticker_ai_edit_vision",
         "vision_sticker",
         "embedding_sticker",
         "embedding_sticker_reembed",
@@ -401,32 +402,37 @@ def test_model_call_store_three_bucket_retention_and_prefixes(tmp_path: Path) ->
         for kept_eid in e_ids[-2:]:
             assert kept_eid and store.get_call_detail(kept_eid) is not None
 
-        # background_only list_calls dynamically includes new prefixes
-        # and escapes SQLite LIKE '_' wildcard properly
+        # background_only list_calls dynamically includes new prefixes,
+        # escapes wildcards, and matches case-sensitively
         store.record(_ev(scene="director", trace_id="presetXtest:not-bg"))
+        store.record(_ev(scene="director", trace_id="KB:upper-not-bg"))
         bg_rows = store.list_calls(background_only=True, limit=50)
         bg_tids = {r["trace_id"] for r in bg_rows}
         assert "kb:abcd1234" in bg_tids
         assert "preset_test:p1:ef567890" in bg_tids
         assert "turn-1" not in bg_tids
         assert "presetXtest:not-bg" not in bg_tids
+        assert "KB:upper-not-bg" not in bg_tids
     finally:
         store.close()
 
-    # Small max_rows without explicit embedding_max_rows keeps legacy total cap
-    legacy_store = ModelCallStore(tmp_path / "legacy.db", max_rows=3, prune_every=1)
+    # Small max_rows still enforces independent 3-bucket retention (P2-1)
+    small_store = ModelCallStore(tmp_path / "small.db", max_rows=3, prune_every=1)
     try:
-        for i in range(6):
-            legacy_store.record(
-                _ev(
-                    scene="embedding_memory" if i % 2 == 0 else "director",
-                    trace_id=f"t-{i}",
-                )
-            )
-        rows = legacy_store.list_calls(limit=50)
-        assert len(rows) == 3
+        p_id = small_store.record(_ev(scene="diary_summary", trace_id="diary:1"))
+        e_id = small_store.record(_ev(scene="embedding_memory", trace_id="t-emb"))
+        n_ids = [
+            small_store.record(_ev(scene="director", trace_id=f"t-n-{i}"))
+            for i in range(5)
+        ]
+        assert p_id and small_store.get_call_detail(p_id) is not None
+        assert e_id and small_store.get_call_detail(e_id) is not None
+        for old_nid in n_ids[:-3]:
+            assert old_nid and small_store.get_call_detail(old_nid) is None
+        for kept_nid in n_ids[-3:]:
+            assert kept_nid and small_store.get_call_detail(kept_nid) is not None
     finally:
-        legacy_store.close()
+        small_store.close()
 
 
 # ---------------------------------------------------------------------------
@@ -438,7 +444,9 @@ def test_usage_scene_mapping_and_webui_js_labels() -> None:
     assert is_global_usage_scene("preset_test") is True
     assert resolve_usage_agent("preset_test", "llm") == "speaker"
     assert is_global_usage_scene("sticker_ai_edit") is True
-    assert resolve_usage_agent("sticker_ai_edit", "vision") == "vision"
+    assert resolve_usage_agent("sticker_ai_edit", "llm") == "speaker"
+    assert is_global_usage_scene("sticker_ai_edit_vision") is True
+    assert resolve_usage_agent("sticker_ai_edit_vision", "vision") == "vision"
 
     js_path = Path(__file__).resolve().parent.parent / "spectra" / "static" / "webui.js"
     js_text = js_path.read_text(encoding="utf-8")
@@ -446,12 +454,20 @@ def test_usage_scene_mapping_and_webui_js_labels() -> None:
         'preset_test: "预设连通性测试"',
         'llm: "通用 LLM"',
         'sticker_ai_edit: "表情包 AI 纠错"',
+        'sticker_ai_edit_vision: "表情包 AI 看图纠错"',
         'key === "bedtime_goodnight"',
         'key === "critic_gate"',
         'key === "preset_test"',
         'key === "sticker_ai_edit"',
+        'key === "sticker_ai_edit_vision"',
     ):
         assert token in js_text
+
+    html_path = (
+        Path(__file__).resolve().parent.parent / "spectra" / "static" / "webui.html"
+    )
+    html_text = html_path.read_text(encoding="utf-8")
+    assert "仅配置常规推理强度时留空才继承全局，两项均留空则不传" in html_text
 
 
 # ---------------------------------------------------------------------------
@@ -840,3 +856,566 @@ async def test_standalone_webui_sticker_store_passes_usage_callback(
     assert callable(captured_callbacks.get("captioner"))
     assert callable(captured_callbacks.get("embedding"))
     assert captured_callbacks["captioner"] == captured_callbacks["embedding"]
+
+
+# ---------------------------------------------------------------------------
+# 8. Codex P1/P2 Regressions: P1-1, P1-2, P2-2, P2-3, P2-4, P2-5, P2-6
+# ---------------------------------------------------------------------------
+
+
+def test_p2_2_frontend_js_background_trace_prefixes_match_backend() -> None:
+    """Node ESM contract test: webui.js isBackgroundCall matches Python prefixes."""
+    import subprocess
+
+    js_path = Path(__file__).resolve().parent.parent / "spectra" / "static" / "webui.js"
+    js_uri = json.dumps(js_path.as_uri())
+    script = f"""
+    import {{ isBackgroundCall, isBackgroundTraceId }} from {js_uri};
+    const prefixes = {json.dumps(list(BACKGROUND_TRACE_PREFIXES))};
+    for (const p of prefixes) {{
+      if (!isBackgroundTraceId(p + "abc123")) {{
+        throw new Error("Missing prefix: " + p);
+      }}
+      if (!isBackgroundCall({{ trace_id: p + "abc123" }})) {{
+        throw new Error("isBackgroundCall false for: " + p);
+      }}
+    }}
+    if (isBackgroundTraceId("live-turn-1")) {{
+      throw new Error("live-turn-1 should not be background");
+    }}
+    if (isBackgroundTraceId("KB:upper")) {{
+      throw new Error("KB:upper should be case-sensitive non-background");
+    }}
+    console.log("OK");
+    """
+    proc = subprocess.run(
+        ["node", "--input-type=module", "-e", script],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert proc.stdout.strip() == "OK"
+
+
+@pytest.mark.asyncio
+async def test_p1_2_spectrabot_default_model_call_store_retention(
+    tmp_path: Path,
+) -> None:
+    """Real SpectraBot startup uses 8000 / 2000 / 2000 defaults and honors 0."""
+    from spectra.bot import SpectraBot
+
+    db_path = tmp_path / "bot_default.db"
+    cfg = AppConfig()
+    cfg = cfg.model_copy(
+        update={"db": cfg.db.model_copy(update={"path": str(db_path)})}
+    )
+    bot = SpectraBot(cfg, disable_background_schedulers=True)
+    await bot.start()
+    try:
+        assert bot._model_call_store is not None
+        assert bot._model_call_store._max_rows == 8000
+        assert bot._model_call_store._protected_max_rows == 2000
+        assert bot._model_call_store._embedding_max_rows == 2000
+    finally:
+        await bot.close()
+
+    # Explicit 0 preserves disabled pruning (for replay)
+    bot0 = SpectraBot(
+        cfg.model_copy(
+            update={"db": cfg.db.model_copy(update={"path": str(tmp_path / "b0.db")})}
+        ),
+        model_call_max_rows=0,
+        disable_background_schedulers=True,
+    )
+    await bot0.start()
+    try:
+        assert bot0._model_call_store is not None
+        assert bot0._model_call_store._max_rows == 0
+    finally:
+        await bot0.close()
+
+
+def test_p2_5_interleaved_observer_lifecycle_never_restores_closed_store() -> None:
+    """WebUI registers -> Bot registers -> WebUI closes -> Bot closes => None."""
+    from spectra.model_transport import (
+        register_global_model_call_observer,
+        unregister_global_model_call_observer,
+    )
+
+    prev = get_global_model_call_observer()
+    set_global_model_call_observer(None)
+    try:
+        webui_cb = lambda ev: None  # noqa: E731
+        bot_cb = lambda ev: None  # noqa: E731
+
+        t_webui = register_global_model_call_observer(webui_cb, only_if_empty=True)
+        assert t_webui is not None
+        assert get_global_model_call_observer() is webui_cb
+
+        t_bot = register_global_model_call_observer(bot_cb)
+        assert t_bot is not None
+        assert get_global_model_call_observer() is bot_cb
+
+        # WebUI shuts down first and closes its store
+        assert unregister_global_model_call_observer(t_webui) is True
+        assert get_global_model_call_observer() is bot_cb
+
+        # Bot shuts down second: MUST become None, never restore closed webui_cb!
+        assert unregister_global_model_call_observer(t_bot) is True
+        assert get_global_model_call_observer() is None
+    finally:
+        set_global_model_call_observer(prev)
+
+
+@pytest.mark.asyncio
+async def test_p1_1_injected_model_call_store_records_without_global_observer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Injected model_call_store with no global observer still records preset_test."""
+    prev_observer = get_global_model_call_observer()
+    set_global_model_call_observer(None)
+    created_clients: list[httpx.AsyncClient] = []
+    injected_store = ModelCallStore(tmp_path / "injected.db")
+    try:
+        cfg_path = tmp_path / "config.json"
+        cfg = AppConfig()
+        cfg = cfg.model_copy(
+            update={
+                "db": cfg.db.model_copy(update={"path": str(tmp_path / "app.db")}),
+                "llm": cfg.llm.model_copy(
+                    update={
+                        "api_key": "sk-test",
+                        "base_url": "https://mock.example/v1",
+                        "model": "mock-m",
+                        "presets": {
+                            "p1": ModelPresetConfig(
+                                name="P1",
+                                model="mock-p1",
+                                base_url="https://mock.example/v1",
+                                api_key="sk-p1",
+                            )
+                        },
+                    }
+                ),
+            }
+        )
+        save_config(cfg, cfg_path)
+
+        def _handler(req: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={
+                    "id": "cmpl-inj",
+                    "model": "mock-p1",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {"role": "assistant", "content": "OK"},
+                            "finish_reason": "stop",
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 5, "completion_tokens": 1},
+                },
+            )
+
+        orig_llm_init = LLMClient.__init__
+
+        def _patched_llm_init(self: Any, *args: Any, **kwargs: Any) -> None:
+            from openai import AsyncOpenAI
+
+            hc = httpx.AsyncClient(transport=httpx.MockTransport(_handler))
+            created_clients.append(hc)
+            kwargs["openai_client"] = AsyncOpenAI(
+                api_key="sk-p1",
+                base_url="https://mock.example/v1",
+                http_client=hc,
+            )
+            orig_llm_init(self, *args, **kwargs)
+
+        monkeypatch.setattr("spectra.webui.LLMClient.__init__", _patched_llm_init)
+
+        app = create_webui_app(
+            WebUIConfig(),
+            config_path=cfg_path,
+            model_call_store=injected_store,
+        )
+        async with app.test_app() as test_app:
+            client = test_app.test_client()
+            resp = await client.post(
+                "/api/model-presets/p1/test",
+                headers={"Origin": "http://localhost"},
+            )
+            assert resp.status_code == 200
+            data = await resp.get_json()
+            assert data["ok"] is True
+
+        # Global observer remains None, yet injected_store recorded exactly 1 call!
+        assert get_global_model_call_observer() is None
+        calls = injected_store.list_calls(scene="preset_test", limit=10)
+        assert len(calls) == 1
+        assert calls[0]["trace_id"].startswith("preset_test:p1:")
+    finally:
+        injected_store.close()
+        for hc in created_clients:
+            await hc.aclose()
+        set_global_model_call_observer(prev_observer)
+
+
+@pytest.mark.asyncio
+async def test_p1_1_and_p2_3_cold_start_standalone_webui_sticker_and_kb_scopes(
+    tmp_path: Path,
+) -> None:
+    """Cold-start standalone WebUI registers observer before first request and
+    manual sticker/KB edits produce structured sticker:/kb: trace_ids.
+    """
+    prev_observer = get_global_model_call_observer()
+    set_global_model_call_observer(None)
+    try:
+        cfg_path = tmp_path / "config.json"
+        db_path = tmp_path / "cold.db"
+        cfg = AppConfig()
+        cfg = cfg.model_copy(
+            update={
+                "db": cfg.db.model_copy(update={"path": str(db_path)}),
+                "stickers": cfg.stickers.model_copy(
+                    update={"storage_dir": tmp_path / "stickers"}
+                ),
+            }
+        )
+        save_config(cfg, cfg_path)
+
+        app = create_webui_app(WebUIConfig(), config_path=cfg_path)
+        async with app.test_app():
+            # Immediately after before_serving (cold start, zero requests yet),
+            # standalone observer MUST already be registered!
+            assert get_global_model_call_observer() is not None
+        assert get_global_model_call_observer() is None
+
+        # Verify KnowledgeBase update_entity & verify_entity use kb: scope
+        seen_kb: list[tuple[str | None, str | None]] = []
+
+        class _SpyEmbedder:
+            def __init__(self) -> None:
+                self._config = EmbeddingConfig(
+                    model="emb-kb", dimensions=4, api_key="sk-test"
+                )
+
+            def resolve_target_model_tag(self, **kwargs: Any) -> str:
+                return "emb-kb:4"
+
+            async def embed_one(self, text: str, **kwargs: Any) -> EmbeddingResult:
+                import struct
+
+                seen_kb.append((get_current_trace_id(), get_current_session_key()))
+                return EmbeddingResult(
+                    blob=struct.pack("<4f", 1.0, 0.0, 0.0, 0.0),
+                    dimension=4,
+                    model_tag="emb-kb:4",
+                )
+
+        async with Database(tmp_path / "kb_manual.db") as db:
+            kb = KnowledgeBase(
+                db,
+                KBConfig(enabled=True),
+                embedding_client=_SpyEmbedder(),  # type: ignore[arg-type]
+            )
+            await kb.init()
+            ent_id, _ = await kb.upsert_entity(
+                scope="group:1001",
+                name="测试词",
+                card="初始说明",
+                basis="manual",
+                verified=True,
+                now=1_700_000_000,
+            )
+            assert ent_id > 0
+            seen_kb.clear()
+            await kb.update_entity(ent_id, card="更新说明", now=1_700_000_010)
+            assert len(seen_kb) == 1
+            assert seen_kb[0][0] is not None and seen_kb[0][0].startswith("kb:")
+            assert seen_kb[0][1] == f"kb:entity:{ent_id}"
+
+            # Clear embedding & verify_entity -> also wrapped in kb: scope
+            await db.execute(
+                "UPDATE kb_entity SET embedding = NULL, embedding_model = NULL "
+                "WHERE id = ?",
+                (ent_id,),
+            )
+            seen_kb.clear()
+            await kb.verify_entity(ent_id, now=1_700_000_020)
+            assert len(seen_kb) == 1
+            assert seen_kb[0][0] is not None and seen_kb[0][0].startswith("kb:")
+            assert seen_kb[0][1] == f"kb:entity:{ent_id}"
+    finally:
+        set_global_model_call_observer(prev_observer)
+
+
+@pytest.mark.asyncio
+async def test_p2_6_cancelled_model_call_store_init_does_not_leak_thread(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cancelling a request during ModelCallStore init closes the orphaned store."""
+    import asyncio
+    import threading
+
+    prev_observer = get_global_model_call_observer()
+    set_global_model_call_observer(None)
+    started_ev = threading.Event()
+    release_ev = threading.Event()
+    created_stores: list[ModelCallStore] = []
+    orig_mc_store = ModelCallStore
+
+    def _slow_mc_store(db_path: Any, *args: Any, **kwargs: Any) -> ModelCallStore:
+        started_ev.set()
+        release_ev.wait(timeout=5.0)
+        st = orig_mc_store(db_path, *args, **kwargs)
+        created_stores.append(st)
+        return st
+
+    try:
+        cfg_path = tmp_path / "config.json"
+        cfg = AppConfig()
+        cfg = cfg.model_copy(
+            update={"db": cfg.db.model_copy(update={"path": str(tmp_path / "c.db")})}
+        )
+        save_config(cfg, cfg_path)
+
+        monkeypatch.setattr("spectra.webui.ModelCallStore", _slow_mc_store)
+        app = create_webui_app(WebUIConfig(), config_path=cfg_path)
+
+        # Trigger _get_model_call_store via before_serving startup task and cancel it
+        async def _run_startup() -> None:
+            for fn in app.before_serving_funcs:
+                await fn()
+
+        t = asyncio.create_task(_run_startup())
+        assert await asyncio.to_thread(started_ev.wait, 2.0) is True
+        t.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await t
+
+        # Now release the constructor thread; done-callback must close orphan store!
+        release_ev.set()
+        await asyncio.sleep(0.15)
+        await app.config["_close_owned_persona_store"]()
+        assert len(created_stores) == 1
+        assert created_stores[0]._closed is True
+    finally:
+        release_ev.set()
+        set_global_model_call_observer(prev_observer)
+
+
+@pytest.mark.asyncio
+async def test_p2_4_proactive_success_and_abort_trace_linkage(tmp_path: Path) -> None:
+    """ProactiveManager writes TraceEntry with identical trace_id on success & abort."""
+    from datetime import datetime
+    from types import SimpleNamespace
+    from zoneinfo import ZoneInfo
+
+    from spectra.config import ProactiveConfig
+    from spectra.llm import TokenUsage as LLMTokenUsage
+    from spectra.personas import PersonaStore
+    from spectra.proactive import ProactiveChatScheduler, ProactiveStateRecord
+    from spectra.sessions import SessionStore
+    from spectra.trace import TraceEntry
+
+    captured_scopes: list[tuple[str | None, str | None, str | None]] = []
+    written_traces: list[TraceEntry] = []
+
+    class _FakeLLM:
+        def __init__(self, reply_text: str) -> None:
+            self.config = LLMConfig(model="proactive-m")
+            self._reply_text = reply_text
+
+        async def run_tool_loop(self, *args: Any, **kwargs: Any) -> Any:
+            captured_scopes.append(
+                (
+                    get_current_trace_id(),
+                    get_current_session_key(),
+                    get_current_persona_id(),
+                )
+            )
+            return SimpleNamespace(
+                content=self._reply_text,
+                model="proactive-m",
+                steps=1,
+                messages=list(args[0]) if args else [],
+                usage=LLMTokenUsage(input_other=10, input_cached=0, output=5),
+            )
+
+    class _FakeTraceLogger:
+        async def write(self, entry: TraceEntry) -> None:
+            written_traces.append(entry)
+
+    class _FakeAdapter:
+        def __init__(self, *, deliver: bool = True) -> None:
+            self._deliver = deliver
+
+        async def send_reply(self, *args: Any, **kwargs: Any) -> Any:
+            from spectra.napcat import SendResult
+
+            return SendResult(
+                sent_text=self._deliver,
+                message_db_id=42 if self._deliver else None,
+            )
+
+    async with Database(tmp_path / "proactive.db") as db:
+        msg_store = MessageStore(db)
+        await msg_store.init()
+        cfg = AppConfig()
+        cfg = cfg.model_copy(update={"proactive": ProactiveConfig(enabled=True)})
+        sess_store = SessionStore(db, msg_store, cfg.session)
+        await sess_store.init()
+        persona_store = PersonaStore(db)
+        await persona_store.init()
+
+        # Case 1: Success path -> trace_id & persona_id match TraceEntry
+        sched = ProactiveChatScheduler(
+            db,
+            cfg,
+            message_store=msg_store,
+            session_store=sess_store,
+            persona_store=persona_store,
+            llm_client=_FakeLLM("嗨，最近怎么样？"),  # type: ignore[arg-type]
+            adapter=_FakeAdapter(deliver=True),  # type: ignore[arg-type]
+            trace_logger=_FakeTraceLogger(),  # type: ignore[arg-type]
+        )
+        await sched.init()
+        state = ProactiveStateRecord(
+            user_id="10001",
+            unanswered_count=0,
+            last_user_msg_at=1000,
+            last_proactive_at=0,
+            next_trigger_at=4000,
+            updated_at=1000,
+        )
+        ok = await sched._trigger_for_user(
+            "10001",
+            state=state,
+            now_ts=5000,
+            local_dt=datetime(2026, 12, 25, 12, 0, tzinfo=ZoneInfo("Asia/Shanghai")),
+        )
+        assert ok is True
+        assert len(captured_scopes) == 1
+        assert len(written_traces) == 1
+        assert captured_scopes[0][0] == written_traces[0].trace_id
+        assert captured_scopes[0][1] == "private:10001"
+        assert captured_scopes[0][2] == written_traces[0].persona_id
+        assert written_traces[0].reply_sent is True
+
+        # Case 2: Abort path (delivery failure) still writes TraceEntry
+        captured_scopes.clear()
+        written_traces.clear()
+        sched_abort = ProactiveChatScheduler(
+            db,
+            cfg,
+            message_store=msg_store,
+            session_store=sess_store,
+            persona_store=persona_store,
+            llm_client=_FakeLLM("还在吗？"),  # type: ignore[arg-type]
+            adapter=_FakeAdapter(deliver=False),  # type: ignore[arg-type]
+            trace_logger=_FakeTraceLogger(),  # type: ignore[arg-type]
+        )
+        await sched_abort.init()
+        ok2 = await sched_abort._trigger_for_user(
+            "10001",
+            state=state,
+            now_ts=6000,
+            local_dt=datetime(2026, 12, 25, 13, 0, tzinfo=ZoneInfo("Asia/Shanghai")),
+        )
+        assert ok2 is False
+        assert len(captured_scopes) == 1
+        assert len(written_traces) == 1
+        assert captured_scopes[0][0] == written_traces[0].trace_id
+        assert written_traces[0].reply_sent is False
+        assert written_traces[0].error == "adapter_delivery_failed"
+
+
+@pytest.mark.asyncio
+async def test_p2_4_owner_notify_success_and_empty_abort_trace_linkage(
+    tmp_path: Path,
+) -> None:
+    """_run_owner_notify_turn links trace_id on both success & empty abort."""
+    from types import SimpleNamespace
+
+    from spectra.bot import SpectraBot
+    from spectra.llm import TokenUsage as LLMTokenUsage
+    from spectra.owner_channel import OwnerDeliveryResult
+    from spectra.trace import TraceEntry
+
+    captured_tids: list[str | None] = []
+    written_traces: list[TraceEntry] = []
+
+    class _FakeLLM:
+        def __init__(self, reply_text: str) -> None:
+            self.config = LLMConfig(model="owner-m")
+            self._reply_text = reply_text
+
+        async def run_tool_loop(self, *args: Any, **kwargs: Any) -> Any:
+            captured_tids.append(get_current_trace_id())
+            return SimpleNamespace(
+                content=self._reply_text,
+                model="owner-m",
+                steps=1,
+                messages=list(args[0]) if args else [],
+                usage=LLMTokenUsage(input_other=8, input_cached=0, output=4),
+            )
+
+    class _FakeTraceLogger:
+        async def write(self, entry: TraceEntry) -> None:
+            written_traces.append(entry)
+
+    cfg = AppConfig()
+    cfg = cfg.model_copy(
+        update={
+            "db": cfg.db.model_copy(update={"path": str(tmp_path / "owner_notify.db")}),
+            "access": cfg.access.model_copy(update={"owner_qq": "90001"}),
+        }
+    )
+    bot = SpectraBot(
+        cfg,
+        llm_client=_FakeLLM("主人，任务完成啦！"),  # type: ignore[arg-type]
+        disable_background_schedulers=True,
+    )
+    await bot.start()
+    try:
+        bot._trace_logger = _FakeTraceLogger()  # type: ignore[assignment]
+        bot._owner_channel.send_direct = AsyncMock(  # type: ignore[method-assign]
+            return_value=OwnerDeliveryResult(
+                ok=True,
+                transport="qq_private",
+                message_db_id=77,
+                dry_run=False,
+            )
+        )
+        # 1) Success path
+        res = await bot._run_owner_notify_turn(
+            "daily_report",
+            "提醒主人查看日报",
+            "notification",
+            {"priority": "normal"},
+        )
+        assert res.ok is True
+        assert len(captured_tids) == 1
+        assert len(written_traces) == 1
+        assert captured_tids[0] == written_traces[0].trace_id
+        assert written_traces[0].reply_sent is True
+
+        # 2) Empty-reply abort path -> MUST still write TraceEntry with same trace_id
+        captured_tids.clear()
+        written_traces.clear()
+        bot._llm_client = _FakeLLM("   ")  # type: ignore[assignment]
+        res2 = await bot._run_owner_notify_turn(
+            "daily_report",
+            "提醒主人查看日报",
+            "notification",
+            {"priority": "normal"},
+        )
+        assert res2.ok is False
+        assert len(captured_tids) == 1
+        assert len(written_traces) == 1
+        assert captured_tids[0] == written_traces[0].trace_id
+        assert written_traces[0].reply_sent is False
+        assert written_traces[0].error == "empty agent reply for owner notify"
+    finally:
+        await bot.close()

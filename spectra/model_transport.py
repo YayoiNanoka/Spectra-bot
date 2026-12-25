@@ -8,6 +8,7 @@ import inspect
 import json
 import logging
 import re
+import threading
 import time
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -108,10 +109,8 @@ def parse_token_usage(usage_obj: Any) -> TokenUsage:
         return TokenUsage()
     in_tok = _first_pos_int(
         _get(usage_obj, "input_tokens"), _get(usage_obj, "prompt_tokens")
-    ) or _first_int(_get(usage_obj, "input_tokens"), _get(usage_obj, "prompt_tokens"))
+    )
     out_tok = _first_pos_int(
-        _get(usage_obj, "output_tokens"), _get(usage_obj, "completion_tokens")
-    ) or _first_int(
         _get(usage_obj, "output_tokens"), _get(usage_obj, "completion_tokens")
     )
     ptd = _get(usage_obj, "prompt_tokens_details")
@@ -320,12 +319,56 @@ def get_current_trace_id() -> str | None:
     return _TRACE_ID_VAR.get()
 
 
+_OBSERVER_LOCK = threading.Lock()
+_OBSERVER_STACK: list[tuple[int, ModelCallObserver]] = []
+_OBSERVER_NEXT_TOKEN = 0
+
+
 def set_global_model_call_observer(
     cb: ModelCallObserver | None,
 ) -> ModelCallObserver | None:
     global _GLOBAL_OBSERVER
-    prev, _GLOBAL_OBSERVER = _GLOBAL_OBSERVER, cb
-    return prev
+    with _OBSERVER_LOCK:
+        prev = _GLOBAL_OBSERVER
+        _GLOBAL_OBSERVER = cb
+        if cb is None:
+            _OBSERVER_STACK.clear()
+        return prev
+
+
+def register_global_model_call_observer(
+    cb: ModelCallObserver,
+    *,
+    only_if_empty: bool = False,
+) -> int | None:
+    """Register a global observer and return an ownership token for safe removal."""
+    global _GLOBAL_OBSERVER, _OBSERVER_NEXT_TOKEN
+    with _OBSERVER_LOCK:
+        if only_if_empty and _GLOBAL_OBSERVER is not None:
+            return None
+        _OBSERVER_NEXT_TOKEN += 1
+        token = _OBSERVER_NEXT_TOKEN
+        _OBSERVER_STACK.append((token, cb))
+        _GLOBAL_OBSERVER = cb
+        return token
+
+
+def unregister_global_model_call_observer(token: int | None) -> bool:
+    """Unregister a previously registered observer without restoring closed ones."""
+    global _GLOBAL_OBSERVER
+    if token is None:
+        return False
+    with _OBSERVER_LOCK:
+        idx = next(
+            (i for i, (t, _) in enumerate(_OBSERVER_STACK) if t == token),
+            None,
+        )
+        if idx is None:
+            return False
+        _, removed_cb = _OBSERVER_STACK.pop(idx)
+        if _GLOBAL_OBSERVER is removed_cb:
+            _GLOBAL_OBSERVER = _OBSERVER_STACK[-1][1] if _OBSERVER_STACK else None
+        return True
 
 
 def get_global_model_call_observer() -> ModelCallObserver | None:

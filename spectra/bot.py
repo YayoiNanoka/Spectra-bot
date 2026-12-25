@@ -71,12 +71,12 @@ from spectra.model_calls import ModelCallStore
 from spectra.model_transport import (
     get_current_persona_id,
     get_current_session_key,
-    get_global_model_call_observer,
     model_call_scope,
+    register_global_model_call_observer,
     sanitize_error_body,
     sanitize_payload_for_trace,
     sanitize_text_for_trace,
-    set_global_model_call_observer,
+    unregister_global_model_call_observer,
 )
 from spectra.napcat import (
     VISION_PENDING_IMAGE_TAG,
@@ -1094,7 +1094,7 @@ class SpectraBot:
         rand_fn: Callable[[], float] = random.random,
         vision_wait_timeout_sec: float = 8.0,
         gate_shadow_backoff_only: bool = False,
-        model_call_max_rows: int = 5000,
+        model_call_max_rows: int | None = None,
         disable_background_schedulers: bool = False,
     ) -> None:
         self._config = config
@@ -1164,7 +1164,9 @@ class SpectraBot:
         self._wall_clock_fn = wall_clock_fn
         self._rand_fn = rand_fn
         self._gate_shadow_backoff_only = bool(gate_shadow_backoff_only)
-        self._model_call_max_rows = int(model_call_max_rows)
+        self._model_call_max_rows: int | None = (
+            int(model_call_max_rows) if model_call_max_rows is not None else None
+        )
         self._disable_background_schedulers = bool(disable_background_schedulers)
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._robot_probe_inflight: set[tuple[str, str]] = set()
@@ -1872,13 +1874,18 @@ class SpectraBot:
                 time_fn=self._wall_clock_fn,
             )
             await self._trace_payload_store.init()
-            self._model_call_store = ModelCallStore(
-                self._db.db_path,
-                max_rows=self._model_call_max_rows,
+            self._model_call_store = (
+                ModelCallStore(self._db.db_path)
+                if self._model_call_max_rows is None
+                else ModelCallStore(
+                    self._db.db_path, max_rows=self._model_call_max_rows
+                )
             )
             self._registered_model_call_observer = self._model_call_store.record
-            self._prev_model_call_observer = set_global_model_call_observer(
-                self._registered_model_call_observer
+            self._registered_model_call_observer_token = (
+                register_global_model_call_observer(
+                    self._registered_model_call_observer
+                )
             )
 
             if self._jev_client is None:
@@ -2920,10 +2927,58 @@ class SpectraBot:
                                 sticker_load_failed_ids.append(rec.id)
 
             if not reply_text and not outbound_stickers:
+                abort_err = "empty agent reply for owner notify"
+                if (
+                    self._trace_logger is not None
+                    or self._trace_payload_store is not None
+                ):
+                    abort_entry = TraceEntry(
+                        timestamp=datetime.fromtimestamp(
+                            now_ts, tz=ZoneInfo("UTC")
+                        ).isoformat(timespec="milliseconds"),
+                        session_key=session_key,
+                        group_id=None,
+                        user_id=owner_qq,
+                        batch_size=0,
+                        batch_db_ids=[],
+                        batch_mentioned=False,
+                        should_reply=True,
+                        shadow=False,
+                        reason=kind,
+                        effort="default",
+                        decision_latency_ms=0.0,
+                        llm_model=owner_llm_model,
+                        steps=result.steps,
+                        tool_calls=tool_calls,
+                        input_other_tokens=result.usage.input_other,
+                        input_cached_tokens=result.usage.input_cached,
+                        output_tokens=result.usage.output,
+                        reply_chars=0,
+                        reply_sent=False,
+                        llm_latency_ms=round(llm_latency_ms, 3),
+                        total_latency_ms=round(
+                            max(0.0, (self._clock_fn() - started) * 1000.0), 3
+                        ),
+                        error=abort_err,
+                        dry_run=self._is_dry_run(None, user_id=owner_qq),
+                        trace_id=trace_id,
+                        reply_db_id=None,
+                        persona_id=persona.persona_id,
+                        has_payload=False,
+                        source="owner_channel",
+                    )
+                    if self._trace_logger is not None:
+                        try:
+                            await self._trace_logger.write(abort_entry)
+                        except Exception:
+                            logger.warning(
+                                "Failed to write abort trace entry for owner_notify.",
+                                exc_info=True,
+                            )
                 return OwnerDeliveryResult(
                     ok=False,
                     transport="",
-                    error="empty agent reply for owner notify",
+                    error=abort_err,
                 )
 
             raw_priority = str(metadata.get("priority") or "normal")
@@ -7948,13 +8003,11 @@ class SpectraBot:
             except Exception:
                 logger.exception("Error while closing %s during shutdown.", name)
 
-        if (
-            self._registered_model_call_observer is not None
-            and get_global_model_call_observer() is self._registered_model_call_observer
-        ):
-            set_global_model_call_observer(self._prev_model_call_observer)
+        unregister_global_model_call_observer(
+            getattr(self, "_registered_model_call_observer_token", None)
+        )
+        self._registered_model_call_observer_token = None
         self._registered_model_call_observer = None
-        self._prev_model_call_observer = None
         if self._model_call_store is not None:
             store, self._model_call_store = self._model_call_store, None
             store.close()

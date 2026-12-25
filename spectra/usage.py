@@ -55,10 +55,11 @@ _SPEAKER_SCENES: frozenset[str] = frozenset(
         "owner_notify",
         "llm_compaction",
         "preset_test",
+        "sticker_ai_edit",
     }
 )
 _VISION_SCENES: frozenset[str] = frozenset(
-    {"vision_inbound", "vision_sticker", "vision", "sticker_ai_edit"}
+    {"vision_inbound", "vision_sticker", "vision", "sticker_ai_edit_vision"}
 )
 _MEMORY_SCENES: frozenset[str] = frozenset({"memory_extract", "consolidate_topic"})
 _PROFILE_SCENES: frozenset[str] = frozenset(
@@ -94,7 +95,7 @@ _EMBEDDING_KB_SCENES: frozenset[str] = frozenset(
 )
 
 GLOBAL_USAGE_SCENES: frozenset[str] = frozenset(
-    _VISION_SCENES | _EMBEDDING_KB_SCENES | {"preset_test"}
+    _VISION_SCENES | _EMBEDDING_KB_SCENES | {"preset_test", "sticker_ai_edit"}
 )
 _GLOBAL_USAGE_PREFIXES: tuple[str, ...] = (
     "kb_",

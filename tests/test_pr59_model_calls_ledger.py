@@ -7,7 +7,6 @@ import base64
 import dataclasses
 import io
 import json
-import sqlite3
 import time
 from pathlib import Path
 from typing import Any
@@ -144,12 +143,13 @@ def test_model_call_store_roundtrip_sanitize_prune_badges_and_filters(
     assert [r["id"] for r in store.list_calls(before_id=cid3)] == [cid2, cid1]
 
     assert store.record(_ev(scene="signature", trace_id=None, session_key="sig"))
-    conn = sqlite3.connect(db_path)
-    try:
-        assert conn.execute("SELECT COUNT(*) FROM model_calls").fetchone()[0] == 3
-    finally:
-        conn.close()
+    # Protected rows (cid2, signature) live in the protected bucket; adding 2 more
+    # normal rows (total 4 > max_rows=3) evicts the oldest normal row (cid1).
+    assert store.record(_ev(scene="director", trace_id="trace-b"))
+    assert store.record(_ev(scene="chat_reply", trace_id="trace-b"))
     assert store.get_call_detail(cid1) is None
+    assert store.get_call_detail(cid2) is not None
+    assert store.get_call_detail(cid3) is not None
 
 
 async def test_llm_tool_loop_deepseek_cache_and_error_events() -> None:

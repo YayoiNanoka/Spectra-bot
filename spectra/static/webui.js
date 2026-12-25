@@ -7094,6 +7094,7 @@ export const USAGE_SCENE_LABELS = {
   preset_test: "预设连通性测试",
   llm: "通用 LLM",
   sticker_ai_edit: "表情包 AI 纠错",
+  sticker_ai_edit_vision: "表情包 AI 看图纠错",
 };
 
 const USAGE_KIND_META = {
@@ -15026,8 +15027,11 @@ function getModelCallSceneMeta(scene, roleLabel = "") {
     (roleLabel && String(roleLabel).trim()) ||
     key ||
     "未知场景";
-  if (key.startsWith("vision") || key === "sticker_ai_edit") {
+  if (key.startsWith("vision") || key === "sticker_ai_edit_vision") {
     return { icon: "👁", label, cls: "mc-scene-vision" };
+  }
+  if (key === "sticker_ai_edit") {
+    return { icon: "✨", label, cls: "mc-scene-other" };
   }
   if (key === "director" || key === "critic_gate") {
     return { icon: "🎬", label, cls: "mc-scene-director" };
@@ -19507,7 +19511,18 @@ async function loadEvalReplayPage() {
 // PR #113: Unified Background Trace Modal (Diary & Profile Synthesis / Memory)
 // ---------------------------------------------------------------------------
 
-const BG_TRACE_PREFIXES = ["diary:", "profile:", "memory:"];
+const BG_TRACE_PREFIXES = [
+  "diary:",
+  "profile:",
+  "memory:",
+  "kb:",
+  "detective:",
+  "reembed:",
+  "sticker:",
+  "sticker_collect:",
+  "sticker_ai:",
+  "preset_test:",
+];
 
 const BG_TRACE_STAGE_META = {
   jev_diary: { icon: "①", label: "Jev 价值评分", cls: "is-jev" },
