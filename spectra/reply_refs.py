@@ -69,10 +69,10 @@ MAX_COOLDOWN_ENTRIES = 4096
 MAX_INT64 = (1 << 63) - 1
 MAX_CRITIC_HINT_CHARS = 280
 DEFAULT_BACKFILL_LIMIT = 128
+DEFAULT_BACKFILL_MAX_TOTAL = 2000
 
 _PLACEHOLDER_RE = re.compile(r"\{(bot_name|user_name|owner_name)\}")
-_REMINDER_TAG_RE = re.compile(r"</?system-reminder\b[^>]*>", re.IGNORECASE)
-_WHITESPACE_RUN_RE = re.compile(r"[\r\n\t]+")
+_UNICODE_LINE_SEP_RE = re.compile(r"[\r\n\t\x0b\x0c\x85\u2028\u2029]+")
 
 _MIGRATIONS: tuple[str, ...] = (
     """
@@ -94,6 +94,13 @@ _MIGRATIONS: tuple[str, ...] = (
     );
     CREATE INDEX IF NOT EXISTS idx_reply_refs_persona_enabled
         ON reply_references(persona_id, enabled);
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS reply_ref_meta (
+        key TEXT PRIMARY KEY,
+        val INTEGER NOT NULL
+    );
+    INSERT OR IGNORE INTO reply_ref_meta (key, val) VALUES ('gen', 1);
     """,
 )
 
@@ -181,11 +188,11 @@ def validate_ref_id(ref_id: int) -> int:
 
 
 def _sanitize_prompt_inline(text: str) -> str:
-    """Collapse newlines and strip ``<system-reminder>`` boundary tags."""
+    """Normalize all Unicode line breaks and neutralize angle-bracket tags."""
     if not text:
         return ""
-    cleaned = _REMINDER_TAG_RE.sub("", str(text))
-    cleaned = _WHITESPACE_RUN_RE.sub(" ", cleaned)
+    cleaned = str(text).replace("<", "＜").replace(">", "＞")
+    cleaned = _UNICODE_LINE_SEP_RE.sub(" ", cleaned)
     return cleaned.strip()
 
 
@@ -390,11 +397,9 @@ def validate_reply_ref_payload(
         out["variants"] = variants
 
     if not partial or "persona_id" in data:
-        raw_pid = data.get("persona_id", "")
-        if raw_pid is None:
-            raw_pid = ""
+        raw_pid = data.get("persona_id", "") if not partial else data["persona_id"]
         if not isinstance(raw_pid, str):
-            raise ValueError("persona_id 必须为字符串。")
+            raise ValueError('persona_id 必须为字符串（全局请传空字符串 ""）。')
         pid = raw_pid.strip()
         if pid:
             pid = validate_persona_id(pid)
@@ -491,9 +496,11 @@ class ReplyRefStore:
         self._embedding_client = embedding_client
         self._time_fn = time_fn
         self._table_available: bool = True
+        self._meta_available: bool = True
         self._vector_index = VectorIndex(loader=self._load_vector_entries)
         self._enabled_cache: list[ReplyReference] | None = None
-        self._cache_fingerprint: tuple[int, int, int, int] | None = None
+        self._cache_gen: int | None = None
+        self._observed_model_tag: str | None = None
         # Maps (session_key, ref_id) -> cooldown expiry wall-clock timestamp.
         self._cooldowns: dict[tuple[str, int], float] = {}
         self._bg_tasks: set[asyncio.Task[Any]] = set()
@@ -508,13 +515,20 @@ class ReplyRefStore:
                     "WHERE type='table' AND name='reply_references'"
                 )
                 self._table_available = row is not None
+                meta_row = await self._db.fetchone(
+                    "SELECT 1 FROM sqlite_master "
+                    "WHERE type='table' AND name='reply_ref_meta'"
+                )
+                self._meta_available = meta_row is not None
             except sqlite3.OperationalError:
                 self._table_available = False
+                self._meta_available = False
             self._invalidate_caches()
             return
 
         await self._db.migrate("reply_references", _MIGRATIONS)
         self._table_available = True
+        self._meta_available = True
         self._invalidate_caches()
 
     async def close(self) -> None:
@@ -571,34 +585,50 @@ class ReplyRefStore:
                 if isinstance(tag, str) and tag.strip():
                     return tag.strip()
             except Exception:
-                return None
-        return None
+                pass
+        return self._observed_model_tag
 
-    async def _db_fingerprint(self) -> tuple[int, int, int, int] | None:
-        if not self._table_available:
+    def _active_model_prefix(self) -> str | None:
+        client = self._embedding_client
+        if client is None or not self._embedding_ready():
+            return None
+        profile = getattr(client, "profile", None)
+        model_name = str(getattr(profile, "model", "") or "").strip()
+        if not model_name:
+            cfg = getattr(client, "_config", None)
+            model_name = str(getattr(cfg, "model", "") or "").strip()
+        return f"{model_name}:" if model_name else None
+
+    def _is_embedding_model_stale(self, embedding_model: str) -> bool:
+        target_tag = self._resolve_target_model_tag()
+        if target_tag:
+            return embedding_model != target_tag
+        prefix = self._active_model_prefix()
+        if prefix and embedding_model:
+            return not embedding_model.startswith(prefix)
+        return False
+
+    async def _bump_gen_in_tx(self, tx: Any) -> None:
+        if self._db.read_only or not self._meta_available:
+            return
+        await tx.execute(
+            "INSERT INTO reply_ref_meta (key, val) VALUES ('gen', 2) "
+            "ON CONFLICT(key) DO UPDATE SET val = val + 1"
+        )
+
+    async def _read_db_gen(self) -> int | None:
+        if not self._meta_available:
             return None
         try:
             row = await self._db.fetchone(
-                "SELECT COUNT(*) AS cnt, "
-                "COALESCE(MAX(id), 0) AS max_id, "
-                "COALESCE(MAX(updated_at), 0) AS max_upd, "
-                "COALESCE(SUM(CASE WHEN enabled = 1 AND embedding IS NOT NULL "
-                "AND length(embedding) > 0 THEN 1 ELSE 0 END), 0) AS emb_cnt "
-                "FROM reply_references"
+                "SELECT val FROM reply_ref_meta WHERE key = 'gen'"
             )
         except sqlite3.OperationalError as exc:
             if _is_missing_table_error(exc):
-                self._table_available = False
+                self._meta_available = False
                 return None
             raise
-        if row is None:
-            return (0, 0, 0, 0)
-        return (
-            int(row["cnt"]),
-            int(row["max_id"]),
-            int(row["max_upd"]),
-            int(row["emb_cnt"]),
-        )
+        return int(row["val"]) if row is not None else 0
 
     async def _load_vector_entries(
         self,
@@ -631,10 +661,12 @@ class ReplyRefStore:
     async def _get_enabled_refs(self) -> list[ReplyReference]:
         if not self._table_available:
             return []
-        fp = await self._db_fingerprint()
-        if fp is None:
-            return []
-        if self._enabled_cache is not None and self._cache_fingerprint == fp:
+        db_gen = await self._read_db_gen()
+        if (
+            db_gen is not None
+            and self._enabled_cache is not None
+            and self._cache_gen == db_gen
+        ):
             return self._enabled_cache
         try:
             rows = await self._db.fetchall(
@@ -649,65 +681,98 @@ class ReplyRefStore:
                 return []
             raise
         refs = [_row_to_ref(r) for r in rows]
-        if self._cache_fingerprint != fp:
+        if db_gen is None or self._cache_gen != db_gen:
             self._vector_index.invalidate()
-        self._enabled_cache = refs
-        self._cache_fingerprint = fp
+        if db_gen is not None:
+            self._enabled_cache = refs
+            self._cache_gen = db_gen
+        else:
+            self._enabled_cache = None
+            self._cache_gen = None
         return refs
 
     def _invalidate_caches(self) -> None:
         self._enabled_cache = None
-        self._cache_fingerprint = None
+        self._cache_gen = None
         self._vector_index.invalidate()
 
     def start_backfill_task(
-        self, *, limit: int = DEFAULT_BACKFILL_LIMIT
+        self,
+        *,
+        limit: int = DEFAULT_BACKFILL_LIMIT,
+        max_total: int = DEFAULT_BACKFILL_MAX_TOTAL,
     ) -> asyncio.Task[Any] | None:
-        """Schedule bounded background backfill for missing or stale embeddings."""
+        """Schedule bounded paginated backfill for missing or stale embeddings."""
         if self._closed or self._db.read_only or not self._embedding_ready():
             return None
-        return self._spawn_bg_task(self.backfill_stale_embeddings(limit=limit))
+        return self._spawn_bg_task(
+            self.backfill_stale_embeddings(limit=limit, max_total=max_total)
+        )
 
     async def backfill_stale_embeddings(
-        self, *, limit: int = DEFAULT_BACKFILL_LIMIT
+        self,
+        *,
+        limit: int = DEFAULT_BACKFILL_LIMIT,
+        max_total: int = DEFAULT_BACKFILL_MAX_TOTAL,
     ) -> int:
-        """Backfill up to ``limit`` rows missing or mismatched with active model."""
+        """Paginate and backfill up to ``max_total`` rows in batches of ``limit``."""
         if (
             self._closed
             or self._db.read_only
             or not self._table_available
             or not self._embedding_ready()
             or limit <= 0
+            or max_total <= 0
         ):
             return 0
-        target_tag = self._resolve_target_model_tag()
-        try:
-            if target_tag:
-                rows = await self._db.fetchall(
-                    "SELECT id, situation FROM reply_references "
-                    "WHERE enabled = 1 AND ("
-                    "embedding IS NULL OR length(embedding) = 0 "
-                    "OR embedding_model != ?"
-                    ") ORDER BY updated_at DESC, id DESC LIMIT ?",
-                    (target_tag, int(limit)),
-                )
-            else:
-                rows = await self._db.fetchall(
-                    "SELECT id, situation FROM reply_references "
-                    "WHERE enabled = 1 AND ("
-                    "embedding IS NULL OR length(embedding) = 0"
-                    ") ORDER BY updated_at DESC, id DESC LIMIT ?",
-                    (int(limit),),
-                )
-        except sqlite3.OperationalError as exc:
-            if _is_missing_table_error(exc):
-                self._table_available = False
-                return 0
-            raise
-        if not rows:
-            return 0
-        entries = [(int(r["id"]), str(r["situation"] or "")) for r in rows]
-        return await self._backfill_embeddings_batch(entries)
+        batch_size = min(int(limit), int(max_total))
+        total_updated = 0
+        processed = 0
+        last_id = 0
+        while processed < max_total and not self._closed:
+            remaining = max_total - processed
+            cur_limit = min(batch_size, remaining)
+            target_tag = self._resolve_target_model_tag()
+            prefix = self._active_model_prefix()
+            try:
+                if target_tag:
+                    rows = await self._db.fetchall(
+                        "SELECT id, situation FROM reply_references "
+                        "WHERE enabled = 1 AND id > ? AND ("
+                        "embedding IS NULL OR length(embedding) = 0 "
+                        "OR embedding_model != ?"
+                        ") ORDER BY id ASC LIMIT ?",
+                        (last_id, target_tag, cur_limit),
+                    )
+                elif prefix:
+                    rows = await self._db.fetchall(
+                        "SELECT id, situation FROM reply_references "
+                        "WHERE enabled = 1 AND id > ? AND ("
+                        "embedding IS NULL OR length(embedding) = 0 "
+                        "OR embedding_model NOT LIKE ?"
+                        ") ORDER BY id ASC LIMIT ?",
+                        (last_id, f"{prefix}%", cur_limit),
+                    )
+                else:
+                    rows = await self._db.fetchall(
+                        "SELECT id, situation FROM reply_references "
+                        "WHERE enabled = 1 AND id > ? AND ("
+                        "embedding IS NULL OR length(embedding) = 0"
+                        ") ORDER BY id ASC LIMIT ?",
+                        (last_id, cur_limit),
+                    )
+            except sqlite3.OperationalError as exc:
+                if _is_missing_table_error(exc):
+                    self._table_available = False
+                    return total_updated
+                raise
+            if not rows:
+                break
+            entries = [(int(r["id"]), str(r["situation"] or "")) for r in rows]
+            last_id = entries[-1][0]
+            processed += len(entries)
+            total_updated += await self._backfill_embeddings_batch(entries)
+        return total_updated
 
     async def list_refs(
         self,
@@ -788,12 +853,16 @@ class ReplyRefStore:
         model_tag: str,
     ) -> bool:
         """CAS-write embedding only if ``situation`` still matches."""
-        upd = await self._db.execute(
-            "UPDATE reply_references SET embedding = ?, embedding_model = ? "
-            "WHERE id = ? AND situation = ?",
-            (blob, model_tag, int(ref_id), expected_situation),
-        )
-        return upd.rowcount > 0
+        async with self._db.transaction() as tx:
+            upd = await tx.execute(
+                "UPDATE reply_references SET embedding = ?, embedding_model = ? "
+                "WHERE id = ? AND situation = ?",
+                (blob, model_tag, int(ref_id), expected_situation),
+            )
+            if upd.rowcount > 0:
+                await self._bump_gen_in_tx(tx)
+                return True
+        return False
 
     async def _embed_and_store(
         self,
@@ -820,6 +889,8 @@ class ReplyRefStore:
             return
         if res is None:
             return
+        if res.model_tag:
+            self._observed_model_tag = res.model_tag
         try:
             updated = await self._persist_embedding_cas(
                 ref_id, situation, res.blob, res.model_tag
@@ -845,11 +916,14 @@ class ReplyRefStore:
     ) -> None:
         """Persist a precomputed unit-normalized embedding blob for ``ref_id``."""
         valid_id = validate_ref_id(ref_id)
-        await self._db.execute(
-            "UPDATE reply_references SET embedding = ?, embedding_model = ? "
-            "WHERE id = ?",
-            (bytes(blob), str(model_tag or ""), valid_id),
-        )
+        async with self._db.transaction() as tx:
+            upd = await tx.execute(
+                "UPDATE reply_references SET embedding = ?, embedding_model = ? "
+                "WHERE id = ?",
+                (bytes(blob), str(model_tag or ""), valid_id),
+            )
+            if upd.rowcount > 0:
+                await self._bump_gen_in_tx(tx)
         self._invalidate_caches()
 
     async def create_ref(
@@ -874,6 +948,8 @@ class ReplyRefStore:
                 if emb_res is not None:
                     emb_blob = emb_res.blob
                     emb_model = emb_res.model_tag
+                    if emb_model:
+                        self._observed_model_tag = emb_model
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -882,29 +958,31 @@ class ReplyRefStore:
                     exc_info=True,
                 )
 
-        res = await self._db.execute(
-            "INSERT INTO reply_references ("
-            "title, situation, keywords_json, variants_json, persona_id, mode, "
-            "probability, cooldown_seconds, enabled, embedding, embedding_model, "
-            "created_at, updated_at"
-            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                norm["title"],
-                norm["situation"],
-                json.dumps(list(norm["keywords"]), ensure_ascii=False),
-                json.dumps(list(norm["variants"]), ensure_ascii=False),
-                norm["persona_id"],
-                norm["mode"],
-                norm["probability"],
-                norm["cooldown_seconds"],
-                1 if norm["enabled"] else 0,
-                emb_blob,
-                emb_model,
-                now,
-                now,
-            ),
-        )
-        ref_id = int(res.lastrowid)
+        async with self._db.transaction() as tx:
+            res = await tx.execute(
+                "INSERT INTO reply_references ("
+                "title, situation, keywords_json, variants_json, persona_id, mode, "
+                "probability, cooldown_seconds, enabled, embedding, embedding_model, "
+                "created_at, updated_at"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    norm["title"],
+                    norm["situation"],
+                    json.dumps(list(norm["keywords"]), ensure_ascii=False),
+                    json.dumps(list(norm["variants"]), ensure_ascii=False),
+                    norm["persona_id"],
+                    norm["mode"],
+                    norm["probability"],
+                    norm["cooldown_seconds"],
+                    1 if norm["enabled"] else 0,
+                    emb_blob,
+                    emb_model,
+                    now,
+                    now,
+                ),
+            )
+            ref_id = int(res.lastrowid)
+            await self._bump_gen_in_tx(tx)
         self._invalidate_caches()
         if not embed_sync and emb_blob is None and self._embedding_ready():
             self._spawn_bg_task(self._embed_and_store(ref_id, norm["situation"]))
@@ -957,9 +1035,16 @@ class ReplyRefStore:
             new_enabled = patch.get("enabled", existing.enabled)
 
             situation_changed = new_situation != existing.situation
-            needs_reembed = situation_changed or not existing.has_embedding
+            reenabled_stale = (
+                not existing.enabled
+                and bool(new_enabled)
+                and self._is_embedding_model_stale(existing.embedding_model)
+            )
+            needs_reembed = (
+                situation_changed or not existing.has_embedding or reenabled_stale
+            )
 
-            if situation_changed:
+            if situation_changed or reenabled_stale:
                 await tx.execute(
                     "UPDATE reply_references SET "
                     "title = ?, situation = ?, keywords_json = ?, variants_json = ?, "
@@ -1001,6 +1086,7 @@ class ReplyRefStore:
                     ),
                 )
 
+            await self._bump_gen_in_tx(tx)
             refreshed_row = await tx.fetchone(
                 "SELECT id, title, situation, keywords_json, variants_json, "
                 "persona_id, mode, probability, cooldown_seconds, enabled, "
@@ -1023,11 +1109,14 @@ class ReplyRefStore:
     async def delete_ref(self, ref_id: int) -> bool:
         """Delete a reply reference by ID. Returns ``True`` if a row was removed."""
         valid_id = validate_ref_id(ref_id)
-        res = await self._db.execute(
-            "DELETE FROM reply_references WHERE id = ?",
-            (valid_id,),
-        )
-        deleted = res.rowcount > 0
+        async with self._db.transaction() as tx:
+            res = await tx.execute(
+                "DELETE FROM reply_references WHERE id = ?",
+                (valid_id,),
+            )
+            deleted = res.rowcount > 0
+            if deleted:
+                await self._bump_gen_in_tx(tx)
         if deleted:
             self._invalidate_caches()
         return deleted
@@ -1078,6 +1167,7 @@ class ReplyRefStore:
                     ),
                 )
                 inserted.append((int(res.lastrowid), norm["situation"]))
+            await self._bump_gen_in_tx(tx)
 
         self._invalidate_caches()
         if embed_async and self._embedding_ready():
@@ -1120,6 +1210,8 @@ class ReplyRefStore:
         for (ref_id, expected_situation), emb in zip(entries, results, strict=False):
             if emb is None:
                 continue
+            if emb.model_tag:
+                self._observed_model_tag = emb.model_tag
             try:
                 if await self._persist_embedding_cas(
                     ref_id, expected_situation, emb.blob, emb.model_tag
@@ -1267,6 +1359,8 @@ class ReplyRefStore:
                     )
                     if emb_res is not None:
                         query_vec = emb_res.blob
+                        if emb_res.model_tag:
+                            self._observed_model_tag = emb_res.model_tag
                         if not query_model_tag and emb_res.model_tag:
                             query_model_tag = emb_res.model_tag
                 except asyncio.CancelledError:

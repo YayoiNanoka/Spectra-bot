@@ -21237,13 +21237,11 @@ function bindModelPresetsEvents() {
 // === Reply Reference Library (PR #121) ===
 
 const REPLY_REF_IMPORT_BATCH_SIZE = 200;
+const REPLY_REF_IMPORT_MAX_BYTES = 750 * 1024;
 
 export function parseReplyRefKeywords(raw) {
   if (typeof raw !== "string") return [];
-  const hasNewline = /[\r\n]/.test(raw);
-  const parts = hasNewline
-    ? raw.split(/\r?\n/g)
-    : raw.split(/[,，、]+/g);
+  const parts = raw.split(/\r?\n/g);
   const out = [];
   const seen = new Set();
   for (const part of parts) {
@@ -21259,9 +21257,10 @@ export function parseReplyRefKeywords(raw) {
 
 export function formatReplyRefKeywordsForInput(keywords) {
   if (!Array.isArray(keywords) || keywords.length === 0) return "";
-  const cleaned = keywords.map((k) => String(k || "").trim()).filter(Boolean);
-  const needsLines = cleaned.some((k) => /[,，、]/.test(k));
-  return cleaned.join(needsLines ? "\n" : ", ");
+  return keywords
+    .map((k) => String(k || "").trim())
+    .filter(Boolean)
+    .join("\n");
 }
 
 export function parseReplyRefVariants(raw) {
@@ -21295,6 +21294,8 @@ export const replyRefsState = {
   modalOpen: false,
   modalSessionSeq: 0,
   editingId: null,
+  origKeywordsText: null,
+  origVariantsText: null,
   pendingIds: new Set(),
   eventsBound: false,
 };
@@ -21407,12 +21408,17 @@ function syncReplyRefPersonaOptions(preservedPersonaId = "") {
   }
 }
 
-function _resolvePersonaLabel(personaId) {
+export function resolveReplyRefPersonaLabel(personaId) {
   const pid = String(personaId || "").trim();
   if (!pid) return "全局通用";
   const personas = Array.isArray(state.personas) ? state.personas : [];
   const found = personas.find((p) => String(p.persona_id || "").trim() === pid);
-  return found && found.name ? `${found.name} (${pid})` : `人设不存在 (${pid})`;
+  if (!found) return `人设不存在 (${pid})`;
+  return found.name ? `${found.name} (${pid})` : pid;
+}
+
+function _resolvePersonaLabel(personaId) {
+  return resolveReplyRefPersonaLabel(personaId);
 }
 
 function renderReplyRefsList() {
@@ -21619,15 +21625,19 @@ export function openReplyRefModal(item) {
   if (rrEls.fieldSituation) {
     rrEls.fieldSituation.value = isEdit ? String(item.situation || "") : "";
   }
+  const initialKwText =
+    isEdit && Array.isArray(item.keywords)
+      ? formatReplyRefKeywordsForInput(item.keywords)
+      : "";
+  const initialVarText =
+    isEdit && Array.isArray(item.variants) ? item.variants.join("\n") : "";
+  replyRefsState.origKeywordsText = isEdit ? initialKwText : null;
+  replyRefsState.origVariantsText = isEdit ? initialVarText : null;
   if (rrEls.fieldKeywords) {
-    rrEls.fieldKeywords.value =
-      isEdit && Array.isArray(item.keywords)
-        ? formatReplyRefKeywordsForInput(item.keywords)
-        : "";
+    rrEls.fieldKeywords.value = initialKwText;
   }
   if (rrEls.fieldVariants) {
-    rrEls.fieldVariants.value =
-      isEdit && Array.isArray(item.variants) ? item.variants.join("\n") : "";
+    rrEls.fieldVariants.value = initialVarText;
   }
   if (rrEls.fieldPersona) {
     rrEls.fieldPersona.value = preservedPid;
@@ -21653,6 +21663,8 @@ export function closeReplyRefModal() {
   replyRefsState.modalSessionSeq += 1;
   replyRefsState.modalOpen = false;
   replyRefsState.editingId = null;
+  replyRefsState.origKeywordsText = null;
+  replyRefsState.origVariantsText = null;
   _setReplyRefModalError("");
   if (rrEls.modalSave) rrEls.modalSave.disabled = false;
   rrEls.modal?.classList.add("hidden");
@@ -21663,11 +21675,26 @@ export async function handleReplyRefFormSubmit(ev) {
   const rrEls = _getRrEls();
   _setReplyRefModalError("");
   const submitSeq = replyRefsState.modalSessionSeq;
+  const editingId = replyRefsState.editingId;
+  const isEdit = editingId !== null;
+  if (isEdit && replyRefsState.pendingIds.has(editingId)) {
+    return false;
+  }
 
   const title = String(rrEls.fieldTitle?.value || "").trim();
   const situation = String(rrEls.fieldSituation?.value || "").trim();
-  const keywords = parseReplyRefKeywords(String(rrEls.fieldKeywords?.value || ""));
-  const variants = parseReplyRefVariants(String(rrEls.fieldVariants?.value || ""));
+  const rawKeywordsText = String(rrEls.fieldKeywords?.value || "");
+  const rawVariantsText = String(rrEls.fieldVariants?.value || "");
+  const keywordsUnchanged =
+    isEdit &&
+    replyRefsState.origKeywordsText !== null &&
+    rawKeywordsText === replyRefsState.origKeywordsText;
+  const variantsUnchanged =
+    isEdit &&
+    replyRefsState.origVariantsText !== null &&
+    rawVariantsText === replyRefsState.origVariantsText;
+  const keywords = parseReplyRefKeywords(rawKeywordsText);
+  const variants = parseReplyRefVariants(rawVariantsText);
   const personaId = String(rrEls.fieldPersona?.value || "").trim();
   const mode = String(rrEls.fieldMode?.value || "soft").trim();
   const rawProbStr = String(rrEls.fieldProbability?.value ?? "").trim();
@@ -21682,13 +21709,15 @@ export async function handleReplyRefFormSubmit(ev) {
     _setReplyRefModalError("请填写触发场景描述。");
     return false;
   }
-  if (!variants.length) {
-    _setReplyRefModalError("请至少填写 1 条参考回复话术（每行一条）。");
-    return false;
-  }
-  if (variants.length > 10) {
-    _setReplyRefModalError("参考回复话术最多支持 10 条。");
-    return false;
+  if (!variantsUnchanged) {
+    if (!variants.length) {
+      _setReplyRefModalError("请至少填写 1 条参考回复话术（每行一条）。");
+      return false;
+    }
+    if (variants.length > 10) {
+      _setReplyRefModalError("参考回复话术最多支持 10 条。");
+      return false;
+    }
   }
   if (rawProbStr === "") {
     _setReplyRefModalError("请填写触发概率（0.0 ~ 1.0）。");
@@ -21716,36 +21745,46 @@ export async function handleReplyRefFormSubmit(ev) {
   const body = {
     title,
     situation,
-    keywords,
-    variants,
     persona_id: personaId,
     mode,
     probability,
     cooldown_seconds: cooldownSeconds,
     enabled,
   };
+  if (!keywordsUnchanged) {
+    body.keywords = keywords;
+  }
+  if (!variantsUnchanged) {
+    body.variants = variants;
+  }
 
-  const isEdit = replyRefsState.editingId !== null;
   const url = isEdit
-    ? `/api/reply-refs/${encodeURIComponent(String(replyRefsState.editingId))}`
+    ? `/api/reply-refs/${encodeURIComponent(String(editingId))}`
     : "/api/reply-refs";
   const method = isEdit ? "PUT" : "POST";
 
   if (rrEls.modalSave) rrEls.modalSave.disabled = true;
+  if (isEdit) {
+    replyRefsState.pendingIds.add(editingId);
+    renderReplyRefsList();
+  }
   try {
     const res = await apiFetch(url, { method, body: JSON.stringify(body) });
-    if (submitSeq !== replyRefsState.modalSessionSeq) {
-      return false;
-    }
     if (res.status === 401) {
-      openAuthModal(getAuthToken() ? "令牌无效或已过期，请重试。" : "");
+      if (submitSeq === replyRefsState.modalSessionSeq) {
+        openAuthModal(getAuthToken() ? "令牌无效或已过期，请重试。" : "");
+      }
       return false;
     }
     if (!res.ok) {
-      _setReplyRefModalError(res.data?.detail || "保存失败，请检查输入。");
+      if (submitSeq === replyRefsState.modalSessionSeq) {
+        _setReplyRefModalError(res.data?.detail || "保存失败，请检查输入。");
+      }
       return false;
     }
-    closeReplyRefModal();
+    if (submitSeq === replyRefsState.modalSessionSeq) {
+      closeReplyRefModal();
+    }
     await loadReplyRefs();
     _rrToast(
       isEdit ? `已更新参考「${title}」` : `已新建参考「${title}」`,
@@ -21760,6 +21799,10 @@ export async function handleReplyRefFormSubmit(ev) {
     }
     return false;
   } finally {
+    if (isEdit) {
+      replyRefsState.pendingIds.delete(editingId);
+      renderReplyRefsList();
+    }
     if (submitSeq === replyRefsState.modalSessionSeq && rrEls.modalSave) {
       rrEls.modalSave.disabled = false;
     }
@@ -21846,28 +21889,80 @@ export async function deleteReplyRefItem(item) {
   }
 }
 
-export async function importReplyRefItemsInBatches(items) {
-  let totalImported = 0;
-  for (let i = 0; i < items.length; i += REPLY_REF_IMPORT_BATCH_SIZE) {
-    const chunk = items.slice(i, i + REPLY_REF_IMPORT_BATCH_SIZE);
-    const res = await apiFetch("/api/reply-refs/import", {
-      method: "POST",
-      body: JSON.stringify(chunk),
-    });
-    if (res.status === 401) {
-      openAuthModal(getAuthToken() ? "令牌无效或已过期，请重试。" : "");
-      return { ok: false, imported: totalImported, unauthorized: true };
+export function buildReplyRefImportBatches(
+  items,
+  {
+    maxItems = REPLY_REF_IMPORT_BATCH_SIZE,
+    maxBytes = REPLY_REF_IMPORT_MAX_BYTES,
+  } = {}
+) {
+  const encoder = new TextEncoder();
+  const batches = [];
+  let cur = [];
+  let curBytes = 2; // "[]"
+  for (const item of items) {
+    const serialized = JSON.stringify(item);
+    const itemBytes = encoder.encode(serialized).length;
+    const extra = cur.length > 0 ? 1 : 0; // comma
+    if (
+      cur.length > 0 &&
+      (cur.length >= maxItems || curBytes + extra + itemBytes > maxBytes)
+    ) {
+      batches.push(cur);
+      cur = [];
+      curBytes = 2;
     }
-    if (!res.ok) {
+    cur.push(item);
+    curBytes += (cur.length > 1 ? 1 : 0) + itemBytes;
+  }
+  if (cur.length > 0) {
+    batches.push(cur);
+  }
+  return batches;
+}
+
+export async function importReplyRefItemsInBatches(items, opts = {}) {
+  const batches = buildReplyRefImportBatches(items, opts);
+  let totalImported = 0;
+  for (let bIdx = 0; bIdx < batches.length; bIdx += 1) {
+    const chunk = batches[bIdx];
+    const batchNum = bIdx + 1;
+    try {
+      const res = await apiFetch("/api/reply-refs/import", {
+        method: "POST",
+        body: JSON.stringify(chunk),
+      });
+      if (res.status === 401) {
+        if (typeof window !== "undefined") {
+          openAuthModal(getAuthToken() ? "令牌无效或已过期，请重试。" : "");
+        }
+        return {
+          ok: false,
+          imported: totalImported,
+          failedBatch: batchNum,
+          unauthorized: true,
+          detail: `第 ${batchNum}/${batches.length} 批鉴权失效，已确认导入 ${totalImported} 条，请勿盲目全量重试。`,
+        };
+      }
+      if (!res.ok) {
+        return {
+          ok: false,
+          imported: totalImported,
+          failedBatch: batchNum,
+          detail: `第 ${batchNum}/${batches.length} 批导入失败（${res.data?.detail || "请求被拒绝"}），已确认导入 ${totalImported} 条，请勿盲目全量重试。`,
+        };
+      }
+      totalImported += Number(res.data?.imported ?? chunk.length);
+    } catch (err) {
       return {
         ok: false,
         imported: totalImported,
-        detail: res.data?.detail || "批量导入失败。",
+        failedBatch: batchNum,
+        detail: `第 ${batchNum}/${batches.length} 批网络异常（${err instanceof Error ? err.message : String(err)}），已确认导入 ${totalImported} 条，请刷新核对后再决定是否续传，勿盲目全量重试。`,
       };
     }
-    totalImported += Number(res.data?.imported ?? chunk.length);
   }
-  return { ok: true, imported: totalImported };
+  return { ok: true, imported: totalImported, batches: batches.length };
 }
 
 async function handleReplyRefImportFile(ev) {
@@ -21883,23 +21978,23 @@ async function handleReplyRefImportFile(ev) {
         ? parsed.items
         : null;
     if (!payload || payload.length === 0) {
-      showToast('导入文件必须是包含至少 1 条记录的 JSON 数组或 "items" 对象。', "danger");
+      _rrToast(
+        '导入文件必须是包含至少 1 条记录的 JSON 数组或 "items" 对象。',
+        "danger"
+      );
       return;
     }
     const result = await importReplyRefItemsInBatches(payload);
-    if (result.unauthorized) return;
     if (result.imported > 0) {
       await loadReplyRefs();
     }
     if (!result.ok) {
-      const partialNote =
-        result.imported > 0 ? `（已成功导入前 ${result.imported} 条）` : "";
-      showToast(`${result.detail || "批量导入失败。"}${partialNote}`, "danger");
+      _rrToast(result.detail || "批量导入失败。", "danger");
       return;
     }
-    showToast(`成功追加导入 ${result.imported} 条回复参考`, "success");
+    _rrToast(`成功追加导入 ${result.imported} 条回复参考`, "success");
   } catch (err) {
-    showToast(
+    _rrToast(
       `导入失败：${err instanceof Error ? err.message : String(err)}`,
       "danger"
     );

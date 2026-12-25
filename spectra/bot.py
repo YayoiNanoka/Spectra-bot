@@ -5035,6 +5035,7 @@ class SpectraBot:
                     *sticker_load_failed_ids,
                     *list(delivery.failed_sticker_ids),
                 ]
+                text_sent_live = bool(delivery.sent_text) and not bool(delivery.dry_run)
             else:
                 send_res: SendResult = await send_reply_with_result(
                     self._adapter,
@@ -5053,17 +5054,17 @@ class SpectraBot:
                 if not send_res.delivered:
                     return False
                 reply_db_id = send_res.message_db_id
+                text_sent_live = bool(send_res.sent_text) and not bool(send_res.dry_run)
             reply_sent = True
             if (
                 reply_ref_hits
-                and reply_text
+                and text_sent_live
                 and self._reply_ref_store is not None
                 and not session_dry_run
             ):
                 self._reply_ref_store.commit_cooldowns(
                     decision.session_key,
                     reply_ref_hits,
-                    now=float(batch_ts) if batch_ts > 0 else None,
                 )
             if (
                 sent_sticker_ids
