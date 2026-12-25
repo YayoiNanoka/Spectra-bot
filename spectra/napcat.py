@@ -109,6 +109,47 @@ class GroupMuteState:
     operator_name: str = ""
     duration_sec: int = 0
     muted_at: float = 0.0
+    source: str = "event"
+
+
+MUTE_RECHECK_INTERVAL_SEC: float = 600.0
+
+
+def _parse_napcat_bool_or_nonzero(val: Any) -> bool:
+    """Safely parse NapCat int/str/bool flags (``group_all_shut``, ``whole_ban``)."""
+    if val is None:
+        return False
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return val != 0
+    if isinstance(val, str):
+        s = val.strip().lower()
+        if not s or s in {"0", "false", "no", "off", "none", "null"}:
+            return False
+        if s in {"true", "yes", "on"}:
+            return True
+        try:
+            return float(s) != 0.0
+        except ValueError:
+            return False
+    return False
+
+
+def _is_group_info_whole_banned(group_info: Mapping[str, Any]) -> bool:
+    """Return True if OneBot/NapCat ``get_group_info`` indicates whole-group mute."""
+    if _parse_napcat_bool_or_nonzero(group_info.get("group_all_shut")):
+        return True
+    if _parse_napcat_bool_or_nonzero(group_info.get("whole_ban")):
+        return True
+    raw_whole_ts = group_info.get("shutup_time_whole")
+    if raw_whole_ts is not None and not isinstance(raw_whole_ts, bool):
+        try:
+            if float(raw_whole_ts) > 0:
+                return True
+        except (TypeError, ValueError):
+            pass
+    return False
 
 
 @dataclass(slots=True, frozen=True)
@@ -1042,7 +1083,10 @@ class NapCatAdapter:
         self._user_name_cache: OrderedDict[str, str] = OrderedDict()
         self._self_muted_groups: dict[str, GroupMuteState] = {}
         self._whole_muted_groups: dict[str, GroupMuteState] = {}
+        self._self_roles: dict[str, str] = {}
         self._unmute_anchors: dict[str, UnmuteAnchor] = {}
+        self._mute_sync_due: bool = False
+        self._last_mute_recheck_ts: float = 0.0
         self._db: Any | None = getattr(message_store, "_db", None)
         self._mute_table_ready: bool = False
         self._bg_mute_tasks: set[asyncio.Task[Any]] = set()
@@ -1790,7 +1834,10 @@ class NapCatAdapter:
         vision_allowed = bool(
             self._captioner is not None
             and not sleep_blocked
-            and (group_id is None or not self.is_group_muted(group_id))
+            and (
+                group_id is None
+                or not (self.is_group_muted(group_id) and not self.is_dry_run(group_id))
+            )
         )
         defer_vision = bool(
             self._defer_group_vision and group_id is not None and vision_allowed
@@ -2314,8 +2361,11 @@ class NapCatAdapter:
                 )
         return poke_event
 
+    def _is_mute_db_read_only(self) -> bool:
+        return bool(self._db is not None and getattr(self._db, "read_only", False))
+
     async def _ensure_mute_table(self) -> bool:
-        if self._db is None:
+        if self._db is None or self._is_mute_db_read_only():
             return False
         if not self._mute_table_ready:
             await self._db.execute(
@@ -2325,38 +2375,71 @@ class NapCatAdapter:
                 "muted_at REAL NOT NULL DEFAULT 0, "
                 "operator_id TEXT NOT NULL DEFAULT '', "
                 "operator_name TEXT NOT NULL DEFAULT '', "
+                "source TEXT NOT NULL DEFAULT 'event', "
                 "PRIMARY KEY (group_id, kind))"
             )
+            cols = await self._db.fetchall("PRAGMA table_info(group_mutes)")
+            col_names = {str(r["name"]) for r in cols}
+            if "source" not in col_names:
+                await self._db.execute(
+                    "ALTER TABLE group_mutes "
+                    "ADD COLUMN source TEXT NOT NULL DEFAULT 'event'"
+                )
             self._mute_table_ready = True
         return True
 
     async def init_mute_store(self) -> None:
         """Initialize ``group_mutes`` table and restore unexpired mute states."""
-        if not await self._ensure_mute_table():
+        if self._db is None:
             return
-        assert self._db is not None
-        await self._db.execute(
-            "DELETE FROM group_mutes "
-            "WHERE kind = 'self' AND muted_until IS NOT NULL AND muted_until <= ?",
-            (float(self._wall_clock()),),
-        )
-        rows = await self._db.fetchall(
+        read_only = self._is_mute_db_read_only()
+        now = float(self._wall_clock())
+        if read_only:
+            try:
+                cols = await self._db.fetchall("PRAGMA table_info(group_mutes)")
+            except Exception:
+                return
+            col_names = {str(r["name"]) for r in cols}
+            if not col_names:
+                return
+            has_source = "source" in col_names
+        else:
+            if not await self._ensure_mute_table():
+                return
+            await self._db.execute(
+                "DELETE FROM group_mutes "
+                "WHERE kind = 'self' AND muted_until IS NOT NULL AND muted_until <= ?",
+                (now,),
+            )
+            has_source = True
+
+        select_sql = (
             "SELECT group_id, kind, muted_until, duration_sec, muted_at, "
+            "operator_id, operator_name, source FROM group_mutes"
+            if has_source
+            else "SELECT group_id, kind, muted_until, duration_sec, muted_at, "
             "operator_id, operator_name FROM group_mutes"
         )
+        rows = await self._db.fetchall(select_sql)
         for row in rows:
             gid, kind = str(row["group_id"] or "").strip(), str(row["kind"] or "")
             if not gid or kind not in ("self", "whole"):
                 continue
             raw_until = row["muted_until"]
+            muted_until = float(raw_until) if raw_until is not None else None
+            if kind == "self" and muted_until is not None and muted_until <= now:
+                continue
+            raw_source = str(row["source"] or "").strip() if has_source else "event"
+            source = raw_source or "event"
             state = GroupMuteState(
                 group_id=gid,
                 kind="whole" if kind == "whole" else "self",
-                muted_until=float(raw_until) if raw_until is not None else None,
+                muted_until=muted_until,
                 operator_id=str(row["operator_id"] or ""),
                 operator_name=str(row["operator_name"] or ""),
                 duration_sec=int(row["duration_sec"] or 0),
                 muted_at=float(row["muted_at"] or 0.0),
+                source=source,
             )
             target = (
                 self._whole_muted_groups
@@ -2366,7 +2449,7 @@ class NapCatAdapter:
             target[gid] = state
 
     async def _persist_group_mute(self, state: GroupMuteState) -> None:
-        if self._db is None:
+        if self._db is None or self._is_mute_db_read_only():
             return
         try:
             if not await self._ensure_mute_table():
@@ -2374,7 +2457,7 @@ class NapCatAdapter:
             await self._db.execute(
                 "INSERT OR REPLACE INTO group_mutes ("
                 "group_id, kind, muted_until, duration_sec, muted_at, "
-                "operator_id, operator_name) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                "operator_id, operator_name, source) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     state.group_id,
                     state.kind,
@@ -2383,6 +2466,7 @@ class NapCatAdapter:
                     float(state.muted_at),
                     state.operator_id,
                     state.operator_name,
+                    state.source or "event",
                 ),
             )
         except Exception:
@@ -2391,7 +2475,7 @@ class NapCatAdapter:
             )
 
     async def _delete_group_mute(self, group_id: str, kind: str) -> None:
-        if self._db is None:
+        if self._db is None or self._is_mute_db_read_only():
             return
         try:
             if await self._ensure_mute_table():
@@ -2403,7 +2487,7 @@ class NapCatAdapter:
             logger.warning("Failed to delete group mute (%s)", group_id, exc_info=True)
 
     def _schedule_delete_group_mute(self, group_id: str, kind: str) -> None:
-        if self._db is None:
+        if self._db is None or self._is_mute_db_read_only():
             return
         try:
             loop = asyncio.get_running_loop()
@@ -2412,6 +2496,44 @@ class NapCatAdapter:
         task = loop.create_task(self._delete_group_mute(group_id, kind))
         self._bg_mute_tasks.add(task)
         task.add_done_callback(self._bg_mute_tasks.discard)
+
+    def _clear_self_mute(
+        self,
+        gid: str,
+        now: float,
+        *,
+        emit_anchor: bool = True,
+    ) -> GroupMuteState | None:
+        """Clear self-mute for ``gid`` and emit an unmute anchor iff one existed."""
+        existing = self._self_muted_groups.pop(gid, None)
+        if existing is not None and emit_anchor:
+            ttl = self._config.napcat.unmute_anchor_ttl_sec
+            if ttl > 0:
+                self._unmute_anchors[gid] = UnmuteAnchor(
+                    group_id=gid,
+                    operator_name=existing.operator_name,
+                    duration_sec=existing.duration_sec,
+                    unmuted_at=now,
+                    expires_at=now + ttl,
+                )
+        return existing
+
+    async def force_clear_group_mute(self, group_id: str) -> bool:
+        """Force-clear both self and whole mute states in memory & DB without anchor."""
+        gid = str(group_id or "").strip()
+        if not gid or gid == "0":
+            return False
+        had_self = self._self_muted_groups.pop(gid, None) is not None
+        had_whole = self._whole_muted_groups.pop(gid, None) is not None
+        await self._delete_group_mute(gid, "self")
+        await self._delete_group_mute(gid, "whole")
+        logger.warning(
+            "Force-cleared group mute state (group=%s, had_self=%s, had_whole=%s)",
+            gid,
+            had_self,
+            had_whole,
+        )
+        return had_self or had_whole
 
     async def handle_group_ban_event(
         self,
@@ -2424,8 +2546,6 @@ class NapCatAdapter:
         group_id = str(raw_group_id).strip()
         if not group_id or group_id == "0":
             return None
-        if not self._config.access.is_group_allowed(group_id):
-            return None
 
         raw_self_id = event.get("self_id")
         self_id = (
@@ -2433,9 +2553,6 @@ class NapCatAdapter:
             if raw_self_id is not None
             else (self._last_self_id or "")
         )
-        if self_id:
-            self._notify_self_connected(self_id)
-
         raw_user_id = event.get("user_id")
         user_id = str(raw_user_id).strip() if raw_user_id is not None else ""
         raw_operator_id = event.get("operator_id")
@@ -2454,6 +2571,28 @@ class NapCatAdapter:
         except (TypeError, ValueError):
             duration = 0
 
+        allowed = self._config.access.is_group_allowed(group_id)
+        is_self = bool(self_id and user_id == self_id)
+
+        def _log_ban(decision: str) -> None:
+            logger.info(
+                "Inbound group_ban (group_id=%s, sub_type=%s, is_self=%s, "
+                "duration=%d, allowed=%s, decision=%s)",
+                group_id,
+                sub_type or "unknown",
+                is_self,
+                duration,
+                allowed,
+                decision,
+            )
+
+        if not allowed:
+            _log_ban("ignored_not_allowed")
+            return None
+
+        if self_id:
+            self._notify_self_connected(self_id)
+
         now = self._wall_clock()
 
         if sub_type in {"ban", "whole_ban"}:
@@ -2467,21 +2606,50 @@ class NapCatAdapter:
                     operator_name="",
                     duration_sec=0,
                     muted_at=now,
+                    source="event",
                 )
                 self._whole_muted_groups[group_id] = state
                 await self._persist_group_mute(state)
                 if self._whole_muted_groups.get(group_id) is not state:
                     await self._delete_group_mute(group_id, "whole")
+                    _log_ban("discarded_stale_whole_ban")
                     return None
-                logger.info(
-                    "Recorded whole-group mute (group=%s, operator=%s)",
-                    group_id,
-                    operator_id or "unknown",
+                if group_id not in self._self_roles and self_id:
+                    _, routing = self._build_routing(self_id)
+                    try:
+                        member_info = await self._call_action(
+                            "get_group_member_info",
+                            group_id=_maybe_int(group_id),
+                            user_id=_maybe_int(self_id),
+                            no_cache=True,
+                            **routing,
+                        )
+                        if isinstance(member_info, Mapping):
+                            role = str(member_info.get("role") or "").strip().lower()
+                            if role:
+                                self._self_roles[group_id] = role
+                    except Exception as exc:
+                        logger.debug(
+                            "Failed to query bot role on whole_ban (group=%s): %s",
+                            group_id,
+                            exc,
+                        )
+                _log_ban(
+                    "whole_ban_exempt_admin"
+                    if self._self_roles.get(group_id) in {"owner", "admin"}
+                    else "recorded_whole_ban"
                 )
                 return state
 
-            if self_id and user_id == self_id:
-                muted_until = (now + duration) if duration > 0 else None
+            if is_self:
+                if duration <= 0:
+                    _log_ban("self_ban_duration_non_positive_sync")
+                    return await self.sync_group_mute(
+                        group_id,
+                        self_id=self_id,
+                        on_send_failure=False,
+                    )
+                muted_until = now + duration
                 self._unmute_anchors.pop(group_id, None)
                 state = GroupMuteState(
                     group_id=group_id,
@@ -2491,6 +2659,7 @@ class NapCatAdapter:
                     operator_name="",
                     duration_sec=duration,
                     muted_at=now,
+                    source="event",
                 )
                 # Write mute state synchronously before any await so a quick
                 # lift_ban arriving while resolving operator_name cannot be
@@ -2499,6 +2668,7 @@ class NapCatAdapter:
                 await self._persist_group_mute(state)
                 if self._self_muted_groups.get(group_id) is not state:
                     await self._delete_group_mute(group_id, "self")
+                    _log_ban("discarded_stale_self_ban")
                     return None
                 if operator_id:
                     _, routing = self._build_routing(self_id)
@@ -2517,50 +2687,42 @@ class NapCatAdapter:
                             operator_name=resolved,
                             duration_sec=current.duration_sec,
                             muted_at=current.muted_at,
+                            source=current.source,
                         )
                         self._self_muted_groups[group_id] = updated
                         await self._persist_group_mute(updated)
                         if self._self_muted_groups.get(group_id) is not updated:
                             await self._delete_group_mute(group_id, "self")
+                            _log_ban("discarded_stale_self_ban")
                             return None
                         state = updated
                 current = self._self_muted_groups.get(group_id)
                 if current is None or current.muted_at != now:
+                    _log_ban("discarded_stale_self_ban")
                     return None
-                logger.info(
-                    "Recorded bot self-mute (group=%s, operator=%s, duration=%ds)",
-                    group_id,
-                    state.operator_name or operator_id or "unknown",
-                    duration,
-                )
+                _log_ban("recorded_self_ban")
                 return state
 
+            _log_ban("ignored_other_member")
             return None
 
         if sub_type in {"lift_ban", "whole_lift_ban"}:
             if user_id == "0" or sub_type == "whole_lift_ban":
                 self._whole_muted_groups.pop(group_id, None)
                 await self._delete_group_mute(group_id, "whole")
-                logger.info("Cleared whole-group mute (group=%s)", group_id)
+                _log_ban("cleared_whole_ban")
                 return None
 
-            if self_id and user_id == self_id:
-                existing = self._self_muted_groups.pop(group_id, None)
+            if is_self:
+                self._clear_self_mute(group_id, now, emit_anchor=True)
                 await self._delete_group_mute(group_id, "self")
-                ttl = self._config.napcat.unmute_anchor_ttl_sec
-                if ttl > 0:
-                    self._unmute_anchors[group_id] = UnmuteAnchor(
-                        group_id=group_id,
-                        operator_name=existing.operator_name if existing else "",
-                        duration_sec=existing.duration_sec if existing else 0,
-                        unmuted_at=now,
-                        expires_at=now + ttl,
-                    )
-                logger.info("Cleared bot self-mute (group=%s)", group_id)
+                _log_ban("cleared_self_ban")
                 return None
 
+            _log_ban("ignored_other_member")
             return None
 
+        _log_ban("ignored_unknown_subtype")
         return None
 
     async def handle_group_recall_event(
@@ -2648,24 +2810,21 @@ class NapCatAdapter:
             return None
         now = self._wall_clock()
         if state.muted_until is not None and now >= state.muted_until:
-            self._self_muted_groups.pop(gid, None)
+            self._clear_self_mute(gid, now, emit_anchor=True)
             self._schedule_delete_group_mute(gid, "self")
-            ttl = self._config.napcat.unmute_anchor_ttl_sec
-            if ttl > 0:
-                self._unmute_anchors[gid] = UnmuteAnchor(
-                    group_id=gid,
-                    operator_name=state.operator_name,
-                    duration_sec=state.duration_sec,
-                    unmuted_at=now,
-                    expires_at=now + ttl,
-                )
             return None
         return state
 
     def _active_mute_state(self, gid: str) -> GroupMuteState | None:
         self_state = self._expire_self_mute(gid)
+        if self_state is not None:
+            return self_state
         whole_state = self._whole_muted_groups.get(gid)
-        return self_state if self_state is not None else whole_state
+        if whole_state is not None:
+            if self._self_roles.get(gid) in {"owner", "admin"}:
+                return None
+            return whole_state
+        return None
 
     def _ensure_group_not_muted(self, group_id: str | None) -> None:
         if group_id is None:
@@ -2704,9 +2863,15 @@ class NapCatAdapter:
 
     def get_muted_groups(self) -> dict[str, GroupMuteState]:
         """Return a snapshot of all currently active (non-expired) muted groups."""
-        for gid in list(self._self_muted_groups.keys()):
-            self._expire_self_mute(gid)
-        return {**self._whole_muted_groups, **self._self_muted_groups}
+        gids = set(self._whole_muted_groups.keys()) | set(
+            self._self_muted_groups.keys()
+        )
+        active_map: dict[str, GroupMuteState] = {}
+        for gid in gids:
+            active = self._active_mute_state(gid)
+            if active is not None:
+                active_map[gid] = active
+        return active_map
 
     def get_muted_groups_summary(
         self,
@@ -2724,7 +2889,7 @@ class NapCatAdapter:
                 and ts >= state.muted_until
             ):
                 whole = self._whole_muted_groups.get(gid)
-                if whole is None:
+                if whole is None or self._self_roles.get(gid) in {"owner", "admin"}:
                     continue
                 state = whole
             if state.kind == "self" and state.muted_until is not None:
@@ -2742,20 +2907,34 @@ class NapCatAdapter:
                     "muted_until": state.muted_until,
                     "operator_id": state.operator_id,
                     "operator_name": state.operator_name,
+                    "source": state.source,
                 }
             )
         return summary
 
-    async def _sync_group_mute_from_api(
+    async def sync_group_mute(
         self,
         group_id: str,
-        self_id: str | None,
-    ) -> GroupMuteState:
-        """Query NapCat APIs to self-heal mute state after a send failure."""
-        gid = str(group_id).strip()
-        resolved_self_id, routing = self._build_routing(self_id)
-        now = self._wall_clock()
+        self_id: str | None = None,
+        *,
+        on_send_failure: bool = False,
+    ) -> GroupMuteState | None:
+        """Bidirectionally probe NapCat APIs to synchronize self & whole mute state.
 
+        Queries both ``get_group_member_info`` (for ``role`` and
+        ``shut_up_timestamp``) and ``get_group_info`` (for ``group_all_shut`` /
+        ``whole_ban`` / ``shutup_time_whole``) without short-circuiting.
+        Uses object-identity snapshots so concurrent inbound ``group_ban`` /
+        ``lift_ban`` events are never clobbered by stale API responses.
+        """
+        gid = str(group_id or "").strip()
+        if not gid or gid == "0":
+            return None
+        resolved_self_id, routing = self._build_routing(self_id)
+        prev_self = self._self_muted_groups.get(gid)
+        prev_whole = self._whole_muted_groups.get(gid)
+
+        # 1. Probe bot's own member info (role + shut_up_timestamp)
         if resolved_self_id:
             try:
                 member_info = await self._call_action(
@@ -2774,28 +2953,45 @@ class NapCatAdapter:
                 )
                 member_info = None
             if isinstance(member_info, Mapping):
-                raw_ts = member_info.get("shut_up_timestamp")
-                try:
-                    shut_up_ts = (
-                        float(raw_ts)
-                        if raw_ts is not None and not isinstance(raw_ts, bool)
-                        else 0.0
-                    )
-                except (TypeError, ValueError):
-                    shut_up_ts = 0.0
-                if shut_up_ts > now:
-                    state = GroupMuteState(
-                        group_id=gid,
-                        kind="self",
-                        muted_until=shut_up_ts,
-                        duration_sec=max(0, int(shut_up_ts - now)),
-                        muted_at=now,
-                    )
-                    self._unmute_anchors.pop(gid, None)
-                    self._self_muted_groups[gid] = state
-                    await self._persist_group_mute(state)
-                    return state
+                raw_role = str(member_info.get("role") or "").strip().lower()
+                if raw_role:
+                    self._self_roles[gid] = raw_role
+                if (
+                    "shut_up_timestamp" in member_info
+                    and member_info.get("shut_up_timestamp") is not None
+                ):
+                    raw_ts = member_info.get("shut_up_timestamp")
+                    shut_up_ts: float | None = None
+                    if not isinstance(raw_ts, bool):
+                        try:
+                            shut_up_ts = float(raw_ts)
+                        except (TypeError, ValueError):
+                            shut_up_ts = None
+                    if (
+                        shut_up_ts is not None
+                        and self._self_muted_groups.get(gid) is prev_self
+                    ):
+                        now = self._wall_clock()
+                        if shut_up_ts > now:
+                            state = GroupMuteState(
+                                group_id=gid,
+                                kind="self",
+                                muted_until=shut_up_ts,
+                                duration_sec=max(0, int(shut_up_ts - now)),
+                                muted_at=now,
+                                source="api_sync",
+                            )
+                            self._unmute_anchors.pop(gid, None)
+                            self._self_muted_groups[gid] = state
+                            await self._persist_group_mute(state)
+                            if self._self_muted_groups.get(gid) is None:
+                                await self._delete_group_mute(gid, "self")
+                        else:
+                            cleared = self._clear_self_mute(gid, now, emit_anchor=True)
+                            if cleared is not None:
+                                await self._delete_group_mute(gid, "self")
 
+        # 2. Probe group info for whole-group mute (always run, no short-circuit)
         try:
             group_info = await self._call_action(
                 "get_group_info",
@@ -2811,39 +3007,61 @@ class NapCatAdapter:
             )
             group_info = None
         if isinstance(group_info, Mapping):
-            raw_whole_ts = group_info.get("shutup_time_whole")
-            whole_ban_flag = bool(group_info.get("whole_ban"))
-            try:
-                whole_ts = (
-                    float(raw_whole_ts)
-                    if raw_whole_ts is not None and not isinstance(raw_whole_ts, bool)
-                    else 0.0
-                )
-            except (TypeError, ValueError):
-                whole_ts = 0.0
-            if whole_ban_flag or whole_ts > 0:
-                state = GroupMuteState(
-                    group_id=gid,
-                    kind="whole",
-                    muted_until=None,
-                    muted_at=now,
-                )
-                self._unmute_anchors.pop(gid, None)
-                self._whole_muted_groups[gid] = state
-                await self._persist_group_mute(state)
-                return state
+            if self._whole_muted_groups.get(gid) is prev_whole:
+                now = self._wall_clock()
+                if _is_group_info_whole_banned(group_info):
+                    whole_state = GroupMuteState(
+                        group_id=gid,
+                        kind="whole",
+                        muted_until=None,
+                        muted_at=now,
+                        source="api_sync",
+                    )
+                    self._unmute_anchors.pop(gid, None)
+                    self._whole_muted_groups[gid] = whole_state
+                    await self._persist_group_mute(whole_state)
+                    if self._whole_muted_groups.get(gid) is None:
+                        await self._delete_group_mute(gid, "whole")
+                elif prev_whole is not None:
+                    self._whole_muted_groups.pop(gid, None)
+                    await self._delete_group_mute(gid, "whole")
 
-        cooldown = self._config.napcat.mute_fallback_cooldown_sec
-        state = GroupMuteState(
-            group_id=gid,
-            kind="self",
-            muted_until=now + cooldown,
-            duration_sec=cooldown,
-            muted_at=now,
+        active = self._active_mute_state(gid)
+        if active is not None:
+            return active
+
+        if on_send_failure:
+            now = self._wall_clock()
+            cooldown = self._config.napcat.mute_fallback_cooldown_sec
+            fallback = GroupMuteState(
+                group_id=gid,
+                kind="self",
+                muted_until=now + cooldown,
+                duration_sec=cooldown,
+                muted_at=now,
+                source="fallback",
+            )
+            self._unmute_anchors.pop(gid, None)
+            self._self_muted_groups[gid] = fallback
+            await self._persist_group_mute(fallback)
+            if self._self_muted_groups.get(gid) is None:
+                await self._delete_group_mute(gid, "self")
+            return fallback
+
+        return None
+
+    async def _sync_group_mute_from_api(
+        self,
+        group_id: str,
+        self_id: str | None,
+    ) -> GroupMuteState:
+        """Backward-compatible send-failure sync wrapper."""
+        state = await self.sync_group_mute(
+            group_id,
+            self_id=self_id,
+            on_send_failure=True,
         )
-        self._unmute_anchors.pop(gid, None)
-        self._self_muted_groups[gid] = state
-        await self._persist_group_mute(state)
+        assert state is not None
         return state
 
     def _build_routing(self, self_id: str | None) -> tuple[str | None, dict[str, Any]]:
@@ -3367,8 +3585,9 @@ class NapCatAdapter:
             if sent_pieces or sent_stickers:
                 if platform_ids_out is not None and collected_ids:
                     platform_ids_out.extend(collected_ids)
+                partial_persisted_id: int | None = None
                 try:
-                    await _persist_outbound(
+                    partial_persisted_id = await _persist_outbound(
                         "\n".join(sent_pieces),
                         sent_stickers,
                     )
@@ -3382,6 +3601,20 @@ class NapCatAdapter:
                     )
                 with contextlib.suppress(Exception):
                     exc.partial_sent = True  # type: ignore[attr-defined]
+                    exc.partial_result = SendResult(  # type: ignore[attr-defined]
+                        message_db_id=partial_persisted_id,
+                        sent_text=bool(sent_pieces),
+                        sent_sticker_ids=tuple(
+                            int(s.sticker_id)
+                            for s in sent_stickers
+                            if s.sticker_id is not None
+                        ),
+                        failed_sticker_ids=tuple(failed_sticker_ids),
+                        sent_sticker_indices=tuple(sent_sticker_indices),
+                        failed_sticker_indices=tuple(failed_sticker_indices),
+                        dry_run=False,
+                        platform_message_ids=tuple(collected_ids),
+                    )
             raise
 
         if platform_ids_out is not None and collected_ids:
@@ -3440,6 +3673,80 @@ class NapCatAdapter:
         if sub_type in ("connect", "enable", ""):
             self._quick_login_attempted_in_outage = False
             self._last_error = ""
+            self._mute_sync_due = True
+
+    def mark_mute_sync_due(self) -> None:
+        """Schedule a full allowed-group mute probe on the next watchdog tick."""
+        self._mute_sync_due = True
+
+    async def _sync_groups_bounded(self, group_ids: Sequence[str]) -> None:
+        if not group_ids:
+            return
+        sem = asyncio.Semaphore(4)
+
+        async def _probe_one(gid: str) -> None:
+            async with sem:
+                try:
+                    await asyncio.wait_for(
+                        self.sync_group_mute(
+                            gid,
+                            self_id=self._last_self_id,
+                            on_send_failure=False,
+                        ),
+                        timeout=5.0,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.warning(
+                        "Bounded mute sync failed (group=%s): %s",
+                        gid,
+                        exc,
+                    )
+
+        await asyncio.gather(*(_probe_one(gid) for gid in group_ids))
+
+    async def run_mute_sync_tick(self) -> None:
+        """Run proactive connect/hot-reload mute sync and periodic self-heal."""
+        if (
+            not self._has_ws_clients()
+            or self._qq_online is False
+            or not self._last_self_id
+        ):
+            return
+
+        if self._mute_sync_due:
+            try:
+                groups = await asyncio.wait_for(self.list_groups(), timeout=5.0)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("Proactive mute sync list_groups failed: %s", exc)
+                groups = []
+            if groups:
+                target_gids = [
+                    gid
+                    for item in groups
+                    if (gid := str(item.get("group_id") or "").strip())
+                    and gid != "0"
+                    and self._config.access.is_group_allowed(gid)
+                    and self._config.access.is_session_allowed(f"group:{gid}")
+                ]
+                await self._sync_groups_bounded(target_gids)
+                self._mute_sync_due = False
+                self._last_mute_recheck_ts = float(self._wall_clock())
+                return
+
+        muted_gids = sorted(
+            set(self._self_muted_groups.keys()) | set(self._whole_muted_groups.keys())
+        )
+        if not muted_gids:
+            return
+        now = float(self._wall_clock())
+        if (now - self._last_mute_recheck_ts) < MUTE_RECHECK_INTERVAL_SEC:
+            return
+        self._last_mute_recheck_ts = now
+        await self._sync_groups_bounded(muted_gids)
 
     def _has_ws_clients(self) -> bool:
         api_clients = getattr(self._bot, "_wsr_api_clients", None)
@@ -3510,6 +3817,7 @@ class NapCatAdapter:
                 pass
             try:
                 await self.run_health_check_once(self._watchdog_webui)
+                await self.run_mute_sync_tick()
             except asyncio.CancelledError:
                 raise
             except Exception:

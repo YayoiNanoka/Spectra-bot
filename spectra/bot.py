@@ -1686,6 +1686,24 @@ class SpectraBot:
             if worker is not None and not worker.done():
                 worker.cancel()
 
+        dry_run_changed = (
+            old_dry_run != bool(self._config.napcat.dry_run)
+            or old_dry_run_groups
+            != {
+                str(g).strip()
+                for g in self._config.napcat.dry_run_groups
+                if str(g).strip()
+            }
+            or old_dry_run_overrides != dict(self._config.napcat.dry_run_overrides)
+        )
+        access_changed = old_access_snapshot != self._config.access
+        if (
+            (dry_run_changed or access_changed)
+            and self._adapter is not None
+            and hasattr(self._adapter, "mark_mute_sync_due")
+        ):
+            self._adapter.mark_mute_sync_due()
+
         self._owner_identity_cache.invalidate()
         if self._diary_manager is not None:
             self._diary_manager.invalidate_owner_identity_cache()
@@ -3732,6 +3750,8 @@ class SpectraBot:
         collected_stickers: list[dict[str, Any]] = []
         reply_db_id: int | None = None
         skip_reason: str | None = None
+        muted_mid_send = False
+        mute_error_detail: str | None = None
         stale_check_payload: dict[str, Any] | None = None
         critic_gate_payload: dict[str, Any] | None = None
         dir_active_topics: list[Any] = []
@@ -5127,6 +5147,88 @@ class SpectraBot:
                     )
                     return False
 
+            async def _commit_reply_delivery_accounting(
+                *, text_sent_live: bool
+            ) -> None:
+                nonlocal reply_sent
+                reply_sent = True
+                if (
+                    reply_ref_hits
+                    and text_sent_live
+                    and self._reply_ref_store is not None
+                    and not session_dry_run
+                ):
+                    self._reply_ref_store.commit_cooldowns(
+                        decision.session_key,
+                        reply_ref_hits,
+                    )
+                if (
+                    sent_sticker_ids
+                    and self._sticker_store is not None
+                    and not session_dry_run
+                ):
+                    try:
+                        await self._sticker_store.record_used(sent_sticker_ids)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        logger.warning(
+                            "Failed to record sticker usage after reply delivery "
+                            "(session=%s).",
+                            decision.session_key,
+                            exc_info=True,
+                        )
+
+                await self._session_store.record_turn(
+                    decision.session_key,
+                    message_at=batch_ts,
+                    message_id=reply_db_id,
+                )
+                if (
+                    is_director
+                    and reply_db_id is not None
+                    and dir_target_topic_id is not None
+                    and self._topic_store is not None
+                ):
+                    await self._topic_store.assign_message(
+                        decision.session_key,
+                        reply_db_id,
+                        None,
+                        dir_target_topic_id,
+                        sender_name=self._config.napcat.bot_name,
+                        is_bot=True,
+                        now=batch_ts,
+                    )
+                if (
+                    is_director
+                    and decision.group_id is not None
+                    and self._gate is not None
+                ):
+                    self._gate.record_group_reply(
+                        decision.group_id,
+                        reply_kind=reply_kind,
+                        proactive=not decision.batch_mentioned,
+                        target_user_id=decision.user_id,
+                        reply_db_id=reply_db_id,
+                        dry_run=session_dry_run,
+                    )
+                    await self._session_store.record_group_reply_target(
+                        decision.group_id,
+                        is_dry_run=session_dry_run,
+                        target_is_bot=bool(
+                            director_ctx.get("target_is_bot", False)
+                            if isinstance(director_ctx, Mapping)
+                            else False
+                        ),
+                        replied_at=batch_ts,
+                    )
+                if pending_injected_ids and not is_director:
+                    await self._session_store.record_injected_speakers(
+                        decision.session_key,
+                        pending_injected_ids,
+                        now=batch_ts,
+                    )
+
             reply_to = (
                 decision.reply_to_msg_id
                 if decision.group_id is not None and should_quote_reply
@@ -5185,84 +5287,41 @@ class SpectraBot:
                     return False
                 reply_db_id = send_res.message_db_id
                 text_sent_live = bool(send_res.sent_text) and not bool(send_res.dry_run)
-            reply_sent = True
-            if (
-                reply_ref_hits
-                and text_sent_live
-                and self._reply_ref_store is not None
-                and not session_dry_run
-            ):
-                self._reply_ref_store.commit_cooldowns(
-                    decision.session_key,
-                    reply_ref_hits,
-                )
-            if (
-                sent_sticker_ids
-                and self._sticker_store is not None
-                and not session_dry_run
-            ):
-                try:
-                    await self._sticker_store.record_used(sent_sticker_ids)
-                except asyncio.CancelledError:
-                    raise
-                except Exception:
-                    logger.warning(
-                        "Failed to record sticker usage after reply delivery "
-                        "(session=%s).",
-                        decision.session_key,
-                        exc_info=True,
-                    )
-
-            await self._session_store.record_turn(
-                decision.session_key,
-                message_at=batch_ts,
-                message_id=reply_db_id,
-            )
-            if (
-                is_director
-                and reply_db_id is not None
-                and dir_target_topic_id is not None
-                and self._topic_store is not None
-            ):
-                await self._topic_store.assign_message(
-                    decision.session_key,
-                    reply_db_id,
-                    None,
-                    dir_target_topic_id,
-                    sender_name=self._config.napcat.bot_name,
-                    is_bot=True,
-                    now=batch_ts,
-                )
-            if is_director and decision.group_id is not None and self._gate is not None:
-                self._gate.record_group_reply(
-                    decision.group_id,
-                    reply_kind=reply_kind,
-                    proactive=not decision.batch_mentioned,
-                    target_user_id=decision.user_id,
-                    reply_db_id=reply_db_id,
-                    dry_run=session_dry_run,
-                )
-                await self._session_store.record_group_reply_target(
-                    decision.group_id,
-                    is_dry_run=session_dry_run,
-                    target_is_bot=bool(
-                        director_ctx.get("target_is_bot", False)
-                        if isinstance(director_ctx, Mapping)
-                        else False
-                    ),
-                    replied_at=batch_ts,
-                )
-            if pending_injected_ids and not is_director:
-                await self._session_store.record_injected_speakers(
-                    decision.session_key,
-                    pending_injected_ids,
-                    now=batch_ts,
-                )
+            await _commit_reply_delivery_accounting(text_sent_live=text_sent_live)
             return True
         except asyncio.CancelledError:
             cancelled = True
             raise
         except GroupMutedError as exc:
+            mute_err_str = str(exc) or type(exc).__name__
+            partial_res = getattr(exc, "partial_result", None)
+            if (
+                bool(getattr(exc, "partial_sent", False))
+                and isinstance(partial_res, SendResult)
+                and partial_res.delivered
+            ):
+                logger.warning(
+                    "Reply partially delivered before group became muted "
+                    "(session=%s, group=%s, muted_until=%s, reply_db_id=%s)",
+                    decision.session_key,
+                    exc.group_id,
+                    exc.muted_until,
+                    partial_res.message_db_id,
+                )
+                sent_sticker_ids = list(partial_res.sent_sticker_ids)
+                failed_sticker_ids = [
+                    *sticker_load_failed_ids,
+                    *list(partial_res.failed_sticker_ids),
+                ]
+                reply_db_id = partial_res.message_db_id
+                muted_mid_send = True
+                mute_error_detail = mute_err_str
+                error = None
+                await _commit_reply_delivery_accounting(
+                    text_sent_live=bool(partial_res.sent_text)
+                    and not bool(partial_res.dry_run)
+                )
+                return True
             logger.warning(
                 "Aborted reply because group is muted "
                 "(session=%s, group=%s, muted_until=%s)",
@@ -5270,7 +5329,9 @@ class SpectraBot:
                 exc.group_id,
                 exc.muted_until,
             )
-            error = str(exc) or type(exc).__name__
+            skip_reason = "cancelled_group_muted"
+            mute_error_detail = mute_err_str
+            error = None
             return False
         except Exception as exc:
             logger.exception(
@@ -5462,7 +5523,23 @@ class SpectraBot:
                             "poke_sent_targets": poke_sent_targets,
                             "trimmed_tail": trimmed_tail,
                             "shadow_tail_question": shadow_tail_question,
-                            "error": error,
+                            **(
+                                {
+                                    "muted_mid_send": True,
+                                    "mute_error": mute_error_detail,
+                                }
+                                if muted_mid_send
+                                else {}
+                            ),
+                            "error": (
+                                error
+                                if error is not None
+                                else (
+                                    mute_error_detail
+                                    if skip_reason == "cancelled_group_muted"
+                                    else None
+                                )
+                            ),
                         },
                     }
                     try:

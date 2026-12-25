@@ -775,14 +775,17 @@ async def test_bot_e2e_mute_silence_custom_error_block_and_unmute_anchor(
         assert send_count_after == send_count_before + 1
         assert bot.adapter.is_group_muted("10001") is True
 
-        # Trace contains filtered_group_muted and GroupMutedError record
+        # Trace contains filtered_group_muted and cancelled_group_muted record
         entries = [
             json.loads(line)
             for line in trace_path.read_text(encoding="utf-8").splitlines()
             if line.strip()
         ]
         assert any(e.get("reason") == "filtered_group_muted" for e in entries)
-        assert any(e.get("error") and "muted" in e["error"] for e in entries)
+        assert any(
+            e.get("skip_reason") == "cancelled_group_muted" and e.get("error") is None
+            for e in entries
+        )
 
     await llm_client.close()
     await openai_client.close()

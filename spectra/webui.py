@@ -3070,6 +3070,23 @@ def create_webui_app(
             logger.warning("Failed to query muted groups summary.", exc_info=True)
             return []
 
+    def _get_muted_groups_map() -> dict[str, dict[str, Any]]:
+        mute_map: dict[str, dict[str, Any]] = {}
+        for item in _get_muted_groups_summary():
+            if not isinstance(item, Mapping):
+                continue
+            gid = str(item.get("group_id") or "").strip()
+            if not gid:
+                continue
+            mute_map[gid] = {
+                "kind": item.get("kind"),
+                "muted_until": item.get("muted_until"),
+                "remaining_sec": item.get("remaining_sec"),
+                "source": str(item.get("source") or "event"),
+                "operator_name": str(item.get("operator_name") or ""),
+            }
+        return mute_map
+
     def _get_avatar_client() -> httpx.AsyncClient:
         nonlocal owned_avatar_client
         if owned_avatar_client is None:
@@ -7469,9 +7486,13 @@ def create_webui_app(
 
         names = await asyncio.gather(*(_resolve_name(s) for s in raw_sessions))
         needle, enriched = q.lower(), []
+        mute_map = {} if replay_handle is not None else _get_muted_groups_map()
+        has_mute_summary = bool(
+            adapter is not None and hasattr(adapter, "get_muted_groups_summary")
+        )
         mute_fn = (
             None
-            if replay_handle is not None
+            if replay_handle is not None or has_mute_summary
             else (
                 getattr(adapter, "is_group_muted", None)
                 if adapter is not None
@@ -7480,9 +7501,15 @@ def create_webui_app(
         )
         for sess, display_name in zip(raw_sessions, names, strict=True):
             gid = sess.get("group_id")
+            gid_str = str(gid).strip() if gid is not None else ""
             uid = sess.get("user_id")
             skey = sess.get("session_key")
             skey_str = str(skey or "")
+            mute_info = mute_map.get(gid_str) if gid_str else None
+            is_muted = bool(
+                mute_info is not None
+                or (gid_str and callable(mute_fn) and mute_fn(gid_str))
+            )
             is_disabled = (
                 False
                 if replay_handle is not None
@@ -7512,7 +7539,8 @@ def create_webui_app(
             item = {
                 **sess,
                 "display_name": display_name,
-                "is_muted": bool(gid and callable(mute_fn) and mute_fn(gid)),
+                "is_muted": is_muted,
+                "mute": mute_info,
                 "is_dry_run": (
                     False
                     if replay_handle is not None
@@ -7556,6 +7584,81 @@ def create_webui_app(
             resp_body["read_only"] = True
             resp_body["run_id"] = replay_handle.run_id
         return jsonify(resp_body), 200
+
+    @app.post("/api/groups/<group_id>/mute/recheck")
+    async def _recheck_group_mute(group_id: str) -> Response | tuple[Response, int]:
+        csrf_denied = _check_same_origin()
+        if csrf_denied is not None:
+            return csrf_denied
+        denied = _check_auth()
+        if denied is not None:
+            return denied
+        gid = str(group_id or "").strip()
+        if not gid or not gid.isdigit() or gid == "0":
+            return _json_err(400, "Bad Request", "无效的群号（仅允许纯数字）。")
+        sync_fn = (
+            getattr(adapter, "sync_group_mute", None) if adapter is not None else None
+        )
+        if not callable(sync_fn):
+            return _json_err(503, "Service Unavailable", "NapCat 适配器不可用。")
+        try:
+            res = sync_fn(gid, on_send_failure=False)
+            if inspect.isawaitable(res):
+                await asyncio.wait_for(res, timeout=10.0)
+        except TimeoutError:
+            return _json_err(504, "Gateway Timeout", "重新检测群禁言状态超时。")
+        except Exception as exc:
+            return _json_err(502, "Bad Gateway", f"重新检测群禁言状态失败：{exc}")
+        mute_info = _get_muted_groups_map().get(gid)
+        return (
+            jsonify(
+                {
+                    "ok": True,
+                    "group_id": gid,
+                    "is_muted": bool(mute_info is not None),
+                    "mute": mute_info,
+                }
+            ),
+            200,
+        )
+
+    @app.delete("/api/groups/<group_id>/mute")
+    async def _force_clear_group_mute(
+        group_id: str,
+    ) -> Response | tuple[Response, int]:
+        csrf_denied = _check_same_origin()
+        if csrf_denied is not None:
+            return csrf_denied
+        denied = _check_auth()
+        if denied is not None:
+            return denied
+        gid = str(group_id or "").strip()
+        if not gid or not gid.isdigit() or gid == "0":
+            return _json_err(400, "Bad Request", "无效的群号（仅允许纯数字）。")
+        clear_fn = (
+            getattr(adapter, "force_clear_group_mute", None)
+            if adapter is not None
+            else None
+        )
+        if not callable(clear_fn):
+            return _json_err(503, "Service Unavailable", "NapCat 适配器不可用。")
+        try:
+            res = clear_fn(gid)
+            if inspect.isawaitable(res):
+                await res
+        except Exception as exc:
+            return _json_err(500, "Internal Server Error", f"强制解除群禁言失败：{exc}")
+        return (
+            jsonify(
+                {
+                    "ok": True,
+                    "group_id": gid,
+                    "is_muted": False,
+                    "mute": None,
+                }
+            ),
+            200,
+        )
 
     @app.get("/api/chats/<session_key>/messages")
     async def _get_chat_messages(session_key: str) -> Response | tuple[Response, int]:
@@ -9168,6 +9271,7 @@ def create_webui_app(
         user_name_cache = (
             getattr(adapter, "_user_name_cache", None) if adapter is not None else None
         )
+        mute_map = _get_muted_groups_map()
 
         sessions_out: list[dict[str, Any]] = []
         for sk, entry in entries.items():
@@ -9206,6 +9310,7 @@ def create_webui_app(
             can_disable = (kind == "group") or (
                 not is_owner_dm and not cfg.access.is_admin(tid)
             )
+            mute_info = mute_map.get(tid) if kind == "group" else None
             sessions_out.append(
                 {
                     "session_key": sk,
@@ -9214,6 +9319,8 @@ def create_webui_app(
                     "display_name": display_name,
                     "mode": mode,
                     "disabled": mode == "disabled",
+                    "is_muted": bool(mute_info is not None),
+                    "mute": mute_info,
                     "dry_run_override": cfg.napcat.dry_run_overrides.get(sk),
                     "persona_id": entry["persona_id"],
                     "is_owner": is_owner_dm,

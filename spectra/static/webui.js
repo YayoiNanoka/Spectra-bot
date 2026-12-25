@@ -1878,6 +1878,7 @@ function initElements() {
     chatAutoRefreshToggle: document.getElementById("chat-auto-refresh-toggle"),
     chatReplayBanner: document.getElementById("chat-replay-banner"),
     chatReplayBannerMeta: document.getElementById("chat-replay-banner-meta"),
+    chatMuteBanner: document.getElementById("chat-mute-banner"),
     btnChatReplayExit: document.getElementById("btn-chat-replay-exit"),
     evalRunsCountBadge: document.getElementById("eval-runs-count-badge"),
     evalDatasetsBar: document.getElementById("eval-datasets-bar"),
@@ -13013,6 +13014,14 @@ function getTracePillMeta(tr) {
     if (lat) parts.push(lat);
     return { label: parts.join(" · "), cls: "is-stale" };
   }
+  if (
+    skipReason === "cancelled_group_muted" ||
+    reason === "cancelled_group_muted"
+  ) {
+    const parts = ["禁言中止"];
+    if (lat) parts.push(lat);
+    return { label: parts.join(" · "), cls: "is-muted-cancelled" };
+  }
   if (skipReason === "speaker_no_reply" || reason === "speaker_no_reply") {
     const parts = ["发言阶段主动弃权 [NO_REPLY]"];
     if (lat) parts.push(lat);
@@ -13043,6 +13052,7 @@ function getTracePillMeta(tr) {
     cancelled_stale_deterministic: "发送前确定性过时取消",
     cancelled_recalled: "发送前目标消息已撤回取消",
     cancelled_critic: "品控闸拦截",
+    cancelled_group_muted: "禁言中止",
     filtered_group_silent: "该群已设静默仅回@",
     filtered_at_other: "句首@他人拦截",
     filtered_at_other_followup: "跟进 @他人 对话拦截",
@@ -13167,6 +13177,161 @@ function renderChatSessionList() {
   els.chatSessionList.appendChild(frag);
 }
 
+function formatMuteSourceLabel(source) {
+  const s = String(source || "").trim();
+  if (s === "event") return "事件推送";
+  if (s === "api_sync") return "接口反查";
+  if (s === "fallback") return "发送失败兜底";
+  return s || "未知来源";
+}
+
+function formatMuteRemainingText(mute, nowSec = Date.now() / 1000) {
+  if (!mute) return "";
+  if (mute.kind === "whole") {
+    return "全员禁言中（等待群主/管理员解除）";
+  }
+  let remSec = null;
+  if (typeof mute.muted_until === "number" && Number.isFinite(mute.muted_until)) {
+    remSec = Math.max(0, Math.floor(mute.muted_until - nowSec));
+  } else if (
+    typeof mute.remaining_sec === "number" &&
+    Number.isFinite(mute.remaining_sec)
+  ) {
+    remSec = Math.max(0, Math.floor(mute.remaining_sec));
+  }
+  if (remSec === null) return "时长未知";
+  if (remSec <= 0) return "即将到期";
+  const hrs = Math.floor(remSec / 3600);
+  const mins = Math.floor((remSec % 3600) / 60);
+  const secs = remSec % 60;
+  if (hrs > 0) return `剩余 ${hrs}小时${mins}分`;
+  if (mins > 0) return `剩余 ${mins}分${secs}秒`;
+  return `剩余 ${secs}秒`;
+}
+
+async function handleChatMuteAction(gid, action, triggerBtn) {
+  const cleanGid = String(gid || "").trim();
+  if (!cleanGid || state.chatReplayRunId) return;
+  if (triggerBtn) triggerBtn.disabled = true;
+  try {
+    const url =
+      action === "recheck"
+        ? `/api/groups/${encodeURIComponent(cleanGid)}/mute/recheck`
+        : `/api/groups/${encodeURIComponent(cleanGid)}/mute`;
+    const method = action === "recheck" ? "POST" : "DELETE";
+    const res = await apiFetch(url, { method });
+    if (res.status === 401) {
+      openAuthModal("访问令牌无效，请重新输入。");
+      return;
+    }
+    if (!res.ok) {
+      showToast(
+        res.data?.detail ||
+          `${action === "recheck" ? "重新检测" : "强制解除"}失败 (${res.status})`,
+        "danger"
+      );
+      return;
+    }
+    const nextMuted = Boolean(res.data?.is_muted);
+    const nextMute = res.data?.mute ?? null;
+    if (Array.isArray(state.chatSessions)) {
+      for (const s of state.chatSessions) {
+        if (String(s.group_id || "").trim() === cleanGid) {
+          s.is_muted = nextMuted;
+          s.mute = nextMute;
+        }
+      }
+      state.chatSessionsSignature = buildChatSessionsSignature(state.chatSessions);
+    }
+    if (
+      state.chatActiveSession &&
+      String(state.chatActiveSession.group_id || "").trim() === cleanGid
+    ) {
+      state.chatActiveSession.is_muted = nextMuted;
+      state.chatActiveSession.mute = nextMute;
+    }
+    renderChatSessionList();
+    renderActiveChatHeader();
+    if (action === "recheck") {
+      showToast(
+        nextMuted
+          ? `已重新检测群 ${cleanGid}：当前仍处于禁言状态`
+          : `已重新检测群 ${cleanGid}：禁言已解除`,
+        nextMuted ? "warning" : "success"
+      );
+    } else {
+      showToast(`已强制解除群 ${cleanGid} 本地禁言状态`, "success");
+    }
+    void refreshChatSessionsSilent();
+  } catch (err) {
+    showToast(
+      `操作失败：${err instanceof Error ? err.message : String(err)}`,
+      "danger"
+    );
+  } finally {
+    if (triggerBtn) triggerBtn.disabled = false;
+  }
+}
+
+function renderActiveChatMuteBanner() {
+  const banner = els.chatMuteBanner;
+  if (!banner) return;
+  banner.textContent = "";
+  const sess = state.chatActiveSession;
+  const isGrp = sess && sess.chat_type === "group";
+  const mute = isGrp ? sess.mute : null;
+  if (!isGrp || !mute) {
+    banner.classList.add("hidden");
+    return;
+  }
+  banner.classList.remove("hidden");
+
+  const info = document.createElement("div");
+  info.className = "chat-mute-banner-info";
+  const kindLabel = mute.kind === "whole" ? "全员禁言" : "单人禁言";
+  info.appendChild(makeChatBadge(kindLabel, "is-muted"));
+
+  const metaParts = [formatMuteRemainingText(mute)];
+  if (mute.operator_name) {
+    metaParts.push(`操作者：${mute.operator_name}`);
+  }
+  const metaEl = document.createElement("span");
+  metaEl.className = "chat-mute-banner-meta";
+  metaEl.textContent = metaParts.filter(Boolean).join(" · ");
+  info.appendChild(metaEl);
+
+  info.appendChild(
+    makeChatBadge(formatMuteSourceLabel(mute.source), "is-source")
+  );
+  banner.appendChild(info);
+
+  if (!state.chatReplayRunId && sess.group_id) {
+    const actions = document.createElement("div");
+    actions.className = "chat-mute-banner-actions";
+
+    const recheckBtn = document.createElement("button");
+    recheckBtn.type = "button";
+    recheckBtn.className = "btn btn-secondary btn-sm";
+    recheckBtn.textContent = "重新检测";
+    recheckBtn.title = "主动调用 NapCat 接口双向同步本群禁言状态";
+    recheckBtn.addEventListener("click", () => {
+      void handleChatMuteAction(sess.group_id, "recheck", recheckBtn);
+    });
+
+    const forceBtn = document.createElement("button");
+    forceBtn.type = "button";
+    forceBtn.className = "btn btn-danger btn-sm";
+    forceBtn.textContent = "强制解除";
+    forceBtn.title = "强制清除本地内存与数据库中的禁言记录";
+    forceBtn.addEventListener("click", () => {
+      void handleChatMuteAction(sess.group_id, "force_clear", forceBtn);
+    });
+
+    actions.append(recheckBtn, forceBtn);
+    banner.appendChild(actions);
+  }
+}
+
 function renderActiveChatHeader() {
   const sess = state.chatActiveSession;
   if (!els.chatActiveTitle) return;
@@ -13182,6 +13347,7 @@ function renderActiveChatHeader() {
     els.chatActiveTitle.textContent = "请选择左侧会话";
     if (els.chatActiveKey) els.chatActiveKey.textContent = "";
     if (els.chatActiveBadges) els.chatActiveBadges.textContent = "";
+    renderActiveChatMuteBanner();
     renderGroupDryRunToggle();
     syncChatModelPresetSelect();
     return;
@@ -13225,6 +13391,7 @@ function renderActiveChatHeader() {
       }
     }
   }
+  renderActiveChatMuteBanner();
   renderGroupDryRunToggle();
   syncChatModelPresetSelect();
 }
@@ -13279,6 +13446,9 @@ function buildChatSessionsSignature(sessions) {
         s.last_sender_name || "",
         s.last_content || "",
         s.is_muted ? "1" : "0",
+        s.mute?.kind || "",
+        s.mute?.source || "",
+        s.mute?.muted_until ?? "",
         s.is_dry_run ? "1" : "0",
         s.disabled ? "1" : "0",
         s.mode || "",
@@ -15446,6 +15616,7 @@ const TRACE_REASON_ZH = {
   cancelled_recalled: "发送前目标消息已撤回取消 (cancelled_recalled)",
   cancelled_low_value: "发前质检拦截（空话/低价值） (cancelled_low_value)",
   cancelled_critic: "发前品控闸拦截 (cancelled_critic)",
+  cancelled_group_muted: "群禁言中止 (cancelled_group_muted)",
   speaker_no_reply: "发言阶段主动弃权 [NO_REPLY] (speaker_no_reply)",
   director_mentioned: "直接唤醒/场控回复 (director_mentioned)",
   director_degraded: "场控降级忽略 (director_degraded)",
@@ -21012,6 +21183,20 @@ function renderSessionPolicyModal() {
     );
     if (item.joined_live) {
       nameRow.appendChild(makeChatBadge("已加群", "is-live"));
+    }
+    if (item.kind === "group" && (item.mute || item.is_muted)) {
+      const muteBadge = makeChatBadge(
+        item.mute?.kind === "whole" ? "全员禁言" : "已禁言",
+        "is-muted"
+      );
+      if (item.mute) {
+        muteBadge.title = `${
+          item.mute.kind === "whole" ? "全员禁言" : "单人禁言"
+        } · ${formatMuteRemainingText(item.mute)} · ${formatMuteSourceLabel(
+          item.mute.source
+        )}`;
+      }
+      nameRow.appendChild(muteBadge);
     }
     if (item.is_owner) {
       nameRow.appendChild(makeChatBadge("主人", "is-dryrun"));

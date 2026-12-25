@@ -4518,6 +4518,12 @@ body.is-chat-resizing {
   background: var(--warning-soft);
 }
 
+.chat-trace-pill.is-muted-cancelled {
+  color: var(--text-muted);
+  border-color: var(--border);
+  background: var(--bg-input);
+}
+
 .trace-director-box,
 .trace-sleep-box,
 .trace-stale-box {
@@ -5678,6 +5684,40 @@ body.is-chat-resizing {
 #btn-chat-replay-exit {
   flex-shrink: 0;
   white-space: nowrap;
+}
+
+.chat-mute-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 14px;
+  background: var(--danger-soft);
+  border-bottom: 1px solid color-mix(in srgb, var(--danger) 35%, var(--border));
+  flex-shrink: 0;
+  flex-wrap: wrap;
+}
+
+.chat-mute-banner-info {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: var(--text);
+}
+
+.chat-mute-banner-meta {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.chat-mute-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
 }
 
 .eval-datasets-bar {

@@ -38,6 +38,7 @@ TRACE_REASON_LABELS: dict[str, str] = {
     "filtered_bot_loop": "外部机器人防乒乓死循环拦截",
     "filtered_external_bot_cooldown": "外部机器人冷插话冷却中",
     "cancelled_critic": "品控闸拦截",
+    "cancelled_group_muted": "禁言中止",
 }
 
 
