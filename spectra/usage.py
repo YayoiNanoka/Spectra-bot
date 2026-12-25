@@ -106,6 +106,24 @@ def is_global_usage_scene(scene: str) -> bool:
     return norm in GLOBAL_USAGE_SCENES or norm.startswith(_GLOBAL_USAGE_PREFIXES)
 
 
+def normalize_usage_session_key(raw: str | None) -> str:
+    """Normalize a session key for usage storage.
+
+    Only canonical ``group:<id>`` and ``private:<id>`` chat sessions are kept.
+    All ephemeral/system scopes (e.g. ``diary:2026-12-24``, ``signature:...``,
+    ``spectra:detective``, empty strings) collapse to ``""``.
+    """
+    text = str(raw or "").strip()
+    if not text or ":" not in text:
+        return ""
+    prefix, ident = text.split(":", 1)
+    norm_prefix = prefix.strip().lower()
+    norm_ident = ident.strip()
+    if norm_prefix in {"group", "private"} and norm_ident:
+        return f"{norm_prefix}:{norm_ident}"
+    return ""
+
+
 def resolve_usage_agent(scene: str, kind: str = "") -> str:
     """Deterministically map ``(scene, kind)`` to one of the 8 standard agents."""
     norm_scene = (scene or "").strip().lower()
@@ -209,17 +227,59 @@ _MIGRATIONS: tuple[str, ...] = (
     CREATE INDEX IF NOT EXISTS idx_model_usage_hourly_persona_bucket
         ON model_usage_hourly(persona_id, hour_bucket);
     """,
+    """
+    CREATE TABLE model_usage_hourly_v3 (
+        hour_bucket INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        scene TEXT NOT NULL,
+        model TEXT NOT NULL,
+        persona_id TEXT NOT NULL DEFAULT '',
+        session_key TEXT NOT NULL DEFAULT '',
+        request_count INTEGER NOT NULL DEFAULT 0,
+        error_count INTEGER NOT NULL DEFAULT 0,
+        local_cache_hits INTEGER NOT NULL DEFAULT 0,
+        input_tokens INTEGER NOT NULL DEFAULT 0,
+        cached_tokens INTEGER NOT NULL DEFAULT 0,
+        output_tokens INTEGER NOT NULL DEFAULT 0,
+        reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+        total_latency_ms REAL NOT NULL DEFAULT 0.0,
+        updated_at REAL NOT NULL,
+        PRIMARY KEY (hour_bucket, kind, scene, model, persona_id, session_key)
+    );
+    INSERT INTO model_usage_hourly_v3 (
+        hour_bucket, kind, scene, model, persona_id, session_key,
+        request_count, error_count, local_cache_hits,
+        input_tokens, cached_tokens, output_tokens, reasoning_tokens,
+        total_latency_ms, updated_at
+    )
+    SELECT
+        hour_bucket, kind, scene, model, persona_id, '',
+        request_count, error_count, local_cache_hits,
+        input_tokens, cached_tokens, output_tokens, reasoning_tokens,
+        total_latency_ms, updated_at
+    FROM model_usage_hourly;
+    DROP TABLE model_usage_hourly;
+    ALTER TABLE model_usage_hourly_v3 RENAME TO model_usage_hourly;
+    CREATE INDEX IF NOT EXISTS idx_model_usage_hourly_bucket
+        ON model_usage_hourly(hour_bucket);
+    CREATE INDEX IF NOT EXISTS idx_model_usage_hourly_kind_bucket
+        ON model_usage_hourly(kind, hour_bucket);
+    CREATE INDEX IF NOT EXISTS idx_model_usage_hourly_persona_bucket
+        ON model_usage_hourly(persona_id, hour_bucket);
+    CREATE INDEX IF NOT EXISTS idx_model_usage_hourly_session_bucket
+        ON model_usage_hourly(session_key, hour_bucket);
+    """,
 )
 
 _UPSERT_USAGE_SQL = """
 INSERT INTO model_usage_hourly (
-    hour_bucket, kind, scene, model, persona_id,
+    hour_bucket, kind, scene, model, persona_id, session_key,
     request_count, error_count, local_cache_hits,
     input_tokens, cached_tokens, output_tokens, reasoning_tokens,
     total_latency_ms, updated_at
 )
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-ON CONFLICT(hour_bucket, kind, scene, model, persona_id) DO UPDATE SET
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(hour_bucket, kind, scene, model, persona_id, session_key) DO UPDATE SET
     request_count = request_count + excluded.request_count,
     error_count = error_count + excluded.error_count,
     local_cache_hits = local_cache_hits + excluded.local_cache_hits,
@@ -248,6 +308,7 @@ class UsageRecord:
     latency_ms: float = 0.0
     timestamp: float | None = None
     persona_id: str = ""
+    session_key: str = ""
 
 
 UsageCallback = Callable[[UsageRecord], Awaitable[None] | None]
@@ -327,6 +388,8 @@ def _finalize_metrics(bucket: dict[str, Any]) -> dict[str, Any]:
     err = int(bucket["error_count"])
     inp = int(bucket["input_tokens"])
     cached = min(inp, max(0, int(bucket["cached_tokens"])))
+    uncached = max(0, inp - cached)
+    effective_inp = round(uncached + cached * 0.1)
     out = int(bucket["output_tokens"])
     return {
         "request_count": req,
@@ -335,6 +398,11 @@ def _finalize_metrics(bucket: dict[str, Any]) -> dict[str, Any]:
         "local_cache_hits": int(bucket["local_cache_hits"]),
         "input_tokens": inp,
         "cached_tokens": cached,
+        "uncached_input_tokens": uncached,
+        "effective_input_tokens": effective_inp,
+        "cache_savings_ratio": round(max(0.0, (inp - effective_inp) / inp), 4)
+        if inp > 0
+        else None,
         "output_tokens": out,
         "reasoning_tokens": int(bucket["reasoning_tokens"]),
         "total_tokens": inp + out,
@@ -407,6 +475,7 @@ class UsageStore:
         norm_scene = rec.scene.strip() or norm_kind
         norm_model = rec.model.strip() or "unknown"
         norm_persona = (rec.persona_id or "").strip()
+        norm_session = normalize_usage_session_key(rec.session_key)
         ts = float(rec.timestamp) if rec.timestamp is not None else time.time()
         hour_bucket = (int(ts) // 3600) * 3600
 
@@ -417,6 +486,7 @@ class UsageStore:
                 norm_scene,
                 norm_model,
                 norm_persona,
+                norm_session,
                 0,
                 0,
                 1,
@@ -435,6 +505,7 @@ class UsageStore:
                 norm_scene,
                 norm_model,
                 norm_persona,
+                norm_session,
                 1,
                 0 if rec.ok else 1,
                 0,
@@ -471,6 +542,7 @@ class UsageStore:
         kind: str = "all",
         agent: str = "all",
         persona: str = "all",
+        session: str = "all",
         tz_name: str = "Asia/Shanghai",
         now: float | None = None,
     ) -> dict[str, Any]:
@@ -500,6 +572,14 @@ class UsageStore:
         else:
             norm_persona = raw_persona
 
+        raw_session = (session or "all").strip()
+        if not raw_session or raw_session.lower() == "all":
+            norm_session = "all"
+        elif raw_session.lower() == "__global__":
+            norm_session = "__global__"
+        else:
+            norm_session = normalize_usage_session_key(raw_session) or raw_session
+
         tz, resolved_tz_name = _resolve_timezone(tz_name)
         now_ts = float(now) if now is not None else time.time()
         now_dt = datetime.fromtimestamp(now_ts, tz=tz)
@@ -520,9 +600,9 @@ class UsageStore:
 
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         rows = await self._db.fetchall(
-            "SELECT hour_bucket, kind, scene, model, persona_id, request_count, "
-            "error_count, local_cache_hits, input_tokens, cached_tokens, "
-            "output_tokens, reasoning_tokens, total_latency_ms "
+            "SELECT hour_bucket, kind, scene, model, persona_id, session_key, "
+            "request_count, error_count, local_cache_hits, input_tokens, "
+            "cached_tokens, output_tokens, reasoning_tokens, total_latency_ms "
             f"FROM model_usage_hourly {where_sql} ORDER BY hour_bucket ASC",
             params,
         )
@@ -536,9 +616,13 @@ class UsageStore:
         by_agent_scene_models: dict[tuple[str, str, str], dict[str, int]] = {}
         by_persona_acc: dict[str, dict[str, Any]] = {}
         available_persona_acc: dict[str, dict[str, Any]] = {}
+        by_session_acc: dict[str, dict[str, Any]] = {}
+        by_session_scene_counts: dict[str, dict[str, int]] = {}
+        available_session_acc: dict[str, dict[str, Any]] = {}
         agent_dist_acc: dict[str, dict[str, Any]] = {}
         hourly_acc: dict[int, dict[str, Any]] = {}
         daily_acc: dict[date, dict[str, Any]] = {}
+        heatmap_acc: dict[int, dict[str, Any]] = {h: _new_bucket() for h in range(24)}
 
         if norm_window == "today" and from_dt is not None:
             start_hour = (int(from_dt.timestamp()) // 3600) * 3600
@@ -554,9 +638,11 @@ class UsageStore:
         for row in rows:
             hb = int(row["hour_bucket"])
             rs = str(row["scene"])
+            rs_lower = rs.strip().lower()
             rk = _effective_kind(rs, str(row["kind"]))
             rm = str(row["model"])
             rp = str(row["persona_id"] or "").strip()
+            rsk = normalize_usage_session_key(str(row["session_key"] or ""))
             ra = resolve_usage_agent(rs, rk)
 
             _accumulate_bucket(available_persona_acc.setdefault(rp, _new_bucket()), row)
@@ -566,14 +652,22 @@ class UsageStore:
             persona_ok = norm_persona == "all" or (
                 rp == "" if norm_persona == "__global__" else rp == norm_persona
             )
+            session_ok = norm_session == "all" or (
+                rsk == "" if norm_session == "__global__" else rsk == norm_session
+            )
 
-            if kind_ok and agent_ok:
+            if kind_ok and persona_ok and agent_ok:
+                _accumulate_bucket(
+                    available_session_acc.setdefault(rsk, _new_bucket()), row
+                )
+
+            if kind_ok and agent_ok and session_ok:
                 _accumulate_bucket(by_persona_acc.setdefault(rp, _new_bucket()), row)
 
-            if kind_ok and persona_ok:
+            if kind_ok and persona_ok and session_ok:
                 _accumulate_bucket(agent_dist_acc.setdefault(ra, _new_bucket()), row)
 
-            if not (kind_ok and agent_ok and persona_ok):
+            if not (kind_ok and agent_ok and persona_ok and session_ok):
                 continue
 
             if min_row_bucket is None or hb < min_row_bucket:
@@ -583,6 +677,23 @@ class UsageStore:
             _accumulate_bucket(by_model_acc.setdefault((rk, rm), _new_bucket()), row)
             _accumulate_bucket(by_scene_acc.setdefault((rk, rs), _new_bucket()), row)
             _accumulate_bucket(by_agent_acc.setdefault(ra, _new_bucket()), row)
+            _accumulate_bucket(by_session_acc.setdefault(rsk, _new_bucket()), row)
+            sc_map = by_session_scene_counts.setdefault(
+                rsk,
+                {"director": 0, "speaker": 0, "vision": 0, "critic": 0, "other": 0},
+            )
+            row_reqs = int(row["request_count"])
+            if rs_lower == "director":
+                sc_map["director"] += row_reqs
+            elif rs_lower == "chat_reply":
+                sc_map["speaker"] += row_reqs
+            elif rs_lower in _VISION_SCENES:
+                sc_map["vision"] += row_reqs
+            elif rs_lower == "critic_gate":
+                sc_map["critic"] += row_reqs
+            else:
+                sc_map["other"] += row_reqs
+
             scene_key = (ra, rk, rs)
             _accumulate_bucket(
                 by_agent_scene_acc.setdefault(scene_key, _new_bucket()), row
@@ -591,11 +702,14 @@ class UsageStore:
             model_map[rm] = model_map.get(rm, 0) + (
                 int(row["input_tokens"]) + int(row["output_tokens"])
             )
+            local_dt = datetime.fromtimestamp(hb, tz=tz)
+            _accumulate_bucket(heatmap_acc[local_dt.hour], row)
             if norm_window == "today":
                 _accumulate_bucket(hourly_acc.setdefault(hb, _new_bucket()), row)
             else:
-                local_day = datetime.fromtimestamp(hb, tz=tz).date()
-                _accumulate_bucket(daily_acc.setdefault(local_day, _new_bucket()), row)
+                _accumulate_bucket(
+                    daily_acc.setdefault(local_dt.date(), _new_bucket()), row
+                )
 
         by_kind = sorted(
             [{"kind": k, **_finalize_metrics(a)} for k, a in by_kind_acc.items()],
@@ -713,6 +827,75 @@ class UsageStore:
             ),
         )
 
+        by_session: list[dict[str, Any]] = []
+        for skey, acc in by_session_acc.items():
+            metrics = _finalize_metrics(acc)
+            sc_counts = by_session_scene_counts.get(
+                skey,
+                {"director": 0, "speaker": 0, "vision": 0, "critic": 0, "other": 0},
+            )
+            speaker_replies = int(sc_counts["speaker"])
+            tokens_per_reply = (
+                round(metrics["total_tokens"] / speaker_replies)
+                if speaker_replies > 0
+                else None
+            )
+            by_session.append(
+                {
+                    "session_key": skey,
+                    **metrics,
+                    "scene_counts": dict(sc_counts),
+                    "tokens_per_reply": tokens_per_reply,
+                }
+            )
+        by_session.sort(
+            key=lambda x: (
+                -x["total_tokens"],
+                -x["request_count"],
+                x["session_key"] == "",
+                x["session_key"],
+            )
+        )
+
+        available_sessions = sorted(
+            [
+                {
+                    "session_key": skey,
+                    "has_usage": True,
+                    "request_count": int(acc["request_count"]),
+                    "total_tokens": int(acc["input_tokens"])
+                    + int(acc["output_tokens"]),
+                }
+                for skey, acc in available_session_acc.items()
+            ],
+            key=lambda x: (
+                x["session_key"] == "",
+                -x["total_tokens"],
+                -x["request_count"],
+                x["session_key"],
+            ),
+        )
+
+        hourly_heatmap: list[dict[str, Any]] = []
+        for hour in range(24):
+            h_acc = heatmap_acc[hour]
+            inp = int(h_acc["input_tokens"])
+            cached = min(inp, max(0, int(h_acc["cached_tokens"])))
+            out = int(h_acc["output_tokens"])
+            hourly_heatmap.append(
+                {
+                    "hour": hour,
+                    "input_tokens": inp,
+                    "cached_tokens": cached,
+                    "output_tokens": out,
+                    "total_tokens": inp + out,
+                    "request_count": int(h_acc["request_count"]),
+                    "cache_hit_rate": round(min(1.0, max(0.0, cached / inp)), 4)
+                    if inp > 0
+                    else None,
+                }
+            )
+
         series: list[dict[str, Any]] = []
         if norm_window == "today":
             for hb in sorted(hourly_acc):
@@ -735,6 +918,7 @@ class UsageStore:
             "kind": norm_kind,
             "agent": norm_agent,
             "persona": norm_persona,
+            "session": norm_session,
             "timezone": resolved_tz_name,
             "from_ts": from_ts if from_ts is not None else min_row_bucket,
             "to_ts": int(now_ts),
@@ -744,7 +928,10 @@ class UsageStore:
             "by_scene": by_scene,
             "by_agent": by_agent,
             "by_persona": by_persona,
+            "by_session": by_session,
             "available_personas": available_personas,
+            "available_sessions": available_sessions,
             "agent_distribution": agent_distribution,
+            "hourly_heatmap": hourly_heatmap,
             "series": series,
         }

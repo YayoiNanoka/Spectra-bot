@@ -7,9 +7,11 @@ import hashlib
 import hmac
 import importlib.metadata
 import importlib.resources
+import inspect
 import ipaddress
 import json
 import logging
+import math
 import re
 import shutil
 import socket
@@ -18,7 +20,7 @@ from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from html import escape as html_escape
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Self
@@ -87,6 +89,8 @@ from spectra.usage import (
     VALID_USAGE_KINDS,
     VALID_USAGE_WINDOWS,
     UsageStore,
+    normalize_usage_session_key,
+    resolve_usage_agent,
 )
 from spectra.vision import (
     ImageCaptioner,
@@ -1746,6 +1750,432 @@ def _resolve_pack_dir(
 
 
 _DIARY_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _parse_iso_timestamp_to_epoch(raw: Any) -> float | None:
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        val = float(raw)
+        return val if math.isfinite(val) else None
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return dt.timestamp()
+
+
+def _percentile_ms(sorted_vals: Sequence[float], pct: float) -> float | None:
+    if not sorted_vals:
+        return None
+    if len(sorted_vals) == 1:
+        return round(sorted_vals[0], 1)
+    idx = (len(sorted_vals) - 1) * pct
+    lo = int(idx)
+    hi = min(len(sorted_vals) - 1, lo + 1)
+    val = sorted_vals[lo] + (sorted_vals[hi] - sorted_vals[lo]) * (idx - lo)
+    return round(val, 1)
+
+
+def _summarize_latency_bucket(
+    latencies: list[float], count: int, error_count: int
+) -> dict[str, Any]:
+    sorted_vals = sorted(latencies)
+    return {
+        "count": count,
+        "error_count": error_count,
+        "error_rate": round(error_count / count, 4) if count > 0 else None,
+        "avg_ms": round(sum(sorted_vals) / len(sorted_vals), 1)
+        if sorted_vals
+        else None,
+        "p50_ms": _percentile_ms(sorted_vals, 0.5),
+        "p95_ms": _percentile_ms(sorted_vals, 0.95),
+    }
+
+
+def _compute_latency_health_sync(
+    db_path: Path | str | None,
+    *,
+    from_ts: int | None,
+    to_ts: int | None,
+    session: str = "all",
+    agent: str = "all",
+) -> tuple[dict[str, Any], frozenset[str], frozenset[int]]:
+    empty_overall = {
+        "count": 0,
+        "error_count": 0,
+        "error_rate": None,
+        "avg_ms": None,
+        "p50_ms": None,
+        "p95_ms": None,
+    }
+    empty_result: dict[str, Any] = {
+        "sample_count": 0,
+        "earliest_ts": None,
+        "window_clipped": False,
+        "overall": empty_overall,
+        "by_agent": [],
+        "by_model": [],
+    }
+    if db_path is None:
+        return empty_result, frozenset(), frozenset()
+    raw_path = str(db_path).strip()
+    if not raw_path or raw_path == ":memory:":
+        return empty_result, frozenset(), frozenset()
+    resolved_db = Path(raw_path)
+    if not resolved_db.is_file():
+        return empty_result, frozenset(), frozenset()
+
+    uri = build_readonly_sqlite_uri(resolved_db, immutable=False)
+    conn: sqlite3.Connection | None = None
+    earliest_ts: float | None = None
+    rows: list[sqlite3.Row] = []
+    sticker_reply_db_ids: set[int] = set()
+    try:
+        conn = sqlite3.connect(uri, uri=True, timeout=2.0)
+        conn.row_factory = sqlite3.Row
+        has_mc = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='model_calls'"
+        ).fetchone()
+        if has_mc is not None:
+            min_row = conn.execute(
+                "SELECT MIN(started_at) AS min_ts FROM model_calls"
+            ).fetchone()
+            if min_row is not None and min_row["min_ts"] is not None:
+                earliest_ts = float(min_row["min_ts"])
+            clauses: list[str] = []
+            params: list[Any] = []
+            if from_ts is not None:
+                clauses.append("started_at >= ?")
+                params.append(float(from_ts))
+            if to_ts is not None:
+                clauses.append("started_at <= ?")
+                params.append(float(to_ts))
+            where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+            rows = conn.execute(
+                "SELECT trace_id, session_key, scene, model, status, latency_ms "
+                f"FROM model_calls {where_sql}",
+                params,
+            ).fetchall()
+
+        has_msgs = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='messages'"
+        ).fetchone()
+        if has_msgs is not None:
+            msg_cols = {
+                str(r[1])
+                for r in conn.execute("PRAGMA table_info(messages)").fetchall()
+            }
+            if "media_json" in msg_cols:
+                msg_clauses = [
+                    "role = 'assistant'",
+                    "media_json LIKE '%sticker%'",
+                ]
+                msg_params: list[Any] = []
+                if from_ts is not None:
+                    msg_clauses.append("created_at >= ?")
+                    msg_params.append(float(from_ts) - 60.0)
+                if to_ts is not None:
+                    msg_clauses.append("created_at <= ?")
+                    msg_params.append(float(to_ts) + 60.0)
+                msg_rows = conn.execute(
+                    "SELECT id, media_json FROM messages "
+                    f"WHERE {' AND '.join(msg_clauses)}",
+                    msg_params,
+                ).fetchall()
+                for mr in msg_rows:
+                    try:
+                        media_list = json.loads(str(mr["media_json"] or "[]"))
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(media_list, list) and any(
+                        isinstance(m, dict)
+                        and (
+                            str(m.get("kind") or "").strip().lower() == "sticker"
+                            or str(m.get("category") or "").strip().lower() == "sticker"
+                        )
+                        for m in media_list
+                    ):
+                        sticker_reply_db_ids.add(int(mr["id"]))
+    except sqlite3.Error:
+        return empty_result, frozenset(), frozenset(sticker_reply_db_ids)
+    finally:
+        if conn is not None:
+            conn.close()
+
+    window_clipped = bool(
+        from_ts is not None and earliest_ts is not None and float(from_ts) < earliest_ts
+    )
+    overall_lats: list[float] = []
+    overall_count = 0
+    overall_err = 0
+    agent_acc: dict[str, tuple[list[float], int, int]] = {}
+    model_acc: dict[str, tuple[list[float], int, int]] = {}
+    critic_trace_ids: set[str] = set()
+
+    for row in rows:
+        rsk = normalize_usage_session_key(row["session_key"])
+        if session == "__global__":
+            if rsk != "":
+                continue
+        elif session != "all":
+            if rsk != session:
+                continue
+
+        scene_str = str(row["scene"] or "").strip()
+        if scene_str.lower() == "critic_gate":
+            tid = str(row["trace_id"] or "").strip()
+            if tid:
+                critic_trace_ids.add(tid)
+
+        ra = resolve_usage_agent(scene_str, "")
+        if agent != "all" and ra != agent:
+            continue
+
+        is_err = str(row["status"] or "").strip().lower() != "ok"
+        raw_lat = row["latency_ms"]
+        lat_val: float | None = None
+        if isinstance(raw_lat, (int, float)) and not isinstance(raw_lat, bool):
+            fv = float(raw_lat)
+            if math.isfinite(fv) and fv >= 0.0:
+                lat_val = fv
+
+        overall_count += 1
+        if is_err:
+            overall_err += 1
+        if lat_val is not None:
+            overall_lats.append(lat_val)
+
+        ag_lats, ag_cnt, ag_err = agent_acc.get(ra, ([], 0, 0))
+        if lat_val is not None:
+            ag_lats.append(lat_val)
+        agent_acc[ra] = (ag_lats, ag_cnt + 1, ag_err + (1 if is_err else 0))
+
+        model_name = str(row["model"] or "").strip() or "unknown"
+        m_lats, m_cnt, m_err = model_acc.get(model_name, ([], 0, 0))
+        if lat_val is not None:
+            m_lats.append(lat_val)
+        model_acc[model_name] = (m_lats, m_cnt + 1, m_err + (1 if is_err else 0))
+
+    by_agent = sorted(
+        [
+            {"agent": ag, **_summarize_latency_bucket(lats, cnt, err)}
+            for ag, (lats, cnt, err) in agent_acc.items()
+        ],
+        key=lambda x: (-x["count"], x["agent"]),
+    )
+    by_model = sorted(
+        [
+            {"model": mod, **_summarize_latency_bucket(lats, cnt, err)}
+            for mod, (lats, cnt, err) in model_acc.items()
+        ],
+        key=lambda x: (-x["count"], x["model"]),
+    )
+    return (
+        {
+            "sample_count": overall_count,
+            "earliest_ts": int(earliest_ts) if earliest_ts is not None else None,
+            "window_clipped": window_clipped,
+            "overall": _summarize_latency_bucket(
+                overall_lats, overall_count, overall_err
+            ),
+            "by_agent": by_agent,
+            "by_model": by_model,
+        },
+        frozenset(critic_trace_ids),
+        frozenset(sticker_reply_db_ids),
+    )
+
+
+def _compute_usage_funnel_sync(
+    trace_path: Path,
+    *,
+    from_ts: int | None,
+    to_ts: int | None,
+    session: str = "all",
+    critic_trace_ids: frozenset[str] = frozenset(),
+    sticker_reply_db_ids: frozenset[int] = frozenset(),
+) -> dict[str, Any]:
+    director_evaluated = 0
+    director_replied = 0
+    speaker_generated = 0
+    speaker_no_reply = 0
+    critic_triggered = 0
+    critic_passed = 0
+    critic_dropped = 0
+    delivered = 0
+    sticker_delivered = 0
+    is_private_filter = session.startswith("private:")
+
+    if trace_path.is_file():
+        try:
+            with trace_path.open("r", encoding="utf-8", errors="replace") as fp:
+                for raw_line in fp:
+                    line = raw_line.strip()
+                    if not line:
+                        continue
+                    try:
+                        rec = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(rec, dict):
+                        continue
+                    ts = _parse_iso_timestamp_to_epoch(rec.get("timestamp"))
+                    if ts is None:
+                        continue
+                    if from_ts is not None and ts < float(from_ts):
+                        continue
+                    if to_ts is not None and ts > float(to_ts):
+                        continue
+
+                    rsk = normalize_usage_session_key(rec.get("session_key"))
+                    if session == "__global__":
+                        if rsk != "":
+                            continue
+                    elif session != "all":
+                        if rsk != session:
+                            continue
+
+                    source = str(rec.get("source") or "").strip().lower()
+                    reason = str(rec.get("reason") or "").strip().lower()
+                    skip_reason = str(rec.get("skip_reason") or "").strip().lower()
+                    should_reply = bool(rec.get("should_reply"))
+                    reply_sent = bool(rec.get("reply_sent"))
+                    dry_run = bool(rec.get("dry_run"))
+                    reply_chars = rec.get("reply_chars")
+                    trace_id = str(rec.get("trace_id") or "").strip()
+
+                    raw_verdict = rec.get("critic_verdict")
+                    if raw_verdict is None and isinstance(rec.get("critic_gate"), dict):
+                        raw_verdict = rec["critic_gate"].get("verdict")
+                    critic_verdict = str(raw_verdict or "").strip().upper()
+
+                    is_director = (
+                        source == "director"
+                        or reason.startswith("director_")
+                        or skip_reason.startswith("director_")
+                    )
+                    # Keep group/all funnel strictly monotonic on Director pipeline;
+                    # only count non-Director traces when filtering a private session.
+                    if not is_private_filter and not is_director:
+                        continue
+
+                    if is_director:
+                        director_evaluated += 1
+                        if should_reply:
+                            director_replied += 1
+
+                    is_no_reply = (
+                        reason == "speaker_no_reply"
+                        or skip_reason == "speaker_no_reply"
+                    )
+                    is_critic_drop = (
+                        reason == "cancelled_critic"
+                        or skip_reason == "cancelled_critic"
+                        or critic_verdict == "DROP"
+                    )
+                    is_critic_pass = (not is_critic_drop) and (
+                        critic_verdict == "PASS"
+                        or (bool(trace_id) and trace_id in critic_trace_ids)
+                    )
+                    is_delivered = reply_sent or (
+                        dry_run
+                        and should_reply
+                        and not rec.get("error")
+                        and not is_no_reply
+                        and not is_critic_drop
+                        and not skip_reason.startswith("cancelled_")
+                        and not reason.startswith("cancelled_")
+                    )
+
+                    if is_no_reply:
+                        speaker_no_reply += 1
+                    elif (
+                        is_delivered
+                        or is_critic_drop
+                        or (
+                            isinstance(reply_chars, int)
+                            and not isinstance(reply_chars, bool)
+                            and reply_chars > 0
+                        )
+                    ):
+                        speaker_generated += 1
+
+                    if is_critic_drop:
+                        critic_dropped += 1
+                        critic_triggered += 1
+                    elif is_critic_pass:
+                        critic_passed += 1
+                        critic_triggered += 1
+
+                    if is_delivered:
+                        delivered += 1
+                        raw_reply_db_id = rec.get("reply_db_id")
+                        reply_db_id = (
+                            int(raw_reply_db_id)
+                            if isinstance(raw_reply_db_id, int)
+                            and not isinstance(raw_reply_db_id, bool)
+                            else None
+                        )
+                        stickers_sent = rec.get("stickers_sent")
+                        tool_calls = rec.get("tool_calls")
+                        sticker_count = rec.get("sticker_count")
+                        has_sticker = (
+                            (
+                                reply_db_id is not None
+                                and reply_db_id in sticker_reply_db_ids
+                            )
+                            or bool(
+                                rec.get("sticker_delivered") or rec.get("sticker_sent")
+                            )
+                            or (
+                                isinstance(stickers_sent, list)
+                                and len(stickers_sent) > 0
+                            )
+                            or (
+                                isinstance(sticker_count, int)
+                                and not isinstance(sticker_count, bool)
+                                and sticker_count > 0
+                            )
+                            or (
+                                isinstance(tool_calls, list)
+                                and any(
+                                    str(t).strip().lower()
+                                    in {"send_sticker", "sticker"}
+                                    for t in tool_calls
+                                )
+                            )
+                        )
+                        if has_sticker:
+                            sticker_delivered += 1
+        except OSError:
+            pass
+
+    return {
+        "director_evaluated": director_evaluated,
+        "director_replied": director_replied,
+        "speaker_generated": speaker_generated,
+        "speaker_no_reply": speaker_no_reply,
+        "critic_triggered": critic_triggered,
+        "critic_passed": critic_passed,
+        "critic_dropped": critic_dropped,
+        "delivered": delivered,
+        "sticker_delivered": sticker_delivered,
+        "reply_rate": round(director_replied / director_evaluated, 4)
+        if director_evaluated > 0
+        else None,
+        "critic_drop_rate": round(critic_dropped / critic_triggered, 4)
+        if critic_triggered > 0
+        else None,
+        "sticker_rate": round(sticker_delivered / delivered, 4)
+        if delivered > 0
+        else None,
+    }
 
 
 def _is_valid_diary_date(raw: str) -> bool:
@@ -4007,6 +4437,7 @@ def create_webui_app(
         kind = (request.args.get("kind") or "all").strip().lower()
         agent = (request.args.get("agent") or "all").strip().lower()
         persona = (request.args.get("persona") or "all").strip() or "all"
+        session = (request.args.get("session") or "all").strip() or "all"
         if window not in VALID_USAGE_WINDOWS:
             return (
                 jsonify(
@@ -4056,15 +4487,22 @@ def create_webui_app(
             kind=kind,
             agent=agent,
             persona=persona,
+            session=session,
             tz_name=cfg.session.timezone,
         )
         p_store = await _get_persona_store()
         personas = await p_store.list_personas()
+        bindings = await p_store.list_bindings()
+        default_persona_id = (
+            cfg.session.default_persona_id or SYSTEM_DEFAULT_PERSONA_ID
+        ).strip() or SYSTEM_DEFAULT_PERSONA_ID
+        binding_map = {b.session_key: b.persona_id for b in bindings}
         name_map = {
             p.persona_id: (str(getattr(p, "name", "") or "").strip() or p.persona_id)
             for p in personas
         }
         global_label = "全局后台 / 历史未归属"
+        global_session_label = "全局 / 系统任务"
 
         def _persona_label(pid: str) -> str:
             return name_map.get(pid, pid) if pid else global_label
@@ -4124,6 +4562,127 @@ def create_webui_app(
             }
         )
         summary["available_personas"] = enriched_available
+
+        # Enrich session names, types, and bound personas
+        unique_skeys: list[str] = []
+        seen_skeys: set[str] = set()
+        for coll_key in ("by_session", "available_sessions"):
+            for item in summary.get(coll_key, ()):
+                sk = str(item.get("session_key") or "")
+                if sk and sk not in seen_skeys:
+                    seen_skeys.add(sk)
+                    unique_skeys.append(sk)
+
+        bot_name = cfg.napcat.bot_name.strip() or "Spectra"
+
+        async def _resolve_session_display_name(skey: str) -> str:
+            if ":" not in skey:
+                return skey
+            prefix, tid = skey.split(":", 1)
+            is_grp = prefix == "group"
+            fn = getattr(
+                adapter, "get_group_name" if is_grp else "get_user_nickname", None
+            )
+            if adapter is not None and tid and callable(fn):
+                try:
+                    raw_res = fn(tid)
+                    resolved = (
+                        await asyncio.wait_for(raw_res, timeout=1.0)
+                        if inspect.isawaitable(raw_res)
+                        else raw_res
+                    )
+                    if isinstance(resolved, str) and resolved.strip():
+                        return resolved.strip()
+                except Exception:
+                    pass
+            if not is_grp and tid:
+                db_handle = getattr(u_store, "_db", None)
+                if db_handle is not None:
+                    try:
+                        msg_row = await db_handle.fetchone(
+                            "SELECT sender_name FROM messages "
+                            "WHERE group_id IS NULL AND user_id = ? "
+                            "AND role = 'user' AND sender_name != '' "
+                            "ORDER BY id DESC LIMIT 1",
+                            (tid,),
+                        )
+                        if msg_row is not None:
+                            last_name = str(msg_row["sender_name"] or "").strip()
+                            if last_name and last_name != bot_name:
+                                return last_name
+                    except Exception:
+                        pass
+                return tid
+            return f"群 {tid}" if tid else skey
+
+        resolved_session_names = (
+            await asyncio.gather(
+                *(_resolve_session_display_name(sk) for sk in unique_skeys)
+            )
+            if unique_skeys
+            else []
+        )
+        session_name_map = dict(zip(unique_skeys, resolved_session_names, strict=True))
+
+        def _enrich_session_item(item: dict[str, Any]) -> None:
+            sk = str(item.get("session_key") or "")
+            if not sk:
+                item["session_name"] = global_session_label
+                item["session_type"] = "global"
+                item["bound_persona_id"] = ""
+                item["bound_persona_name"] = ""
+                return
+            is_grp = sk.startswith("group:")
+            item["session_name"] = session_name_map.get(sk, sk)
+            item["session_type"] = "group" if is_grp else "private"
+            bound_pid = binding_map.get(sk, default_persona_id)
+            item["bound_persona_id"] = bound_pid
+            item["bound_persona_name"] = _persona_label(bound_pid)
+
+        for item in summary.get("by_session", ()):
+            _enrich_session_item(item)
+        for item in summary.get("available_sessions", ()):
+            _enrich_session_item(item)
+
+        # Compute P50/P95 latency health (model_calls) & funnel (traces.jsonl)
+        if model_call_store is not None:
+            await asyncio.to_thread(model_call_store.flush)
+            mc_db_path: Path | str | None = getattr(model_call_store, "db_path", None)
+        else:
+            mc_db_path = getattr(getattr(u_store, "_db", None), "db_path", None)
+            if not mc_db_path or str(mc_db_path) == ":memory:":
+                mc_db_path = _resolve_relative_path(
+                    cfg.db.path, resolved_config_path.parent
+                )
+
+        norm_session_filter = str(summary.get("session") or "all")
+        (
+            latency_health,
+            critic_trace_ids,
+            sticker_reply_db_ids,
+        ) = await asyncio.to_thread(
+            _compute_latency_health_sync,
+            mc_db_path,
+            from_ts=summary.get("from_ts"),
+            to_ts=summary.get("to_ts"),
+            session=norm_session_filter,
+            agent=agent,
+        )
+        trace_path = _resolve_relative_path(
+            cfg.trace.path,
+            resolved_config_path.parent,
+        )
+        funnel = await asyncio.to_thread(
+            _compute_usage_funnel_sync,
+            trace_path,
+            from_ts=summary.get("from_ts"),
+            to_ts=summary.get("to_ts"),
+            session=norm_session_filter,
+            critic_trace_ids=critic_trace_ids,
+            sticker_reply_db_ids=sticker_reply_db_ids,
+        )
+        summary["funnel"] = funnel
+        summary["latency_health"] = latency_health
         return jsonify(summary), 200
 
     @app.get("/api/overview")

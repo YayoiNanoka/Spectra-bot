@@ -718,7 +718,7 @@
             <div>
               <h2 class="section-heading">多模型用量统计</h2>
               <p class="section-desc">
-                按时间窗、角色与 8 大 Agent 细化统计请求量、Token 构成、Prompt 缓存命中率与子场景明细。
+                按时间窗、群/会话、角色与 8 大 Agent 细化统计 Token 构成、缓存省流、决策品控漏斗、24h 作息热力与 P50/P95 延迟健康度。
               </p>
             </div>
             <div class="persona-header-actions">
@@ -735,12 +735,20 @@
                 <button class="toggle-btn" type="button" role="tab" aria-selected="false" data-usage-window="30d">近 30 天</button>
                 <button class="toggle-btn" type="button" role="tab" aria-selected="false" data-usage-window="all">全部</button>
               </div>
-              <label class="usage-persona-filter" for="usage-persona-select">
-                <span class="usage-filter-label">角色筛选</span>
-                <select id="usage-persona-select" class="input usage-persona-select" aria-label="按角色筛选">
-                  <option value="all">全部角色</option>
-                </select>
-              </label>
+              <div class="usage-filter-selects">
+                <label class="usage-persona-filter" for="usage-session-select">
+                  <span class="usage-filter-label">群 / 会话</span>
+                  <select id="usage-session-select" class="input usage-persona-select" aria-label="按群或会话筛选">
+                    <option value="all">全部会话</option>
+                  </select>
+                </label>
+                <label class="usage-persona-filter" for="usage-persona-select">
+                  <span class="usage-filter-label">角色筛选</span>
+                  <select id="usage-persona-select" class="input usage-persona-select" aria-label="按角色筛选">
+                    <option value="all">全部角色</option>
+                  </select>
+                </label>
+              </div>
             </div>
             <div id="usage-agent-tabs" class="view-toggle usage-agent-tabs" role="tablist" aria-label="Agent 筛选">
               <button class="toggle-btn active" type="button" role="tab" aria-selected="true" data-usage-agent="all">全部</button>
@@ -755,66 +763,121 @@
             </div>
           </div>
 
-          <article id="usage-agent-dist-panel" class="overview-panel usage-panel usage-dist-panel">
-            <div class="overview-panel-head">
-              <h3 class="overview-panel-title">Agent Token 占比色带</h3>
-              <span id="usage-agent-dist-hint" class="pill mono">点击色段联动筛选</span>
-            </div>
-            <div id="usage-agent-dist-bar" class="usage-dist-bar" role="group" aria-label="Agent Token 占比分布"></div>
-            <div id="usage-agent-dist-legend" class="usage-dist-legend"></div>
-          </article>
-
           <div id="usage-kpi-grid" class="usage-kpi-grid">
             <div class="loading-state">正在加载用量统计数据...</div>
           </div>
 
-          <article id="usage-chart-panel" class="overview-panel usage-panel">
-            <div class="overview-panel-head usage-chart-head">
-              <div class="usage-chart-title-wrap">
-                <h3 class="overview-panel-title">用量趋势</h3>
-                <span id="usage-chart-metric-pill" class="pill mono">Token 构成</span>
+          <div class="usage-subview-bar">
+            <div id="usage-subview-tabs" class="view-toggle usage-subview-tabs" role="tablist" aria-label="用量分析子视图">
+              <button class="toggle-btn active" type="button" role="tab" aria-selected="true" data-usage-subview="overview">总览与趋势</button>
+              <button class="toggle-btn" type="button" role="tab" aria-selected="false" data-usage-subview="sessions">按群 / 会话</button>
+              <button class="toggle-btn" type="button" role="tab" aria-selected="false" data-usage-subview="models">角色与模型</button>
+            </div>
+          </div>
+
+          <div id="usage-subview-overview" class="usage-subview-pane" data-usage-subview-pane="overview">
+            <article id="usage-agent-dist-panel" class="overview-panel usage-panel usage-dist-panel">
+              <div class="overview-panel-head">
+                <h3 class="overview-panel-title">Agent Token 占比色带</h3>
+                <span id="usage-agent-dist-hint" class="pill mono">点击色段联动筛选</span>
               </div>
-              <div id="usage-chart-mode-tabs" class="view-toggle usage-chart-mode-tabs" role="tablist" aria-label="趋势图模式">
-                <button class="toggle-btn active" type="button" role="tab" aria-selected="true" data-usage-chart-mode="tokens">Token 构成</button>
-                <button class="toggle-btn" type="button" role="tab" aria-selected="false" data-usage-chart-mode="cache">缓存命中率</button>
-                <button class="toggle-btn" type="button" role="tab" aria-selected="false" data-usage-chart-mode="requests">请求数</button>
+              <div id="usage-agent-dist-bar" class="usage-dist-bar" role="group" aria-label="Agent Token 占比分布"></div>
+              <div id="usage-agent-dist-legend" class="usage-dist-legend"></div>
+            </article>
+
+            <article id="usage-chart-panel" class="overview-panel usage-panel">
+              <div class="overview-panel-head usage-chart-head">
+                <div class="usage-chart-title-wrap">
+                  <h3 class="overview-panel-title">用量趋势</h3>
+                  <span id="usage-chart-metric-pill" class="pill mono">Token 构成</span>
+                </div>
+                <div id="usage-chart-mode-tabs" class="view-toggle usage-chart-mode-tabs" role="tablist" aria-label="趋势图模式">
+                  <button class="toggle-btn active" type="button" role="tab" aria-selected="true" data-usage-chart-mode="tokens">Token 构成</button>
+                  <button class="toggle-btn" type="button" role="tab" aria-selected="false" data-usage-chart-mode="cache">缓存命中率</button>
+                  <button class="toggle-btn" type="button" role="tab" aria-selected="false" data-usage-chart-mode="requests">请求数</button>
+                </div>
               </div>
-            </div>
-            <div id="usage-chart-legend" class="usage-chart-legend"></div>
-            <div id="usage-trend-chart" class="usage-trend-chart">
-              <div class="loading-state">正在加载趋势图...</div>
-            </div>
-          </article>
+              <div id="usage-chart-legend" class="usage-chart-legend"></div>
+              <div id="usage-trend-chart" class="usage-trend-chart">
+                <div class="loading-state">正在加载趋势图...</div>
+              </div>
+            </article>
 
-          <article id="usage-persona-panel" class="overview-panel usage-panel">
-            <div class="overview-panel-head">
-              <h3 class="overview-panel-title">按角色汇总</h3>
-              <span id="usage-persona-count" class="pill mono">0 项</span>
-            </div>
-            <div id="usage-persona-table" class="usage-table-wrap">
-              <div class="loading-state">正在加载按角色汇总...</div>
-            </div>
-          </article>
+            <article id="usage-funnel-panel" class="overview-panel usage-panel">
+              <div class="overview-panel-head usage-chart-head">
+                <h3 class="overview-panel-title">决策与品控效率漏斗</h3>
+                <div id="usage-funnel-badges" class="usage-funnel-badges"></div>
+              </div>
+              <div id="usage-funnel-body" class="usage-funnel-body">
+                <div class="loading-state">正在加载决策漏斗...</div>
+              </div>
+            </article>
 
-          <article id="usage-agent-panel" class="overview-panel usage-panel">
-            <div class="overview-panel-head">
-              <h3 class="overview-panel-title">按 Agent 拆分</h3>
-              <span id="usage-agent-count" class="pill mono">0 项</span>
-            </div>
-            <div id="usage-agent-table" class="usage-table-wrap">
-              <div class="loading-state">正在加载按 Agent 拆分...</div>
-            </div>
-          </article>
+            <article id="usage-agent-panel" class="overview-panel usage-panel">
+              <div class="overview-panel-head">
+                <h3 class="overview-panel-title">按 Agent 拆分</h3>
+                <span id="usage-agent-count" class="pill mono">0 项</span>
+              </div>
+              <div id="usage-agent-table" class="usage-table-wrap">
+                <div class="loading-state">正在加载按 Agent 拆分...</div>
+              </div>
+            </article>
+          </div>
 
-          <article id="usage-model-panel" class="overview-panel usage-panel">
-            <div class="overview-panel-head">
-              <h3 class="overview-panel-title">按模型汇总</h3>
-              <span id="usage-model-count" class="pill mono">0 项</span>
-            </div>
-            <div id="usage-model-table" class="usage-table-wrap">
-              <div class="loading-state">正在加载按模型汇总...</div>
-            </div>
-          </article>
+          <div id="usage-subview-sessions" class="usage-subview-pane hidden" data-usage-subview-pane="sessions">
+            <article id="usage-session-panel" class="overview-panel usage-panel">
+              <div class="overview-panel-head">
+                <h3 class="overview-panel-title">各群 / 会话消耗排行</h3>
+                <span id="usage-session-count" class="pill mono">0 项</span>
+              </div>
+              <div id="usage-session-table" class="usage-table-wrap">
+                <div class="loading-state">正在加载各群 / 会话消耗排行...</div>
+              </div>
+            </article>
+
+            <article id="usage-heatmap-panel" class="overview-panel usage-panel">
+              <div class="overview-panel-head">
+                <h3 class="overview-panel-title">24 小时作息热力分布</h3>
+                <span id="usage-heatmap-peak" class="pill mono">峰值：--</span>
+              </div>
+              <div id="usage-heatmap-grid" class="usage-heatmap-grid" role="group" aria-label="24 小时用量热力条">
+                <div class="loading-state">正在加载作息热力...</div>
+              </div>
+            </article>
+          </div>
+
+          <div id="usage-subview-models" class="usage-subview-pane hidden" data-usage-subview-pane="models">
+            <article id="usage-persona-panel" class="overview-panel usage-panel">
+              <div class="overview-panel-head">
+                <h3 class="overview-panel-title">按角色汇总</h3>
+                <span id="usage-persona-count" class="pill mono">0 项</span>
+              </div>
+              <div id="usage-persona-table" class="usage-table-wrap">
+                <div class="loading-state">正在加载按角色汇总...</div>
+              </div>
+            </article>
+
+            <article id="usage-model-panel" class="overview-panel usage-panel">
+              <div class="overview-panel-head">
+                <h3 class="overview-panel-title">按模型汇总</h3>
+                <span id="usage-model-count" class="pill mono">0 项</span>
+              </div>
+              <div id="usage-model-table" class="usage-table-wrap">
+                <div class="loading-state">正在加载按模型汇总...</div>
+              </div>
+            </article>
+
+            <article id="usage-latency-panel" class="overview-panel usage-panel">
+              <div class="overview-panel-head usage-chart-head">
+                <h3 class="overview-panel-title">延迟健康度与错误率（P50 / P95）</h3>
+                <span id="usage-latency-meta" class="pill mono">样本 0 条</span>
+              </div>
+              <div id="usage-latency-summary" class="usage-latency-summary"></div>
+              <div id="usage-latency-body" class="usage-latency-body">
+                <div class="loading-state">正在加载延迟健康度...</div>
+              </div>
+            </article>
+          </div>
         </section>
 
         <section id="page-model-calls" class="editor-view hidden" data-page="model-calls">

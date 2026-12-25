@@ -134,7 +134,12 @@ from spectra.trace import (
     extract_tool_steps,
     new_trace_id,
 )
-from spectra.usage import UsageRecord, UsageStore, is_global_usage_scene
+from spectra.usage import (
+    UsageRecord,
+    UsageStore,
+    is_global_usage_scene,
+    normalize_usage_session_key,
+)
 from spectra.vision import ImageCaptioner
 from spectra.wd_tagger import WdTaggerEngine
 from spectra.web_search import (
@@ -1257,9 +1262,18 @@ class SpectraBot:
         return ""
 
     async def _record_usage_with_context(self, rec: UsageRecord) -> None:
-        """Persist ``rec`` after enriching ``persona_id`` from call scope if needed."""
+        """Persist ``rec`` after enriching ``session_key`` and ``persona_id``."""
         if self._usage_store is None:
             return
+        raw_skey = (rec.session_key or "").strip()
+        resolved_skey = (
+            normalize_usage_session_key(raw_skey)
+            if raw_skey
+            else normalize_usage_session_key(get_current_session_key())
+        )
+        if resolved_skey != rec.session_key:
+            rec = replace(rec, session_key=resolved_skey)
+
         if (rec.persona_id or "").strip():
             await self._usage_store.record_safe(rec)
             return

@@ -980,6 +980,8 @@ const state = {
   usageKind: "all", // "all" | "llm" | "vision" | "embedding" | "jev" | "director"
   usageAgent: "all", // "all" | 8 standard agents
   usagePersona: "all", // "all" | "__global__" | <persona_id>
+  usageSession: "all", // "all" | "__global__" | "group:<id>" | "private:<id>"
+  usageSubview: "overview", // "overview" | "sessions" | "models"
   usageChartMode: "tokens", // "tokens" | "cache" | "requests"
   usageExpandedAgents: new Set(),
   usageData: null,
@@ -1182,7 +1184,12 @@ function initElements() {
     usageWindowTabs: document.getElementById("usage-window-tabs"),
     usageKindTabs: document.getElementById("usage-kind-tabs"),
     usagePersonaSelect: document.getElementById("usage-persona-select"),
+    usageSessionSelect: document.getElementById("usage-session-select"),
     usageAgentTabs: document.getElementById("usage-agent-tabs"),
+    usageSubviewTabs: document.getElementById("usage-subview-tabs"),
+    usageSubviewOverview: document.getElementById("usage-subview-overview"),
+    usageSubviewSessions: document.getElementById("usage-subview-sessions"),
+    usageSubviewModels: document.getElementById("usage-subview-models"),
     usageAgentDistPanel: document.getElementById("usage-agent-dist-panel"),
     usageAgentDistHint: document.getElementById("usage-agent-dist-hint"),
     usageAgentDistBar: document.getElementById("usage-agent-dist-bar"),
@@ -1192,12 +1199,25 @@ function initElements() {
     usageChartModeTabs: document.getElementById("usage-chart-mode-tabs"),
     usageChartLegend: document.getElementById("usage-chart-legend"),
     usageTrendChart: document.getElementById("usage-trend-chart"),
+    usageFunnelPanel: document.getElementById("usage-funnel-panel"),
+    usageFunnelBadges: document.getElementById("usage-funnel-badges"),
+    usageFunnelBody: document.getElementById("usage-funnel-body"),
+    usageSessionPanel: document.getElementById("usage-session-panel"),
+    usageSessionCount: document.getElementById("usage-session-count"),
+    usageSessionTable: document.getElementById("usage-session-table"),
+    usageHeatmapPanel: document.getElementById("usage-heatmap-panel"),
+    usageHeatmapPeak: document.getElementById("usage-heatmap-peak"),
+    usageHeatmapGrid: document.getElementById("usage-heatmap-grid"),
     usagePersonaCount: document.getElementById("usage-persona-count"),
     usagePersonaTable: document.getElementById("usage-persona-table"),
     usageAgentCount: document.getElementById("usage-agent-count"),
     usageAgentTable: document.getElementById("usage-agent-table"),
     usageModelCount: document.getElementById("usage-model-count"),
     usageModelTable: document.getElementById("usage-model-table"),
+    usageLatencyPanel: document.getElementById("usage-latency-panel"),
+    usageLatencyMeta: document.getElementById("usage-latency-meta"),
+    usageLatencySummary: document.getElementById("usage-latency-summary"),
+    usageLatencyBody: document.getElementById("usage-latency-body"),
     usageSceneCount: document.getElementById("usage-scene-count"),
     usageSceneTable: document.getElementById("usage-scene-table"),
     btnChatsRefresh: document.getElementById("btn-chats-refresh"),
@@ -7482,6 +7502,12 @@ function syncUsageFilterTabsDom() {
   if (els.usagePersonaSelect) {
     els.usagePersonaSelect.value = state.usagePersona || "all";
   }
+  if (els.usageSessionSelect) {
+    els.usageSessionSelect.value = state.usageSession || "all";
+  }
+  if (typeof syncUsageSubviewDom === "function") {
+    syncUsageSubviewDom();
+  }
 }
 
 function makeUsageKindBadge(kind) {
@@ -7571,6 +7597,509 @@ function syncUsagePersonaSelectOptions(data) {
     els.usagePersonaSelect.appendChild(extraOpt);
   }
   els.usagePersonaSelect.value = desired;
+}
+
+function getUsageSessionFilterValue(sessionKey) {
+  const sk = String(sessionKey || "").trim();
+  return sk ? sk : "__global__";
+}
+
+function syncUsageSessionSelectOptions(data) {
+  if (!els.usageSessionSelect) return;
+  const avail = Array.isArray(data?.available_sessions) ? data.available_sessions : [];
+  els.usageSessionSelect.textContent = "";
+
+  const allOpt = document.createElement("option");
+  allOpt.value = "all";
+  allOpt.textContent = "全部会话";
+  els.usageSessionSelect.appendChild(allOpt);
+
+  for (const item of avail) {
+    const sk = String(item?.session_key || "");
+    const val = getUsageSessionFilterValue(sk);
+    const label = String(item?.session_name || (sk || "全局 / 系统任务"));
+    const opt = document.createElement("option");
+    opt.value = val;
+    const typeTag =
+      item?.session_type === "group"
+        ? "群"
+        : item?.session_type === "private"
+          ? "私"
+          : "全局";
+    if (!sk) {
+      opt.textContent = label;
+    } else if (item?.session_type === "group" && label.startsWith("群 ")) {
+      opt.textContent = label;
+    } else {
+      opt.textContent = `[${typeTag}] ${label}`;
+    }
+    els.usageSessionSelect.appendChild(opt);
+  }
+  const desired = state.usageSession || "all";
+  const hasDesired = Array.from(els.usageSessionSelect.options).some(
+    (o) => o.value === desired
+  );
+  if (!hasDesired && desired !== "all") {
+    const extraOpt = document.createElement("option");
+    extraOpt.value = desired;
+    extraOpt.textContent = desired === "__global__" ? "全局 / 系统任务" : desired;
+    els.usageSessionSelect.appendChild(extraOpt);
+  }
+  els.usageSessionSelect.value = desired;
+}
+
+function syncUsageSubviewDom() {
+  const cur = state.usageSubview || "overview";
+  if (els.usageSubviewTabs) {
+    for (const btn of els.usageSubviewTabs.querySelectorAll("[data-usage-subview]")) {
+      const active = btn.getAttribute("data-usage-subview") === cur;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-selected", String(active));
+    }
+  }
+  const panes = [
+    ["overview", els.usageSubviewOverview],
+    ["sessions", els.usageSubviewSessions],
+    ["models", els.usageSubviewModels],
+  ];
+  for (const [key, pane] of panes) {
+    if (pane) pane.classList.toggle("hidden", key !== cur);
+  }
+}
+
+function formatUsageRatioPct(ratio) {
+  if (ratio === null || ratio === undefined || !Number.isFinite(Number(ratio))) {
+    return "--";
+  }
+  return `${(Number(ratio) * 100).toFixed(1)}%`;
+}
+
+function renderUsageFunnel(data) {
+  if (!els.usageFunnelBody) return;
+  els.usageFunnelBody.textContent = "";
+  if (els.usageFunnelBadges) els.usageFunnelBadges.textContent = "";
+
+  const funnel = data?.funnel || null;
+  if (!funnel) {
+    const empty = document.createElement("div");
+    empty.className = "usage-empty";
+    empty.textContent = "暂无决策与品控漏斗数据。";
+    els.usageFunnelBody.appendChild(empty);
+    return;
+  }
+
+  const dirEval = Number(funnel.director_evaluated || 0);
+  const dirReply = Number(funnel.director_replied || 0);
+  const spkGen = Number(funnel.speaker_generated || 0);
+  const spkNoReply = Number(funnel.speaker_no_reply || 0);
+  const critTrig = Number(funnel.critic_triggered || 0);
+  const critPass = Number(funnel.critic_passed || 0);
+  const critDrop = Number(funnel.critic_dropped || 0);
+  const delivered = Number(funnel.delivered || 0);
+  const stickerDeliv = Number(funnel.sticker_delivered || 0);
+
+  if (els.usageFunnelBadges) {
+    els.usageFunnelBadges.append(
+      makeDiaryBadge(`开口率 ${formatUsageRatioPct(funnel.reply_rate)}`, "persona-badge persona-badge-accent"),
+      makeDiaryBadge(
+        `品控拦截率 ${formatUsageRatioPct(funnel.critic_drop_rate)}`,
+        critDrop > 0 ? "persona-badge persona-badge-warning" : "persona-badge"
+      ),
+      makeDiaryBadge(`表情配图率 ${formatUsageRatioPct(funnel.sticker_rate)}`, "persona-badge badge-success")
+    );
+  }
+
+  const maxBase = Math.max(dirEval, dirReply, spkGen, delivered, critTrig, 1);
+  if (dirEval === 0 && spkGen === 0 && delivered === 0 && critTrig === 0) {
+    const empty = document.createElement("div");
+    empty.className = "usage-empty";
+    empty.textContent = "当前时间窗内暂无 Trace 决策与品控记录。";
+    els.usageFunnelBody.appendChild(empty);
+    return;
+  }
+
+  const steps = [
+    {
+      label: "Director 评估",
+      count: dirEval,
+      sub: `${formatFullNumber(dirEval)} 批`,
+      cls: "",
+    },
+    {
+      label: "决定开口 (reply)",
+      count: dirReply,
+      sub: `${formatFullNumber(dirReply)} 次 (${formatUsageRatioPct(funnel.reply_rate)})`,
+      cls: "",
+    },
+    {
+      label: "Speaker 产出草稿",
+      count: spkGen,
+      sub:
+        spkNoReply > 0
+          ? `${formatFullNumber(spkGen)} 次 · 主动弃答 ${formatFullNumber(spkNoReply)}`
+          : `${formatFullNumber(spkGen)} 次`,
+      cls: "is-speaker",
+    },
+    {
+      label: "品控闸放行 / 拦截",
+      count: critTrig,
+      sub: `${formatFullNumber(critPass)} 放行 / ${formatFullNumber(critDrop)} 拦截`,
+      cls: critDrop > 0 ? "is-drop" : "is-pass",
+    },
+    {
+      label: "最终送达",
+      count: delivered,
+      sub: `${formatFullNumber(delivered)} 条`,
+      cls: "is-pass",
+    },
+    {
+      label: "表情包配图",
+      count: stickerDeliv,
+      sub: `${formatFullNumber(stickerDeliv)} 条 (${formatUsageRatioPct(funnel.sticker_rate)})`,
+      cls: "is-sticker",
+    },
+  ];
+
+  const frag = document.createDocumentFragment();
+  for (const st of steps) {
+    const row = document.createElement("div");
+    row.className = "usage-funnel-row";
+
+    const lbl = document.createElement("div");
+    lbl.className = "usage-funnel-label";
+    lbl.textContent = st.label;
+
+    const track = document.createElement("div");
+    track.className = "usage-funnel-track";
+    const bar = document.createElement("div");
+    bar.className = `usage-funnel-bar${st.cls ? ` ${st.cls}` : ""}`;
+    const pct = st.count > 0 ? Math.max(2, Math.min(100, (st.count / maxBase) * 100)) : 0;
+    bar.style.width = `${pct.toFixed(1)}%`;
+    track.appendChild(bar);
+
+    const val = document.createElement("div");
+    val.className = "usage-funnel-val mono";
+    val.textContent = st.sub;
+
+    row.append(lbl, track, val);
+    frag.appendChild(row);
+  }
+  els.usageFunnelBody.appendChild(frag);
+}
+
+function renderUsageSessionTable(data, shareByTokens, shareDenom) {
+  if (!els.usageSessionTable) return;
+  const rows = Array.isArray(data?.by_session) ? data.by_session : [];
+  if (els.usageSessionCount) {
+    els.usageSessionCount.textContent = `${rows.length} 项`;
+  }
+  els.usageSessionTable.textContent = "";
+  if (rows.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "usage-empty";
+    empty.textContent = "当前条件下暂无按群 / 会话消耗记录。";
+    els.usageSessionTable.appendChild(empty);
+    return;
+  }
+
+  const table = document.createElement("table");
+  table.className = "usage-table";
+  const thead = document.createElement("thead");
+  const headRow = document.createElement("tr");
+  for (const [label, num] of [
+    ["群 / 会话", false],
+    ["绑定角色", false],
+    ["调用构成", false],
+    ["输入 / 未命中", true],
+    ["缓存命中率", true],
+    ["单次开口成本", true],
+    [shareByTokens ? "Token 占比" : "请求占比", false],
+  ]) {
+    const th = document.createElement("th");
+    th.textContent = label;
+    if (num) th.className = "usage-num-col";
+    headRow.appendChild(th);
+  }
+  thead.appendChild(headRow);
+  table.appendChild(thead);
+
+  const tbody = document.createElement("tbody");
+  const curSession = state.usageSession || "all";
+  for (const row of rows) {
+    const sk = String(row.session_key || "");
+    const filterVal = getUsageSessionFilterValue(sk);
+    const tr = document.createElement("tr");
+    tr.className = "usage-session-row";
+    tr.setAttribute("data-usage-session-row", filterVal);
+    if (curSession === filterVal) tr.classList.add("is-selected");
+
+    const tdName = document.createElement("td");
+    const nameWrap = document.createElement("div");
+    nameWrap.className = "usage-session-name-wrap";
+    const typeText =
+      row.session_type === "group"
+        ? "群聊"
+        : row.session_type === "private"
+          ? "私聊"
+          : "全局";
+    const typeCls =
+      row.session_type === "group"
+        ? "persona-badge persona-badge-accent"
+        : row.session_type === "private"
+          ? "persona-badge badge-success"
+          : "persona-badge";
+    const titleEl = document.createElement("span");
+    titleEl.className = "usage-session-title";
+    titleEl.textContent = String(row.session_name || (sk || "全局 / 系统任务"));
+    titleEl.title = sk || "全局 / 系统任务";
+    nameWrap.append(makeDiaryBadge(typeText, typeCls), titleEl);
+    tdName.appendChild(nameWrap);
+
+    const tdPersona = document.createElement("td");
+    if (row.bound_persona_name) {
+      tdPersona.appendChild(makeDiaryBadge(String(row.bound_persona_name), "persona-badge"));
+    } else {
+      tdPersona.textContent = "--";
+    }
+
+    const sc = row.scene_counts || {};
+    const tdBreakdown = document.createElement("td");
+    tdBreakdown.className = "usage-session-breakdown mono";
+    tdBreakdown.textContent = `场控 ${formatFullNumber(sc.director || 0)} · 发言 ${formatFullNumber(
+      sc.speaker || 0
+    )} · 识图 ${formatFullNumber(sc.vision || 0)} · 品控 ${formatFullNumber(sc.critic || 0)}`;
+
+    const tdIn = document.createElement("td");
+    tdIn.className = "usage-num-col mono";
+    const uncached = Number(
+      row.uncached_input_tokens ?? Math.max(0, Number(row.input_tokens || 0) - Number(row.cached_tokens || 0))
+    );
+    tdIn.textContent = `${formatCompactNumber(row.input_tokens || 0)} / ${formatCompactNumber(uncached)}`;
+    tdIn.title = `总输入 ${formatFullNumber(row.input_tokens || 0)} · 未命中 ${formatFullNumber(
+      uncached
+    )} · 等效输入 ${formatFullNumber(row.effective_input_tokens ?? uncached)}`;
+
+    const tdCache = document.createElement("td");
+    tdCache.className = "usage-num-col mono";
+    tdCache.textContent = formatCacheHitRate(row.cache_hit_rate);
+    applyCacheHitTierClass(tdCache, row.cache_hit_rate);
+
+    const tdCost = document.createElement("td");
+    tdCost.className = "usage-num-col mono";
+    tdCost.textContent =
+      row.tokens_per_reply !== null && row.tokens_per_reply !== undefined
+        ? `${formatCompactNumber(row.tokens_per_reply)} / 回复`
+        : "--";
+
+    const tdShare = buildUsageShareCell(
+      shareByTokens ? Number(row.total_tokens || 0) : Number(row.request_count || 0),
+      shareDenom
+    );
+
+    tr.append(tdName, tdPersona, tdBreakdown, tdIn, tdCache, tdCost, tdShare);
+    tbody.appendChild(tr);
+  }
+  table.appendChild(tbody);
+  els.usageSessionTable.appendChild(table);
+}
+
+function renderUsageHeatmap(data) {
+  if (!els.usageHeatmapGrid) return;
+  els.usageHeatmapGrid.textContent = "";
+  const items = Array.isArray(data?.hourly_heatmap) ? data.hourly_heatmap : [];
+  if (items.length === 0) {
+    if (els.usageHeatmapPeak) els.usageHeatmapPeak.textContent = "峰值：--";
+    const empty = document.createElement("div");
+    empty.className = "usage-empty";
+    empty.textContent = "暂无 24 小时作息热力数据。";
+    els.usageHeatmapGrid.appendChild(empty);
+    return;
+  }
+
+  let maxVal = 0;
+  let peakHour = -1;
+  let useTokens = false;
+  for (const it of items) {
+    if (Number(it.total_tokens || 0) > 0) {
+      useTokens = true;
+      break;
+    }
+  }
+  for (const it of items) {
+    const val = useTokens ? Number(it.total_tokens || 0) : Number(it.request_count || 0);
+    if (val > maxVal) {
+      maxVal = val;
+      peakHour = Number(it.hour || 0);
+    }
+  }
+
+  if (els.usageHeatmapPeak) {
+    els.usageHeatmapPeak.textContent =
+      maxVal > 0 && peakHour >= 0
+        ? `峰值：${String(peakHour).padStart(2, "0")}:00（${formatCompactNumber(maxVal)} ${
+            useTokens ? "Tokens" : "次"
+          }）`
+        : "峰值：暂无数据";
+  }
+
+  const frag = document.createDocumentFragment();
+  for (const it of items) {
+    const hour = Number(it.hour || 0);
+    const val = useTokens ? Number(it.total_tokens || 0) : Number(it.request_count || 0);
+    let level = 0;
+    if (val > 0 && maxVal > 0) {
+      const ratio = val / maxVal;
+      if (ratio >= 0.75) level = 4;
+      else if (ratio >= 0.45) level = 3;
+      else if (ratio >= 0.2) level = 2;
+      else level = 1;
+    }
+    const cell = document.createElement("div");
+    cell.className = `usage-heatmap-cell is-heat-${level}`;
+    if (maxVal > 0 && hour === peakHour) cell.classList.add("is-peak");
+    cell.setAttribute("data-usage-heat-hour", String(hour));
+    cell.title = `${String(hour).padStart(2, "0")}:00 - ${String(hour).padStart(
+      2,
+      "0"
+    )}:59\n总 Token：${formatFullNumber(it.total_tokens || 0)}（输入 ${formatFullNumber(
+      it.input_tokens || 0
+    )} / 缓存 ${formatFullNumber(it.cached_tokens || 0)} / 输出 ${formatFullNumber(
+      it.output_tokens || 0
+    )}）\n请求数：${formatFullNumber(it.request_count || 0)}\n缓存命中率：${formatCacheHitRate(
+      it.cache_hit_rate
+    )}`;
+
+    const valEl = document.createElement("span");
+    valEl.className = "usage-heatmap-val mono";
+    valEl.textContent = val > 0 ? formatCompactNumber(val) : "·";
+
+    const hrEl = document.createElement("span");
+    hrEl.className = "usage-heatmap-hour mono";
+    hrEl.textContent = String(hour).padStart(2, "0");
+
+    cell.append(valEl, hrEl);
+    frag.appendChild(cell);
+  }
+  els.usageHeatmapGrid.appendChild(frag);
+}
+
+function renderUsageLatencyPanel(data) {
+  if (!els.usageLatencyBody) return;
+  els.usageLatencyBody.textContent = "";
+  if (els.usageLatencySummary) els.usageLatencySummary.textContent = "";
+
+  const lh = data?.latency_health || null;
+  const sampleCount = Number(lh?.sample_count || 0);
+  if (els.usageLatencyMeta) {
+    els.usageLatencyMeta.textContent = lh?.window_clipped
+      ? `样本 ${formatFullNumber(sampleCount)} 条（已截断，仅含近期明细）`
+      : `样本 ${formatFullNumber(sampleCount)} 条`;
+  }
+
+  if (!lh || sampleCount === 0) {
+    const empty = document.createElement("div");
+    empty.className = "usage-empty";
+    empty.textContent = "当前条件下暂无 model_calls 延迟明细记录。";
+    els.usageLatencyBody.appendChild(empty);
+    return;
+  }
+
+  const ov = lh.overall || {};
+  if (els.usageLatencySummary) {
+    els.usageLatencySummary.append(
+      makeDiaryBadge(`整体 P50 ${formatLatencyMs(ov.p50_ms)}`, "persona-badge persona-badge-accent"),
+      makeDiaryBadge(`整体 P95 ${formatLatencyMs(ov.p95_ms)}`, "persona-badge"),
+      makeDiaryBadge(`平均 ${formatLatencyMs(ov.avg_ms)}`, "persona-badge"),
+      makeDiaryBadge(
+        `错误率 ${formatUsageRatioPct(ov.error_rate)} (${formatFullNumber(ov.error_count || 0)}/${formatFullNumber(
+          ov.count || 0
+        )})`,
+        Number(ov.error_count || 0) > 0
+          ? "persona-badge persona-badge-warning"
+          : "persona-badge badge-success"
+      )
+    );
+    if (lh.window_clipped) {
+      els.usageLatencySummary.appendChild(
+        makeDiaryBadge("受 5,000 条明细保留期限制，更早窗口已截断", "persona-badge persona-badge-warning")
+      );
+    }
+  }
+
+  const buildSubTable = (title, items, nameFn) => {
+    const card = document.createElement("div");
+    card.className = "usage-latency-subcard";
+    const h4 = document.createElement("h4");
+    h4.className = "usage-latency-subtitle";
+    h4.textContent = title;
+    card.appendChild(h4);
+
+    if (!items || items.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "usage-empty";
+      empty.textContent = "暂无明细";
+      card.appendChild(empty);
+      return card;
+    }
+
+    const wrap = document.createElement("div");
+    wrap.className = "usage-table-wrap";
+    const table = document.createElement("table");
+    table.className = "usage-table";
+    const thead = document.createElement("thead");
+    const hr = document.createElement("tr");
+    for (const [lbl, num] of [
+      ["分组", false],
+      ["样本", true],
+      ["P50", true],
+      ["P95", true],
+      ["平均", true],
+      ["错误率", true],
+    ]) {
+      const th = document.createElement("th");
+      th.textContent = lbl;
+      if (num) th.className = "usage-num-col";
+      hr.appendChild(th);
+    }
+    thead.appendChild(hr);
+    table.appendChild(thead);
+
+    const tbody = document.createElement("tbody");
+    for (const row of items) {
+      const tr = document.createElement("tr");
+      const tdName = document.createElement("td");
+      tdName.textContent = nameFn(row);
+      const tdCnt = document.createElement("td");
+      tdCnt.className = "usage-num-col mono";
+      tdCnt.textContent = formatFullNumber(row.count || 0);
+      const tdP50 = document.createElement("td");
+      tdP50.className = "usage-num-col mono";
+      tdP50.textContent = formatLatencyMs(row.p50_ms);
+      const tdP95 = document.createElement("td");
+      tdP95.className = "usage-num-col mono";
+      tdP95.textContent = formatLatencyMs(row.p95_ms);
+      const tdAvg = document.createElement("td");
+      tdAvg.className = "usage-num-col mono";
+      tdAvg.textContent = formatLatencyMs(row.avg_ms);
+      const tdErr = document.createElement("td");
+      tdErr.className = "usage-num-col mono";
+      tdErr.textContent = formatUsageRatioPct(row.error_rate);
+      if (Number(row.error_count || 0) > 0) {
+        tdErr.classList.add("usage-cache-tier-low");
+      }
+      tr.append(tdName, tdCnt, tdP50, tdP95, tdAvg, tdErr);
+      tbody.appendChild(tr);
+    }
+    table.appendChild(tbody);
+    wrap.appendChild(table);
+    card.appendChild(wrap);
+    return card;
+  };
+
+  els.usageLatencyBody.append(
+    buildSubTable("按 Agent 延迟健康度", lh.by_agent, (r) => formatUsageAgentLabel(r.agent)),
+    buildSubTable("按模型延迟健康度", lh.by_model, (r) => String(r.model || "unknown"))
+  );
 }
 
 function renderUsageAgentDistribution(data) {
@@ -8122,6 +8651,9 @@ function renderUsage() {
   }
 
   syncUsagePersonaSelectOptions(data);
+  if (typeof syncUsageSessionSelectOptions === "function") {
+    syncUsageSessionSelectOptions(data);
+  }
   syncUsageFilterTabsDom();
 
   if (els.usageTimezonePill) {
@@ -8139,7 +8671,19 @@ function renderUsage() {
   const localHits = Number(totals.local_cache_hits || 0);
   const inputTokens = Number(totals.input_tokens || 0);
   const cachedTokens = Number(totals.cached_tokens || 0);
-  const uncachedTokens = Math.max(0, inputTokens - cachedTokens);
+  const uncachedTokens = Number(
+    totals.uncached_input_tokens ?? Math.max(0, inputTokens - cachedTokens)
+  );
+  const effectiveInputTokens = Number(
+    totals.effective_input_tokens ?? Math.round(uncachedTokens + cachedTokens * 0.1)
+  );
+  const cacheSavingsRatio = totals.cache_savings_ratio;
+  const savingsPctText =
+    cacheSavingsRatio !== null &&
+    cacheSavingsRatio !== undefined &&
+    Number.isFinite(Number(cacheSavingsRatio))
+      ? `${(Number(cacheSavingsRatio) * 100).toFixed(1)}%`
+      : "--";
   const outputTokens = Number(totals.output_tokens || 0);
   const reasoningTokens = Number(totals.reasoning_tokens || 0);
   const totalTokens = Number(totals.total_tokens || 0);
@@ -8193,9 +8737,11 @@ function renderUsage() {
         badge: `总计 ${formatCompactNumber(totalTokens)}`,
         badgeCls: "persona-badge persona-badge-accent",
         value: formatCompactNumber(inputTokens),
-        valueTitle: `缓存命中 ${formatFullNumber(cachedTokens)} + 新输入 ${formatFullNumber(uncachedTokens)}`,
-        sub: `缓存命中 ${formatCompactNumber(cachedTokens)} + 新输入 ${formatCompactNumber(
-          uncachedTokens
+        valueTitle: `未命中新输入 ${formatFullNumber(uncachedTokens)} + 缓存命中 ${formatFullNumber(
+          cachedTokens
+        )} · 等效计费输入 ${formatFullNumber(effectiveInputTokens)}`,
+        sub: `未命中新输入 ${formatCompactNumber(uncachedTokens)} · 等效计费输入 ${formatCompactNumber(
+          effectiveInputTokens
         )}`,
       },
       {
@@ -8218,8 +8764,10 @@ function renderUsage() {
               : cacheTier === "low"
                 ? "usage-cache-tier-low"
                 : "",
-        valueTitle: `已命中缓存 ${formatFullNumber(cachedTokens)} / 输入 ${formatFullNumber(inputTokens)} Tokens`,
-        sub: `范围：${scopeHint}`,
+        valueTitle: `已命中缓存 ${formatFullNumber(cachedTokens)} / 输入 ${formatFullNumber(
+          inputTokens
+        )} Tokens · 预计省流 ${savingsPctText}`,
+        sub: `预计省流 ${savingsPctText} · 范围：${scopeHint}`,
       },
       {
         title: "总输出 Token",
@@ -8266,6 +8814,12 @@ function renderUsage() {
 
   renderUsagePersonaTable(data);
   renderUsageAgentTable(data, shareByTokens, shareDenom);
+  if (typeof renderUsageFunnel === "function") renderUsageFunnel(data);
+  if (typeof renderUsageSessionTable === "function") {
+    renderUsageSessionTable(data, shareByTokens, shareDenom);
+  }
+  if (typeof renderUsageHeatmap === "function") renderUsageHeatmap(data);
+  if (typeof renderUsageLatencyPanel === "function") renderUsageLatencyPanel(data);
 
   const byModel = Array.isArray(data.by_model) ? data.by_model : [];
   if (els.usageModelCount) {
@@ -8376,6 +8930,7 @@ async function loadUsage() {
   params.set("kind", state.usageKind || "all");
   params.set("agent", state.usageAgent || "all");
   params.set("persona", state.usagePersona || "all");
+  params.set("session", state.usageSession || "all");
   try {
     const res = await apiFetch(`/api/usage?${params.toString()}`);
     if (reqSeq !== state.usageReqSeq) return;
@@ -15671,6 +16226,36 @@ function bindEvents() {
       const nextPersona = els.usagePersonaSelect.value || "all";
       if (nextPersona === state.usagePersona) return;
       state.usagePersona = nextPersona;
+      void loadUsage();
+    });
+  }
+  if (els.usageSessionSelect) {
+    els.usageSessionSelect.addEventListener("change", () => {
+      const nextSession = els.usageSessionSelect.value || "all";
+      if (nextSession === state.usageSession) return;
+      state.usageSession = nextSession;
+      void loadUsage();
+    });
+  }
+  if (els.usageSubviewTabs) {
+    els.usageSubviewTabs.addEventListener("click", (ev) => {
+      const target = ev.target instanceof Element ? ev.target : null;
+      const btn = target ? target.closest("[data-usage-subview]") : null;
+      if (!btn) return;
+      const nextView = btn.getAttribute("data-usage-subview");
+      if (!nextView || nextView === state.usageSubview) return;
+      state.usageSubview = nextView;
+      syncUsageSubviewDom();
+    });
+  }
+  if (els.usageSessionTable) {
+    els.usageSessionTable.addEventListener("click", (ev) => {
+      const target = ev.target instanceof Element ? ev.target : null;
+      const row = target ? target.closest("[data-usage-session-row]") : null;
+      if (!row) return;
+      const val = row.getAttribute("data-usage-session-row");
+      if (!val) return;
+      state.usageSession = state.usageSession === val ? "all" : val;
       void loadUsage();
     });
   }
