@@ -8,6 +8,7 @@ import io
 import json
 import logging
 import os
+import struct
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -16,9 +17,13 @@ from PIL import Image
 
 from spectra.config import AppConfig, StickerConfig
 from spectra.db import Database
+from spectra.embedding import EmbeddingResult
 from spectra.jev import JevStickerCollectResult
+from spectra.model_calls import ModelCallStore
+from spectra.model_transport import get_current_session_key, get_current_trace_id
 from spectra.sticker_collector import StickerCollector
 from spectra.stickers import _MIGRATIONS, StickerStore
+from spectra.usage import UsageRecord, UsageStore
 from spectra.vision import find_cached_media_file, save_media_cache_sync
 from spectra.webui import create_webui_app
 
@@ -546,6 +551,166 @@ async def test_webui_hot_apis_collect_reject_unreject_and_legacy_replay(
             assert resp_ro.status_code == 403
 
         await store.close()
+
+
+async def test_webui_hot_collect_trace_usage_and_legacy_dhash_dedup(
+    tmp_path: Path,
+) -> None:
+    cfg_path = tmp_path / "config.json"
+    db_path = tmp_path / "bot.db"
+    stk_dir = tmp_path / "stickers"
+    cache_dir = tmp_path / "media_cache"
+    cfg = AppConfig()
+    cfg = cfg.model_copy(
+        update={
+            "db": cfg.db.model_copy(update={"path": db_path}),
+            "stickers": cfg.stickers.model_copy(update={"storage_dir": stk_dir}),
+            "webui": cfg.webui.model_copy(update={"auth_token": "tok-pr129-r2"}),
+        }
+    )
+    cfg_path.write_text(cfg.model_dump_json(indent=2), encoding="utf-8")
+
+    observed_traces: list[tuple[str | None, str | None]] = []
+
+    class _RecordingCaptioner:
+        def __init__(self) -> None:
+            self._usage_callback: Any = None
+
+        def set_usage_callback(self, cb: Any) -> None:
+            self._usage_callback = cb
+
+        async def analyze_image_bytes(
+            self, raw_bytes: bytes, *, prompt: str | None = None
+        ) -> str:
+            _ = (raw_bytes, prompt)
+            observed_traces.append((get_current_trace_id(), get_current_session_key()))
+            if callable(self._usage_callback):
+                await self._usage_callback(
+                    UsageRecord(
+                        kind="vision",
+                        scene="vision_sticker_tag",
+                        model="fake-vision",
+                        input_tokens=10,
+                        output_tokens=5,
+                    )
+                )
+            return json.dumps(
+                {
+                    "is_sticker": True,
+                    "reject_reason": "",
+                    "description": "开心猫猫",
+                    "emotion_tags": ["开心"],
+                    "usage_scenarios": ["日常"],
+                    "ocr_text": "",
+                },
+                ensure_ascii=False,
+            )
+
+    class _RecordingEmbedder:
+        def __init__(self) -> None:
+            self._usage_callback: Any = None
+
+        def set_usage_callback(self, cb: Any) -> None:
+            self._usage_callback = cb
+
+        async def embed_one(
+            self,
+            text: str,
+            *,
+            scene: str = "embedding_sticker",
+            text_type: str = "document",
+            dimensions: int | None = None,
+        ) -> EmbeddingResult:
+            _ = (text, scene, text_type, dimensions)
+            observed_traces.append((get_current_trace_id(), get_current_session_key()))
+            return EmbeddingResult(
+                blob=struct.pack("<4f", 1.0, 0.0, 0.0, 0.0),
+                model_tag="fake-embed:4",
+                dimension=4,
+            )
+
+    with ModelCallStore(db_path) as mc_store:
+        async with Database(db_path) as db:
+            u_store = UsageStore(db)
+            await u_store.init()
+            captioner = _RecordingCaptioner()
+            embedder = _RecordingEmbedder()
+            store = StickerStore(
+                db,
+                cfg.stickers,
+                captioner=captioner,  # type: ignore[arg-type]
+                embedding_client=embedder,  # type: ignore[arg-type]
+            )
+            await store.init()
+
+            # 1) Manual collect binds _scoped_model_call + usage callback
+            sha_new = "d" * 64
+            png_new = _make_png(seed=61)
+            save_media_cache_sync(cache_dir, png_new, sha256=sha_new)
+            await store.record_sticker_observation(
+                "g1", sha_new, "u1", now=1_750_000_000
+            )
+
+            # 2) Historical static sticker with legacy sha256 != sha_dup, same dHash
+            png_dup = _make_png(seed=62)
+            legacy_rec, legacy_status = await store.add_sticker_bytes(
+                png_dup, scope="global", source="auto_popular", use_vlm=False
+            )
+            assert legacy_status == "added" and legacy_rec is not None
+            sha_dup = "f" * 64
+            assert legacy_rec.sha256 != sha_dup
+            save_media_cache_sync(cache_dir, png_dup, sha256=sha_dup)
+            await store.record_sticker_observation(
+                "g1", sha_dup, "u1", now=1_750_000_001
+            )
+            await store.record_rejected_candidate(
+                sha_dup, reason="manual_blacklist", expires_at=0
+            )
+
+            app = create_webui_app(
+                cfg.webui,
+                config_path=cfg_path,
+                sticker_store=store,
+                model_call_store=mc_store,
+                usage_store=u_store,
+                media_cache_dir=cache_dir,
+            )
+            client = app.test_client()
+            headers = {
+                "Authorization": "Bearer tok-pr129-r2",
+                "Host": "127.0.0.1:6200",
+                "Origin": "http://127.0.0.1:6200",
+            }
+
+            resp_new = await client.post(
+                f"/api/stickers/hot/{sha_new}/collect", json={}, headers=headers
+            )
+            assert resp_new.status_code == 200
+            assert len(observed_traces) == 2
+            assert all(
+                tid == f"sticker_hot:{sha_new[:8]}" and sk == "global"
+                for tid, sk in observed_traces
+            )
+            assert captioner._usage_callback is not None
+            assert embedder._usage_callback is not None
+            usage_row = await db.fetchone(
+                "SELECT SUM(input_tokens + output_tokens) AS tok "
+                "FROM model_usage_hourly"
+            )
+            assert usage_row is not None and int(usage_row["tok"] or 0) == 15
+
+            # Historical dHash duplicate: unrejects sha_dup & returns existing id!
+            resp_dup = await client.post(
+                f"/api/stickers/hot/{sha_dup}/collect", json={}, headers=headers
+            )
+            assert resp_dup.status_code == 200
+            dup_data = await resp_dup.get_json()
+            assert dup_data["ok"] is True
+            assert dup_data["status"] == "already_exists"
+            assert dup_data["sticker"] is not None
+            assert dup_data["sticker"]["id"] == legacy_rec.id
+            assert await store.is_rejected_candidate(sha_dup) is False
+            await store.close()
 
 
 async def test_legacy_readonly_db_without_observations_table_degrades_gracefully(

@@ -6506,24 +6506,33 @@ async function handleCollectHotSticker(item) {
         body: JSON.stringify(body),
       }
     );
+    if (res.status === 401) {
+      openAuthModal(getAuthToken() ? "令牌无效或已过期，请重试。" : "");
+      return;
+    }
     if (!res.ok || !res.data?.ok) {
       showToast(res.data?.detail || "收入表情包库失败。", "danger");
       return;
     }
     const sticker = res.data.sticker || null;
-    item.status = "collected";
     if (sticker && sticker.id) {
+      item.status = "collected";
       item.sticker_id = sticker.id;
       item.sticker_preview_url = `/api/stickers/${sticker.id}/image?preview=1`;
+      item.reject_reason = "";
+      item.reject_expires_at = 0;
+    } else if (res.data.status === "already_exists") {
+      item.reject_reason = "";
+      item.reject_expires_at = 0;
     }
-    item.reject_reason = "";
-    item.reject_expires_at = 0;
     if (Array.isArray(res.data.categories)) {
       state.stickerCategories = res.data.categories;
     }
     showToast(
       res.data.status === "already_exists"
-        ? "该表情包已在图库中。"
+        ? sticker && sticker.id
+          ? "该表情包已在图库中。"
+          : "图库中已存在相似表情包。"
         : "已收入表情包库。",
       "success"
     );
@@ -6549,6 +6558,10 @@ async function handleRejectHotSticker(item) {
       `/api/stickers/hot/${encodeURIComponent(sha)}/reject`,
       { method: "POST" }
     );
+    if (res.status === 401) {
+      openAuthModal(getAuthToken() ? "令牌无效或已过期，请重试。" : "");
+      return;
+    }
     if (!res.ok || !res.data?.ok) {
       showToast(res.data?.detail || "拉黑失败。", "danger");
       return;
@@ -6578,6 +6591,10 @@ async function handleUnrejectHotSticker(item) {
       `/api/stickers/rejected/${encodeURIComponent(sha)}`,
       { method: "DELETE" }
     );
+    if (res.status === 401) {
+      openAuthModal(getAuthToken() ? "令牌无效或已过期，请重试。" : "");
+      return;
+    }
     if (!res.ok || !res.data?.ok) {
       showToast(res.data?.detail || "取消拉黑失败。", "danger");
       return;

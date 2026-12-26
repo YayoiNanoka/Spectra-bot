@@ -4768,6 +4768,7 @@ def create_webui_app(
             if replay_handle is not None
             else await _get_sticker_store()
         )
+        import_job_snap = dict(import_job)
         records = await store.list_stickers(
             category=category or None,
             source=source or None,
@@ -4814,7 +4815,7 @@ def create_webui_app(
                         _serialize_sticker(r, obs_counts=obs_counts) for r in records
                     ],
                     "categories": categories,
-                    "import_job": dict(import_job),
+                    "import_job": import_job_snap,
                     "vision_available": vision_available,
                     "auto_collect_daily_used": daily_used,
                     "auto_collect_daily_limit": daily_limit,
@@ -5022,21 +5023,44 @@ def create_webui_app(
         )
         scope = f"group:{req_gid}" if (auto_scope == "group" and req_gid) else "global"
 
-        rec, status = await store.add_sticker_bytes(
-            raw_bytes,
-            scope=scope,
-            source="manual",
-            ocr_text=ocr_text or None,
-            hint=hint,
-            use_vlm=True,
-            trusted=True,
-            enabled=True,
-            identity_sha256=sha,
+        mc_store = await _get_model_call_store()
+        u_store = await _get_usage_store()
+        _ensure_client_usage_callback(getattr(store, "_captioner", None), u_store)
+        _ensure_client_usage_callback(
+            getattr(store, "_embedding_client", None), u_store
         )
+        with _scoped_model_call(
+            mc_store,
+            trace_id=f"sticker_hot:{sha[:8]}",
+            session_key=scope,
+            persona_id="",
+        ):
+            rec, status = await store.add_sticker_bytes(
+                raw_bytes,
+                scope=scope,
+                source="manual",
+                ocr_text=ocr_text or None,
+                hint=hint,
+                use_vlm=True,
+                trusted=True,
+                enabled=True,
+                identity_sha256=sha,
+            )
         if status == "skipped":
             existing = await store.get_sticker_by_sha256(
                 sha, scope=scope
             ) or await store.get_sticker_by_sha256(sha)
+            if existing is None:
+                try:
+                    _mime, _ext, is_anim, dup_dhash = await asyncio.to_thread(
+                        _inspect_image_sync, raw_bytes
+                    )
+                    if not is_anim and dup_dhash:
+                        existing = await store.find_sticker_by_dhash(
+                            dup_dhash, scope=scope
+                        ) or await store.find_sticker_by_dhash(dup_dhash)
+                except Exception:
+                    existing = None
             await store.mark_observation_promoted_all(sha)
             all_records = await store.list_stickers(include_disabled=True)
             categories = sorted({r.category for r in all_records if r.category})

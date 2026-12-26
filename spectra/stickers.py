@@ -1429,6 +1429,39 @@ class StickerStore:
             ]
         return records
 
+    async def find_sticker_by_dhash(
+        self, dhash: str, *, scope: str | None = None
+    ) -> StickerRecord | None:
+        """Find the closest static sticker within ``dhash_hamming_threshold``."""
+        target = (dhash or "").strip().lower()
+        if not target:
+            return None
+        thr = self._config.dhash_hamming_threshold
+        cols = await self._select_cols()
+        if scope and scope.strip():
+            rows = await self._db.fetchall(
+                f"SELECT {cols} FROM stickers "
+                "WHERE scope = ? AND is_animated = 0 AND dhash != '' "
+                "ORDER BY id ASC",
+                (scope.strip(),),
+            )
+        else:
+            rows = await self._db.fetchall(
+                f"SELECT {cols} FROM stickers "
+                "WHERE is_animated = 0 AND dhash != '' "
+                "ORDER BY id ASC"
+            )
+        best_dist = thr + 1
+        best_row: Any = None
+        for r in rows:
+            dist = _hamming_hex(target, str(r["dhash"] or "").strip().lower())
+            if dist <= thr and dist < best_dist:
+                best_dist = dist
+                best_row = r
+                if dist == 0:
+                    break
+        return _row_to_record(best_row) if best_row is not None else None
+
     async def _is_dup_dhash(self, dhash: str, *, scope: str) -> bool:
         if not dhash:
             return False
@@ -1526,6 +1559,8 @@ class StickerStore:
             return None, "failed"
 
         if not is_anim and await self._is_dup_dhash(dhash, scope=scope):
+            if source in MANUAL_STICKER_SOURCES:
+                await self.unreject_candidate(digest)
             return None, "skipped"
 
         desc = (description or "").strip()
