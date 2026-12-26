@@ -5787,12 +5787,18 @@ def create_webui_app(
         )
         all_records = await store.list_stickers(include_disabled=True)
         categories = sorted({r.category for r in all_records if r.category})
+        obs_counts = await store.get_observation_counts_for_shas(
+            [r.sha256 for r in updated_records]
+        )
         return (
             jsonify(
                 {
                     "ok": True,
                     "updated_count": updated_count,
-                    "stickers": [_serialize_sticker(r) for r in updated_records],
+                    "stickers": [
+                        _serialize_sticker(r, obs_counts=obs_counts)
+                        for r in updated_records
+                    ],
                     "categories": categories,
                 }
             ),

@@ -2157,11 +2157,12 @@ class StickerStore:
         set_clauses.append("updated_at = ?")
         set_params.append(int(self._time_fn()))
 
+        cols = await self._select_cols()
         placeholders = ",".join("?" for _ in unique_ids)
         sql_update = (
             f"UPDATE stickers SET {', '.join(set_clauses)} WHERE id IN ({placeholders})"
         )
-        sql_select = f"SELECT {_SELECT_COLS} FROM stickers WHERE id IN ({placeholders})"
+        sql_select = f"SELECT {cols} FROM stickers WHERE id IN ({placeholders})"
 
         async with self._db.transaction() as tx:
             res = await tx.execute(sql_update, tuple(set_params) + tuple(unique_ids))

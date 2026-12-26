@@ -23099,6 +23099,17 @@ export function evaluateStickerCopilotStreamCompletion({
   };
 }
 
+export function shouldReplaceMessagesAfterCopilotEofRefresh(
+  serverMsgs,
+  prevMaxServerMsgId = 0
+) {
+  if (!Array.isArray(serverMsgs) || serverMsgs.length === 0) return false;
+  const lastServer = serverMsgs[serverMsgs.length - 1];
+  if (!lastServer || lastServer.role !== "assistant") return false;
+  const lastId = Number(lastServer.id);
+  return Number.isSafeInteger(lastId) && lastId > Number(prevMaxServerMsgId || 0);
+}
+
 export function splitStickerMentionTokens(text) {
   const raw = String(text ?? "");
   if (!raw) return [];
@@ -24427,6 +24438,11 @@ async function sendStickerCopilotMessage() {
   stickerCopilotState.referencedIds = [];
   renderStickerCopilotRefsBar();
 
+  const prevMaxServerMsgId = stickerCopilotState.messages.reduce((maxId, m) => {
+    const mid = Number(m?.id);
+    return Number.isSafeInteger(mid) && mid > maxId ? mid : maxId;
+  }, 0);
+
   const optimisticUser = {
     id: -Date.now(),
     session_id: sid,
@@ -24603,8 +24619,12 @@ async function sendStickerCopilotMessage() {
             const serverMsgs = Array.isArray(refreshRes.data.messages)
               ? refreshRes.data.messages
               : [];
-            const lastServer = serverMsgs[serverMsgs.length - 1];
-            if (lastServer && lastServer.role === "assistant") {
+            if (
+              shouldReplaceMessagesAfterCopilotEofRefresh(
+                serverMsgs,
+                prevMaxServerMsgId
+              )
+            ) {
               stickerCopilotState.activeSession =
                 refreshRes.data.session || stickerCopilotState.activeSession;
               stickerCopilotState.messages = serverMsgs;

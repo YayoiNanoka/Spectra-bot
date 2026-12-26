@@ -482,6 +482,8 @@ async def test_batch_update_stickers_api_and_guards(tmp_path: Path) -> None:
         await s_store.init()
         r1 = await _seed_sticker(s_store, seed=201, category="catA")
         r2 = await _seed_sticker(s_store, seed=202, category="catB")
+        await s_store.record_sticker_observation("g_hot", r1.sha256, "u1")
+        await s_store.record_sticker_observation("g_hot", r1.sha256, "u2")
 
         app = create_webui_app(
             cfg.webui,
@@ -543,6 +545,10 @@ async def test_batch_update_stickers_api_and_guards(tmp_path: Path) -> None:
             assert len(data_pin["stickers"]) == 2
             assert all(s["pinned"] is True for s in data_pin["stickers"])
             assert data_pin["categories"] == ["catA", "catB"]
+            # Preserve PR #129 group observation heat badges on in-place update
+            s1_pin = next(s for s in data_pin["stickers"] if s["id"] == r1.id)
+            assert s1_pin["group_seen_count"] == 2
+            assert s1_pin["group_speaker_count"] == 2
 
             # 6. Batch disable + unpin
             res_upd = await client.post(
@@ -612,6 +618,7 @@ def test_frontend_static_and_node_contracts() -> None:
       computeStickerShiftRangeIds,
       evaluateStickerCopilotStreamCompletion,
       parseSseChunkBuffer,
+      shouldReplaceMessagesAfterCopilotEofRefresh,
     }} from {json.dumps(js_path.as_uri())};
 
     const rendered = [10, 20, 30, 40, 50];
@@ -644,6 +651,30 @@ def test_frontend_static_and_node_contracts() -> None:
     const okAbort = evaluateStickerCopilotStreamCompletion({{ aborted: true }});
     if (okAbort.unexpectedEof) {{
       throw new Error("Abort should not be unexpected EOF");
+    }}
+
+    // Verify EOF refresh only replaces local error bubble with NEW assistant reply
+    const oldHistory = [
+      {{ id: 1, role: "user", content: "old q" }},
+      {{ id: 2, role: "assistant", content: "old a" }},
+    ];
+    if (shouldReplaceMessagesAfterCopilotEofRefresh(oldHistory, 2)) {{
+      throw new Error("Old assistant message must NOT overwrite local EOF error");
+    }}
+    const newHistory = [
+      ...oldHistory,
+      {{ id: 3, role: "user", content: "new q" }},
+      {{ id: 4, role: "assistant", content: "new a" }},
+    ];
+    if (!shouldReplaceMessagesAfterCopilotEofRefresh(newHistory, 2)) {{
+      throw new Error("New assistant message SHOULD replace local EOF error");
+    }}
+    const pendingUserOnly = [
+      ...oldHistory,
+      {{ id: 3, role: "user", content: "new q" }},
+    ];
+    if (shouldReplaceMessagesAfterCopilotEofRefresh(pendingUserOnly, 2)) {{
+      throw new Error("Trailing user message must NOT overwrite local EOF error");
     }}
 
     // Verify SSE ping comment frames are cleanly ignored
