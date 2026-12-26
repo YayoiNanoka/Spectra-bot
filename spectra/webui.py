@@ -203,6 +203,7 @@ _ETAG_TOKEN_RE = re.compile(r'\*|(?:W/)?"[^"]*"')
 _STATIC_IMMUTABLE_CACHE_CONTROL = "public, max-age=31536000, immutable"
 _STATIC_REVALIDATE_CACHE_CONTROL = "public, max-age=0, must-revalidate"
 STICKER_AGENT_SSE_HEARTBEAT_SEC: float = 10.0
+STICKER_AGENT_TURN_TIMEOUT_SEC: float = 300.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -6529,12 +6530,15 @@ def create_webui_app(
                         session_key="",
                         persona_id="",
                     ):
-                        result = await agent.run_turn(
-                            session_id,
-                            content=content,
-                            referenced_ids=referenced_ids,
-                            trace_id=trace_id,
-                            on_event=_on_event,
+                        result = await asyncio.wait_for(
+                            agent.run_turn(
+                                session_id,
+                                content=content,
+                                referenced_ids=referenced_ids,
+                                trace_id=trace_id,
+                                on_event=_on_event,
+                            ),
+                            timeout=STICKER_AGENT_TURN_TIMEOUT_SEC,
                         )
                     if result.applied_records or result.deleted_ids:
                         all_records = await store.list_stickers(include_disabled=True)
@@ -6570,6 +6574,26 @@ def create_webui_app(
                     await queue.put(("done", {"trace_id": result.trace_id}))
                 except asyncio.CancelledError:
                     raise
+                except TimeoutError:
+                    logger.warning(
+                        "Sticker copilot chat turn timed out after %.1fs "
+                        "(session=%s, trace=%s)",
+                        STICKER_AGENT_TURN_TIMEOUT_SEC,
+                        session_id,
+                        trace_id,
+                    )
+                    await queue.put(
+                        (
+                            "error",
+                            {
+                                "detail": (
+                                    "表情包助手本轮执行超时（超过 5 分钟），"
+                                    "请缩小单次处理范围或分批进行。"
+                                ),
+                                "status_code": 504,
+                            },
+                        )
+                    )
                 except StickerAgentError as exc:
                     await queue.put(
                         (
@@ -6622,7 +6646,7 @@ def create_webui_app(
                     if temp_captioner is not None:
                         await temp_captioner.close()
 
-            return Response(
+            response = Response(
                 _stream(),
                 status=200,
                 content_type="text/event-stream; charset=utf-8",
@@ -6632,6 +6656,8 @@ def create_webui_app(
                     "Connection": "keep-alive",
                 },
             )
+            response.timeout = None
+            return response
         except BaseException:
             if temp_llm is not None:
                 await temp_llm.close()

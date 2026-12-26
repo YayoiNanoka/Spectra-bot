@@ -63,7 +63,15 @@ MAX_SEARCH_LIMIT = 40
 MAX_GET_STICKERS = 24
 MAX_VISION_PER_CALL = 4
 MAX_VISION_IMAGES_PER_TURN = 16
-VISION_CONCURRENCY = 2
+VISION_CONCURRENCY = 4
+_READ_ONLY_TOOLS: frozenset[str] = frozenset(
+    {
+        "get_library_overview",
+        "search_stickers",
+        "get_stickers",
+        "inspect_sticker_images",
+    }
+)
 MAX_SESSION_TITLE_LEN = 24
 MAX_HISTORY_MESSAGES = 30
 MAX_USER_MESSAGE_LEN = 4000
@@ -135,6 +143,10 @@ STICKER_AGENT_SYSTEM_PROMPT = (
     "必须先调用 `inspect_sticker_images(ids, question)` 带上具体的视觉核查问题"
     "查看原图，"
     "绝不允许凭猜测或仅凭标题/旧描述编造画面细节并乱改。\n"
+    "   - 【智能抽检提速】当用户已明确告知一批表情包的角色身份"
+    "（例如说明这批图都是某特定角色），或仅要求先讨论修改方案时，"
+    "优先基于现有元数据作答，只对确实模糊或拿不准的 2~4 张代表图调用 "
+    "`inspect_sticker_images` 抽检，避免动辄一口气扫描 16 张原图拖慢响应。\n"
     "2. 【删图永不静默】删除表情包属于不可逆危险操作（删除后还会加入自动收图黑名单），"
     "无论用户是否开启「免确认直改」，删图都只能通过 "
     "`propose_sticker_actions(action='delete', ...)` "
@@ -843,12 +855,14 @@ class StickerCopilotAgent:
             applied_records_by_id: dict[int, StickerRecord] = {}
             deleted_ids: list[int] = []
             vision_used_count = 0
+            vision_semaphore = asyncio.Semaphore(VISION_CONCURRENCY)
 
             tools = self._build_tools(
                 auto_apply=auto_apply,
                 proposals_out=proposals,
                 applied_records_by_id=applied_records_by_id,
                 vision_counter_box=[vision_used_count],
+                vision_semaphore=vision_semaphore,
             )
             tool_map = {t.name: t for t in tools}
 
@@ -931,8 +945,12 @@ class StickerCopilotAgent:
                     resp.to_assistant_message(reasoning_key=reasoning_key)
                 )
 
-                for tc in resp.tool_calls:
-                    step_id = f"step_{round_idx + 1}_{uuid.uuid4().hex[:6]}"
+                async def _execute_tool_call(
+                    tc: Any,
+                    *,
+                    cur_round: int = round_idx,
+                ) -> tuple[dict[str, Any], dict[str, Any]]:
+                    step_id = f"step_{cur_round + 1}_{uuid.uuid4().hex[:6]}"
                     started = time.monotonic()
                     spec = tool_map.get(tc.name)
                     parsed_args: dict[str, Any] = {}
@@ -995,7 +1013,6 @@ class StickerCopilotAgent:
                         "summary": done_summary,
                         "duration_ms": duration_ms,
                     }
-                    tool_steps.append(step_record)
                     await self._emit(on_event, "step", step_record)
 
                     serialized_out = (
@@ -1003,13 +1020,28 @@ class StickerCopilotAgent:
                         if isinstance(tool_output, str)
                         else json.dumps(tool_output, ensure_ascii=False, default=str)
                     )
-                    llm_messages.append(
-                        {
-                            "role": "tool",
-                            "tool_call_id": tc.id,
-                            "content": serialized_out,
-                        }
+                    tool_msg = {
+                        "role": "tool",
+                        "tool_call_id": tc.id,
+                        "content": serialized_out,
+                    }
+                    return step_record, tool_msg
+
+                can_run_concurrently = len(resp.tool_calls) > 1 and all(
+                    tc.name in _READ_ONLY_TOOLS for tc in resp.tool_calls
+                )
+                if can_run_concurrently:
+                    exec_results = await asyncio.gather(
+                        *(_execute_tool_call(tc) for tc in resp.tool_calls)
                     )
+                    for step_record, tool_msg in exec_results:
+                        tool_steps.append(step_record)
+                        llm_messages.append(tool_msg)
+                else:
+                    for tc in resp.tool_calls:
+                        step_record, tool_msg = await _execute_tool_call(tc)
+                        tool_steps.append(step_record)
+                        llm_messages.append(tool_msg)
             else:
                 # Exhausted MAX_TOOL_ROUNDS: ask for a final summary without tools
                 llm_messages.append(
@@ -1156,8 +1188,14 @@ class StickerCopilotAgent:
         proposals_out: list[dict[str, Any]],
         applied_records_by_id: dict[int, StickerRecord],
         vision_counter_box: list[int],
+        vision_semaphore: asyncio.Semaphore | None = None,
     ) -> list[ToolSpec]:
         store = self._sticker_store
+        shared_vision_sem = (
+            vision_semaphore
+            if vision_semaphore is not None
+            else asyncio.Semaphore(VISION_CONCURRENCY)
+        )
 
         async def _get_library_overview() -> dict[str, Any]:
             all_records = await store.list_stickers(include_disabled=True)
@@ -1300,6 +1338,9 @@ class StickerCopilotAgent:
             if len(deduped) > MAX_VISION_PER_CALL:
                 deduped = deduped[:MAX_VISION_PER_CALL]
 
+            # Atomically reserve turn vision quota before any await so concurrent
+            # inspect_sticker_images calls in the same round cannot overshoot
+            # MAX_VISION_IMAGES_PER_TURN.
             remaining = MAX_VISION_IMAGES_PER_TURN - vision_counter_box[0]
             if remaining <= 0:
                 return {
@@ -1312,10 +1353,9 @@ class StickerCopilotAgent:
             vision_counter_box[0] += len(target_ids)
 
             storage_dir = self._resolve_storage_dir()
-            sem = asyncio.Semaphore(VISION_CONCURRENCY)
 
             async def _inspect_one(sid: int) -> dict[str, Any]:
-                async with sem:
+                async with shared_vision_sem:
                     rec = await store.get_sticker(sid)
                     if rec is None:
                         return {"id": sid, "error": f"表情包 #{sid} 不存在。"}
