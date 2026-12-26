@@ -2125,6 +2125,53 @@ class StickerStore:
         )
         return await self.get_sticker(sticker_id)
 
+    async def batch_update_stickers(
+        self,
+        ids: Sequence[int],
+        *,
+        pinned: bool | None = None,
+        enabled: bool | None = None,
+    ) -> tuple[int, list[StickerRecord]]:
+        """Atomically update ``pinned`` and/or ``enabled`` for multiple stickers.
+
+        Returns ``(updated_count, updated_records)`` ordered by the input IDs.
+        """
+        unique_ids = list(
+            dict.fromkeys(
+                int(sid)
+                for sid in ids
+                if isinstance(sid, int) and not isinstance(sid, bool) and sid > 0
+            )
+        )
+        if not unique_ids or (pinned is None and enabled is None):
+            return 0, []
+
+        set_clauses: list[str] = []
+        set_params: list[Any] = []
+        if pinned is not None:
+            set_clauses.append("pinned = ?")
+            set_params.append(int(bool(pinned)))
+        if enabled is not None:
+            set_clauses.append("enabled = ?")
+            set_params.append(int(bool(enabled)))
+        set_clauses.append("updated_at = ?")
+        set_params.append(int(self._time_fn()))
+
+        placeholders = ",".join("?" for _ in unique_ids)
+        sql_update = (
+            f"UPDATE stickers SET {', '.join(set_clauses)} WHERE id IN ({placeholders})"
+        )
+        sql_select = f"SELECT {_SELECT_COLS} FROM stickers WHERE id IN ({placeholders})"
+
+        async with self._db.transaction() as tx:
+            res = await tx.execute(sql_update, tuple(set_params) + tuple(unique_ids))
+            updated_count = max(0, int(res.rowcount or 0))
+            rows = await tx.fetchall(sql_select, tuple(unique_ids))
+
+        by_id = {int(r["id"]): _row_to_record(r) for r in rows}
+        ordered = [by_id[sid] for sid in unique_ids if sid in by_id]
+        return updated_count, ordered
+
     async def is_rejected_candidate(
         self,
         sha256: str,

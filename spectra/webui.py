@@ -202,6 +202,7 @@ _COMPRESSION_EXCLUDED_HANDLERS: list[str] = [
 _ETAG_TOKEN_RE = re.compile(r'\*|(?:W/)?"[^"]*"')
 _STATIC_IMMUTABLE_CACHE_CONTROL = "public, max-age=31536000, immutable"
 _STATIC_REVALIDATE_CACHE_CONTROL = "public, max-age=0, must-revalidate"
+STICKER_AGENT_SSE_HEARTBEAT_SEC: float = 10.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -5723,6 +5724,81 @@ def create_webui_app(
             200,
         )
 
+    @app.post("/api/stickers/batch-update")
+    async def _batch_update_stickers() -> Response | tuple[Response, int]:
+        csrf_denied = _check_same_origin()
+        if csrf_denied is not None:
+            return csrf_denied
+        denied = _check_auth()
+        if denied is not None:
+            return denied
+        replay_handle, replay_err = await _resolve_replay_handle()
+        if replay_err is not None:
+            return replay_err
+        if replay_handle is not None:
+            return _json_err(403, "Forbidden", "回放只读模式禁止修改数据。")
+        payload, err_resp, err_status = await _parse_json_object()
+        if err_resp is not None or payload is None:
+            assert err_resp is not None
+            return err_resp, err_status
+        raw_ids = payload.get("ids")
+        if (
+            not isinstance(raw_ids, list)
+            or not raw_ids
+            or len(raw_ids) > 200
+            or not all(
+                isinstance(x, int) and not isinstance(x, bool) and x > 0
+                for x in raw_ids
+            )
+        ):
+            return _json_err(
+                422,
+                "Validation Error",
+                "ids 必须是 1~200 个正整数构成的列表。",
+            )
+        has_pinned = "pinned" in payload and payload.get("pinned") is not None
+        has_enabled = "enabled" in payload and payload.get("enabled") is not None
+        if not has_pinned and not has_enabled:
+            return _json_err(
+                422,
+                "Validation Error",
+                "pinned 与 enabled 至少需提供一个合法布尔值。",
+            )
+        pinned_val: bool | None = None
+        if has_pinned:
+            raw_pinned = payload.get("pinned")
+            if not isinstance(raw_pinned, bool):
+                return _json_err(
+                    422, "Validation Error", "pinned 必须是布尔值 (true/false)。"
+                )
+            pinned_val = raw_pinned
+        enabled_val: bool | None = None
+        if has_enabled:
+            raw_enabled = payload.get("enabled")
+            if not isinstance(raw_enabled, bool):
+                return _json_err(
+                    422, "Validation Error", "enabled 必须是布尔值 (true/false)。"
+                )
+            enabled_val = raw_enabled
+
+        store = await _get_sticker_store()
+        updated_count, updated_records = await store.batch_update_stickers(
+            raw_ids, pinned=pinned_val, enabled=enabled_val
+        )
+        all_records = await store.list_stickers(include_disabled=True)
+        categories = sorted({r.category for r in all_records if r.category})
+        return (
+            jsonify(
+                {
+                    "ok": True,
+                    "updated_count": updated_count,
+                    "stickers": [_serialize_sticker(r) for r in updated_records],
+                    "categories": categories,
+                }
+            ),
+            200,
+        )
+
     @app.post("/api/stickers/ai/preview")
     async def _preview_sticker_ai_edits() -> Response | tuple[Response, int]:
         csrf_denied = _check_same_origin()
@@ -6519,7 +6595,14 @@ def create_webui_app(
                 )
                 try:
                     while True:
-                        item = await queue.get()
+                        try:
+                            item = await asyncio.wait_for(
+                                queue.get(),
+                                timeout=STICKER_AGENT_SSE_HEARTBEAT_SEC,
+                            )
+                        except TimeoutError:
+                            yield b": ping\n\n"
+                            continue
                         if item is None:
                             break
                         ev_name, ev_data = item

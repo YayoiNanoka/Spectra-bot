@@ -2286,6 +2286,19 @@ details.nested-collapsible[open] > .nested-summary .collapse-chevron {
   gap: 16px;
   flex-wrap: wrap;
   margin-bottom: 14px;
+  min-width: 0;
+}
+
+.sticker-header > div {
+  min-width: 0;
+}
+
+.sticker-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
 }
 
 .sticker-title-row {
@@ -2293,6 +2306,7 @@ details.nested-collapsible[open] > .nested-summary .collapse-chevron {
   align-items: center;
   gap: 10px;
   flex-wrap: wrap;
+  min-width: 0;
 }
 
 .sticker-toolbar,
@@ -2302,20 +2316,23 @@ details.nested-collapsible[open] > .nested-summary .collapse-chevron {
   gap: 10px;
   flex-wrap: wrap;
   margin-bottom: 12px;
+  min-width: 0;
 }
 
 .sticker-cat-select {
   width: 170px;
+  max-width: 100%;
 }
 
 .sticker-source-select {
   width: 150px;
+  max-width: 100%;
 }
 
 .sticker-search-input,
 .sticker-pack-input {
-  flex: 1;
-  min-width: 220px;
+  flex: 1 1 180px;
+  min-width: 0;
 }
 
 .sticker-toggle-label {
@@ -2361,12 +2378,15 @@ details.nested-collapsible[open] > .nested-summary .collapse-chevron {
 
 .sticker-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(245px, 1fr));
   gap: 14px;
+  min-width: 0;
 }
 
 .sticker-card {
   position: relative;
+  min-width: 0;
+  overflow: hidden;
   background: var(--bg-elevated);
   border: 1px solid var(--border);
   border-radius: 12px;
@@ -2395,7 +2415,8 @@ details.nested-collapsible[open] > .nested-summary .collapse-chevron {
   color: var(--accent);
 }
 
-.sticker-grid.is-batch-mode .sticker-card {
+.sticker-grid.is-batch-mode .sticker-card,
+.sticker-grid.has-selection .sticker-card {
   cursor: pointer;
 }
 
@@ -2404,34 +2425,56 @@ details.nested-collapsible[open] > .nested-summary .collapse-chevron {
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 28%, transparent);
 }
 
-.sticker-select-badge {
+.sticker-select-btn {
   position: absolute;
   top: 10px;
   right: 10px;
-  z-index: 2;
-  width: 24px;
-  height: 24px;
+  z-index: 3;
+  width: 26px;
+  height: 26px;
+  padding: 0;
   border-radius: 999px;
   border: 2px solid var(--border);
-  background: var(--bg-elevated);
+  background: color-mix(in srgb, var(--bg-elevated) 92%, transparent);
   color: transparent;
-  display: none;
+  display: inline-flex;
   align-items: center;
   justify-content: center;
   font-size: 13px;
   font-weight: 700;
-  pointer-events: none;
-  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+  line-height: 1;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.15s ease, background 0.15s ease, border-color 0.15s ease, color 0.15s ease, transform 0.12s ease;
 }
 
-.sticker-grid.is-batch-mode .sticker-select-badge {
-  display: inline-flex;
+.sticker-card:hover .sticker-select-btn,
+.sticker-card:focus-within .sticker-select-btn,
+.sticker-select-btn:focus-visible {
+  opacity: 0.92;
 }
 
-.sticker-card.is-selected .sticker-select-badge {
+.sticker-select-btn:hover {
+  border-color: var(--accent);
+  transform: scale(1.05);
+}
+
+.sticker-grid.is-batch-mode .sticker-select-btn,
+.sticker-grid.has-selection .sticker-select-btn,
+.sticker-card.is-selected .sticker-select-btn {
+  opacity: 1;
+}
+
+.sticker-card.is-selected .sticker-select-btn {
   background: var(--accent);
   border-color: var(--accent);
   color: #fff;
+}
+
+@media (hover: none) {
+  .sticker-select-btn {
+    opacity: 0.78;
+  }
 }
 
 .sticker-batch-bar {
@@ -2448,13 +2491,15 @@ details.nested-collapsible[open] > .nested-summary .collapse-chevron {
   position: sticky;
   top: 8px;
   z-index: 8;
+  min-width: 0;
 }
 
 .sticker-batch-actions {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   flex-wrap: wrap;
+  min-width: 0;
 }
 
 .sticker-load-more-wrap {
@@ -2544,16 +2589,19 @@ details.nested-collapsible[open] > .nested-summary .collapse-chevron {
   padding-top: 8px;
   border-top: 1px solid var(--border);
   display: flex;
-  align-items: center;
-  justify-content: space-between;
+  flex-direction: column;
+  align-items: stretch;
   gap: 6px;
-  flex-wrap: wrap;
+  min-width: 0;
 }
 
 .sticker-foot-stats {
   display: flex;
-  flex-direction: column;
-  gap: 2px;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 8px;
+  min-width: 0;
 }
 
 .sticker-use-count {
@@ -2568,8 +2616,31 @@ details.nested-collapsible[open] > .nested-summary .collapse-chevron {
 
 .sticker-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
+  width: 100%;
+  min-width: 0;
+}
+
+.sticker-actions .btn-sm {
+  padding: 3px 7px;
+  font-size: 11.5px;
+  line-height: 1.35;
+  white-space: nowrap;
+}
+
+.sticker-hot-card {
+  min-width: 0;
+}
+
+.sticker-hot-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  width: 100%;
+  min-width: 0;
 }
 
 .sticker-subtabs {
@@ -2612,6 +2683,7 @@ details.nested-collapsible[open] > .nested-summary .collapse-chevron {
   gap: 8px;
   flex-wrap: wrap;
   margin-bottom: 12px;
+  min-width: 0;
 }
 
 .sticker-hot-group-select {
@@ -7384,6 +7456,7 @@ body.is-chat-resizing {
   top: 12px;
   display: flex;
   flex-direction: column;
+  min-width: 0;
   height: calc(100vh - 120px);
   min-height: 520px;
   max-height: 900px;
@@ -7397,15 +7470,18 @@ body.is-chat-resizing {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   padding: 12px 14px;
   border-bottom: 1px solid var(--border);
   gap: 8px;
+  min-width: 0;
 }
 
 .sticker-copilot-title-group {
   display: flex;
   align-items: center;
   gap: 8px;
+  min-width: 0;
 }
 
 .sticker-copilot-title {
@@ -7421,11 +7497,13 @@ body.is-chat-resizing {
   padding: 10px 12px;
   border-bottom: 1px solid var(--border);
   background: var(--bg-elevated);
+  min-width: 0;
 }
 
 .sticker-copilot-control-row {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 6px;
   min-width: 0;
 }
@@ -7529,6 +7607,12 @@ body.is-chat-resizing {
 .sticker-copilot-bubble.is-thinking {
   color: var(--text-muted);
   font-style: italic;
+}
+
+.sticker-copilot-bubble.is-error {
+  border: 1px solid rgba(220, 38, 38, 0.45);
+  background: rgba(220, 38, 38, 0.08);
+  color: var(--danger, #dc2626);
 }
 
 .sticker-ref-link {
@@ -7807,9 +7891,11 @@ body.is-chat-resizing {
 .sticker-copilot-refs {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   gap: 6px;
   max-height: 84px;
   overflow-y: auto;
+  min-width: 0;
 }
 
 .sticker-copilot-ref-chip {
@@ -7821,6 +7907,28 @@ body.is-chat-resizing {
   border: 1px solid var(--border);
   background: var(--bg-elevated);
   font-size: 12px;
+}
+
+.sticker-copilot-ref-more {
+  padding: 2px 8px;
+  color: var(--accent, #2563eb);
+  border-color: color-mix(in srgb, var(--accent) 40%, var(--border));
+  font-weight: 600;
+}
+
+.sticker-copilot-ref-clear {
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-muted);
+  border-radius: 999px;
+  padding: 2px 8px;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.sticker-copilot-ref-clear:hover {
+  color: var(--danger, #dc2626);
+  border-color: var(--danger, #dc2626);
 }
 
 .sticker-copilot-ref-thumb {
@@ -7909,7 +8017,9 @@ body.is-chat-resizing {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 8px;
+  min-width: 0;
 }
 
 .sticker-copilot-status {

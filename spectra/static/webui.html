@@ -580,7 +580,7 @@
                 管理表情包的 VLM 识图描述、情绪标签、使用场景与图内配字；编辑保存后将自动重算语义向量。
               </p>
             </div>
-            <div class="persona-header-actions">
+            <div class="persona-header-actions sticker-header-actions">
               <button id="btn-sticker-copilot-toggle" class="btn btn-primary" type="button" aria-expanded="true">表情包助手</button>
               <button type="button" class="btn btn-secondary" data-jump-settings="stickers">策略设置</button>
             </div>
@@ -642,12 +642,16 @@
                 <div id="sticker-batch-bar" class="sticker-batch-bar hidden" role="region" aria-label="表情包批量操作">
                   <span id="sticker-batch-count" class="persona-badge persona-badge-accent">已选 0 张</span>
                   <div class="sticker-batch-actions">
-                    <button id="btn-sticker-select-all" class="btn btn-secondary btn-sm" type="button">全选当前已加载（0 张）</button>
-                    <button id="btn-sticker-select-all-filtered" class="btn btn-secondary btn-sm" type="button">全选全部筛选结果（0 张）</button>
+                    <button id="btn-sticker-select-all" class="btn btn-secondary btn-sm" type="button">全选当前（0 张）</button>
+                    <button id="btn-sticker-select-all-filtered" class="btn btn-secondary btn-sm" type="button">全选筛选结果（0 张）</button>
                     <button id="btn-sticker-deselect-all" class="btn btn-secondary btn-sm" type="button">取消全选</button>
-                    <button id="btn-sticker-batch-copilot" class="btn btn-primary btn-sm" type="button" disabled>发给助手 (0 张)</button>
-                    <button id="btn-sticker-batch-delete" class="btn btn-danger btn-sm" type="button" disabled>批量删除已选</button>
-                    <button id="btn-sticker-batch-cancel" class="btn btn-secondary btn-sm" type="button">完成</button>
+                    <button id="btn-sticker-batch-copilot" class="btn btn-primary btn-sm" type="button" disabled>交给助手修改 (0 张)</button>
+                    <button id="btn-sticker-batch-pin" class="btn btn-secondary btn-sm" type="button" data-batch-write="1" disabled>批量锁定</button>
+                    <button id="btn-sticker-batch-unpin" class="btn btn-secondary btn-sm" type="button" data-batch-write="1" disabled>取消锁定</button>
+                    <button id="btn-sticker-batch-enable" class="btn btn-secondary btn-sm" type="button" data-batch-write="1" disabled>批量启用</button>
+                    <button id="btn-sticker-batch-disable" class="btn btn-secondary btn-sm" type="button" data-batch-write="1" disabled>批量禁用</button>
+                    <button id="btn-sticker-batch-delete" class="btn btn-danger btn-sm" type="button" data-batch-write="1" disabled>批量删除</button>
+                    <button id="btn-sticker-batch-cancel" class="btn btn-secondary btn-sm" type="button">退出多选</button>
                   </div>
                 </div>
 

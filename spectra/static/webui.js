@@ -1656,6 +1656,7 @@ const state = {
   stickerLoadMoreObserver: null,
   stickerBatchMode: false,
   stickerSelectedIds: new Set(),
+  stickerLastSelectedId: null,
   stickerActiveTab: "library",
   stickerHotItems: [],
   stickerHotTotalCount: 0,
@@ -2091,6 +2092,10 @@ function initElements() {
     btnStickerSelectAllFiltered: document.getElementById("btn-sticker-select-all-filtered"),
     btnStickerDeselectAll: document.getElementById("btn-sticker-deselect-all"),
     btnStickerBatchCopilot: document.getElementById("btn-sticker-batch-copilot"),
+    btnStickerBatchPin: document.getElementById("btn-sticker-batch-pin"),
+    btnStickerBatchUnpin: document.getElementById("btn-sticker-batch-unpin"),
+    btnStickerBatchEnable: document.getElementById("btn-sticker-batch-enable"),
+    btnStickerBatchDisable: document.getElementById("btn-sticker-batch-disable"),
     btnStickerBatchDelete: document.getElementById("btn-sticker-batch-delete"),
     btnStickerBatchCancel: document.getElementById("btn-sticker-batch-cancel"),
     stickerPackDir: document.getElementById("sticker-pack-dir"),
@@ -5560,27 +5565,32 @@ function syncStickerBatchBarDom() {
     if (!validIds.has(id)) state.stickerSelectedIds.delete(id);
   }
   const selectedCount = state.stickerSelectedIds.size;
+  const hasSelection = selectedCount > 0;
+  const showBatchBar = state.stickerBatchMode || hasSelection;
+  const isReplay =
+    Boolean(state.chatReplayRunId) || Boolean(stickerCopilotState.readOnly);
   if (els.stickerGrid) {
     els.stickerGrid.classList.toggle("is-batch-mode", state.stickerBatchMode);
+    els.stickerGrid.classList.toggle("has-selection", hasSelection);
   }
   if (els.btnStickerBatchMode) {
-    els.btnStickerBatchMode.textContent = state.stickerBatchMode
-      ? "退出批量管理"
+    els.btnStickerBatchMode.textContent = showBatchBar
+      ? "退出多选"
       : "批量管理";
-    els.btnStickerBatchMode.classList.toggle("active", state.stickerBatchMode);
+    els.btnStickerBatchMode.classList.toggle("active", showBatchBar);
   }
   if (els.stickerBatchBar) {
-    els.stickerBatchBar.classList.toggle("hidden", !state.stickerBatchMode);
+    els.stickerBatchBar.classList.toggle("hidden", !showBatchBar);
   }
   if (els.stickerBatchCount) {
     els.stickerBatchCount.textContent = `已选 ${selectedCount} 张`;
   }
   const loadedCount = Math.min(state.stickers.length, state.stickerRenderedCount);
   if (els.btnStickerSelectAll) {
-    els.btnStickerSelectAll.textContent = `全选当前已加载（${loadedCount} 张）`;
+    els.btnStickerSelectAll.textContent = `全选当前（${loadedCount} 张）`;
   }
   if (els.btnStickerSelectAllFiltered) {
-    els.btnStickerSelectAllFiltered.textContent = `全选全部筛选结果（${state.stickers.length} 张）`;
+    els.btnStickerSelectAllFiltered.textContent = `全选筛选结果（${state.stickers.length} 张）`;
   }
   if (els.btnStickerBatchCopilot) {
     const synced = isStickerListSyncedWithFilter(
@@ -5589,11 +5599,21 @@ function syncStickerBatchBarDom() {
       getStickerFilterKey(),
       state.stickerListLoading
     );
-    els.btnStickerBatchCopilot.textContent = `发给助手 (${selectedCount} 张)`;
-    els.btnStickerBatchCopilot.disabled = selectedCount === 0 || !synced;
+    els.btnStickerBatchCopilot.textContent = `交给助手修改 (${selectedCount} 张)`;
+    els.btnStickerBatchCopilot.classList.toggle("hidden", isReplay);
+    els.btnStickerBatchCopilot.disabled = selectedCount === 0 || !synced || isReplay;
   }
-  if (els.btnStickerBatchDelete) {
-    els.btnStickerBatchDelete.disabled = selectedCount === 0;
+  const writeBtns = [
+    els.btnStickerBatchPin,
+    els.btnStickerBatchUnpin,
+    els.btnStickerBatchEnable,
+    els.btnStickerBatchDisable,
+    els.btnStickerBatchDelete,
+  ];
+  for (const btn of writeBtns) {
+    if (!btn) continue;
+    btn.classList.toggle("hidden", isReplay);
+    btn.disabled = selectedCount === 0 || isReplay;
   }
   syncStickerFilterActionButtons();
 }
@@ -5606,11 +5626,31 @@ function syncStickerFilterActionButtons() {
     state.stickerListLoading
   );
   const canUseFiltered = synced && state.stickers.length > 0;
+  const isReplay =
+    Boolean(state.chatReplayRunId) || Boolean(stickerCopilotState.readOnly);
   if (els.btnStickerSelectAllFiltered) {
     els.btnStickerSelectAllFiltered.disabled = !canUseFiltered;
   }
   if (els.btnStickerBatchCopilot) {
-    els.btnStickerBatchCopilot.disabled = state.stickerSelectedIds.size === 0 || !synced;
+    els.btnStickerBatchCopilot.disabled =
+      state.stickerSelectedIds.size === 0 || !synced || isReplay;
+  }
+}
+
+function _syncStickerCardSelectionDom(cardEl, selected) {
+  if (!cardEl) return;
+  cardEl.classList.toggle("is-selected", selected);
+  const selBtn = cardEl.querySelector?.(".sticker-select-btn");
+  if (selBtn) {
+    selBtn.setAttribute("aria-pressed", selected ? "true" : "false");
+  }
+}
+
+function _syncAllRenderedStickerSelectionDom() {
+  if (!els.stickerGrid || typeof els.stickerGrid.querySelectorAll !== "function") return;
+  for (const card of els.stickerGrid.querySelectorAll(".sticker-card")) {
+    const cid = Number(card.dataset.stickerId);
+    _syncStickerCardSelectionDom(card, state.stickerSelectedIds.has(cid));
   }
 }
 
@@ -5618,30 +5658,49 @@ function setStickerBatchMode(enabled) {
   state.stickerBatchMode = Boolean(enabled);
   if (!state.stickerBatchMode) {
     state.stickerSelectedIds.clear();
-    if (els.stickerGrid && typeof els.stickerGrid.querySelectorAll === "function") {
-      for (const card of els.stickerGrid.querySelectorAll(".sticker-card.is-selected")) {
-        card.classList.remove("is-selected");
-      }
-    }
+    state.stickerLastSelectedId = null;
+    _syncAllRenderedStickerSelectionDom();
   }
   syncStickerBatchBarDom();
 }
 
-function toggleStickerSelected(stickerId, cardEl = null) {
-  if (state.stickerSelectedIds.has(stickerId)) {
-    state.stickerSelectedIds.delete(stickerId);
-  } else {
-    state.stickerSelectedIds.add(stickerId);
-  }
-  const selected = state.stickerSelectedIds.has(stickerId);
-  const targetCard =
-    cardEl ||
-    els.stickerGrid?.querySelector(
-      `.sticker-card[data-sticker-id="${String(stickerId)}"]`
+function toggleStickerSelected(
+  stickerId,
+  cardEl = null,
+  { shiftKey = false } = {}
+) {
+  const targetSelected = !state.stickerSelectedIds.has(stickerId);
+  if (shiftKey && state.stickerLastSelectedId !== null) {
+    const renderedIds = state.stickers
+      .slice(0, state.stickerRenderedCount)
+      .map((s) => s.id);
+    const rangeIds = computeStickerShiftRangeIds(
+      renderedIds,
+      state.stickerLastSelectedId,
+      stickerId
     );
-  if (targetCard) {
-    targetCard.classList.toggle("is-selected", selected);
+    for (const rid of rangeIds) {
+      if (targetSelected) {
+        state.stickerSelectedIds.add(rid);
+      } else {
+        state.stickerSelectedIds.delete(rid);
+      }
+    }
+    _syncAllRenderedStickerSelectionDom();
+  } else {
+    if (targetSelected) {
+      state.stickerSelectedIds.add(stickerId);
+    } else {
+      state.stickerSelectedIds.delete(stickerId);
+    }
+    const targetCard =
+      cardEl ||
+      els.stickerGrid?.querySelector(
+        `.sticker-card[data-sticker-id="${String(stickerId)}"]`
+      );
+    _syncStickerCardSelectionDom(targetCard, targetSelected);
   }
+  state.stickerLastSelectedId = stickerId;
   syncStickerBatchBarDom();
 }
 
@@ -5672,18 +5731,29 @@ function buildStickerCard(item, { imageSignal = null } = {}) {
   }${isSelected ? " is-selected" : ""}`;
   card.dataset.stickerId = String(item.id);
 
-  const selectBadge = document.createElement("span");
-  selectBadge.className = "sticker-select-badge";
-  selectBadge.textContent = "✓";
-  selectBadge.setAttribute("aria-hidden", "true");
-  card.appendChild(selectBadge);
+  const selectBtn = document.createElement("button");
+  selectBtn.type = "button";
+  selectBtn.className = "sticker-select-btn";
+  selectBtn.textContent = "✓";
+  selectBtn.setAttribute("aria-pressed", isSelected ? "true" : "false");
+  selectBtn.setAttribute("aria-label", `选择表情包 #${item.id}`);
+  selectBtn.title = "点击选择（支持 Shift+点击 连选）";
+  selectBtn.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    toggleStickerSelected(item.id, card, { shiftKey: Boolean(ev.shiftKey) });
+  });
+  card.appendChild(selectBtn);
 
   card.addEventListener("click", (ev) => {
-    if (!state.stickerBatchMode) return;
-    if (ev.target && typeof ev.target.closest === "function" && ev.target.closest("button")) {
+    if (!state.stickerBatchMode && state.stickerSelectedIds.size === 0) return;
+    if (
+      ev.target &&
+      typeof ev.target.closest === "function" &&
+      ev.target.closest("button, a, input, label")
+    ) {
       return;
     }
-    toggleStickerSelected(item.id, card);
+    toggleStickerSelected(item.id, card, { shiftKey: Boolean(ev.shiftKey) });
   });
 
   const thumbWrap = document.createElement("div");
@@ -6302,7 +6372,7 @@ function buildHotStickerCard(item) {
   foot.className = "sticker-foot";
   const statusWrap = document.createElement("div");
   const actions = document.createElement("div");
-  actions.className = "sticker-actions";
+  actions.className = "sticker-actions sticker-hot-actions";
 
   if (item.status === "collected") {
     const badge = document.createElement("span");
@@ -7081,6 +7151,62 @@ async function handleDeleteSticker(sticker) {
   }
   if (needsCategoryReload && state.activePage === "stickers") {
     void loadStickers({ silent: true });
+  }
+}
+
+async function handleBatchUpdateStickers({
+  pinned = null,
+  enabled = null,
+  label = "批量更新",
+} = {}) {
+  const ids = Array.from(state.stickerSelectedIds).filter(
+    (id) => !state.stickerInflightIds.has(id)
+  );
+  if (ids.length === 0) return;
+  if (pinned === null && enabled === null) return;
+
+  for (const id of ids) state.stickerInflightIds.add(id);
+  invalidateStickerLoads();
+
+  let totalUpdated = 0;
+  let lastCategories = null;
+  const allUpdatedStickers = [];
+  try {
+    for (let i = 0; i < ids.length; i += STICKER_BATCH_DELETE_CHUNK_SIZE) {
+      const chunk = ids.slice(i, i + STICKER_BATCH_DELETE_CHUNK_SIZE);
+      const body = { ids: chunk };
+      if (pinned !== null) body.pinned = Boolean(pinned);
+      if (enabled !== null) body.enabled = Boolean(enabled);
+      const res = await apiFetch("/api/stickers/batch-update", {
+        method: "POST",
+        body: JSON.stringify(body),
+      });
+      invalidateStickerLoads();
+      if (res.status === 401) {
+        openAuthModal("需要身份验证。");
+        return;
+      }
+      if (!res.ok) {
+        showToast(
+          res.data?.detail || `${label}失败。`,
+          "danger"
+        );
+        return;
+      }
+      totalUpdated += Number(res.data?.updated_count || 0);
+      if (Array.isArray(res.data?.stickers)) {
+        allUpdatedStickers.push(...res.data.stickers);
+      }
+      if (Array.isArray(res.data?.categories)) {
+        lastCategories = res.data.categories;
+      }
+    }
+    if (allUpdatedStickers.length > 0 || Array.isArray(lastCategories)) {
+      _applyUpdatedStickersToGrid(allUpdatedStickers, lastCategories);
+    }
+    showToast(`已${label} ${totalUpdated} 张表情包。`, "success");
+  } finally {
+    for (const id of ids) state.stickerInflightIds.delete(id);
   }
 }
 
@@ -19721,7 +19847,8 @@ function bindEvents() {
   }
   if (els.btnStickerBatchMode) {
     els.btnStickerBatchMode.addEventListener("click", () => {
-      setStickerBatchMode(!state.stickerBatchMode);
+      const active = state.stickerBatchMode || state.stickerSelectedIds.size > 0;
+      setStickerBatchMode(!active);
     });
   }
   if (els.btnStickerBatchCancel) {
@@ -19733,25 +19860,41 @@ function bindEvents() {
     els.btnStickerSelectAll.addEventListener("click", () => {
       const limit = Math.min(state.stickers.length, state.stickerRenderedCount);
       for (let i = 0; i < limit; i += 1) {
-        const sid = state.stickers[i].id;
-        state.stickerSelectedIds.add(sid);
-        const card = els.stickerGrid?.querySelector(
-          `.sticker-card[data-sticker-id="${String(sid)}"]`
-        );
-        if (card) card.classList.add("is-selected");
+        state.stickerSelectedIds.add(state.stickers[i].id);
       }
+      if (limit > 0) {
+        state.stickerLastSelectedId = state.stickers[limit - 1].id;
+      }
+      _syncAllRenderedStickerSelectionDom();
       syncStickerBatchBarDom();
     });
   }
   if (els.btnStickerDeselectAll) {
     els.btnStickerDeselectAll.addEventListener("click", () => {
       state.stickerSelectedIds.clear();
-      if (els.stickerGrid && typeof els.stickerGrid.querySelectorAll === "function") {
-        for (const card of els.stickerGrid.querySelectorAll(".sticker-card.is-selected")) {
-          card.classList.remove("is-selected");
-        }
-      }
+      state.stickerLastSelectedId = null;
+      _syncAllRenderedStickerSelectionDom();
       syncStickerBatchBarDom();
+    });
+  }
+  if (els.btnStickerBatchPin) {
+    els.btnStickerBatchPin.addEventListener("click", () => {
+      void handleBatchUpdateStickers({ pinned: true, label: "批量锁定" });
+    });
+  }
+  if (els.btnStickerBatchUnpin) {
+    els.btnStickerBatchUnpin.addEventListener("click", () => {
+      void handleBatchUpdateStickers({ pinned: false, label: "取消锁定" });
+    });
+  }
+  if (els.btnStickerBatchEnable) {
+    els.btnStickerBatchEnable.addEventListener("click", () => {
+      void handleBatchUpdateStickers({ enabled: true, label: "批量启用" });
+    });
+  }
+  if (els.btnStickerBatchDisable) {
+    els.btnStickerBatchDisable.addEventListener("click", () => {
+      void handleBatchUpdateStickers({ enabled: false, label: "批量禁用" });
     });
   }
   if (els.btnStickerBatchDelete) {
@@ -22919,8 +23062,42 @@ function bindModelPresetsEvents() {
 
 /* ---------- Sticker Copilot Agent (PR #125) ---------- */
 
-const STICKER_COPILOT_MAX_REFS = 24;
+const STICKER_COPILOT_MAX_REFS = 100;
+const STICKER_COPILOT_REF_STRIP_COLLAPSE_LIMIT = 8;
 const STICKER_MENTION_RE = /(?<![A-Za-z0-9_])#(\d{1,12})\b/g;
+
+export function computeStickerShiftRangeIds(renderedIds, anchorId, targetId) {
+  if (!Array.isArray(renderedIds) || renderedIds.length === 0) {
+    return Number.isSafeInteger(targetId) && targetId > 0 ? [targetId] : [];
+  }
+  const targetIdx = renderedIds.indexOf(targetId);
+  if (targetIdx === -1) {
+    return Number.isSafeInteger(targetId) && targetId > 0 ? [targetId] : [];
+  }
+  const anchorIdx = renderedIds.indexOf(anchorId);
+  if (anchorIdx === -1) {
+    return [targetId];
+  }
+  const start = Math.min(anchorIdx, targetIdx);
+  const end = Math.max(anchorIdx, targetIdx);
+  return renderedIds.slice(start, end + 1);
+}
+
+export function evaluateStickerCopilotStreamCompletion({
+  receivedDone = false,
+  receivedMessage = false,
+  receivedError = false,
+  aborted = false,
+} = {}) {
+  if (aborted || receivedDone || receivedMessage || receivedError) {
+    return { unexpectedEof: false, message: "" };
+  }
+  return {
+    unexpectedEof: true,
+    message:
+      "与服务器的连接意外中断，未收到完整回复。请点击「重试」或刷新当前会话查看结果。",
+  };
+}
 
 export function splitStickerMentionTokens(text) {
   const raw = String(text ?? "");
@@ -23200,7 +23377,12 @@ function renderStickerCopilotRefsBar() {
   const refs = stickerCopilotState.referencedIds;
   ui.refsBar.textContent = "";
   ui.refsBar.classList.toggle("hidden", refs.length === 0);
-  for (const id of refs) {
+  if (refs.length === 0) return;
+
+  const visibleRefs = refs.slice(0, STICKER_COPILOT_REF_STRIP_COLLAPSE_LIMIT);
+  const hiddenCount = Math.max(0, refs.length - visibleRefs.length);
+
+  for (const id of visibleRefs) {
     const sticker = _findStickerById(id);
     const chip = document.createElement("span");
     chip.className = "sticker-copilot-ref-chip";
@@ -23228,6 +23410,26 @@ function renderStickerCopilotRefsBar() {
     });
     chip.append(img, label, rmBtn);
     ui.refsBar.appendChild(chip);
+  }
+
+  if (hiddenCount > 0) {
+    const moreChip = document.createElement("span");
+    moreChip.className = "sticker-copilot-ref-chip sticker-copilot-ref-more";
+    moreChip.textContent = `+${hiddenCount} 张`;
+    moreChip.title = `共已引用 ${refs.length} 张表情包`;
+    ui.refsBar.appendChild(moreChip);
+  }
+
+  if (refs.length > 1) {
+    const clearBtn = document.createElement("button");
+    clearBtn.type = "button";
+    clearBtn.className = "sticker-copilot-ref-clear";
+    clearBtn.textContent = "清空引用";
+    clearBtn.addEventListener("click", () => {
+      stickerCopilotState.referencedIds = [];
+      renderStickerCopilotRefsBar();
+    });
+    ui.refsBar.appendChild(clearBtn);
   }
 }
 
@@ -23303,6 +23505,7 @@ function syncStickerCopilotControlsDom() {
   if (ui.input) {
     ui.input.disabled = stickerCopilotState.readOnly;
   }
+  syncStickerBatchBarDom();
 }
 
 function _applyUpdatedStickersToGrid(updatedStickers, categories = null) {
@@ -23818,11 +24021,37 @@ function _buildCopilotMessageEl(msg) {
   }
 
   const bubble = document.createElement("div");
-  bubble.className = "sticker-copilot-bubble";
+  bubble.className = `sticker-copilot-bubble${msg.is_error ? " is-error" : ""}`;
   if (role === "assistant") {
     renderStickerTextWithMentionsDom(bubble, msg.content || "", focusStickerCardById);
   } else {
     bubble.textContent = msg.content || "";
+  }
+  if (msg.is_error && typeof msg.retry_content === "string" && msg.retry_content) {
+    const retryWrap = document.createElement("div");
+    retryWrap.style.marginTop = "6px";
+    const retryBtn = document.createElement("button");
+    retryBtn.type = "button";
+    retryBtn.className = "btn btn-secondary btn-sm";
+    retryBtn.textContent = "重试";
+    retryBtn.addEventListener("click", () => {
+      const ui = _getCopilotEls();
+      if (ui.input) ui.input.value = msg.retry_content;
+      if (Array.isArray(msg.retry_refs) && msg.retry_refs.length > 0) {
+        for (const rid of msg.retry_refs) {
+          if (
+            !stickerCopilotState.referencedIds.includes(rid) &&
+            stickerCopilotState.referencedIds.length < STICKER_COPILOT_MAX_REFS
+          ) {
+            stickerCopilotState.referencedIds.push(rid);
+          }
+        }
+        renderStickerCopilotRefsBar();
+      }
+      ui.input?.focus();
+    });
+    retryWrap.appendChild(retryBtn);
+    bubble.appendChild(retryWrap);
   }
   wrap.appendChild(bubble);
 
@@ -24238,6 +24467,14 @@ async function sendStickerCopilotMessage() {
     }
   };
 
+  const streamFlags = {
+    receivedDone: false,
+    receivedMessage: false,
+    receivedError: false,
+    aborted: false,
+  };
+  let needsSessionRefresh = false;
+
   try {
     const headers = { "Content-Type": "application/json" };
     const token = getAuthToken();
@@ -24271,11 +24508,18 @@ async function sendStickerCopilotMessage() {
       return;
     }
 
+    const dispatchEvent = (ev) => {
+      if (ev.event === "done") streamFlags.receivedDone = true;
+      if (ev.event === "message") streamFlags.receivedMessage = true;
+      if (ev.event === "error") streamFlags.receivedError = true;
+      _handleCopilotSseEvent(ev.event, ev.data, optimisticUser);
+    };
+
     if (!resp.body || typeof resp.body.getReader !== "function") {
       const fullText = await resp.text();
       const { events } = parseSseChunkBuffer(`${fullText}\n\n`);
       for (const ev of events) {
-        _handleCopilotSseEvent(ev.event, ev.data, optimisticUser);
+        dispatchEvent(ev);
       }
     } else {
       const reader = resp.body.getReader();
@@ -24288,24 +24532,54 @@ async function sendStickerCopilotMessage() {
         const { events, remainder } = parseSseChunkBuffer(buf);
         buf = remainder;
         for (const ev of events) {
-          _handleCopilotSseEvent(ev.event, ev.data, optimisticUser);
+          dispatchEvent(ev);
         }
       }
       if (buf.trim()) {
         const { events } = parseSseChunkBuffer(`${buf}\n\n`);
         for (const ev of events) {
-          _handleCopilotSseEvent(ev.event, ev.data, optimisticUser);
+          dispatchEvent(ev);
         }
       }
     }
+
+    const completion = evaluateStickerCopilotStreamCompletion(streamFlags);
+    if (completion.unexpectedEof) {
+      stickerCopilotState.messages.push({
+        id: -Date.now() - 1,
+        session_id: sid,
+        role: "assistant",
+        content: completion.message,
+        is_error: true,
+        retry_content: content,
+        retry_refs: refIds,
+        tool_steps: stickerCopilotState.liveSteps.slice(),
+        proposals: [],
+      });
+      showToast(completion.message, "danger", 5000);
+      needsSessionRefresh = true;
+    }
   } catch (err) {
     if (err?.name === "AbortError") {
+      streamFlags.aborted = true;
       showToast("已停止当前助手生成。", "info", 2000);
     } else {
-      showToast(
-        `助手请求异常：${err instanceof Error ? err.message : String(err)}`,
-        "danger"
-      );
+      const errDetail = `助手连接中断：${
+        err instanceof Error ? err.message : String(err)
+      }。请点击「重试」或刷新会话。`;
+      stickerCopilotState.messages.push({
+        id: -Date.now() - 1,
+        session_id: sid,
+        role: "assistant",
+        content: errDetail,
+        is_error: true,
+        retry_content: content,
+        retry_refs: refIds,
+        tool_steps: stickerCopilotState.liveSteps.slice(),
+        proposals: [],
+      });
+      showToast(errDetail, "danger", 5000);
+      needsSessionRefresh = true;
     }
   } finally {
     stickerCopilotState.streaming = false;
@@ -24315,6 +24589,34 @@ async function sendStickerCopilotMessage() {
     if (ui.status) ui.status.textContent = "";
     syncStickerCopilotControlsDom();
     renderStickerCopilotMessages({ scrollToBottom: true });
+    if (needsSessionRefresh && sid) {
+      void (async () => {
+        try {
+          const refreshRes = await apiFetch(
+            `/api/sticker-agent/sessions/${encodeURIComponent(sid)}`
+          );
+          if (
+            refreshRes.ok &&
+            refreshRes.data &&
+            stickerCopilotState.activeSessionId === sid
+          ) {
+            const serverMsgs = Array.isArray(refreshRes.data.messages)
+              ? refreshRes.data.messages
+              : [];
+            const lastServer = serverMsgs[serverMsgs.length - 1];
+            if (lastServer && lastServer.role === "assistant") {
+              stickerCopilotState.activeSession =
+                refreshRes.data.session || stickerCopilotState.activeSession;
+              stickerCopilotState.messages = serverMsgs;
+              syncStickerCopilotControlsDom();
+              renderStickerCopilotMessages({ scrollToBottom: true });
+            }
+          }
+        } catch {
+          // keep local error bubble visible
+        }
+      })();
+    }
   }
 }
 
@@ -24492,12 +24794,8 @@ function bindStickerCopilotEvents() {
       const allIds = selectAllFilteredStickerIds(state.stickers);
       if (allIds.length === 0) return;
       state.stickerSelectedIds = new Set(allIds);
-      if (els.stickerGrid && typeof els.stickerGrid.querySelectorAll === "function") {
-        for (const card of els.stickerGrid.querySelectorAll(".sticker-card")) {
-          const cid = Number(card.dataset.stickerId);
-          card.classList.toggle("is-selected", state.stickerSelectedIds.has(cid));
-        }
-      }
+      state.stickerLastSelectedId = allIds[allIds.length - 1];
+      _syncAllRenderedStickerSelectionDom();
       syncStickerBatchBarDom();
       showToast(`已选中全部筛选结果共 ${allIds.length} 张表情包。`, "info", 2200);
     });
