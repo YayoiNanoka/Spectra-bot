@@ -310,7 +310,7 @@ async def test_length_finish_reason_auto_recovery_and_truncation_notice(
 
 @pytest.mark.asyncio
 async def test_multi_batch_proposals_and_prompt_constraints(tmp_path: Path) -> None:
-    assert MAX_TOOL_ROUNDS == 12
+    assert MAX_TOOL_ROUNDS == 16
     assert "15" in STICKER_AGENT_SYSTEM_PROMPT
 
     db_path = tmp_path / "bot.db"

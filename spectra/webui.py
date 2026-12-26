@@ -203,7 +203,7 @@ _ETAG_TOKEN_RE = re.compile(r'\*|(?:W/)?"[^"]*"')
 _STATIC_IMMUTABLE_CACHE_CONTROL = "public, max-age=31536000, immutable"
 _STATIC_REVALIDATE_CACHE_CONTROL = "public, max-age=0, must-revalidate"
 STICKER_AGENT_SSE_HEARTBEAT_SEC: float = 10.0
-STICKER_AGENT_TURN_TIMEOUT_SEC: float = 300.0
+STICKER_AGENT_TURN_TIMEOUT_SEC: float = 420.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -6587,7 +6587,7 @@ def create_webui_app(
                             "error",
                             {
                                 "detail": (
-                                    "表情包助手本轮执行超时（超过 5 分钟），"
+                                    "表情包助手本轮执行超时（超过 7 分钟），"
                                     "请缩小单次处理范围或分批进行。"
                                 ),
                                 "status_code": 504,

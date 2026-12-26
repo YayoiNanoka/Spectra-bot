@@ -23385,10 +23385,16 @@ function _appendStickerMentionNodes(parent, text, onRefClick, doc) {
   }
 }
 
-function _appendCopilotInlineMarkdown(parent, text, { onRefClick = null, doc } = {}) {
+function _appendCopilotInlineMarkdown(
+  parent,
+  text,
+  { onRefClick = null, doc, allowBold = true } = {}
+) {
   const src = String(text ?? "");
   if (!src) return;
-  const inlineRe = /`([^`\n]+)`|\*\*([^*\n]+)\*\*/g;
+  const inlineRe = allowBold
+    ? /`([^`\n]+)`|\*\*((?:[^*\n]|\*(?!\*))+)\*\*/g
+    : /`([^`\n]+)`/g;
   let lastIdx = 0;
   let match;
   while ((match = inlineRe.exec(src)) !== null) {
@@ -23405,10 +23411,14 @@ function _appendCopilotInlineMarkdown(parent, text, { onRefClick = null, doc } =
       codeEl.className = "sticker-md-code";
       codeEl.textContent = match[1];
       parent.appendChild(codeEl);
-    } else if (match[2] !== undefined) {
+    } else if (allowBold && match[2] !== undefined) {
       const strongEl = doc.createElement("strong");
       strongEl.className = "sticker-md-strong";
-      _appendStickerMentionNodes(strongEl, match[2], onRefClick, doc);
+      _appendCopilotInlineMarkdown(strongEl, match[2], {
+        onRefClick,
+        doc,
+        allowBold: false,
+      });
       parent.appendChild(strongEl);
     }
     lastIdx = inlineRe.lastIndex;
@@ -23416,6 +23426,42 @@ function _appendCopilotInlineMarkdown(parent, text, { onRefClick = null, doc } =
   if (lastIdx < src.length) {
     _appendStickerMentionNodes(parent, src.slice(lastIdx), onRefClick, doc);
   }
+}
+
+function _parseMarkdownTableRow(line) {
+  const trimmed = String(line ?? "").trim();
+  if (!trimmed || !trimmed.includes("|")) return [];
+  let inner = trimmed;
+  if (inner.startsWith("|")) inner = inner.slice(1);
+  if (inner.endsWith("|") && !inner.endsWith("\\|")) {
+    inner = inner.slice(0, -1);
+  }
+  const cells = [];
+  let cur = "";
+  for (let idx = 0; idx < inner.length; idx += 1) {
+    const ch = inner[idx];
+    if (ch === "\\" && idx + 1 < inner.length && inner[idx + 1] === "|") {
+      cur += "|";
+      idx += 1;
+      continue;
+    }
+    if (ch === "|") {
+      cells.push(cur.trim());
+      cur = "";
+      continue;
+    }
+    cur += ch;
+  }
+  cells.push(cur.trim());
+  return cells;
+}
+
+function _isMarkdownTableSeparator(line, expectedCols) {
+  const trimmed = String(line ?? "").trim();
+  if (!trimmed || !trimmed.includes("|")) return false;
+  const cells = _parseMarkdownTableRow(trimmed);
+  if (cells.length === 0 || cells.length !== expectedCols) return false;
+  return cells.every((cell) => /^:?-{1,}:?$/.test(cell));
 }
 
 export function renderCopilotMarkdownContent(
@@ -23453,12 +23499,70 @@ export function renderCopilotMarkdownContent(
     activeList = null;
   };
 
-  for (const rawLine of lines) {
+  for (let i = 0; i < lines.length; i += 1) {
+    const rawLine = lines[i];
     const trimmed = rawLine.trim();
     if (!trimmed) {
       flushParagraph();
       flushList();
       continue;
+    }
+
+    if (trimmed.includes("|") && i + 1 < lines.length) {
+      const headerCells = _parseMarkdownTableRow(trimmed);
+      if (
+        (headerCells.length >= 2 ||
+          (headerCells.length === 1 && trimmed.startsWith("|"))) &&
+        _isMarkdownTableSeparator(lines[i + 1], headerCells.length)
+      ) {
+        const bodyRows = [];
+        let j = i + 2;
+        while (j < lines.length) {
+          const rowTrimmed = lines[j].trim();
+          if (!rowTrimmed || !rowTrimmed.includes("|")) break;
+          bodyRows.push(_parseMarkdownTableRow(rowTrimmed));
+          j += 1;
+        }
+        if (bodyRows.length > 0) {
+          flushParagraph();
+          flushList();
+          const wrap = targetDoc.createElement("div");
+          wrap.className = "sticker-md-table-wrap";
+          const table = targetDoc.createElement("table");
+          table.className = "sticker-md-table";
+          const thead = targetDoc.createElement("thead");
+          const headTr = targetDoc.createElement("tr");
+          for (const cellText of headerCells) {
+            const th = targetDoc.createElement("th");
+            _appendCopilotInlineMarkdown(th, cellText, {
+              onRefClick,
+              doc: targetDoc,
+            });
+            headTr.appendChild(th);
+          }
+          thead.appendChild(headTr);
+          table.appendChild(thead);
+
+          const tbody = targetDoc.createElement("tbody");
+          for (const rowCells of bodyRows) {
+            const tr = targetDoc.createElement("tr");
+            for (let c = 0; c < headerCells.length; c += 1) {
+              const td = targetDoc.createElement("td");
+              _appendCopilotInlineMarkdown(td, rowCells[c] ?? "", {
+                onRefClick,
+                doc: targetDoc,
+              });
+              tr.appendChild(td);
+            }
+            tbody.appendChild(tr);
+          }
+          table.appendChild(tbody);
+          wrap.appendChild(table);
+          container.appendChild(wrap);
+          i = j - 1;
+          continue;
+        }
+      }
     }
 
     const headingMatch = /^(#{1,3})\s+(.+)$/.exec(trimmed);
@@ -23553,6 +23657,7 @@ const stickerCopilotState = {
   mentionStart: -1,
   mentionCandidates: [],
   mentionActiveIdx: 0,
+  expandedMsgRefIds: new Set(),
   proposalUi: new Map(), // proposal_id -> { selectedIds: Set, editingIds: Set, editedPatches: Map, editedDrafts: Map, editErrors: Map, busy: boolean, error: string }
 };
 
@@ -24291,6 +24396,231 @@ function _buildCopilotProposalCard(proposal) {
   return card;
 }
 
+export function computeCopilotMessageRefSlice(
+  referencedIds,
+  expanded = false,
+  limit = STICKER_COPILOT_REF_STRIP_COLLAPSE_LIMIT
+) {
+  const refs = Array.isArray(referencedIds) ? referencedIds : [];
+  const maxVisible = Math.max(
+    1,
+    Number(limit) || STICKER_COPILOT_REF_STRIP_COLLAPSE_LIMIT
+  );
+  if (refs.length <= maxVisible) {
+    return {
+      visibleIds: refs.slice(),
+      hiddenCount: 0,
+      collapsible: false,
+      expanded: false,
+    };
+  }
+  if (expanded) {
+    return {
+      visibleIds: refs.slice(),
+      hiddenCount: 0,
+      collapsible: true,
+      expanded: true,
+    };
+  }
+  return {
+    visibleIds: refs.slice(0, maxVisible),
+    hiddenCount: refs.length - maxVisible,
+    collapsible: true,
+    expanded: false,
+  };
+}
+
+export function snapshotCopilotScrollPositions(messagesEl) {
+  const proposalScrollTops = new Map();
+  if (!messagesEl) {
+    return { containerScrollTop: 0, proposalScrollTops };
+  }
+  if (typeof messagesEl.querySelectorAll === "function") {
+    const itemsEls = messagesEl.querySelectorAll(
+      ".sticker-copilot-proposal[data-proposal-id] .sticker-copilot-proposal-items"
+    );
+    for (const el of itemsEls) {
+      const card =
+        typeof el.closest === "function"
+          ? el.closest(".sticker-copilot-proposal[data-proposal-id]")
+          : null;
+      const pid = card?.dataset?.proposalId;
+      if (pid) {
+        proposalScrollTops.set(String(pid), el.scrollTop || 0);
+      }
+    }
+  }
+  return {
+    containerScrollTop: messagesEl.scrollTop || 0,
+    proposalScrollTops,
+  };
+}
+
+export function restoreCopilotScrollPositions(messagesEl, snapshot) {
+  if (!messagesEl || !snapshot) return;
+  if (
+    snapshot.proposalScrollTops instanceof Map &&
+    snapshot.proposalScrollTops.size > 0 &&
+    typeof messagesEl.querySelectorAll === "function"
+  ) {
+    const itemsEls = messagesEl.querySelectorAll(
+      ".sticker-copilot-proposal[data-proposal-id] .sticker-copilot-proposal-items"
+    );
+    for (const el of itemsEls) {
+      const card =
+        typeof el.closest === "function"
+          ? el.closest(".sticker-copilot-proposal[data-proposal-id]")
+          : null;
+      const pid = card?.dataset?.proposalId;
+      if (pid && snapshot.proposalScrollTops.has(String(pid))) {
+        el.scrollTop = snapshot.proposalScrollTops.get(String(pid));
+      }
+    }
+  }
+  messagesEl.scrollTop = snapshot.containerScrollTop || 0;
+}
+
+export function buildStickerCopilotErrorMessage({
+  sessionId = "",
+  content = "",
+  retryContent = "",
+  retryRefs = [],
+  toolSteps = [],
+  id = -Date.now() - 1,
+} = {}) {
+  return {
+    id,
+    session_id: String(sessionId || ""),
+    role: "assistant",
+    content: String(content || "表情包助手执行失败。"),
+    is_error: true,
+    retry_content: String(retryContent || ""),
+    retry_refs: Array.isArray(retryRefs) ? retryRefs.slice() : [],
+    tool_steps: Array.isArray(toolSteps) ? toolSteps.slice() : [],
+    proposals: [],
+  };
+}
+
+function _sameRefIdList(a, b) {
+  const arrA = Array.isArray(a) ? a : [];
+  const arrB = Array.isArray(b) ? b : [];
+  if (arrA.length !== arrB.length) return false;
+  for (let i = 0; i < arrA.length; i += 1) {
+    if (Number(arrA[i]) !== Number(arrB[i])) return false;
+  }
+  return true;
+}
+
+function _mergeCopilotEffectiveRefIds(referencedIds, content) {
+  const out = [];
+  const seen = new Set();
+  const pushId = (raw) => {
+    const num = Number(raw);
+    if (Number.isSafeInteger(num) && num > 0 && !seen.has(num)) {
+      seen.add(num);
+      out.push(num);
+    }
+  };
+  if (Array.isArray(referencedIds)) {
+    for (const rid of referencedIds) {
+      pushId(rid);
+      if (out.length >= STICKER_COPILOT_MAX_REFS) return out;
+    }
+  }
+  for (const tok of splitStickerMentionTokens(content)) {
+    if (tok.type === "sticker_ref") {
+      pushId(tok.id);
+      if (out.length >= STICKER_COPILOT_MAX_REFS) return out;
+    }
+  }
+  return out;
+}
+
+export function reconcileCopilotMessagesOnServerMessage(
+  messages,
+  { optimisticUser = null, userMessage = null, assistantMessage = null } = {}
+) {
+  const next = Array.isArray(messages) ? messages.slice() : [];
+  let uIdx = optimisticUser ? next.indexOf(optimisticUser) : -1;
+
+  if (userMessage) {
+    const targetContent = String(userMessage.content || "").trim();
+    const targetEffectiveRefs = _mergeCopilotEffectiveRefIds(
+      userMessage.referenced_ids,
+      targetContent
+    );
+    const optRawRefs = optimisticUser ? optimisticUser.referenced_ids : null;
+
+    const matchesRetriedTurn = (candContent, candRefs) => {
+      if (String(candContent || "").trim() !== targetContent) return false;
+      if (
+        _sameRefIdList(
+          _mergeCopilotEffectiveRefIds(candRefs, candContent),
+          targetEffectiveRefs
+        )
+      ) {
+        return true;
+      }
+      if (optRawRefs !== null && _sameRefIdList(candRefs, optRawRefs)) {
+        return true;
+      }
+      return false;
+    };
+
+    if (uIdx !== -1) {
+      next[uIdx] = userMessage;
+    } else {
+      uIdx = next.length;
+      next.push(userMessage);
+    }
+
+    // Remove transient client error bubble(s) belonging to this retried turn
+    // (and their orphaned negative-id optimistic user message if identical).
+    while (uIdx > 0) {
+      const prev = next[uIdx - 1];
+      if (prev && Number(prev.id) < 0 && prev.is_error) {
+        const retryContent = String(prev.retry_content || "").trim();
+        const isMatchingErr =
+          !retryContent || matchesRetriedTurn(retryContent, prev.retry_refs);
+        if (!isMatchingErr) break;
+        next.splice(uIdx - 1, 1);
+        uIdx -= 1;
+        if (uIdx > 0) {
+          const beforeErr = next[uIdx - 1];
+          if (
+            beforeErr &&
+            Number(beforeErr.id) < 0 &&
+            beforeErr.role === "user" &&
+            matchesRetriedTurn(beforeErr.content, beforeErr.referenced_ids)
+          ) {
+            next.splice(uIdx - 1, 1);
+            uIdx -= 1;
+          }
+        }
+        continue;
+      }
+      break;
+    }
+
+    // Deduplicate any other message sharing the same server user_message.id
+    // (happens when backend reuses an unanswered trailing user row on retry).
+    const serverUid = userMessage.id;
+    if (serverUid != null) {
+      for (let i = next.length - 1; i >= 0; i -= 1) {
+        if (i !== uIdx && next[i] && next[i].id === serverUid) {
+          next.splice(i, 1);
+          if (i < uIdx) uIdx -= 1;
+        }
+      }
+    }
+  }
+
+  if (assistantMessage) {
+    next.push(assistantMessage);
+  }
+  return next;
+}
+
 function _buildCopilotMessageEl(msg) {
   const role = msg.role === "user" ? "user" : "assistant";
   const wrap = document.createElement("div");
@@ -24299,7 +24629,12 @@ function _buildCopilotMessageEl(msg) {
   if (role === "user" && Array.isArray(msg.referenced_ids) && msg.referenced_ids.length > 0) {
     const refsRow = document.createElement("div");
     refsRow.className = "sticker-copilot-msg-refs";
-    for (const sid of msg.referenced_ids) {
+    const msgRefKey = msg.id != null ? String(msg.id) : "";
+    const isExpanded =
+      Boolean(msgRefKey) && stickerCopilotState.expandedMsgRefIds.has(msgRefKey);
+    const refSlice = computeCopilotMessageRefSlice(msg.referenced_ids, isExpanded);
+
+    for (const sid of refSlice.visibleIds) {
       const sticker = _findStickerById(sid);
       const pill = document.createElement("button");
       pill.type = "button";
@@ -24318,6 +24653,27 @@ function _buildCopilotMessageEl(msg) {
       pill.addEventListener("click", () => focusStickerCardById(sid));
       refsRow.appendChild(pill);
     }
+
+    if (refSlice.collapsible && msgRefKey) {
+      const toggleBtn = document.createElement("button");
+      toggleBtn.type = "button";
+      toggleBtn.className =
+        "sticker-copilot-msg-ref-pill sticker-copilot-msg-ref-toggle";
+      toggleBtn.textContent = refSlice.expanded ? "收起" : `+${refSlice.hiddenCount} 张`;
+      toggleBtn.title = refSlice.expanded
+        ? "收起多余引用"
+        : `展开全部 ${msg.referenced_ids.length} 张引用`;
+      toggleBtn.addEventListener("click", () => {
+        if (stickerCopilotState.expandedMsgRefIds.has(msgRefKey)) {
+          stickerCopilotState.expandedMsgRefIds.delete(msgRefKey);
+        } else {
+          stickerCopilotState.expandedMsgRefIds.add(msgRefKey);
+        }
+        renderStickerCopilotMessages({ scrollToBottom: false });
+      });
+      refsRow.appendChild(toggleBtn);
+    }
+
     wrap.appendChild(refsRow);
   }
 
@@ -24378,6 +24734,9 @@ function _buildCopilotMessageEl(msg) {
 function renderStickerCopilotMessages({ scrollToBottom = false } = {}) {
   const ui = _getCopilotEls();
   if (!ui.messages) return;
+  const scrollSnap = scrollToBottom
+    ? null
+    : snapshotCopilotScrollPositions(ui.messages);
   ui.messages.textContent = "";
   if (stickerCopilotState.messages.length === 0 && !stickerCopilotState.streaming) {
     const empty = document.createElement("div");
@@ -24397,6 +24756,8 @@ function renderStickerCopilotMessages({ scrollToBottom = false } = {}) {
   }
   if (scrollToBottom) {
     ui.messages.scrollTop = ui.messages.scrollHeight;
+  } else if (scrollSnap) {
+    restoreCopilotScrollPositions(ui.messages, scrollSnap);
   }
 }
 
@@ -24549,6 +24910,7 @@ async function ensureStickerCopilotLoaded({ force = false } = {}) {
       stickerCopilotState.activeSessionId = "";
       stickerCopilotState.activeSession = null;
       stickerCopilotState.messages = [];
+      stickerCopilotState.expandedMsgRefIds.clear();
       syncStickerCopilotControlsDom();
       renderStickerCopilotMessages();
     }
@@ -24563,6 +24925,7 @@ async function selectStickerCopilotSession(sessionId) {
     stickerCopilotState.activeSessionId = "";
     stickerCopilotState.activeSession = null;
     stickerCopilotState.messages = [];
+    stickerCopilotState.expandedMsgRefIds.clear();
     syncStickerCopilotControlsDom();
     renderStickerCopilotMessages();
     return;
@@ -24585,6 +24948,7 @@ async function selectStickerCopilotSession(sessionId) {
     : [];
   stickerCopilotState.readOnly = Boolean(res.data.read_only);
   stickerCopilotState.proposalUi.clear();
+  stickerCopilotState.expandedMsgRefIds.clear();
   syncStickerCopilotControlsDom();
   renderStickerCopilotMessages({ scrollToBottom: true });
 }
@@ -24620,6 +24984,7 @@ async function createStickerCopilotSession({
   stickerCopilotState.activeSession = sess;
   stickerCopilotState.messages = [];
   stickerCopilotState.proposalUi.clear();
+  stickerCopilotState.expandedMsgRefIds.clear();
   syncStickerCopilotControlsDom();
   renderStickerCopilotMessages();
   return sess;
@@ -24685,6 +25050,7 @@ async function deleteActiveStickerCopilotSession() {
     stickerCopilotState.activeSessionId = "";
     stickerCopilotState.activeSession = null;
     stickerCopilotState.messages = [];
+    stickerCopilotState.expandedMsgRefIds.clear();
     syncStickerCopilotControlsDom();
     renderStickerCopilotMessages();
   }
@@ -24825,7 +25191,12 @@ async function sendStickerCopilotMessage() {
       if (ev.event === "done") streamFlags.receivedDone = true;
       if (ev.event === "message") streamFlags.receivedMessage = true;
       if (ev.event === "error") streamFlags.receivedError = true;
-      _handleCopilotSseEvent(ev.event, ev.data, optimisticUser);
+      _handleCopilotSseEvent(ev.event, ev.data, {
+        optimisticUser,
+        sessionId: sid,
+        content,
+        refIds,
+      });
     };
 
     if (!resp.body || typeof resp.body.getReader !== "function") {
@@ -24840,7 +25211,10 @@ async function sendStickerCopilotMessage() {
       let buf = "";
       while (true) {
         const { done, value } = await reader.read();
-        if (done) break;
+        if (done) {
+          buf += decoder.decode();
+          break;
+        }
         buf += decoder.decode(value, { stream: true });
         const { events, remainder } = parseSseChunkBuffer(buf);
         buf = remainder;
@@ -24858,17 +25232,15 @@ async function sendStickerCopilotMessage() {
 
     const completion = evaluateStickerCopilotStreamCompletion(streamFlags);
     if (completion.unexpectedEof) {
-      stickerCopilotState.messages.push({
-        id: -Date.now() - 1,
-        session_id: sid,
-        role: "assistant",
-        content: completion.message,
-        is_error: true,
-        retry_content: content,
-        retry_refs: refIds,
-        tool_steps: stickerCopilotState.liveSteps.slice(),
-        proposals: [],
-      });
+      stickerCopilotState.messages.push(
+        buildStickerCopilotErrorMessage({
+          sessionId: sid,
+          content: completion.message,
+          retryContent: content,
+          retryRefs: refIds,
+          toolSteps: stickerCopilotState.liveSteps.slice(),
+        })
+      );
       showToast(completion.message, "danger", 5000);
       needsSessionRefresh = true;
     }
@@ -24880,17 +25252,15 @@ async function sendStickerCopilotMessage() {
       const errDetail = `助手连接中断：${
         err instanceof Error ? err.message : String(err)
       }。请点击「重试」或刷新会话。`;
-      stickerCopilotState.messages.push({
-        id: -Date.now() - 1,
-        session_id: sid,
-        role: "assistant",
-        content: errDetail,
-        is_error: true,
-        retry_content: content,
-        retry_refs: refIds,
-        tool_steps: stickerCopilotState.liveSteps.slice(),
-        proposals: [],
-      });
+      stickerCopilotState.messages.push(
+        buildStickerCopilotErrorMessage({
+          sessionId: sid,
+          content: errDetail,
+          retryContent: content,
+          retryRefs: refIds,
+          toolSteps: stickerCopilotState.liveSteps.slice(),
+        })
+      );
       showToast(errDetail, "danger", 5000);
       needsSessionRefresh = true;
     }
@@ -24937,8 +25307,9 @@ async function sendStickerCopilotMessage() {
   }
 }
 
-function _handleCopilotSseEvent(eventName, data, optimisticUser) {
+function _handleCopilotSseEvent(eventName, data, ctx = {}) {
   if (!data || typeof data !== "object") return;
+  const { optimisticUser = null, sessionId = "", content = "", refIds = [] } = ctx;
   if (eventName === "step") {
     const idx = stickerCopilotState.liveSteps.findIndex(
       (s) => s.step_id && s.step_id === data.step_id
@@ -24959,15 +25330,14 @@ function _handleCopilotSseEvent(eventName, data, optimisticUser) {
     return;
   }
   if (eventName === "message") {
-    if (data.user_message) {
-      const uIdx = stickerCopilotState.messages.indexOf(optimisticUser);
-      if (uIdx !== -1) {
-        stickerCopilotState.messages[uIdx] = data.user_message;
+    stickerCopilotState.messages = reconcileCopilotMessagesOnServerMessage(
+      stickerCopilotState.messages,
+      {
+        optimisticUser,
+        userMessage: data.user_message || null,
+        assistantMessage: data.message || null,
       }
-    }
-    if (data.message) {
-      stickerCopilotState.messages.push(data.message);
-    }
+    );
     if (data.session) {
       stickerCopilotState.activeSession = data.session;
       const others = stickerCopilotState.sessions.filter(
@@ -24981,7 +25351,21 @@ function _handleCopilotSseEvent(eventName, data, optimisticUser) {
     return;
   }
   if (eventName === "error") {
-    showToast(data.detail || "表情包助手执行失败。", "danger", 5000);
+    const errDetail =
+      (typeof data.detail === "string" && data.detail.trim()) ||
+      "表情包助手执行失败。";
+    stickerCopilotState.messages.push(
+      buildStickerCopilotErrorMessage({
+        sessionId,
+        content: errDetail,
+        retryContent: content,
+        retryRefs: refIds,
+        toolSteps: stickerCopilotState.liveSteps.slice(),
+      })
+    );
+    stickerCopilotState.liveAssistantEl = null;
+    showToast(errDetail, "danger", 5000);
+    renderStickerCopilotMessages({ scrollToBottom: true });
   }
 }
 

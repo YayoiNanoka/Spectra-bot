@@ -16,6 +16,7 @@ import asyncio
 import inspect
 import json
 import logging
+import math
 import re
 import sqlite3
 import time
@@ -58,7 +59,8 @@ from spectra.vision import ImageCaptioner
 
 logger = logging.getLogger(__name__)
 
-MAX_TOOL_ROUNDS = 12
+MAX_TOOL_ROUNDS = 16
+STICKER_AGENT_MIN_LLM_TIMEOUT_SEC = 180.0
 MAX_SEARCH_LIMIT = 40
 MAX_GET_STICKERS = 24
 MAX_VISION_PER_CALL = 4
@@ -157,9 +159,12 @@ STICKER_AGENT_SYSTEM_PROMPT = (
     "4. 【提案工具规范】\n"
     "   - 修改元数据请调用 `propose_sticker_edits`（会自动校验 5 字段与 diff）。\n"
     f"   - 当需要修改超过 {MAX_EDITS_PER_PROPOSAL_BATCH} 张表情包时，"
-    "**必须分批多次调用 `propose_sticker_edits`"
-    f"（每次最多 {MAX_EDITS_PER_PROPOSAL_BATCH} 张）**，"
-    "绝不要在单次调用里塞入过多条目，防止单次大 JSON 触发输出截断。\n"
+    "**必须分批调用 `propose_sticker_edits`"
+    f"（每批最多 {MAX_EDITS_PER_PROPOSAL_BATCH} 张）**，且"
+    "**每轮回复最多只发起 1 次 `propose_sticker_edits` 调用，"
+    "待该工具返回结果后再在下一轮发起下一批，"
+    "绝不要在同一轮回复中并行发起多个 `propose_sticker_edits` 调用**"
+    "，防止单轮大 JSON 触发超时或输出截断。\n"
     "   - 置顶、取消置顶或删除请调用 `propose_sticker_actions`。\n"
     "   - 生成提案卡片后，简洁总结你的修改/操作建议并提醒用户核对确认即可，"
     "无需重复倾倒整段原始 JSON。"
@@ -213,6 +218,23 @@ def _safe_json_loads(raw: Any, default: Any) -> Any:
         return parsed if isinstance(parsed, type(default)) else default
     except json.JSONDecodeError:
         return default
+
+
+def _normalize_positive_int_ids(raw_ids: Any, *, limit: int | None = None) -> list[int]:
+    """Normalize a sequence into unique positive non-bool ints in order."""
+    if not isinstance(raw_ids, Sequence) or isinstance(raw_ids, (str, bytes)):
+        return []
+    out: list[int] = []
+    seen: set[int] = set()
+    for raw_id in raw_ids:
+        if isinstance(raw_id, bool) or not isinstance(raw_id, int):
+            continue
+        if raw_id > 0 and raw_id not in seen:
+            seen.add(raw_id)
+            out.append(raw_id)
+            if limit is not None and len(out) >= limit:
+                break
+    return out
 
 
 def _is_missing_table_error(exc: Exception) -> bool:
@@ -674,6 +696,17 @@ class StickerCopilotAgent:
         )
         return max(floor_tokens, configured)
 
+    def _resolve_llm_timeout_sec(self) -> float:
+        """Compute safe per-round HTTP timeout for sticker_agent LLM calls."""
+        cfg = getattr(self._llm_client, "config", None)
+        raw_timeout = getattr(cfg, "timeout_sec", None)
+        configured = 0.0
+        if isinstance(raw_timeout, (int, float)) and not isinstance(raw_timeout, bool):
+            val = float(raw_timeout)
+            if math.isfinite(val) and val > 0.0:
+                configured = val
+        return max(STICKER_AGENT_MIN_LLM_TIMEOUT_SEC, configured)
+
     async def _call_llm_complete(
         self,
         llm_messages: Sequence[Mapping[str, Any]],
@@ -681,7 +714,7 @@ class StickerCopilotAgent:
         tools: Sequence[ToolSpec],
         max_tokens: int,
     ) -> Any:
-        """Invoke ``self._llm_client.complete`` with ``max_tokens`` if supported."""
+        """Invoke ``self._llm_client.complete`` with optional max_tokens/timeout."""
         complete_fn = self._llm_client.complete  # type: ignore[union-attr]
         kwargs: dict[str, Any] = {
             "tools": tools,
@@ -691,13 +724,18 @@ class StickerCopilotAgent:
         }
         try:
             params = inspect.signature(complete_fn).parameters
-            accepts_max_tokens = "max_tokens" in params or any(
+            has_var_kw = any(
                 p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
             )
+            accepts_max_tokens = "max_tokens" in params or has_var_kw
+            accepts_timeout_sec = "timeout_sec" in params or has_var_kw
         except (TypeError, ValueError):
             accepts_max_tokens = True
+            accepts_timeout_sec = True
         if accepts_max_tokens:
             kwargs["max_tokens"] = max_tokens
+        if accepts_timeout_sec:
+            kwargs["timeout_sec"] = self._resolve_llm_timeout_sec()
         return await complete_fn(llm_messages, **kwargs)
 
     def _build_history_messages(
@@ -731,7 +769,15 @@ class StickerCopilotAgent:
             if role not in {"user", "assistant"}:
                 continue
             text = str(item.get("content") or "").strip()
-            if role == "assistant":
+            if role == "user":
+                prior_ref_ids = _normalize_positive_int_ids(item.get("referenced_ids"))
+                if prior_ref_ids:
+                    ids_str = ", ".join(f"#{sid}" for sid in prior_ref_ids)
+                    ref_note = (
+                        f"[本轮引用表情包 ID（共 {len(prior_ref_ids)} 张）：{ids_str}]"
+                    )
+                    text = f"{text}\n{ref_note}".strip()
+            elif role == "assistant":
                 props = item.get("proposals") or []
                 if props:
                     prop_notes = []
@@ -740,8 +786,42 @@ class StickerCopilotAgent:
                             continue
                         ptype = p.get("type", "edit")
                         pstatus = p.get("status", "pending")
-                        pcount = len(p.get("items") or [])
-                        prop_notes.append(f"[{ptype}提案:{pcount}项,状态={pstatus}]")
+                        pid = str(p.get("proposal_id") or "").strip()
+                        pitems = p.get("items") or []
+                        pcount = len(pitems)
+                        pid_part = f"({pid})" if pid else ""
+                        item_ids: list[int] = []
+                        seen_item_ids: set[int] = set()
+                        for entry in pitems:
+                            if not isinstance(entry, Mapping):
+                                continue
+                            raw_sid = entry.get("id")
+                            if (
+                                isinstance(raw_sid, int)
+                                and not isinstance(raw_sid, bool)
+                                and raw_sid > 0
+                                and raw_sid not in seen_item_ids
+                            ):
+                                seen_item_ids.add(raw_sid)
+                                item_ids.append(raw_sid)
+                        if item_ids:
+                            if len(item_ids) > 50:
+                                ids_part = (
+                                    "("
+                                    + ",".join(f"#{sid}" for sid in item_ids[:50])
+                                    + ",...)"
+                                )
+                            else:
+                                ids_part = (
+                                    "(" + ",".join(f"#{sid}" for sid in item_ids) + ")"
+                                )
+                            prop_notes.append(
+                                f"[{ptype}提案{pid_part}:{pcount}项{ids_part},状态={pstatus}]"
+                            )
+                        else:
+                            prop_notes.append(
+                                f"[{ptype}提案{pid_part}:{pcount}项,状态={pstatus}]"
+                            )
                     if prop_notes:
                         suffix = " ".join(prop_notes)
                         text = f"{text}\n{suffix}".strip()
@@ -826,15 +906,31 @@ class StickerCopilotAgent:
             prior_messages = await self._agent_store.list_messages(
                 session_id, limit=MAX_HISTORY_MESSAGES
             )
-            user_msg, updated_session = await self._agent_store.append_message(
-                session_id,
-                role="user",
-                content=cleaned_content,
-                referenced_ids=merged_ref_ids,
-                auto_title_if_first=True,
-            )
-            if updated_session is not None:
-                session = updated_session
+            reusable_user: dict[str, Any] | None = None
+            if prior_messages:
+                last_msg = prior_messages[-1]
+                if (
+                    str(last_msg.get("role") or "") == "user"
+                    and str(last_msg.get("content") or "").strip() == cleaned_content
+                    and _normalize_positive_int_ids(last_msg.get("referenced_ids"))
+                    == merged_ref_ids
+                ):
+                    reusable_user = last_msg
+
+            if reusable_user is not None:
+                user_msg = reusable_user
+                history_for_llm = prior_messages[:-1]
+            else:
+                user_msg, updated_session = await self._agent_store.append_message(
+                    session_id,
+                    role="user",
+                    content=cleaned_content,
+                    referenced_ids=merged_ref_ids,
+                    auto_title_if_first=True,
+                )
+                if updated_session is not None:
+                    session = updated_session
+                history_for_llm = prior_messages
 
             ref_context: list[dict[str, Any]] = []
             for sid in merged_ref_ids[:MAX_REFERENCED_DETAIL_CONTEXT]:
@@ -844,7 +940,7 @@ class StickerCopilotAgent:
 
             auto_apply = bool(session.get("auto_apply", False))
             llm_messages = self._build_history_messages(
-                prior_messages,
+                history_for_llm,
                 current_user_content=cleaned_content,
                 referenced_context=ref_context,
                 referenced_ids=merged_ref_ids,
@@ -1773,9 +1869,12 @@ class StickerCopilotAgent:
                     "（仅允许 description/category/ocr_text/"
                     "emotion_tags/usage_scenarios）。"
                     f"当需要修改超过 {MAX_EDITS_PER_PROPOSAL_BATCH} 张表情包时，"
-                    "必须分批多次调用本工具"
-                    f"（每次最多 {MAX_EDITS_PER_PROPOSAL_BATCH} 张），"
-                    "防止单次大 JSON 触发输出截断。"
+                    "必须分批调用本工具"
+                    f"（每批最多 {MAX_EDITS_PER_PROPOSAL_BATCH} 张），"
+                    "每轮回复最多只发起 1 次 `propose_sticker_edits` 调用，"
+                    "待该工具返回结果后再在下一轮发起下一批，"
+                    "绝不要在同一轮回复中并行发起多个 `propose_sticker_edits` 调用，"
+                    "防止单轮大 JSON 触发超时或输出截断。"
                     "默认生成待确认提案卡片；若用户开启免确认直改则直接落库并返回结果。"
                 ),
                 parameters={

@@ -7755,6 +7755,47 @@ body.is-chat-resizing {
   color: var(--text);
 }
 
+.sticker-md-table-wrap {
+  overflow-x: auto;
+  max-width: 100%;
+  margin: 6px 0;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-card);
+}
+
+.sticker-md-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.sticker-md-table th,
+.sticker-md-table td {
+  padding: 5px 8px;
+  text-align: left;
+  border-bottom: 1px solid var(--border);
+  border-right: 1px solid var(--border);
+  vertical-align: top;
+}
+
+.sticker-md-table th:last-child,
+.sticker-md-table td:last-child {
+  border-right: none;
+}
+
+.sticker-md-table th {
+  font-weight: 600;
+  color: var(--text);
+  background: var(--bg-input);
+  white-space: nowrap;
+}
+
+.sticker-md-table tbody tr:last-child td {
+  border-bottom: none;
+}
+
 .sticker-copilot-messages {
   flex: 1 1 auto;
   min-height: 0;
@@ -7813,6 +7854,16 @@ body.is-chat-resizing {
 
 .sticker-copilot-msg-ref-pill:hover {
   border-color: var(--accent, #3b82f6);
+}
+
+.sticker-copilot-msg-ref-toggle {
+  padding: 2px 8px;
+  color: var(--text-muted);
+  font-weight: 500;
+}
+
+.sticker-copilot-msg-ref-toggle:hover {
+  color: var(--text);
 }
 
 .sticker-copilot-bubble {

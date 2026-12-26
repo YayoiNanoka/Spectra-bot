@@ -239,7 +239,7 @@ async def test_chat_sse_turn_timeout_emits_504_and_cleans_up_tasks(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    assert STICKER_AGENT_TURN_TIMEOUT_SEC == 300.0
+    assert STICKER_AGENT_TURN_TIMEOUT_SEC == 420.0
 
     db_path = tmp_path / "bot.db"
     storage_dir = tmp_path / "stickers"
@@ -283,7 +283,7 @@ async def test_chat_sse_turn_timeout_emits_504_and_cleans_up_tasks(
             assert len(error_events) == 1
             assert error_events[0]["status_code"] == 504
             assert "超时" in error_events[0]["detail"]
-            assert "5 分钟" in error_events[0]["detail"]
+            assert "7 分钟" in error_events[0]["detail"]
 
         # Ensure no lingering worker tasks remain after SSE finishes
         await asyncio.sleep(0)
