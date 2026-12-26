@@ -2279,13 +2279,18 @@ details.nested-collapsible[open] > .nested-summary .collapse-chevron {
 }
 
 /* Sticker Library View */
+#stickers-view {
+  max-width: none;
+  width: 100%;
+}
+
 .sticker-header {
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
-  gap: 16px;
+  gap: 14px;
   flex-wrap: wrap;
-  margin-bottom: 14px;
+  margin-bottom: 12px;
   min-width: 0;
 }
 
@@ -2309,29 +2314,60 @@ details.nested-collapsible[open] > .nested-summary .collapse-chevron {
   min-width: 0;
 }
 
-.sticker-toolbar,
-.sticker-import-bar {
+.sticker-toolbar {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   flex-wrap: wrap;
-  margin-bottom: 12px;
+  margin-bottom: 10px;
   min-width: 0;
 }
 
+.sticker-import-drawer {
+  padding: 10px 12px;
+  margin-bottom: 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.sticker-import-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 0;
+  min-width: 0;
+}
+
+.sticker-import-drawer .sticker-progress {
+  margin-bottom: 0;
+}
+
 .sticker-cat-select {
-  width: 170px;
+  width: 132px;
   max-width: 100%;
+  flex: 0 0 auto;
 }
 
 .sticker-source-select {
-  width: 150px;
+  width: 122px;
   max-width: 100%;
+  flex: 0 0 auto;
 }
 
-.sticker-search-input,
+.sticker-search-input {
+  flex: 1 1 150px;
+  min-width: 120px;
+}
+
 .sticker-pack-input {
-  flex: 1 1 180px;
+  flex: 1 1 320px;
+  width: 100%;
   min-width: 0;
 }
 
@@ -2343,6 +2379,82 @@ details.nested-collapsible[open] > .nested-summary .collapse-chevron {
   color: var(--text-muted);
   cursor: pointer;
   user-select: none;
+  white-space: nowrap;
+}
+
+/* Custom theme-aware pill toggle switch (PR #131) */
+.sticker-switch {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  color: var(--text-muted);
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+}
+
+.sticker-switch-input {
+  position: absolute;
+  opacity: 0;
+  width: 0;
+  height: 0;
+  margin: 0;
+  pointer-events: none;
+}
+
+.sticker-switch-track {
+  position: relative;
+  display: inline-block;
+  width: 32px;
+  height: 18px;
+  border-radius: 999px;
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  flex: 0 0 auto;
+  transition: background 0.16s ease, border-color 0.16s ease;
+}
+
+.sticker-switch-track::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--text-muted);
+  transition: transform 0.16s ease, background 0.16s ease;
+}
+
+.sticker-switch-input:checked + .sticker-switch-track {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+.sticker-switch-input:checked + .sticker-switch-track::after {
+  transform: translateX(14px);
+  background: #ffffff;
+}
+
+.sticker-switch-input:focus-visible + .sticker-switch-track {
+  outline: 2px solid var(--border-focus);
+  outline-offset: 2px;
+}
+
+.sticker-switch-input:disabled + .sticker-switch-track {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.sticker-switch-text {
+  color: var(--text-muted);
+  transition: color 0.15s ease;
+}
+
+.sticker-switch-input:checked ~ .sticker-switch-text {
+  color: var(--text);
 }
 
 .sticker-progress {
@@ -2379,7 +2491,7 @@ details.nested-collapsible[open] > .nested-summary .collapse-chevron {
 .sticker-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(245px, 1fr));
-  gap: 14px;
+  gap: 12px;
   min-width: 0;
 }
 
@@ -2389,11 +2501,11 @@ details.nested-collapsible[open] > .nested-summary .collapse-chevron {
   overflow: hidden;
   background: var(--bg-elevated);
   border: 1px solid var(--border);
-  border-radius: 12px;
-  padding: 12px;
+  border-radius: 10px;
+  padding: 9px;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 6px;
   transition: border-color 0.15s ease, box-shadow 0.15s ease;
 }
 
@@ -2427,31 +2539,31 @@ details.nested-collapsible[open] > .nested-summary .collapse-chevron {
 
 .sticker-select-btn {
   position: absolute;
-  top: 10px;
-  right: 10px;
+  top: 8px;
+  right: 8px;
   z-index: 3;
-  width: 26px;
-  height: 26px;
+  width: 24px;
+  height: 24px;
   padding: 0;
   border-radius: 999px;
-  border: 2px solid var(--border);
-  background: color-mix(in srgb, var(--bg-elevated) 92%, transparent);
+  border: 2px solid color-mix(in srgb, var(--text-muted) 55%, var(--border));
+  background: color-mix(in srgb, var(--bg-elevated) 78%, transparent);
   color: transparent;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  font-size: 13px;
+  font-size: 12px;
   font-weight: 700;
   line-height: 1;
   cursor: pointer;
-  opacity: 0;
+  opacity: 0.42;
   transition: opacity 0.15s ease, background 0.15s ease, border-color 0.15s ease, color 0.15s ease, transform 0.12s ease;
 }
 
 .sticker-card:hover .sticker-select-btn,
 .sticker-card:focus-within .sticker-select-btn,
 .sticker-select-btn:focus-visible {
-  opacity: 0.92;
+  opacity: 1;
 }
 
 .sticker-select-btn:hover {
@@ -2481,10 +2593,10 @@ details.nested-collapsible[open] > .nested-summary .collapse-chevron {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 6px 10px;
   flex-wrap: wrap;
-  padding: 10px 14px;
-  margin-bottom: 12px;
+  padding: 7px 10px;
+  margin-bottom: 10px;
   border-radius: 10px;
   border: 1px solid var(--accent);
   background: color-mix(in srgb, var(--accent) 10%, var(--bg-elevated));
@@ -2497,9 +2609,16 @@ details.nested-collapsible[open] > .nested-summary .collapse-chevron {
 .sticker-batch-actions {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   flex-wrap: wrap;
   min-width: 0;
+}
+
+.sticker-batch-actions .btn-sm {
+  padding: 3px 8px;
+  font-size: 12px;
+  line-height: 1.35;
+  white-space: nowrap;
 }
 
 .sticker-load-more-wrap {
@@ -2524,11 +2643,11 @@ details.nested-collapsible[open] > .nested-summary .collapse-chevron {
 }
 
 .sticker-thumb-wrap {
-  aspect-ratio: 1 / 1;
+  height: 158px;
   width: 100%;
   background: var(--bg-input);
   border: 1px solid var(--border);
-  border-radius: 8px;
+  border-radius: 7px;
   overflow: hidden;
   display: flex;
   align-items: center;
@@ -2545,28 +2664,32 @@ details.nested-collapsible[open] > .nested-summary .collapse-chevron {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
+  gap: 4px;
   flex-wrap: wrap;
 }
 
 .sticker-desc {
   margin: 0;
-  font-size: 13px;
-  line-height: 1.45;
+  font-size: 12.5px;
+  line-height: 1.4;
   color: var(--text);
   display: -webkit-box;
-  -webkit-line-clamp: 3;
+  -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
   overflow: hidden;
 }
 
 .sticker-ocr {
-  font-size: 12px;
+  font-size: 11.5px;
   color: var(--text-muted);
   background: var(--bg-input);
-  padding: 3px 7px;
-  border-radius: 6px;
+  padding: 2px 6px;
+  border-radius: 5px;
   word-break: break-word;
+  display: -webkit-box;
+  -webkit-line-clamp: 1;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
 }
 
 .sticker-chips {
@@ -2577,7 +2700,7 @@ details.nested-collapsible[open] > .nested-summary .collapse-chevron {
 
 .sticker-chip {
   font-size: 11px;
-  padding: 1px 7px;
+  padding: 1px 6px;
   border-radius: 999px;
   background: var(--bg-input);
   border: 1px solid var(--border);
@@ -2586,12 +2709,12 @@ details.nested-collapsible[open] > .nested-summary .collapse-chevron {
 
 .sticker-foot {
   margin-top: auto;
-  padding-top: 8px;
+  padding-top: 6px;
   border-top: 1px solid var(--border);
   display: flex;
   flex-direction: column;
   align-items: stretch;
-  gap: 6px;
+  gap: 5px;
   min-width: 0;
 }
 
@@ -2646,12 +2769,14 @@ details.nested-collapsible[open] > .nested-summary .collapse-chevron {
 .sticker-subtabs {
   display: inline-flex;
   align-items: center;
+  align-self: flex-start;
+  width: fit-content;
   gap: 4px;
   padding: 3px;
   border-radius: 10px;
   background: var(--bg-input);
   border: 1px solid var(--border);
-  margin-bottom: 12px;
+  margin-bottom: 10px;
 }
 
 .sticker-subtab {
@@ -2682,17 +2807,27 @@ details.nested-collapsible[open] > .nested-summary .collapse-chevron {
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
-  margin-bottom: 12px;
+  margin-bottom: 10px;
   min-width: 0;
 }
 
 .sticker-hot-group-select {
-  min-width: 140px;
-  max-width: 220px;
+  width: auto;
+  min-width: 130px;
+  max-width: 210px;
+  flex: 0 1 180px;
 }
 
 .sticker-hot-sort-select {
-  min-width: 124px;
+  width: auto;
+  min-width: 120px;
+  max-width: 155px;
+  flex: 0 0 auto;
+}
+
+#btn-sticker-hot-refresh {
+  flex: 0 0 auto;
+  white-space: nowrap;
 }
 
 .sticker-hot-status-pills {
@@ -7413,7 +7548,7 @@ body.is-chat-resizing {
 
 .sticker-workspace {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 420px;
+  grid-template-columns: minmax(0, 1fr) 388px;
   gap: 16px;
   align-items: start;
 }
@@ -7457,44 +7592,20 @@ body.is-chat-resizing {
   display: flex;
   flex-direction: column;
   min-width: 0;
-  height: calc(100vh - 120px);
-  min-height: 520px;
-  max-height: 900px;
+  height: calc(100vh - 104px);
+  min-height: 420px;
+  max-height: calc(100vh - 88px);
   border: 1px solid var(--border);
   border-radius: 12px;
   background: var(--bg-card);
   overflow: hidden;
 }
 
-.sticker-copilot-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  padding: 12px 14px;
-  border-bottom: 1px solid var(--border);
-  gap: 8px;
-  min-width: 0;
-}
-
-.sticker-copilot-title-group {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-}
-
-.sticker-copilot-title {
-  margin: 0;
-  font-size: 15px;
-  font-weight: 600;
-}
-
 .sticker-copilot-controls {
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  padding: 10px 12px;
+  gap: 6px;
+  padding: 8px 10px;
   border-bottom: 1px solid var(--border);
   background: var(--bg-elevated);
   min-width: 0;
@@ -7503,23 +7614,145 @@ body.is-chat-resizing {
 .sticker-copilot-control-row {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   gap: 6px;
   min-width: 0;
 }
 
+.sticker-copilot-control-row .btn-sm {
+  flex: 0 0 auto;
+  white-space: nowrap;
+  padding: 4px 8px;
+  font-size: 12px;
+}
+
+.sticker-copilot-close-btn {
+  flex: 0 0 auto;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  font-size: 16px;
+  line-height: 1;
+}
+
 .sticker-copilot-session-select,
 .sticker-copilot-model-select {
-  flex: 1 1 auto;
+  flex: 1 1 0;
   min-width: 0;
   font-size: 12px;
-  padding: 5px 8px;
+  padding: 4px 8px;
 }
 
 .sticker-copilot-auto-label {
   flex: 0 0 auto;
   font-size: 12px;
   white-space: nowrap;
+}
+
+.sticker-copilot-messages,
+.sticker-copilot-input,
+.sticker-copilot-proposal-items,
+.sticker-copilot-refs,
+.sticker-copilot-mention-popup {
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+}
+
+.sticker-copilot-messages::-webkit-scrollbar,
+.sticker-copilot-input::-webkit-scrollbar,
+.sticker-copilot-proposal-items::-webkit-scrollbar,
+.sticker-copilot-refs::-webkit-scrollbar,
+.sticker-copilot-mention-popup::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.sticker-copilot-messages::-webkit-scrollbar-track,
+.sticker-copilot-input::-webkit-scrollbar-track,
+.sticker-copilot-proposal-items::-webkit-scrollbar-track,
+.sticker-copilot-refs::-webkit-scrollbar-track,
+.sticker-copilot-mention-popup::-webkit-scrollbar-track {
+  background: var(--scrollbar-track);
+  border-radius: 999px;
+}
+
+.sticker-copilot-messages::-webkit-scrollbar-thumb,
+.sticker-copilot-input::-webkit-scrollbar-thumb,
+.sticker-copilot-proposal-items::-webkit-scrollbar-thumb,
+.sticker-copilot-refs::-webkit-scrollbar-thumb,
+.sticker-copilot-mention-popup::-webkit-scrollbar-thumb {
+  background: var(--scrollbar-thumb);
+  border-radius: 999px;
+}
+
+.sticker-copilot-messages::-webkit-scrollbar-thumb:hover,
+.sticker-copilot-input::-webkit-scrollbar-thumb:hover,
+.sticker-copilot-proposal-items::-webkit-scrollbar-thumb:hover,
+.sticker-copilot-refs::-webkit-scrollbar-thumb:hover,
+.sticker-copilot-mention-popup::-webkit-scrollbar-thumb:hover {
+  background: var(--scrollbar-thumb-hover);
+}
+
+/* Pure-DOM Light Markdown inside Copilot Assistant Bubbles (PR #131) */
+.sticker-md-h2 {
+  margin: 8px 0 4px;
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--text);
+  line-height: 1.4;
+}
+
+.sticker-md-h3 {
+  margin: 6px 0 3px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+  line-height: 1.4;
+}
+
+.sticker-copilot-bubble > .sticker-md-h2:first-child,
+.sticker-copilot-bubble > .sticker-md-h3:first-child {
+  margin-top: 0;
+}
+
+.sticker-md-p {
+  margin: 0 0 6px;
+  line-height: 1.55;
+}
+
+.sticker-md-p:last-child {
+  margin-bottom: 0;
+}
+
+.sticker-md-list {
+  margin: 2px 0 6px;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.sticker-md-list:last-child {
+  margin-bottom: 0;
+}
+
+.sticker-md-list li {
+  line-height: 1.5;
+}
+
+.sticker-md-strong {
+  font-weight: 600;
+  color: var(--text);
+}
+
+.sticker-md-code {
+  font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+  font-size: 12px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  color: var(--text);
 }
 
 .sticker-copilot-messages {

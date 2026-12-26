@@ -1640,6 +1640,7 @@ const state = {
   stickerSearch: "",
   stickerIncludeDisabled: true,
   stickerImportJob: null,
+  stickerImportDrawerOpen: false,
   stickerWasImporting: false,
   stickerPollTimer: null,
   stickerSearchTimer: null,
@@ -1671,6 +1672,8 @@ const state = {
   stickerHotVisionEnabled: true,
   stickerHotInflightShas: new Set(),
   stickerHotReqSeq: 0,
+  stickerHotRenderedCount: 0,
+  stickerHotLoadMoreObserver: null,
   diaries: [],
   diariesLoaded: false,
   diariesReqSeq: 0,
@@ -2085,6 +2088,7 @@ function initElements() {
     stickerSearchInput: document.getElementById("sticker-search-input"),
     stickerIncludeDisabled: document.getElementById("sticker-include-disabled"),
     btnStickerBatchMode: document.getElementById("btn-sticker-batch-mode"),
+    btnStickerImportToggle: document.getElementById("btn-sticker-import-toggle"),
     btnStickerCopilotToggle: document.getElementById("btn-sticker-copilot-toggle"),
     stickerBatchBar: document.getElementById("sticker-batch-bar"),
     stickerBatchCount: document.getElementById("sticker-batch-count"),
@@ -2098,6 +2102,7 @@ function initElements() {
     btnStickerBatchDisable: document.getElementById("btn-sticker-batch-disable"),
     btnStickerBatchDelete: document.getElementById("btn-sticker-batch-delete"),
     btnStickerBatchCancel: document.getElementById("btn-sticker-batch-cancel"),
+    stickerImportDrawer: document.getElementById("sticker-import-drawer"),
     stickerPackDir: document.getElementById("sticker-pack-dir"),
     btnStickerImport: document.getElementById("btn-sticker-import"),
     btnStickerSyncQq: document.getElementById("btn-sticker-sync-qq"),
@@ -2118,6 +2123,8 @@ function initElements() {
     btnStickerHotRefresh: document.getElementById("btn-sticker-hot-refresh"),
     stickerHotBanner: document.getElementById("sticker-hot-banner"),
     stickerHotGrid: document.getElementById("sticker-hot-grid"),
+    stickerHotLoadMoreWrap: document.getElementById("sticker-hot-load-more-wrap"),
+    btnStickerHotLoadMore: document.getElementById("btn-sticker-hot-load-more"),
     stickerModal: document.getElementById("sticker-modal"),
     stickerModalPreview: document.getElementById("sticker-modal-preview"),
     stickerModalQuoteBtn: document.getElementById("sticker-modal-quote-btn"),
@@ -5281,7 +5288,30 @@ function scheduleStickerPolling() {
 
 const STICKER_IMAGE_CACHE_MAX_SIZE = 256;
 const STICKER_RENDER_BATCH_SIZE = 36;
+export const STICKER_HOT_RENDER_BATCH_SIZE = 36;
 const STICKER_BATCH_DELETE_CHUNK_SIZE = 200;
+
+export function computeHotStickerBatchSlice(
+  totalCount,
+  renderedCount = 0,
+  batchSize = STICKER_HOT_RENDER_BATCH_SIZE
+) {
+  const total = Math.max(0, Math.trunc(Number(totalCount) || 0));
+  const current = Math.min(total, Math.max(0, Math.trunc(Number(renderedCount) || 0)));
+  const step = Math.max(1, Math.trunc(Number(batchSize) || STICKER_HOT_RENDER_BATCH_SIZE));
+  const nextEnd = Math.min(total, current + step);
+  const remaining = Math.max(0, total - current);
+  const remainingAfterNext = Math.max(0, total - nextEnd);
+  return {
+    total,
+    current,
+    nextEnd,
+    remaining,
+    remainingAfterNext,
+    hasMore: remaining > 0,
+    buttonLabel: remaining > 0 ? `加载更多（剩余 ${remaining} 张）` : "已全部加载",
+  };
+}
 
 function clearStickerImageCache() {
   for (const objUrl of state.stickerImageCache.values()) {
@@ -5473,15 +5503,39 @@ function bindStickerImageSrc(
   });
 }
 
+function syncStickerImportDrawerDom() {
+  const isReplay =
+    Boolean(state.chatReplayRunId) || Boolean(stickerCopilotState.readOnly);
+  const isRunning = Boolean(state.stickerImportJob?.running);
+  const expanded = !isReplay && (Boolean(state.stickerImportDrawerOpen) || isRunning);
+  if (els.btnStickerImportToggle) {
+    els.btnStickerImportToggle.classList.toggle("hidden", isReplay);
+    els.btnStickerImportToggle.setAttribute("aria-expanded", expanded ? "true" : "false");
+    els.btnStickerImportToggle.classList.toggle("active", expanded);
+  }
+  if (els.stickerImportDrawer) {
+    els.stickerImportDrawer.classList.toggle("hidden", !expanded);
+  }
+}
+
+function setStickerImportDrawerOpen(open) {
+  state.stickerImportDrawerOpen = Boolean(open);
+  syncStickerImportDrawerDom();
+}
+
 function renderStickerImportJob() {
   const job = state.stickerImportJob;
-  if (!els.stickerImportProgress) return;
+  if (!els.stickerImportProgress) {
+    syncStickerImportDrawerDom();
+    return;
+  }
   if (!job || !job.running) {
     els.stickerImportProgress.classList.add("hidden");
     if (els.btnStickerImport) {
       els.btnStickerImport.disabled = false;
       els.btnStickerImport.textContent = "导入并识图向量化";
     }
+    syncStickerImportDrawerDom();
     return;
   }
   els.stickerImportProgress.classList.remove("hidden");
@@ -5498,6 +5552,7 @@ function renderStickerImportJob() {
     els.btnStickerImport.disabled = true;
     els.btnStickerImport.textContent = "导入中...";
   }
+  syncStickerImportDrawerDom();
 }
 
 function renderStickerCategories() {
@@ -5574,11 +5629,11 @@ function syncStickerBatchBarDom() {
     els.stickerGrid.classList.toggle("has-selection", hasSelection);
   }
   if (els.btnStickerBatchMode) {
-    els.btnStickerBatchMode.textContent = showBatchBar
-      ? "退出多选"
-      : "批量管理";
+    els.btnStickerBatchMode.textContent = "批量管理";
+    els.btnStickerBatchMode.classList.toggle("hidden", showBatchBar);
     els.btnStickerBatchMode.classList.toggle("active", showBatchBar);
   }
+  syncStickerImportDrawerDom();
   if (els.stickerBatchBar) {
     els.stickerBatchBar.classList.toggle("hidden", !showBatchBar);
   }
@@ -5801,6 +5856,7 @@ function buildStickerCard(item, { imageSignal = null } = {}) {
     const ocr = document.createElement("div");
     ocr.className = "sticker-ocr";
     ocr.textContent = `配字：${item.ocr_text}`;
+    ocr.title = item.ocr_text;
     card.appendChild(ocr);
   }
 
@@ -6365,6 +6421,7 @@ function buildHotStickerCard(item) {
     const ocr = document.createElement("div");
     ocr.className = "sticker-ocr";
     ocr.textContent = `配字：${item.ocr_text}`;
+    ocr.title = item.ocr_text;
     card.appendChild(ocr);
   }
 
@@ -6451,14 +6508,87 @@ function replaceHotStickerCardInPlace(sha256) {
     `.sticker-hot-card[data-hot-sha="${sha256}"]`
   );
   if (!item || !existing) {
-    renderHotStickersView();
+    renderHotStickersView({ keepRenderedCount: true });
     return;
   }
   const nextCard = buildHotStickerCard(item);
   existing.replaceWith(nextCard);
 }
 
-function renderHotStickersView() {
+function syncHotStickerLoadMoreDom() {
+  const slice = computeHotStickerBatchSlice(
+    state.stickerHotItems.length,
+    state.stickerHotRenderedCount,
+    STICKER_HOT_RENDER_BATCH_SIZE
+  );
+  if (els.stickerHotLoadMoreWrap) {
+    els.stickerHotLoadMoreWrap.classList.toggle("hidden", !slice.hasMore);
+  }
+  if (els.btnStickerHotLoadMore && slice.hasMore) {
+    els.btnStickerHotLoadMore.textContent = slice.buttonLabel;
+  }
+  if (!slice.hasMore && state.stickerHotLoadMoreObserver) {
+    try {
+      state.stickerHotLoadMoreObserver.disconnect();
+    } catch {
+      // ignore
+    }
+    state.stickerHotLoadMoreObserver = null;
+  }
+}
+
+function appendMoreHotStickers() {
+  if (!els.stickerHotGrid) return;
+  const slice = computeHotStickerBatchSlice(
+    state.stickerHotItems.length,
+    state.stickerHotRenderedCount,
+    STICKER_HOT_RENDER_BATCH_SIZE
+  );
+  if (!slice.hasMore) {
+    syncHotStickerLoadMoreDom();
+    return;
+  }
+  const frag = document.createDocumentFragment();
+  for (let i = slice.current; i < slice.nextEnd; i += 1) {
+    frag.appendChild(buildHotStickerCard(state.stickerHotItems[i]));
+  }
+  els.stickerHotGrid.appendChild(frag);
+  state.stickerHotRenderedCount = slice.nextEnd;
+  syncHotStickerLoadMoreDom();
+}
+
+function setupHotStickerLoadMoreObserver() {
+  if (state.stickerHotLoadMoreObserver) {
+    try {
+      state.stickerHotLoadMoreObserver.disconnect();
+    } catch {
+      // ignore
+    }
+    state.stickerHotLoadMoreObserver = null;
+  }
+  if (
+    typeof IntersectionObserver === "undefined" ||
+    !els.stickerHotLoadMoreWrap ||
+    state.stickerHotRenderedCount >= state.stickerHotItems.length
+  ) {
+    return;
+  }
+  const observer = new IntersectionObserver(
+    (entries) => {
+      if (state.activePage !== "stickers" || state.stickerActiveTab !== "hot") {
+        return;
+      }
+      if (entries.some((e) => e.isIntersecting)) {
+        appendMoreHotStickers();
+      }
+    },
+    { rootMargin: "240px 0px" }
+  );
+  observer.observe(els.stickerHotLoadMoreWrap);
+  state.stickerHotLoadMoreObserver = observer;
+}
+
+function renderHotStickersView({ keepRenderedCount = false } = {}) {
   renderHotGroupFilter();
   renderHotBanner();
   updateStickerCountBadge();
@@ -6477,18 +6607,27 @@ function renderHotStickersView() {
   }
   if (!els.stickerHotGrid) return;
   els.stickerHotGrid.textContent = "";
-  if (state.stickerHotItems.length === 0) {
+  const total = state.stickerHotItems.length;
+  if (total === 0) {
+    state.stickerHotRenderedCount = 0;
     const empty = document.createElement("div");
     empty.className = "empty-search";
     empty.textContent = "近 30 天暂无符合条件的群聊热门表情记录。";
     els.stickerHotGrid.appendChild(empty);
+    syncHotStickerLoadMoreDom();
     return;
   }
+  const targetCount = keepRenderedCount
+    ? Math.min(total, Math.max(STICKER_HOT_RENDER_BATCH_SIZE, state.stickerHotRenderedCount))
+    : Math.min(total, STICKER_HOT_RENDER_BATCH_SIZE);
   const frag = document.createDocumentFragment();
-  for (const item of state.stickerHotItems) {
-    frag.appendChild(buildHotStickerCard(item));
+  for (let i = 0; i < targetCount; i += 1) {
+    frag.appendChild(buildHotStickerCard(state.stickerHotItems[i]));
   }
   els.stickerHotGrid.appendChild(frag);
+  state.stickerHotRenderedCount = targetCount;
+  syncHotStickerLoadMoreDom();
+  setupHotStickerLoadMoreObserver();
 }
 
 async function loadHotStickers({ silent = false } = {}) {
@@ -19811,6 +19950,23 @@ function bindEvents() {
       void loadHotStickers();
     });
   }
+  if (els.btnStickerHotLoadMore) {
+    els.btnStickerHotLoadMore.addEventListener("click", () => {
+      appendMoreHotStickers();
+    });
+  }
+  if (els.btnStickerImportToggle) {
+    els.btnStickerImportToggle.addEventListener("click", () => {
+      const nextOpen = !state.stickerImportDrawerOpen;
+      if (nextOpen && state.stickerActiveTab !== "library") {
+        setStickerSubTab("library");
+      }
+      setStickerImportDrawerOpen(nextOpen);
+      if (nextOpen && els.stickerPackDir) {
+        els.stickerPackDir.focus();
+      }
+    });
+  }
 
   if (els.stickerCategoryFilter) {
     els.stickerCategoryFilter.addEventListener("change", () => {
@@ -23209,6 +23365,161 @@ export function formatStickerCopilotProposalStatus(status) {
   return { label: "待确认", cls: "is-pending" };
 }
 
+function _appendStickerMentionNodes(parent, text, onRefClick, doc) {
+  const tokens = splitStickerMentionTokens(text);
+  for (const tok of tokens) {
+    if (tok.type === "sticker_ref") {
+      const btn = doc.createElement("button");
+      btn.type = "button";
+      btn.className = "sticker-ref-link mono";
+      btn.dataset.stickerId = String(tok.id);
+      btn.textContent = `#${tok.id}`;
+      btn.title = `定位表情包 #${tok.id}`;
+      if (typeof onRefClick === "function") {
+        btn.addEventListener("click", () => onRefClick(tok.id));
+      }
+      parent.appendChild(btn);
+    } else {
+      parent.appendChild(doc.createTextNode(tok.text));
+    }
+  }
+}
+
+function _appendCopilotInlineMarkdown(parent, text, { onRefClick = null, doc } = {}) {
+  const src = String(text ?? "");
+  if (!src) return;
+  const inlineRe = /`([^`\n]+)`|\*\*([^*\n]+)\*\*/g;
+  let lastIdx = 0;
+  let match;
+  while ((match = inlineRe.exec(src)) !== null) {
+    if (match.index > lastIdx) {
+      _appendStickerMentionNodes(
+        parent,
+        src.slice(lastIdx, match.index),
+        onRefClick,
+        doc
+      );
+    }
+    if (match[1] !== undefined) {
+      const codeEl = doc.createElement("code");
+      codeEl.className = "sticker-md-code";
+      codeEl.textContent = match[1];
+      parent.appendChild(codeEl);
+    } else if (match[2] !== undefined) {
+      const strongEl = doc.createElement("strong");
+      strongEl.className = "sticker-md-strong";
+      _appendStickerMentionNodes(strongEl, match[2], onRefClick, doc);
+      parent.appendChild(strongEl);
+    }
+    lastIdx = inlineRe.lastIndex;
+  }
+  if (lastIdx < src.length) {
+    _appendStickerMentionNodes(parent, src.slice(lastIdx), onRefClick, doc);
+  }
+}
+
+export function renderCopilotMarkdownContent(
+  text,
+  container,
+  { onRefClick = null, doc = null } = {}
+) {
+  if (!container) return;
+  const targetDoc =
+    doc || container.ownerDocument || (typeof document !== "undefined" ? document : null);
+  if (!targetDoc) return;
+  container.textContent = "";
+  const normalized = String(text ?? "").replace(/\r\n?/g, "\n");
+  if (!normalized) return;
+
+  const lines = normalized.split("\n");
+  let activeList = null; // { tag: "ul" | "ol", el: HTMLElement }
+  let paragraphLines = [];
+
+  const flushParagraph = () => {
+    if (paragraphLines.length === 0) return;
+    const p = targetDoc.createElement("p");
+    p.className = "sticker-md-p";
+    paragraphLines.forEach((line, idx) => {
+      if (idx > 0) p.appendChild(targetDoc.createElement("br"));
+      _appendCopilotInlineMarkdown(p, line, { onRefClick, doc: targetDoc });
+    });
+    container.appendChild(p);
+    paragraphLines = [];
+  };
+
+  const flushList = () => {
+    if (!activeList) return;
+    container.appendChild(activeList.el);
+    activeList = null;
+  };
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) {
+      flushParagraph();
+      flushList();
+      continue;
+    }
+
+    const headingMatch = /^(#{1,3})\s+(.+)$/.exec(trimmed);
+    if (headingMatch) {
+      flushParagraph();
+      flushList();
+      const level = headingMatch[1].length;
+      const hEl = targetDoc.createElement(level >= 3 ? "h5" : "h4");
+      hEl.className = level >= 3 ? "sticker-md-h3" : "sticker-md-h2";
+      _appendCopilotInlineMarkdown(hEl, headingMatch[2], {
+        onRefClick,
+        doc: targetDoc,
+      });
+      container.appendChild(hEl);
+      continue;
+    }
+
+    const ulMatch = /^\s*[-*•]\s+(.+)$/.exec(rawLine);
+    if (ulMatch) {
+      flushParagraph();
+      if (!activeList || activeList.tag !== "ul") {
+        flushList();
+        const ul = targetDoc.createElement("ul");
+        ul.className = "sticker-md-list";
+        activeList = { tag: "ul", el: ul };
+      }
+      const li = targetDoc.createElement("li");
+      _appendCopilotInlineMarkdown(li, ulMatch[1], {
+        onRefClick,
+        doc: targetDoc,
+      });
+      activeList.el.appendChild(li);
+      continue;
+    }
+
+    const olMatch = /^\s*\d+[.)]\s+(.+)$/.exec(rawLine);
+    if (olMatch) {
+      flushParagraph();
+      if (!activeList || activeList.tag !== "ol") {
+        flushList();
+        const ol = targetDoc.createElement("ol");
+        ol.className = "sticker-md-list";
+        activeList = { tag: "ol", el: ol };
+      }
+      const li = targetDoc.createElement("li");
+      _appendCopilotInlineMarkdown(li, olMatch[1], {
+        onRefClick,
+        doc: targetDoc,
+      });
+      activeList.el.appendChild(li);
+      continue;
+    }
+
+    flushList();
+    paragraphLines.push(rawLine);
+  }
+
+  flushParagraph();
+  flushList();
+}
+
 export function renderStickerTextWithMentionsDom(container, text, onMentionClick) {
   if (!container) return;
   container.textContent = "";
@@ -23217,23 +23528,7 @@ export function renderStickerTextWithMentionsDom(container, text, onMentionClick
     if (lineIdx > 0) {
       container.appendChild(document.createElement("br"));
     }
-    const tokens = splitStickerMentionTokens(line);
-    for (const tok of tokens) {
-      if (tok.type === "sticker_ref") {
-        const btn = document.createElement("button");
-        btn.type = "button";
-        btn.className = "sticker-ref-link mono";
-        btn.dataset.stickerId = String(tok.id);
-        btn.textContent = `#${tok.id}`;
-        btn.title = `定位表情包 #${tok.id}`;
-        if (typeof onMentionClick === "function") {
-          btn.addEventListener("click", () => onMentionClick(tok.id));
-        }
-        container.appendChild(btn);
-      } else {
-        container.appendChild(document.createTextNode(tok.text));
-      }
-    }
+    _appendStickerMentionNodes(container, line, onMentionClick, document);
   });
 }
 
@@ -24034,7 +24329,9 @@ function _buildCopilotMessageEl(msg) {
   const bubble = document.createElement("div");
   bubble.className = `sticker-copilot-bubble${msg.is_error ? " is-error" : ""}`;
   if (role === "assistant") {
-    renderStickerTextWithMentionsDom(bubble, msg.content || "", focusStickerCardById);
+    renderCopilotMarkdownContent(msg.content || "", bubble, {
+      onRefClick: focusStickerCardById,
+    });
   } else {
     bubble.textContent = msg.content || "";
   }
