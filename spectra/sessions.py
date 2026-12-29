@@ -776,6 +776,11 @@ def format_director_dynamic_reminder(
         )
     if budget_lines:
         sections.append("\n".join(budget_lines))
+    if sections:
+        sections.append(
+            "只接目标消息当前表达的意思。除非有明确引用、追问或语义延续，"
+            "不要把早先无关的话题拼进回复。"
+        )
     return (
         "<system-reminder>\n" + "\n\n".join(sections) + "\n</system-reminder>"
         if sections

@@ -3733,6 +3733,7 @@ class SpectraBot:
         continuity_probability: float | None = None
         continuity_debug: dict[str, Any] | None = None
         matched_jargon_list: list[dict[str, str]] = []
+        speaker_kb_res: KBRecallResult | None = None
         reply_ref_hits: list[ReplyRefHit] = []
         newcomer_profiles_injected: list[dict[str, str]] = []
         llm_input_messages: list[dict[str, Any]] = []
@@ -3877,36 +3878,9 @@ class SpectraBot:
                         target_platform_msg_id or t_msg.message_id,
                     )
                     return False
-            elif decision.group_id is not None:
-                fallback_target = decision.messages[-1]
-                if await self._is_message_recalled(
-                    group_id=decision.group_id,
-                    db_id=fallback_target.db_id,
-                    platform_message_id=(
-                        target_platform_msg_id
-                        or str(fallback_target.message_id or "").strip()
-                    ),
-                ):
-                    skip_reason = "cancelled_recalled"
-                    logger.info(
-                        "Pre-speaker recall guard cancelled reply "
-                        "(session=%s, group=%s, db_id=%s, platform_id=%s).",
-                        decision.session_key,
-                        decision.group_id,
-                        fallback_target.db_id,
-                        target_platform_msg_id or fallback_target.message_id,
-                    )
-                    return False
 
             if is_director:
-                if trec is not None and trec.topic_id is not None:
-                    dir_target_topic_id = trec.topic_id
-                else:
-                    for m in reversed(decision.messages):
-                        mrec = await self._message_store.get_message(m.db_id)
-                        if mrec is not None and mrec.topic_id is not None:
-                            dir_target_topic_id = mrec.topic_id
-                            break
+                dir_target_topic_id = trec.topic_id if trec is not None else None
                 pending_idle_reason = (
                     self._pending_group_idle_reset.pop(decision.group_id, None)
                     if decision.group_id is not None
@@ -4126,7 +4100,6 @@ class SpectraBot:
                 turn_tools = _merge_tools(turn_tools, (sig_tool,))
             dir_jargon_text = ""
             dir_newcomer_text = ""
-            speaker_kb_res: KBRecallResult | None = None
             if (
                 decision.group_id is not None
                 and self._kb is not None

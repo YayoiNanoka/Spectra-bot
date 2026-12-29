@@ -32,7 +32,7 @@ from spectra.sessions import (
     format_content_with_duplicate_image_tags,
 )
 from spectra.topics import TopicStore
-from spectra.trace import TraceLogger
+from spectra.trace import TraceLogger, TracePayloadStore
 from spectra.vision import ImageCaptioner, ImageCaptionResult
 
 
@@ -672,6 +672,8 @@ async def test_bot_group_recall_purges_queues_and_cancels_inflight_reply(
         topic_store = TopicStore(db)
         await topic_store.init()
         trace_logger = TraceLogger(cfg.trace)
+        trace_payload_store = TracePayloadStore(db)
+        await trace_payload_store.init()
 
         fake_adapter = _FakeAdapter()
         bot_ref: list[SpectraBot] = []
@@ -723,6 +725,7 @@ async def test_bot_group_recall_purges_queues_and_cancels_inflight_reply(
         bot._session_store = session_store
         bot._persona_store = persona_store
         bot._trace_logger = trace_logger
+        bot._trace_payload_store = trace_payload_store
         bot_ref.append(bot)
 
         # 1. Queue purge + held_batch purge
@@ -820,9 +823,28 @@ async def test_bot_group_recall_purges_queues_and_cancels_inflight_reply(
         assert last_trace["reason"] == "cancelled_recalled"
 
         # 3. Pre-speaker guard skips LLM completely when already recalled
+        # and persists cancelled_recalled trace payload without UnboundLocalError.
         sent_again = await bot._handle_trigger_locked(decision, director_ctx=dir_ctx)
         assert sent_again is False
         assert fake_llm.calls == 1  # Speaker LLM was NOT called a second time!
+
+        raw_trace_after = await asyncio.to_thread(
+            Path(cfg.trace.path).read_text, encoding="utf-8"
+        )
+        trace_lines_after = raw_trace_after.strip().splitlines()
+        assert len(trace_lines_after) == len(trace_lines) + 1
+        pre_guard_trace = json.loads(trace_lines_after[-1])
+        assert pre_guard_trace["skip_reason"] == "cancelled_recalled"
+        assert pre_guard_trace["reason"] == "cancelled_recalled"
+        assert pre_guard_trace["has_payload"] is True
+        saved_payload = await trace_payload_store.get_payload(
+            pre_guard_trace["trace_id"]
+        )
+        assert saved_payload is not None
+        assert saved_payload["summary"]["skip_reason"] == "cancelled_recalled"
+        assert saved_payload["summary"]["reason"] == "cancelled_recalled"
+        assert "kb_layer_hits" not in saved_payload["payload"]["context"]
+        assert "kb_vector_shadow_trace" not in saved_payload["payload"]["context"]
 
         # 4. 180s TTL pruning works cleanly
         now_box[0] += 181.0

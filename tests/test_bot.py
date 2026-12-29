@@ -395,7 +395,9 @@ async def test_bot_fullstack_e2e_group_mention_tool_loop_and_trace(
                     "这句在接 #1 小明 (10:30) 的话。\n\n"
                     "保持你当前人设的自然口吻，通常 1 条气泡为主，"
                     "轻斗嘴或连击时最多 3 条，"
-                    "长度服从表达；说完就停，不提问、不以问句收尾。\n"
+                    "长度服从表达；说完就停，不提问、不以问句收尾。\n\n"
+                    "只接目标消息当前表达的意思。除非有明确引用、追问或语义延续，"
+                    "不要把早先无关的话题拼进回复。\n"
                     "</system-reminder>"
                 ),
             }
@@ -991,7 +993,9 @@ async def test_bot_fallback_user_turn_when_db_rows_missing(tmp_path: Path) -> No
                 "这句在接 #1 小明 (10:30) 的话。\n\n"
                 "保持你当前人设的自然口吻，通常 1 条气泡为主，"
                 "轻斗嘴或连击时最多 3 条，长度服从表达；"
-                "说完就停，不提问、不以问句收尾。\n"
+                "说完就停，不提问、不以问句收尾。\n\n"
+                "只接目标消息当前表达的意思。除非有明确引用、追问或语义延续，"
+                "不要把早先无关的话题拼进回复。\n"
                 "</system-reminder>"
             )
             send_calls = [c for c in rpc_calls if c[0] == "send_group_msg"]
