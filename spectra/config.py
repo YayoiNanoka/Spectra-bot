@@ -523,7 +523,8 @@ DEFAULT_DIARY_SUPERVISOR_SUMMARY_PROMPT = (
     '"tier": "normal|important|heart", '
     '"public_diary": "150~400字可公开分享的第一人称今日日记（严禁含私聊隐私）", '
     '"private_diary": "150~450字只给主人和自己看的完整私密心事日记", '
-    '"owner_brief": "60~160字早上8:30自然发给主人的昨日小汇报（口吻亲切自然）"}\n'
+    '"owner_brief": "60~160字早上8:30自然发给主人的昨日小汇报'
+    '（口吻亲切自然，自然称呼主人或用「你」，不用网名开场）"}\n'
     "其中 tier 规则：日常平淡选 normal，有明显开心/难忘事件选 important，"
     "有深刻情感触动或重要约定选 heart。"
 )

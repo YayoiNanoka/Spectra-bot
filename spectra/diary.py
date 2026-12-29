@@ -904,16 +904,17 @@ class DiaryManager:
         )
         sections: list[str] = [f"日期：{diary_date}"]
         if resolved_owner.is_configured:
-            owner_name = resolved_owner.effective_name
             owner_anchor = format_owner_identity_anchor(
                 resolved_owner,
                 guidance=(
                     "`public_diary` 面向公开展示，严禁出现“主人”称呼"
                     "或任何暴露/暗示主人身份的表述，"
                     "提到时只像普通群友一样自然用群昵称；\n"
-                    f"`private_diary` 与 `owner_brief` 是直接写给主人本人看的，"
-                    f"提到主人在群里的事必须用第二人称「你」或「{owner_name}」，"
-                    "绝不能说「他/她」或叫主人去围观自己的事！"
+                    "private_diary 与 owner_brief 是直接写给主人本人看的。"
+                    "自然称呼「主人」，或用第二人称「你」；"
+                    "早安问候不要直接使用网名、群昵称或别名。"
+                    "提到主人自己的经历时，绝不能说「他/她」，"
+                    "也不要叫主人去围观自己的事。"
                 ),
             )
             if owner_anchor:
@@ -979,14 +980,35 @@ class DiaryManager:
             priv = _clean_str(parsed_map.get("private_diary"), pub)
         raw_tier = _clean_str(parsed_map.get("tier"), "normal").lower()
         tier: DiaryTier = raw_tier if raw_tier in _VALID_TIERS else "normal"  # type: ignore[assignment]
+        title = _clean_str(parsed_map.get("title"), f"{diary_date} 日记")
+        mood = _clean_str(parsed_map.get("mood"), session_notes[0].mood or "平静")
+        owner_brief = _clean_str(parsed_map.get("owner_brief"))
+
+        guarded_fields: list[str] = []
+        if "主人" in pub:
+            pub = ""
+            guarded_fields.append("public_diary")
+        if "主人" in title:
+            title = f"{diary_date} 日记"
+            guarded_fields.append("title")
+        if "主人" in mood:
+            mood = "平静"
+            guarded_fields.append("mood")
+        if guarded_fields:
+            logger.warning(
+                "Suppressed literal owner address in public diary fields for %s: %s",
+                diary_date,
+                ", ".join(guarded_fields),
+            )
+
         return await self._store.upsert_daily_diary(
             diary_date=diary_date,
-            title=_clean_str(parsed_map.get("title"), f"{diary_date} 日记"),
-            mood=_clean_str(parsed_map.get("mood"), session_notes[0].mood or "平静"),
+            title=title,
+            mood=mood,
             tier=tier,
             public_diary=pub,
             private_diary=priv,
-            owner_brief=_clean_str(parsed_map.get("owner_brief")),
+            owner_brief=owner_brief,
             session_count=len(session_notes),
         )
 

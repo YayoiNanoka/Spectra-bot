@@ -625,8 +625,10 @@ async def test_diary_public_diary_prompt_forbids_exposing_owner_identity(
         assert "`public_diary` 面向公开展示，严禁出现“主人”称呼" in prompt_text
         assert "暴露/暗示主人身份" in prompt_text
         assert "只像普通群友一样自然用群昵称" in prompt_text
-        assert "`private_diary` 与 `owner_brief`" in prompt_text
-        assert "「你」或「机密测试主」" in prompt_text
+        assert "private_diary 与 owner_brief" in prompt_text
+        assert "自然称呼「主人」，或用第二人称「你」" in prompt_text
+        assert "早安问候不要直接使用网名、群昵称或别名" in prompt_text
+        assert "「你」或「机密测试主」" not in prompt_text
     finally:
         await db.close()
 
