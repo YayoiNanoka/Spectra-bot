@@ -711,10 +711,11 @@ async def test_prompts_diary_stickers_and_config_example_sync(tmp_path: Path) ->
         assert imp.startswith("【我这几天的日记印象】\n")
         assert imp.endswith("（以上是我近几天的大致印象，想细看某天调用 read_diary。）")
 
-    # 6. Sticker dual-bottleneck fixes & strict none criteria (PR #117)
+    # 6. Sticker dual-bottleneck fixes & calibrated none criteria (PR #117 / #137)
     assert "通用可见的表情或动作画面词" in DEFAULT_STICKER_USAGE_PROMPT
     assert "尾巴打卷" in DEFAULT_STICKER_USAGE_PROMPT
-    assert "宁可不发，也不勉强凑数" in DEFAULT_STICKER_JEV_NONE_CRITERIA
+    assert "明显情绪冲突" in DEFAULT_STICKER_JEV_NONE_CRITERIA
+    assert "本身均不是拒绝理由" in DEFAULT_STICKER_JEV_NONE_CRITERIA
 
     # 7. Zero forbidden words across updated prompts
     forbidden = re.compile(

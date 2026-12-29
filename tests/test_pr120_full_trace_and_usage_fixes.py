@@ -243,7 +243,7 @@ def test_sticker_recall_top_k_default_24_and_hot_reload() -> None:
 async def test_sticker_wide_recall_respects_configured_recall_top_k(
     tmp_path: Path,
 ) -> None:
-    """When pool > 48, wide recall uses configured recall_top_k (e.g. 24 or 10)."""
+    """When pool > 64, wide recall uses configured recall_top_k (e.g. 24 or 10)."""
 
     class _FakeEmbedder:
         def __init__(self) -> None:
@@ -284,7 +284,7 @@ async def test_sticker_wide_recall_respects_configured_recall_top_k(
     async with Database(tmp_path / "bot.db") as db:
         store = StickerStore(db, cfg, embedding_client=_FakeEmbedder())  # type: ignore[arg-type]
         await store.init()
-        for i in range(52):
+        for i in range(68):
             rec, st = await store.add_sticker_bytes(
                 _make_png(i + 1),
                 description=f"测试表情{i}",

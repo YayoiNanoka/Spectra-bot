@@ -200,14 +200,14 @@ async def test_adaptive_jev_full_pool_vs_wide_recall_and_hard_cooldown(
         cooldown_seconds=600,
         jev_select_enabled=True,
     )
-    assert STICKER_FULL_JEV_THRESHOLD == 48
+    assert STICKER_FULL_JEV_THRESHOLD == 64
     assert StickerConfig().recall_top_k == 24
 
     async with Database(tmp_path / "bot.db") as db:
         store = StickerStore(db, cfg, embedding_client=embedder)  # type: ignore[arg-type]
         await store.init()
 
-        # Insert 10 stickers (<= 48): full-pool direct Jev, zero query embeddings.
+        # Insert 10 stickers (<= 64): full-pool direct Jev, zero query embeddings.
         added_ids: list[int] = []
         for i in range(10):
             rec, st = await store.add_sticker_bytes(
@@ -243,8 +243,8 @@ async def test_adaptive_jev_full_pool_vs_wide_recall_and_hard_cooldown(
         assert len(jev.calls[0]["candidates"]) == 9
         assert debug_small[0]["mode"] == "full_jev"
 
-        # Now add 45 more stickers (total 55 > 48): triggers wide recall Top-16.
-        for i in range(10, 55):
+        # Add 60 more stickers (total 70, 69 available > 64): triggers recall Top-16.
+        for i in range(10, 70):
             rec, st = await store.add_sticker_bytes(
                 _make_png(i + 1),
                 description=f"动作描述{i} 开心",
@@ -440,8 +440,11 @@ def test_parse_sticker_choice_edge_cases_and_prompts() -> None:
     assert "25~40" in DEFAULT_STICKER_TAGGING_PROMPT
     assert "2~5" in DEFAULT_STICKER_TAGGING_PROMPT
     assert "严禁使用英文标签" in DEFAULT_STICKER_TAGGING_PROMPT
-    assert "宁可不发，也不勉强凑数" in DEFAULT_STICKER_JEV_SELECT_INSTRUCTIONS
-    assert "宁可不发，也不勉强凑数" in DEFAULT_STICKER_JEV_NONE_CRITERIA
+    assert (
+        "反应型表情只要能自然表达当下态度即可"
+        in DEFAULT_STICKER_JEV_SELECT_INSTRUCTIONS
+    )
+    assert "本身均不是拒绝理由" in DEFAULT_STICKER_JEV_NONE_CRITERIA
 
 
 @pytest.mark.asyncio

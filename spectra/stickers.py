@@ -155,7 +155,7 @@ _CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]{2,}")
 _JSON_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
 _DEFAULT_REEMBED_BATCH_SIZE = 10
 _DEFAULT_REEMBED_CONCURRENCY = 2
-STICKER_FULL_JEV_THRESHOLD = 48
+STICKER_FULL_JEV_THRESHOLD = 64
 STICKER_EMBEDDING_VERSION = "sticker-v2"
 _PENDING_LEASE_PREFIX = "__pending__:"
 _DEFAULT_EMBED_LEASE_TTL_SEC = 180
@@ -3081,7 +3081,7 @@ class StickerStore:
 
         - Hard-excludes stickers still within ``cooldown_seconds``.
         - When ``jev_select_enabled=True`` and ``jev_client is not None``:
-          - If available pool size ``<= STICKER_FULL_JEV_THRESHOLD`` (48),
+          - If available pool size ``<= STICKER_FULL_JEV_THRESHOLD`` (64),
             skips vector search and sends the entire available pool directly to
             a single Jev Choice call.
           - Otherwise runs wide recall (``top_k=recall_top_k``, default 24) and
