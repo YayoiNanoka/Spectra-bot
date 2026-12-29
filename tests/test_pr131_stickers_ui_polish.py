@@ -34,10 +34,14 @@ def test_pr131_css_layout_and_theme_contracts() -> None:
     assert "width: 100%;" in stickers_view_block
 
     workspace_block = _css_block(css_text, ".sticker-workspace")
-    m_col = re.search(r"minmax\(0,\s*1fr\)\s+(\d+)px", workspace_block)
-    assert m_col is not None, workspace_block
-    copilot_w = int(m_col.group(1))
+    m_var = re.search(r"--sticker-copilot-w:\s*(\d+)px;", workspace_block)
+    assert m_var is not None, workspace_block
+    copilot_w = int(m_var.group(1))
     assert 380 <= copilot_w <= 400, f"Expected copilot width 380..400, got {copilot_w}"
+    assert (
+        "grid-template-columns: minmax(0, 1fr) 16px var(--sticker-copilot-w);"
+        in workspace_block
+    )
 
     # 2. Subtabs fit-content instead of stretching full width
     subtabs_block = _css_block(css_text, ".sticker-subtabs")

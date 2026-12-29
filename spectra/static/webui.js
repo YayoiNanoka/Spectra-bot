@@ -23636,12 +23636,294 @@ export function renderStickerTextWithMentionsDom(container, text, onMentionClick
   });
 }
 
+export const STICKER_COPILOT_W_KEY = "spectra_sticker_copilot_w";
+export const STICKER_COPILOT_W_DEFAULT = 388;
+export const STICKER_COPILOT_W_MIN = 320;
+export const STICKER_COPILOT_W_MAX = 780;
+export const STICKER_LIBRARY_MIN_W = 320;
+export const STICKER_RESIZER_W = 16;
+export const STICKER_COPILOT_RESIZE_STEP = 24;
+export const STICKER_COPILOT_OVERLAY_BREAKPOINT = 1100;
+
+export function computeStickerCopilotMaxWidth(workspaceWidth) {
+  const wsW = Number(workspaceWidth);
+  if (!Number.isFinite(wsW) || wsW <= 0) {
+    return STICKER_COPILOT_W_MAX;
+  }
+  const maxByWorkspace = wsW - STICKER_LIBRARY_MIN_W - STICKER_RESIZER_W;
+  return Math.round(
+    Math.min(STICKER_COPILOT_W_MAX, Math.max(240, maxByWorkspace))
+  );
+}
+
+export function clampStickerCopilotWidth(desiredPx, workspaceWidth) {
+  const rawDesired = Number(desiredPx);
+  const desired = Number.isFinite(rawDesired)
+    ? rawDesired
+    : STICKER_COPILOT_W_DEFAULT;
+  const wsW = Number(workspaceWidth);
+  if (!Number.isFinite(wsW) || wsW <= 0) {
+    return Math.round(
+      Math.max(STICKER_COPILOT_W_MIN, Math.min(STICKER_COPILOT_W_MAX, desired))
+    );
+  }
+  const maxByWorkspace = wsW - STICKER_LIBRARY_MIN_W - STICKER_RESIZER_W;
+  const maxW = Math.min(STICKER_COPILOT_W_MAX, maxByWorkspace);
+  if (maxW < STICKER_COPILOT_W_MIN) {
+    return Math.round(Math.max(240, maxW));
+  }
+  return Math.round(
+    Math.max(STICKER_COPILOT_W_MIN, Math.min(maxW, desired))
+  );
+}
+
+export function createStickerCopilotResizerController({
+  workspace,
+  panel = null,
+  resizer,
+  storage = typeof localStorage !== "undefined" ? localStorage : null,
+  win = typeof window !== "undefined" ? window : null,
+  doc = typeof document !== "undefined" ? document : null,
+  ResizeObserverCtor =
+    typeof ResizeObserver !== "undefined" ? ResizeObserver : null,
+} = {}) {
+  let preferredW = STICKER_COPILOT_W_DEFAULT;
+  try {
+    const raw = storage?.getItem(STICKER_COPILOT_W_KEY);
+    const parsed = Number.parseInt(raw || "", 10);
+    if (Number.isFinite(parsed)) {
+      preferredW = clampStickerCopilotWidth(parsed, 0);
+    }
+  } catch {
+    // ignore storage errors
+  }
+
+  const getWorkspaceWidth = () => {
+    const w = workspace ? Number(workspace.clientWidth) : 0;
+    return Number.isFinite(w) && w > 0 ? w : 0;
+  };
+
+  const isOverlayViewport = () => {
+    const innerW = win ? Number(win.innerWidth) : 0;
+    return (
+      Number.isFinite(innerW) &&
+      innerW > 0 &&
+      innerW <= STICKER_COPILOT_OVERLAY_BREAKPOINT
+    );
+  };
+
+  const readCurrentRenderedWidth = () => {
+    if (panel && typeof panel.getBoundingClientRect === "function") {
+      const rectW = Number(panel.getBoundingClientRect().width);
+      if (Number.isFinite(rectW) && rectW > 0) return Math.round(rectW);
+    }
+    if (workspace) {
+      const inlineRaw = workspace.style?.getPropertyValue?.("--sticker-copilot-w");
+      const computedRaw =
+        !inlineRaw && typeof getComputedStyle === "function"
+          ? getComputedStyle(workspace).getPropertyValue("--sticker-copilot-w")
+          : "";
+      const parsed = Number.parseFloat(inlineRaw || computedRaw || "");
+      if (Number.isFinite(parsed) && parsed > 0) return Math.round(parsed);
+    }
+    return preferredW;
+  };
+
+  const applyWidth = (
+    desiredPx,
+    { persist = false, updatePreferred = false } = {}
+  ) => {
+    const wsW = getWorkspaceWidth();
+    const effectiveW = clampStickerCopilotWidth(desiredPx, wsW);
+    const maxW = computeStickerCopilotMaxWidth(wsW);
+    if (workspace && workspace.style) {
+      workspace.style.setProperty("--sticker-copilot-w", `${effectiveW}px`);
+    }
+    if (resizer) {
+      resizer.setAttribute("aria-valuenow", String(effectiveW));
+      resizer.setAttribute("aria-valuemax", String(maxW));
+    }
+    if (updatePreferred) {
+      preferredW = effectiveW;
+    }
+    if (persist) {
+      try {
+        storage?.setItem(STICKER_COPILOT_W_KEY, String(effectiveW));
+      } catch {
+        // ignore storage errors
+      }
+    }
+    return effectiveW;
+  };
+
+  let activeDragCleanup = null;
+  const abortActiveDrag = () => {
+    if (typeof activeDragCleanup === "function") {
+      const cleanup = activeDragCleanup;
+      activeDragCleanup = null;
+      cleanup();
+    }
+  };
+
+  const resetToDefault = () => {
+    abortActiveDrag();
+    preferredW = STICKER_COPILOT_W_DEFAULT;
+    try {
+      storage?.removeItem(STICKER_COPILOT_W_KEY);
+    } catch {
+      // ignore storage errors
+    }
+    return applyWidth(STICKER_COPILOT_W_DEFAULT, {
+      persist: false,
+      updatePreferred: false,
+    });
+  };
+
+  let lastObservedWidth = getWorkspaceWidth();
+  const reclamp = () => {
+    if (isOverlayViewport()) {
+      abortActiveDrag();
+      return null;
+    }
+    const wsW = getWorkspaceWidth();
+    if (wsW <= 0) return null;
+    lastObservedWidth = wsW;
+    return applyWidth(preferredW, { persist: false, updatePreferred: false });
+  };
+
+  // Apply initial width from saved preference (without overwriting storage).
+  applyWidth(preferredW, { persist: false, updatePreferred: false });
+
+  const onDblClick = () => {
+    resetToDefault();
+  };
+
+  const onKeyDown = (ev) => {
+    if (isOverlayViewport()) return;
+    if (ev.key === "ArrowLeft") {
+      ev.preventDefault();
+      const baseW = readCurrentRenderedWidth();
+      applyWidth(baseW + STICKER_COPILOT_RESIZE_STEP, {
+        persist: true,
+        updatePreferred: true,
+      });
+    } else if (ev.key === "ArrowRight") {
+      ev.preventDefault();
+      const baseW = readCurrentRenderedWidth();
+      applyWidth(baseW - STICKER_COPILOT_RESIZE_STEP, {
+        persist: true,
+        updatePreferred: true,
+      });
+    } else if (ev.key === "Home") {
+      ev.preventDefault();
+      resetToDefault();
+    }
+  };
+
+  const onPointerDown = (ev) => {
+    if (ev.button !== 0 || isOverlayViewport()) return;
+    abortActiveDrag();
+    ev.preventDefault();
+    const startX = ev.clientX;
+    const startW = readCurrentRenderedWidth();
+    let latestW = startW;
+    let moved = false;
+    let finished = false;
+    resizer.classList.add("is-dragging");
+    if (doc?.body?.classList) {
+      doc.body.classList.add("is-chat-resizing");
+    }
+    if (typeof resizer.setPointerCapture === "function") {
+      try {
+        resizer.setPointerCapture(ev.pointerId);
+      } catch {
+        // ignore invalid synthetic pointerId
+      }
+    }
+    const onMove = (moveEv) => {
+      if (isOverlayViewport()) {
+        abortActiveDrag();
+        return;
+      }
+      const dx = moveEv.clientX - startX;
+      if (Math.abs(dx) > 0) moved = true;
+      latestW = applyWidth(startW - dx, {
+        persist: false,
+        updatePreferred: false,
+      });
+    };
+    const finish = (shouldPersist) => {
+      if (finished) return;
+      finished = true;
+      activeDragCleanup = null;
+      resizer.classList.remove("is-dragging");
+      if (doc?.body?.classList) {
+        doc.body.classList.remove("is-chat-resizing");
+      }
+      resizer.removeEventListener("pointermove", onMove);
+      resizer.removeEventListener("pointerup", onUp);
+      resizer.removeEventListener("pointercancel", onCancel);
+      resizer.removeEventListener("lostpointercapture", onCancel);
+      if (shouldPersist && moved) {
+        applyWidth(latestW, { persist: true, updatePreferred: true });
+      }
+    };
+    const onUp = () => finish(true);
+    const onCancel = () => finish(false);
+    activeDragCleanup = () => finish(false);
+    resizer.addEventListener("pointermove", onMove);
+    resizer.addEventListener("pointerup", onUp);
+    resizer.addEventListener("pointercancel", onCancel);
+    resizer.addEventListener("lostpointercapture", onCancel);
+  };
+
+  if (resizer) {
+    resizer.addEventListener("dblclick", onDblClick);
+    resizer.addEventListener("keydown", onKeyDown);
+    resizer.addEventListener("pointerdown", onPointerDown);
+  }
+
+  let resizeObserver = null;
+  if (workspace && typeof ResizeObserverCtor === "function") {
+    resizeObserver = new ResizeObserverCtor(() => {
+      if (isOverlayViewport()) {
+        abortActiveDrag();
+        return;
+      }
+      const nextW = getWorkspaceWidth();
+      if (nextW <= 0 || nextW === lastObservedWidth) return;
+      lastObservedWidth = nextW;
+      applyWidth(preferredW, { persist: false, updatePreferred: false });
+    });
+    resizeObserver.observe(workspace);
+  }
+
+  return {
+    getPreferredWidth: () => preferredW,
+    reclamp,
+    abortActiveDrag,
+    resetToDefault,
+    destroy: () => {
+      abortActiveDrag();
+      if (resizeObserver && typeof resizeObserver.disconnect === "function") {
+        resizeObserver.disconnect();
+      }
+      if (resizer) {
+        resizer.removeEventListener("dblclick", onDblClick);
+        resizer.removeEventListener("keydown", onKeyDown);
+        resizer.removeEventListener("pointerdown", onPointerDown);
+      }
+    },
+  };
+}
+
 const stickerCopilotState = {
   open: true,
   loaded: false,
   loading: false,
   readOnly: false,
   eventsBound: false,
+  resizerController: null,
   sessions: [],
   activeSessionId: "",
   activeSession: null,
@@ -23665,6 +23947,7 @@ function _getCopilotEls() {
   if (typeof document === "undefined") return {};
   return {
     workspace: document.getElementById("sticker-workspace"),
+    resizer: document.getElementById("sticker-copilot-resizer"),
     panel: document.getElementById("sticker-copilot-panel"),
     toggleBtn: document.getElementById("btn-sticker-copilot-toggle"),
     closeBtn: document.getElementById("sticker-copilot-close"),
@@ -23712,6 +23995,11 @@ function setStickerCopilotOpen(open) {
     ui.toggleBtn.setAttribute("aria-expanded", next ? "true" : "false");
     ui.toggleBtn.classList.toggle("btn-primary", next);
     ui.toggleBtn.classList.toggle("btn-secondary", !next);
+  }
+  if (!next) {
+    stickerCopilotState.resizerController?.abortActiveDrag();
+  } else {
+    stickerCopilotState.resizerController?.reclamp();
   }
   if (next && !stickerCopilotState.loaded) {
     void ensureStickerCopilotLoaded();
@@ -25468,6 +25756,14 @@ function bindStickerCopilotEvents() {
   if (stickerCopilotState.eventsBound) return;
   stickerCopilotState.eventsBound = true;
   const ui = _getCopilotEls();
+
+  if (!stickerCopilotState.resizerController && ui.workspace && ui.resizer) {
+    stickerCopilotState.resizerController = createStickerCopilotResizerController({
+      workspace: ui.workspace,
+      panel: ui.panel,
+      resizer: ui.resizer,
+    });
+  }
 
   if (ui.toggleBtn) {
     ui.toggleBtn.addEventListener("click", () => {

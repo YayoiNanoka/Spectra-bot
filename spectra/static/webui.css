@@ -7547,14 +7547,56 @@ body.is-chat-resizing {
 /* ---------- Sticker Copilot Agent (PR #125) ---------- */
 
 .sticker-workspace {
+  --sticker-copilot-w: 388px;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 388px;
-  gap: 16px;
+  grid-template-columns: minmax(0, 1fr) 16px var(--sticker-copilot-w);
+  column-gap: 0;
+  row-gap: 16px;
   align-items: start;
 }
 
 .sticker-workspace.is-copilot-collapsed {
   grid-template-columns: minmax(0, 1fr);
+}
+
+.sticker-workspace.is-copilot-collapsed .sticker-copilot-resizer {
+  display: none;
+}
+
+.sticker-copilot-resizer {
+  position: sticky;
+  top: 12px;
+  width: 16px;
+  height: calc(100vh - 104px);
+  min-height: 420px;
+  max-height: calc(100vh - 88px);
+  cursor: col-resize;
+  touch-action: none;
+  background: transparent;
+  z-index: 5;
+  outline: none;
+}
+
+.sticker-copilot-resizer::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 7px;
+  width: 2px;
+  border-radius: 2px;
+  background: transparent;
+  transition: background 0.14s ease, box-shadow 0.14s ease;
+}
+
+.sticker-copilot-resizer:hover::after,
+.sticker-copilot-resizer:focus-visible::after,
+.sticker-copilot-resizer.is-dragging::after {
+  background: var(--accent);
+}
+
+.sticker-copilot-resizer:focus-visible::after {
+  box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.25);
 }
 
 .sticker-library-pane {
@@ -8320,6 +8362,10 @@ body.is-chat-resizing {
 @media (max-width: 1100px) {
   .sticker-workspace {
     grid-template-columns: minmax(0, 1fr);
+  }
+
+  .sticker-copilot-resizer {
+    display: none !important;
   }
 
   .sticker-copilot-panel {
