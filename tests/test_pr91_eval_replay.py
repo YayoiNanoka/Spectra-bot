@@ -986,7 +986,7 @@ async def test_end_to_end_offline_replay_across_virtual_midnight(
     assert kpis["total_batches"] == 4
     # Batch 2 saw shadow in_unanswered_backoff=True; Batch 3 (@Bot by human) cleared it!
     assert fake_director.calls[1]["group_rhythm"]["in_unanswered_backoff"] is True
-    assert fake_director.calls[2]["group_rhythm"]["in_unanswered_backoff"] is False
+    assert "in_unanswered_backoff" not in fake_director.calls[2]["group_rhythm"]
     # Custom --persona-file actually took effect in Speaker system prompt
     assert any(
         "CUSTOM_EVAL_PERSONA_MARKER" in sp for sp in fake_llm.speaker_system_prompts

@@ -365,8 +365,9 @@ async def test_pk_inversion_director_speaker_and_jev_post_draft(
         js = stage3["just_sent_self_replies"][0]
         assert js["id"] == 105
         assert "唯独没有小鲸鱼" in js["content"]
-        assert js["created_at"] == ts0 + 36
-        assert "pending_messages" in js["note"]
+        assert "created_at" not in js
+        assert "group_seq" not in js
+        assert js["note"] == "晚于整批"
         # Unassigned consistency: 105 (topic_id IS NULL) is in unassigned_msg_ids
         # and NOT duplicated into unassigned_messages.
         assert 105 in stage3["unassigned_msg_ids"]
@@ -494,10 +495,9 @@ async def test_pk_inversion_batch_interleaved_just_sent_note_and_group_seq(
         )
         js = stage3["just_sent_self_replies"][0]
         assert js["id"] == 103
-        assert js["group_seq"] == 2
-        assert "穿插" in js["note"]
-        assert "id < 103" in js["note"]
-        assert "id > 103" in js["note"]
+        assert "group_seq" not in js
+        assert "created_at" not in js
+        assert js["note"] == "穿插于本批"
 
         # P2-1: get_group_assistant_messages_after returns newest `limit` in ASC order.
         await bot.message_store.append_message(

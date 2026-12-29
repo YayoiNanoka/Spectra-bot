@@ -857,7 +857,7 @@ async def test_e2e_poke_closed_loop_and_group_read_the_air(tmp_path: Path) -> No
 
     def _dir_handler(kw: dict[str, Any]) -> DirectorResult:
         last = kw["pending_messages"][-1]
-        if last["is_mentioned_bot"]:
+        if last.get("is_mentioned_bot"):
             return DirectorResult(
                 [],
                 DirectorDecision(

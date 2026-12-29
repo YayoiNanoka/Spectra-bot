@@ -124,9 +124,16 @@ def _parse_director_json_object(text: str) -> dict[str, Any] | None:
 _SCHEMA_BLOCK = (
     "【严格 JSON 输出格式】\n"
     "必须只输出一个合法 JSON 对象，严禁输出 Markdown 代码块、解释文字或任何额外内容。\n"
+    "输入约定：布尔字段缺省即 `false`；`reply_to` 为所引用消息的 `#id`。\n"
     "根对象包含 `message_updates`（数组）与 `decision`（对象）：\n"
-    '- `message_updates` 每项：{"msg_id":101,"topic_op":"assign|promote_new|none",'
-    '"topic_id":null,"summary_update":null,"title":null,"summary":null,"seed_msg_ids":[]}\n'
+    '- `message_updates` 采用稀疏输出：只输出 `topic_op` 为 `"assign"` 或 '
+    '`"promote_new"` 的条目，未列出的消息默认视为 `"none"`'
+    '（无任何话题变更时输出 `"message_updates":[]`）；'
+    "省略值为 `null` 或空数组 `[]` 的键。\n"
+    '  - `assign`：{"msg_id":101,"topic_op":"assign","topic_id":1}；'
+    "仅在话题出现实质新进展或明显转折时才附加 `summary_update`，否则省略该键。\n"
+    '  - `promote_new`：{"msg_id":101,"topic_op":"promote_new","title":"简短标题",'
+    '"summary":"一句话摘要","seed_msg_ids":[98,99,101]}。\n'
     "- `message_updates` 仅针对本批 `pending_messages` 输出；"
     '严禁对 `unassigned_msg_ids` 中的历史未归类消息输出 `topic_op="none"`'
     "（历史散消息仅在被 `promote_new` 纳入 `seed_msg_ids` 时引用）。\n"

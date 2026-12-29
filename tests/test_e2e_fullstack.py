@@ -967,7 +967,7 @@ async def test_fullstack_e2e_four_act_lifecycle(tmp_path: Path) -> None:
     def _dir_handler(kw: dict[str, Any]) -> DirectorResult:
         last = kw["pending_messages"][-1]
         text = str(last["content"])
-        if last["is_mentioned_bot"] or last.get("reply_to_message_id") == "90003":
+        if last.get("is_mentioned_bot") or last.get("reply_to") is not None:
             eff = (
                 "high"
                 if ("联网查下" in text or "最后决定去哪儿玩" in text)

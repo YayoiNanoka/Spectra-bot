@@ -253,6 +253,39 @@ def _is_msg_at_other_only(msg: InboundMessage) -> bool:
     return bool(msg.starts_with_at_other) and not bool(msg.is_mentioned_bot)
 
 
+def _slim_director_group_rhythm(rhythm: Mapping[str, Any]) -> dict[str, Any]:
+    """Return the slim Stage-3 ``group_rhythm`` dict for Director."""
+    out: dict[str, Any] = {
+        "hourly_remaining": int(rhythm.get("hourly_remaining", 0)),
+    }
+    sec_since = rhythm.get("sec_since_last_reply")
+    if sec_since is not None:
+        out["sec_since_last_reply"] = sec_since
+    if rhythm.get("in_unanswered_backoff"):
+        out["in_unanswered_backoff"] = True
+        backoff_rem = rhythm.get("backoff_remaining_sec")
+        if backoff_rem is not None:
+            out["backoff_remaining_sec"] = backoff_rem
+    return out
+
+
+def _build_director_active_topic(topic: Any, *, current_seq: int) -> dict[str, Any]:
+    """Return a slim Stage-3 ``active_topics`` item for Director."""
+    item: dict[str, Any] = {
+        "id": topic.id,
+        "title": topic.title,
+        "summary": topic.summary,
+        "participants": list(topic.participants)[-4:],
+    }
+    if topic.last_msg_seq is not None:
+        item["msgs_since_last"] = max(0, current_seq - topic.last_msg_seq)
+    if topic.bot_reply_count > 0:
+        item["self_participated"] = True
+    if topic.last_bot_seq is not None:
+        item["msgs_since_self_reply"] = max(0, current_seq - topic.last_bot_seq)
+    return item
+
+
 def _collect_active_other_members(
     history_rows: Sequence[MessageRecord],
     batch: Sequence[InboundMessage],
@@ -6767,21 +6800,8 @@ class SpectraBot:
         just_sent_self_replies = [
             {
                 "id": r.id,
-                "group_seq": r.group_seq,
                 "content": clean_assistant_text(r.content),
-                "created_at": r.created_at,
-                "note": (
-                    "你在处理上一批期间刚发出的回复（实际发出时间晚于整批 "
-                    "pending_messages）；若本批仍在聊同一件事/同一张图请勿重复发言，"
-                    "也勿误判本批是在回复你刚才这句。"
-                    if r.id > batch_max_id
-                    else (
-                        "你在处理上一批期间刚发出的回复（穿插在本批 pending_messages "
-                        f"之间，按 id 序：id < {r.id} 的消息早于你这句，"
-                        f"id > {r.id} 的消息晚于你这句且可能正在接你的话茬）；"
-                        f"勿对早于 #{r.id} 的内容重复发言。"
-                    )
-                ),
+                "note": "晚于整批" if r.id > batch_max_id else "穿插于本批",
             }
             for r in just_sent_rows
         ]
@@ -6801,12 +6821,15 @@ class SpectraBot:
             bot_aliases=self._config.napcat.bot_aliases,
         )
         replied_authors: dict[str, tuple[str, str]] = {}
+        platform_to_db_id: dict[str, int] = {}
         for r in history_rows:
             if r.platform_message_id:
                 replied_authors[r.platform_message_id] = (r.role, str(r.user_id or ""))
+                platform_to_db_id[r.platform_message_id] = r.id
         for m in batch:
             if m.message_id:
                 replied_authors[m.message_id] = ("user", str(m.user_id or ""))
+                platform_to_db_id[m.message_id] = m.db_id
         missing_reply_ids = {
             m.reply_to_message_id
             for m in batch
@@ -6826,6 +6849,7 @@ class SpectraBot:
                 user_id="",
             )
             if ref_id is not None:
+                platform_to_db_id[pid] = ref_id
                 ref_rec = await self._message_store.get_message(ref_id)
                 if ref_rec is not None:
                     replied_authors[pid] = (ref_rec.role, str(ref_rec.user_id or ""))
@@ -6929,16 +6953,21 @@ class SpectraBot:
             )
             pending_item: dict[str, Any] = {
                 "id": m.db_id,
-                "group_seq": gseq,
-                "user_id": m.user_id,
                 "sender_name": m.sender_name,
                 "content": pending_content,
-                "is_mentioned_bot": m.is_mentioned_bot,
-                "starts_with_at_other": bool(m.starts_with_at_other),
-                "mentions_bot_name": m_mentions_bot,
-                "mentioned_other_names": m_mentioned_others,
-                "reply_to_message_id": m.reply_to_message_id,
             }
+            if m.is_mentioned_bot:
+                pending_item["is_mentioned_bot"] = True
+            if m.starts_with_at_other:
+                pending_item["starts_with_at_other"] = True
+            if m_mentions_bot:
+                pending_item["mentions_bot_name"] = True
+            if m_mentioned_others:
+                pending_item["mentioned_other_names"] = m_mentioned_others
+            if m.reply_to_message_id:
+                reply_db_id = platform_to_db_id.get(m.reply_to_message_id)
+                if reply_db_id is not None:
+                    pending_item["reply_to"] = reply_db_id
             followup_info = msg_at_other_followups.get(m.db_id)
             if followup_info is not None:
                 pending_item["continues_at_other"] = followup_info.target_name
@@ -6976,48 +7005,36 @@ class SpectraBot:
 
         if stage_flags_out is not None:
             stage_flags_out["director"] = True
+        director_recalled_memories = [str(m)[:60] for m in recalled_memories[:2]]
+        director_group_rhythm = _slim_director_group_rhythm(
+            self._gate.get_group_rhythm(group_id, dry_run=self._is_dry_run(group_id))
+        )
         with model_call_scope(persona_id=persona.persona_id):
             dir_res = await self._director_client.evaluate(
                 persona_card=persona_card,
                 group_profile=group_profile,
                 history_messages=director_history_payload,
                 active_topics=[
-                    {
-                        "id": t.id,
-                        "title": t.title,
-                        "summary": t.summary,
-                        "participants": list(t.participants),
-                        "msg_count": t.msg_count,
-                        "last_msg_seq": t.last_msg_seq,
-                        "self_participated": t.bot_reply_count > 0,
-                        "msgs_since_self_reply": (
-                            max(0, current_seq - t.last_bot_seq)
-                            if t.last_bot_seq is not None
-                            else None
-                        ),
-                    }
+                    _build_director_active_topic(t, current_seq=current_seq)
                     for t in active_topics
                 ],
                 unassigned_msg_ids=unassigned_msg_ids,
                 unassigned_messages=[
                     {
                         "id": r.id,
-                        "group_seq": r.group_seq,
                         "sender_name": r.sender_name,
                         "content": r.content.replace(
                             VISION_PENDING_IMAGE_TAG, "[图片]"
-                        ).replace(VISION_PENDING_STICKER_TAG, "[表情包]")[:120],
+                        ).replace(VISION_PENDING_STICKER_TAG, "[表情包]")[:60],
                     }
                     for r in unassigned_older
                 ],
                 matched_jargon=matched_jargon,
-                recalled_memories=recalled_memories,
-                group_rhythm=self._gate.get_group_rhythm(
-                    group_id, dry_run=self._is_dry_run(group_id)
-                ),
+                recalled_memories=director_recalled_memories,
+                group_rhythm=director_group_rhythm,
                 pending_messages=pending_payload,
                 just_sent_self_replies=just_sent_self_replies,
-                active_other_members=active_other_members,
+                active_other_members=active_other_members[-8:],
                 active_other_bots=active_other_bots,
                 extra_context=extra_context,
                 session_key=f"spectra:director:{session_key}",

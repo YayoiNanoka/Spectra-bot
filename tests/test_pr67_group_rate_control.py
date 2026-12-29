@@ -459,8 +459,8 @@ async def test_two_layer_engagement_reset_and_director_rhythm_and_hot_reload(
         assert len(adapter.sent) == 0
         assert bot.gate.get_group_rate_snapshot("g1")["in_unanswered_backoff"] is True
         rhythm_sent = fake_dir.calls[-1]["group_rhythm"]
-        assert rhythm_sent["hourly_used"] == 2
-        assert rhythm_sent["hourly_limit"] == 10
+        assert "hourly_used" not in rhythm_sent
+        assert "hourly_limit" not in rhythm_sent
         assert rhythm_sent["hourly_remaining"] == 8
         assert rhythm_sent["in_unanswered_backoff"] is True
         assert rhythm_sent["backoff_remaining_sec"] > 0

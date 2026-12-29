@@ -452,7 +452,8 @@ async def test_mixed_batch_post_director_fallbacks_and_passthrough(
         )
         assert len(director.calls) == 1
         assert [
-            p["starts_with_at_other"] for p in director.calls[0]["pending_messages"]
+            p.get("starts_with_at_other", False)
+            for p in director.calls[0]["pending_messages"]
         ] == [True, False]
         assert len(llm.calls) == 0
         assert len(adapter.sent) == 0
