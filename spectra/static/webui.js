@@ -23736,10 +23736,10 @@ export function createStickerCopilotResizerController({
     const wsW = getWorkspaceWidth();
     const effectiveW = clampStickerCopilotWidth(desiredPx, wsW);
     const maxW = computeStickerCopilotMaxWidth(wsW);
-    if (workspace && workspace.style) {
+    if (workspace && typeof workspace.style?.setProperty === "function") {
       workspace.style.setProperty("--sticker-copilot-w", `${effectiveW}px`);
     }
-    if (resizer) {
+    if (resizer && typeof resizer.setAttribute === "function") {
       resizer.setAttribute("aria-valuenow", String(effectiveW));
       resizer.setAttribute("aria-valuemax", String(maxW));
     }
