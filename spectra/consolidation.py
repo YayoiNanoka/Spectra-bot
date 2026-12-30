@@ -39,7 +39,7 @@ from spectra.memory import (
     MemoryStore,
     MemoryVisibility,
 )
-from spectra.messages import MessageRecord, MessageStore
+from spectra.messages import MessageRecord, MessageStore, render_assistant_history
 from spectra.model_transport import model_call_scope
 from spectra.sessions import ClosedEpisode, SessionStore
 
@@ -517,7 +517,9 @@ class MemoryConsolidator:
                 "%Y-%m-%d %H:%M"
             )
             if rec.role == "assistant":
-                lines.append(f"[{ts_str}] {persona_name}(你): {rec.content}")
+                rendered = render_assistant_history(rec.content, rec.media)
+                if rendered:
+                    lines.append(f"[{ts_str}] {persona_name}(你): {rendered}")
             else:
                 is_owner = bool(
                     resolved_owner_qq and str(rec.user_id).strip() == resolved_owner_qq
@@ -808,7 +810,14 @@ class MemoryConsolidator:
 
         # 1. Identify human speakers in the provided records.
         non_empty_records = [
-            rec for rec in records if rec.content.strip() and not rec.recalled
+            rec
+            for rec in records
+            if not rec.recalled
+            and (
+                bool(render_assistant_history(rec.content, rec.media))
+                if rec.role == "assistant"
+                else bool(rec.content.strip())
+            )
         ]
         human_records = [rec for rec in non_empty_records if rec.role == "user"]
 

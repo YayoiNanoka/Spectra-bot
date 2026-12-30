@@ -1037,14 +1037,7 @@ class ReplayNapCatAdapter:
         db_id: int | None = None
 
         if persist:
-            persisted_content = (
-                cleaned
-                if cleaned
-                else " ".join(
-                    f"[动画表情: {s.description}]" if s.description else "[动画表情]"
-                    for s in sticker_list
-                )
-            )
+            persisted_content = cleaned
             persisted_uid = resolved_self if group_id is not None else str(user_id)
             outbound_media: list[dict[str, Any]] = []
             for s in sticker_list:

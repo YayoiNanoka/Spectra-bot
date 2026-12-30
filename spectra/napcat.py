@@ -22,7 +22,7 @@ from zoneinfo import ZoneInfo
 from aiocqhttp import CQHttp
 
 from spectra.config import AppConfig, SegmentedReplyConfig
-from spectra.messages import MessageStore
+from spectra.messages import MessageStore, render_assistant_history
 from spectra.model_calls import capture_model_call_ids
 from spectra.model_transport import model_call_scope
 from spectra.sanitizer import clean_assistant_text
@@ -1595,7 +1595,11 @@ class NapCatAdapter:
                 )
                 if getattr(local_rec, "recalled", False):
                     return f"[回复 {reply_name}: [已撤回]]", is_reply_to_bot
-                raw_local = str(local_rec.content or "")
+                raw_local = (
+                    render_assistant_history(local_rec.content, local_rec.media)
+                    if local_rec.role == "assistant"
+                    else str(local_rec.content or "")
+                )
                 has_pending_vision = (
                     VISION_PENDING_IMAGE_TAG in raw_local
                     or VISION_PENDING_STICKER_TAG in raw_local
@@ -3331,14 +3335,7 @@ class NapCatAdapter:
         ) -> int | None:
             if not persist or (not persisted_text and not persisted_stickers):
                 return None
-            persisted_content = (
-                persisted_text
-                if persisted_text
-                else " ".join(
-                    f"[动画表情: {s.description}]" if s.description else "[动画表情]"
-                    for s in persisted_stickers
-                )
-            )
+            persisted_content = persisted_text
             persisted_user_id = (
                 (resolved_self_id or "bot") if group_id is not None else str(user_id)
             )

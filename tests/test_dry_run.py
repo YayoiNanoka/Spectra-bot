@@ -183,7 +183,10 @@ async def test_send_reply_global_dry_run_suppresses_ws_and_persists(
     assert group_rows[0].is_dry_run is True
     assert group_rows[0].content == "第一句。第二句！"
     assert group_rows[0].platform_message_id is None
-    assert group_rows[1].content == "[动画表情: 摸头抱抱]"
+    assert group_rows[1].content == ""
+    assert group_rows[1].media == [
+        {"kind": "sticker", "caption": "摸头抱抱", "category": "sticker"}
+    ]
     assert group_rows[1].is_dry_run is True
 
     assert await store.get_private_messages("20002", limit=10) == []

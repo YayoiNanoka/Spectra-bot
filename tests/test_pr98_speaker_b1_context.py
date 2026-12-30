@@ -116,18 +116,23 @@ async def test_compacted_summary_in_system_no_fake_assistant_turn_and_prefix_sta
             begin_dialogs=("你好", "嗨呀"),
             up_to_id=m1,
         )
-        # Compacted summary lives in system (after profile_snapshot), zero fake turns.
+        # Style examples & compacted summary live in system, zero fake turns.
         assert turn1[0]["role"] == "system"
         sys_text = turn1[0]["content"]
         assert "你是群聊助手。" in sys_text
+        assert "<style-examples>" in sys_text
+        assert "用户：你好\n回复：嗨呀" in sys_text
         assert "## 本群核心活跃成员印象" in sys_text
         assert "【之前聊到的前情】" in sys_text
+        assert sys_text.index("<style-examples>") < sys_text.index(
+            "## 本群核心活跃成员印象"
+        )
         assert sys_text.index("## 本群核心活跃成员印象") < sys_text.index(
             "【之前聊到的前情】"
         )
         assert not any("已了解前情提要" in str(m.get("content", "")) for m in turn1)
-        assert [m["role"] for m in turn1] == ["system", "user", "assistant", "user"]
-        assert turn1[3]["content"] == "[14:20 #1] 阿哲: 刚泡了一杯手冲"
+        assert [m["role"] for m in turn1] == ["system", "user"]
+        assert turn1[1]["content"] == "[14:20 #1] 阿哲: 刚泡了一杯手冲"
 
         # Turn 2 appends assistant + new user message -> prefix stays byte-identical.
         await msg_store.append_message(
@@ -153,9 +158,9 @@ async def test_compacted_summary_in_system_no_fake_assistant_turn_and_prefix_sta
             begin_dialogs=("你好", "嗨呀"),
             up_to_id=m2,
         )
-        assert turn2[:4] == turn1[:4]
-        assert turn2[4] == {"role": "assistant", "content": "香不香"}
-        assert turn2[5] == {"role": "user", "content": "[14:21 #3] 小周: 我也想喝"}
+        assert turn2[:2] == turn1[:2]
+        assert turn2[2] == {"role": "assistant", "content": "香不香"}
+        assert turn2[3] == {"role": "user", "content": "[14:21 #3] 小周: 我也想喝"}
     finally:
         await db.close()
 

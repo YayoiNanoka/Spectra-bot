@@ -1804,17 +1804,11 @@ async def test_bot_persona_hot_reload_begin_dialogs_and_custom_error_reply(
             )
             await waiter.wait_count(1)
             req1_msgs = llm_requests[0]["messages"]
-            assert [m["role"] for m in req1_msgs] == [
-                "system",
-                "user",
-                "assistant",
-                "user",
-            ]
+            assert [m["role"] for m in req1_msgs] == ["system", "user"]
             assert "你是猫娘 Spectra，说话带喵。" in req1_msgs[0]["content"]
-            assert req1_msgs[1] == {"role": "user", "content": "打个招呼"}
-            assert req1_msgs[2] == {"role": "assistant", "content": "喵~ 你好呀！"}
-            assert "<system-reminder>" not in req1_msgs[1]["content"]
-            assert "<system-reminder>" in req1_msgs[3]["content"]
+            assert "<style-examples>" in req1_msgs[0]["content"]
+            assert "用户：打个招呼\n回复：喵~ 你好呀！" in req1_msgs[0]["content"]
+            assert "<system-reminder>" in req1_msgs[1]["content"]
 
             # begin_dialogs must never be persisted to SQLite messages.
             db_rows = await bot.message_store.get_group_messages("50001")
@@ -1846,7 +1840,10 @@ async def test_bot_persona_hot_reload_begin_dialogs_and_custom_error_reply(
             )
             await waiter.wait_count(2)
             assert "升级版猫娘 Spectra v2" in llm_requests[1]["messages"][0]["content"]
-            assert llm_requests[1]["messages"][2]["content"] == "喵~ 升级版你好！"
+            assert (
+                "用户：打个招呼\n回复：喵~ 升级版你好！"
+                in llm_requests[1]["messages"][0]["content"]
+            )
 
             # Turn 3: LLM fails on group:50001 (has custom_error_message) ->
             # sends custom_error_message and records original error in trace!

@@ -163,6 +163,7 @@ _NON_CONTENT_RE = re.compile(
 _PURE_STICKER_TAG_RE = re.compile(
     r"\[(?:表情包(?:识别中|\([^\]\n]*\))?(?:\s*[:：][^\]\n]*)?|动画表情(?:\s*[:：][^\]\n]*)?)\]"
 )
+_GENERIC_STICKER_CAPTIONS = frozenset({"[动画表情]", "[表情包]", "[表情]", "[图片]"})
 
 
 def _is_sticker_media_item(item: Any) -> bool:
@@ -171,6 +172,47 @@ def _is_sticker_media_item(item: Any) -> bool:
     kind = str(item.get("kind") or "").strip().lower()
     category = str(item.get("category") or "").strip().lower()
     return kind in {"sticker", "mface"} or category == "sticker"
+
+
+def render_assistant_history(
+    content: str,
+    media: Sequence[Mapping[str, Any]] = (),
+) -> str:
+    """Render an assistant history message with truthful outbound sticker markers.
+
+    Combines cleaned assistant text with single-line ``[已发表情包：…]`` markers
+    derived from authoritative ``media`` sticker entries. Suppresses legacy
+    synthetic sticker-only ``content`` (e.g. ``[动画表情: ...]``) when sticker
+    media is present so the sticker is never duplicated.
+    """
+    cleaned = clean_assistant_text(str(content or ""))
+    sticker_items = [
+        item
+        for item in (media or ())
+        if isinstance(item, Mapping)
+        and str(item.get("kind") or "").strip().lower() == "sticker"
+    ]
+    if sticker_items and cleaned and is_pure_sticker_content(cleaned):
+        cleaned = ""
+
+    parts: list[str] = []
+    if cleaned:
+        parts.append(cleaned)
+    for item in sticker_items:
+        raw_caption = (
+            str(item.get("caption") or "").strip()
+            or str(item.get("description") or "").strip()
+        )
+        if raw_caption in _GENERIC_STICKER_CAPTIONS:
+            norm_caption = ""
+        else:
+            norm_caption = " ".join(raw_caption.split())
+            norm_caption = norm_caption.replace("[", "(").replace("]", ")").strip()
+        if norm_caption:
+            parts.append(f"[已发表情包：{norm_caption}]")
+        else:
+            parts.append("[已发表情包]")
+    return "\n".join(parts)
 
 
 def is_pure_sticker_content(
@@ -314,15 +356,26 @@ class MessageStore:
         self._recall_tombstones: dict[tuple[str, str], float] = {}
         self._has_msg_uuid_col: bool | None = None
         self._has_sender_role_col: bool | None = None
+        self._has_media_json_col: bool | None = None
 
     async def _detect_optional_columns(self) -> None:
-        """Detect optional v7/v8 columns on the underlying ``messages`` table."""
-        if self._has_msg_uuid_col is not None and self._has_sender_role_col is not None:
+        """Detect optional columns on the underlying ``messages`` table."""
+        if (
+            self._has_msg_uuid_col is not None
+            and self._has_sender_role_col is not None
+            and self._has_media_json_col is not None
+        ):
             return
         rows = await self._db.fetchall("PRAGMA table_info(messages)")
         col_names = {str(row["name"]) for row in rows}
         self._has_msg_uuid_col = "msg_uuid" in col_names
         self._has_sender_role_col = "sender_role" in col_names
+        self._has_media_json_col = "media_json" in col_names
+
+    async def _has_media_json_column(self) -> bool:
+        """Return whether the underlying ``messages`` table has ``media_json``."""
+        await self._detect_optional_columns()
+        return bool(self._has_media_json_col)
 
     async def _has_msg_uuid_column(self) -> bool:
         """Return whether the underlying ``messages`` table has ``msg_uuid``."""
@@ -398,6 +451,7 @@ class MessageStore:
         await self._db.migrate("messages", _MIGRATIONS)
         self._has_msg_uuid_col = True
         self._has_sender_role_col = True
+        self._has_media_json_col = True
         async with self._db.transaction() as tx:
             missing_rows = await tx.fetchall(
                 "SELECT id FROM messages WHERE msg_uuid IS NULL OR trim(msg_uuid) = ''"
@@ -1314,6 +1368,11 @@ class MessageStore:
         elif ct == "private":
             where_clause = "WHERE group_id IS NULL"
 
+        media_expr = (
+            "m.media_json AS last_media_json"
+            if await self._has_media_json_column()
+            else "'[]' AS last_media_json"
+        )
         rows = await self._db.fetchall(
             f"""
             WITH grouped AS (
@@ -1331,6 +1390,7 @@ class MessageStore:
             SELECT g.session_key, g.chat_type, g.group_id, g.peer_user_id,
                    g.last_message_id, g.message_count,
                    m.sender_name AS last_sender_name, m.content AS last_content,
+                   {media_expr},
                    m.created_at AS last_created_at
             FROM grouped g JOIN messages m ON m.id = g.last_message_id
             ORDER BY g.last_message_id DESC
@@ -1339,6 +1399,14 @@ class MessageStore:
         needle = q.strip().lower()
         sessions: list[dict[str, Any]] = []
         for row in rows:
+            last_content = str(row["last_content"] or "")
+            if not last_content.strip():
+                last_media = _parse_media_json(row["last_media_json"])
+                if last_media:
+                    if any(_is_sticker_media_item(m) for m in last_media):
+                        last_content = "[表情包]"
+                    else:
+                        last_content = "[图片]"
             item: dict[str, Any] = {
                 "session_key": str(row["session_key"]),
                 "chat_type": str(row["chat_type"]),
@@ -1350,7 +1418,7 @@ class MessageStore:
                 else None,
                 "last_message_id": int(row["last_message_id"]),
                 "last_sender_name": str(row["last_sender_name"]),
-                "last_content": str(row["last_content"]),
+                "last_content": last_content,
                 "last_created_at": int(row["last_created_at"]),
                 "message_count": int(row["message_count"]),
             }

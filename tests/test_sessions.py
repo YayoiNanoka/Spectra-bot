@@ -1262,28 +1262,19 @@ async def test_begin_dialogs_alternation_no_datetime_reminder_and_kv_cache_prefi
             begin_dialogs=begin_dialogs,
         )
 
-        # Roles strictly alternate after system.
-        assert [m["role"] for m in ctx1] == [
-            "system",
-            "user",
-            "assistant",
-            "user",
-            "assistant",
-            "user",
-        ]
-        # begin_dialogs are placed immediately after system WITHOUT <system_reminder>.
-        assert ctx1[0] == {"role": "system", "content": "固定系统提示词"}
-        assert ctx1[1] == {"role": "user", "content": "你是谁呀？"}
-        assert ctx1[2] == {"role": "assistant", "content": "我是 Spectra 呀！"}
-        assert ctx1[3] == {"role": "user", "content": "说话风格是什么？"}
-        assert ctx1[4] == {"role": "assistant", "content": "轻松自然不端着。"}
-        assert "<system-reminder>" not in ctx1[1]["content"]
-        assert "<system-reminder>" not in ctx1[3]["content"]
-        assert "孤立的开头机器人回复" not in ctx1[4]["content"]
+        # Roles strictly alternate after system; begin_dialogs live in system prompt.
+        assert [m["role"] for m in ctx1] == ["system", "user"]
+        sys_text = ctx1[0]["content"]
+        assert sys_text.startswith("固定系统提示词\n\n【语气与回复风格示范】")
+        assert "<style-examples>" in sys_text
+        assert "示例 1\n用户：你是谁呀？\n回复：我是 Spectra 呀！" in sys_text
+        assert "示例 2\n用户：说话风格是什么？\n回复：轻松自然不端着。" in sys_text
+        assert "孤立的开头机器人回复" not in sys_text
+        assert "孤立的开头机器人回复" not in ctx1[1]["content"]
 
-        # Only real active-window user turn carries <system-reminder>.
-        assert "[小明(1001) 10:10]: 第一轮真实消息" in ctx1[5]["content"]
-        assert "<system-reminder>" in ctx1[5]["content"]
+        # Real active-window user turn starts at index 1 and carries <system-reminder>.
+        assert "[小明(1001) 10:10]: 第一轮真实消息" in ctx1[1]["content"]
+        assert "<system-reminder>" in ctx1[1]["content"]
 
         # Append assistant reply + Turn 2 user message -> full prefix stays immutable!
         await msg_store.append_message(
@@ -1309,11 +1300,11 @@ async def test_begin_dialogs_alternation_no_datetime_reminder_and_kv_cache_prefi
             system_prompt="固定系统提示词",
             begin_dialogs=begin_dialogs,
         )
-        assert ctx2[:6] == ctx1
-        assert ctx2[6] == {"role": "assistant", "content": "第一轮回复"}
-        assert ctx2[7]["role"] == "user"
-        assert "[小明(1001) 10:15]: 第二轮追问" in ctx2[7]["content"]
-        assert "<system-reminder>" in ctx2[7]["content"]
+        assert ctx2[:2] == ctx1
+        assert ctx2[2] == {"role": "assistant", "content": "第一轮回复"}
+        assert ctx2[3]["role"] == "user"
+        assert "[小明(1001) 10:15]: 第二轮追问" in ctx2[3]["content"]
+        assert "<system-reminder>" in ctx2[3]["content"]
 
         # begin_dialogs are NEVER persisted into SQLite messages table.
         stored = await msg_store.get_group_messages("9101", limit=20)

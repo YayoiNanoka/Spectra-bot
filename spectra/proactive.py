@@ -36,7 +36,7 @@ from spectra.diary import (
 from spectra.jev import JevClient
 from spectra.llm import LLMClient, ToolSpec
 from spectra.memory import MemoryStore, build_recall_memory_tool
-from spectra.messages import MessageStore
+from spectra.messages import MessageStore, render_assistant_history
 from spectra.model_transport import (
     collect_config_secrets,
     model_call_scope,
@@ -906,7 +906,6 @@ class ProactiveChatScheduler:
                     },
                     "context": {
                         "persona_id": persona.persona_id,
-                        "begin_dialogs_count": len(persona.begin_dialogs),
                         "llm_input_messages": context_snapshot,
                     },
                     "llm": {
@@ -1028,7 +1027,17 @@ class ProactiveChatScheduler:
                             user_id=uid,
                             jev_client=self._jev_client,
                             reply_text=reply_text,
-                            recent_messages=[r.content for r in recent_rows],
+                            recent_messages=[
+                                text
+                                for r in recent_rows
+                                if (
+                                    text := (
+                                        render_assistant_history(r.content, r.media)
+                                        if r.role == "assistant"
+                                        else r.content.strip()
+                                    )
+                                )
+                            ],
                             debug_out=sticker_debug
                             if self._config.trace.capture_payloads
                             else None,

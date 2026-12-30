@@ -22,7 +22,7 @@ from typing import Any, Literal, Self
 from spectra.affinity import AffinitySnapshot
 from spectra.config import AppConfig
 from spectra.jev import EffortLevel, JevClient, JevDecision
-from spectra.messages import MessageRecord, MessageStore
+from spectra.messages import MessageRecord, MessageStore, render_assistant_history
 from spectra.model_transport import model_call_scope
 from spectra.napcat import InboundMessage
 from spectra.usage import UsageCallback
@@ -408,14 +408,14 @@ class EntryGate:
             fetch_limit = min(max_fetch_limit, fetch_limit * 2)
 
         recent_rows = prior_rows[-limit:]
-        recent_messages = [
-            (
-                f"[{bot_name}(你)]: {rec.content}"
-                if rec.role == "assistant"
-                else f"[{rec.sender_name}]: {rec.content}"
-            )
-            for rec in recent_rows
-        ]
+        recent_messages: list[str] = []
+        for rec in recent_rows:
+            if rec.role == "assistant":
+                rendered = render_assistant_history(rec.content, rec.media)
+                if rendered:
+                    recent_messages.append(f"[{bot_name}(你)]: {rendered}")
+            else:
+                recent_messages.append(f"[{rec.sender_name}]: {rec.content}")
         latest_batch = [f"[{m.sender_name}]: {m.content}" for m in batch]
         return {
             "chat_type": "private",

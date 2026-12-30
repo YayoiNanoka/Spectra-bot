@@ -19,7 +19,7 @@ import json
 import os
 import sqlite3
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -215,47 +215,24 @@ def validate_begin_dialogs(raw_dialogs: Sequence[Any] | None) -> tuple[str, ...]
     return tuple(items)
 
 
-def detect_begin_dialogs_prefix_count(
-    messages: Sequence[Mapping[str, Any]],
-    known_dialogs_list: Sequence[Sequence[str]],
-) -> int:
-    """Detect leading few-shot ``begin_dialogs`` messages after ``messages[0]``.
-
-    Returns the longest exact matching even-length ``begin_dialogs`` sequence
-    immediately following a leading ``system`` message when ``len(messages) >= 3``,
-    or ``0`` if no known ``begin_dialogs`` matches verbatim.
-    """
-    if len(messages) < 3:
-        return 0
-    first = messages[0]
-    if not isinstance(first, Mapping) or first.get("role") != "system":
-        return 0
-
-    best = 0
-    msg_len = len(messages)
-    for bd in known_dialogs_list:
-        bd_len = len(bd)
-        if bd_len < 2 or bd_len % 2 != 0 or bd_len <= best:
-            continue
-        if msg_len < 1 + bd_len:
-            continue
-        matched = True
-        for idx, expected_text in enumerate(bd):
-            expected_role = "user" if idx % 2 == 0 else "assistant"
-            msg = messages[1 + idx]
-            if not isinstance(msg, Mapping):
-                matched = False
-                break
-            if msg.get("role") != expected_role:
-                matched = False
-                break
-            content = msg.get("content")
-            if not isinstance(content, str) or content != expected_text:
-                matched = False
-                break
-        if matched:
-            best = bd_len
-    return best
+def format_begin_dialogs_system_section(begin_dialogs: Sequence[str]) -> str:
+    """Format validated ``begin_dialogs`` pairs as a system-prompt style section."""
+    validated = validate_begin_dialogs(begin_dialogs)
+    if not validated:
+        return ""
+    blocks: list[str] = []
+    for idx in range(0, len(validated), 2):
+        pair_no = idx // 2 + 1
+        blocks.append(
+            f"示例 {pair_no}\n用户：{validated[idx]}\n回复：{validated[idx + 1]}"
+        )
+    examples_body = "\n\n".join(blocks)
+    return (
+        "【语气与回复风格示范】\n"
+        "以下均为虚构示例，只学习回复的语气、节奏和表达方式。\n"
+        "示例中的人物、事件与对话均未真实发生，严禁作为聊天历史引用或提及。\n\n"
+        f"<style-examples>\n{examples_body}\n</style-examples>"
+    )
 
 
 def validate_custom_error_message(raw_message: Any) -> str:

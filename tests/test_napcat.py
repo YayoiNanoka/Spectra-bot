@@ -1138,7 +1138,7 @@ async def test_outbound_stickers_poke_longnick_and_custom_faces(
         == db_id
     )
 
-    # Sticker-only reply persists descriptive marker.
+    # Sticker-only reply persists empty content with authoritative sticker media.
     only_id = await adapter.send_reply(
         "",
         group_id="123456",
@@ -1148,7 +1148,10 @@ async def test_outbound_stickers_poke_longnick_and_custom_faces(
     )
     assert only_id is not None
     rows = await store.get_group_messages("123456")
-    assert rows[-1].content == "[动画表情: 鼓掌]"
+    assert rows[-1].content == ""
+    assert rows[-1].media == [
+        {"kind": "sticker", "caption": "鼓掌", "category": "sticker"}
+    ]
 
     # send_sticker, send_poke, set_self_longnick, fetch_custom_face_detail fallback.
     assert (

@@ -78,7 +78,12 @@ from spectra.memory import (
     format_jargon_reminder,
     format_mid_episode_user_reminder,
 )
-from spectra.messages import MessageRecord, MessageStore, is_pure_sticker_content
+from spectra.messages import (
+    MessageRecord,
+    MessageStore,
+    is_pure_sticker_content,
+    render_assistant_history,
+)
 from spectra.model_calls import ModelCallStore
 from spectra.model_transport import (
     collect_config_secrets,
@@ -3002,7 +3007,19 @@ class SpectraBot:
                                     user_id=owner_qq,
                                     jev_client=self._jev_client,
                                     reply_text=reply_text,
-                                    recent_messages=[r.content for r in recent_rows],
+                                    recent_messages=[
+                                        text
+                                        for r in recent_rows
+                                        if (
+                                            text := (
+                                                render_assistant_history(
+                                                    r.content, r.media
+                                                )
+                                                if r.role == "assistant"
+                                                else r.content.strip()
+                                            )
+                                        )
+                                    ],
                                     debug_out=sticker_debug
                                     if self._config.trace.capture_payloads
                                     else None,
@@ -3243,7 +3260,6 @@ class SpectraBot:
                         },
                         "context": {
                             "persona_id": persona.persona_id,
-                            "begin_dialogs_count": len(persona.begin_dialogs),
                             "llm_input_messages": context_snapshot,
                         },
                         "llm": {
@@ -4061,7 +4077,7 @@ class SpectraBot:
                         else impression
                     )
             context_messages: list[dict[str, Any]] = []
-            prefix_len = 1 + len(persona.begin_dialogs)
+            prefix_len = 1
             if not is_director:
                 private_identity_role = self._resolve_target_identity_role(
                     group_id=decision.group_id,
@@ -4823,7 +4839,8 @@ class SpectraBot:
                 later_assistant_msgs = [
                     m
                     for m in later_rows
-                    if m.role == "assistant" and clean_assistant_text(m.content)
+                    if m.role == "assistant"
+                    and render_assistant_history(m.content, m.media)
                 ]
                 check_stale = check_stale_candidate and (
                     len(new_user_msgs) >= self._config.jev.still_fits_min_new_messages
@@ -4874,7 +4891,7 @@ class SpectraBot:
                             if r.id in batch_db_ids:
                                 continue
                             if r.role == "assistant":
-                                cleaned = clean_assistant_text(r.content)
+                                cleaned = render_assistant_history(r.content, r.media)
                                 if cleaned:
                                     recent_for_check.append(
                                         f"[{bot_name}(你)]: {cleaned}"
@@ -4886,7 +4903,7 @@ class SpectraBot:
                                 )
                         recent_for_check = recent_for_check[-6:]
                     for m in later_assistant_msgs:
-                        cleaned = clean_assistant_text(m.content)
+                        cleaned = render_assistant_history(m.content, m.media)
                         if not cleaned:
                             continue
                         entry = f"[{bot_name}(你)]: {cleaned}"
@@ -5479,11 +5496,6 @@ class SpectraBot:
                             "persona_id": (
                                 persona.persona_id if persona is not None else None
                             ),
-                            "begin_dialogs_count": (
-                                len(persona.begin_dialogs)
-                                if persona is not None and llm_input_messages
-                                else 0
-                            ),
                             "episode_id": episode_id,
                             "new_episode": new_episode,
                             "continuity_reason": continuity_reason,
@@ -5742,17 +5754,17 @@ class SpectraBot:
                     include_dry_run=session_dry_run,
                 )
             for row in recent_rows:
-                raw_text = str(row.content or "").strip()
-                if not raw_text:
-                    continue
                 hh_mm = datetime.fromtimestamp(int(row.created_at), tz=tz).strftime(
                     "%H:%M"
                 )
                 if row.role == "assistant":
-                    cleaned_asst = clean_assistant_text(raw_text)
+                    cleaned_asst = render_assistant_history(row.content, row.media)
                     if cleaned_asst:
                         recent_lines.append(f"[{hh_mm}] [我]: {cleaned_asst}")
                 else:
+                    raw_text = str(row.content or "").strip()
+                    if not raw_text:
+                        continue
                     seq_part = (
                         f" #{row.group_seq}"
                         if row.group_seq is not None and row.group_seq > 0
@@ -7294,26 +7306,28 @@ class SpectraBot:
                 )
             )
         ][-cfg.unassigned_window_messages :]
-        just_sent_rows = [
-            r
-            for r in await self._message_store.get_group_assistant_messages_after(
-                group_id,
-                after_id=batch_min_id,
-                limit=10,
-                include_dry_run=self._is_dry_run(group_id),
-            )
-            if r.id not in batch_id_set and clean_assistant_text(r.content)
-        ]
+        just_sent_rows: list[tuple[MessageRecord, str]] = []
+        for r in await self._message_store.get_group_assistant_messages_after(
+            group_id,
+            after_id=batch_min_id,
+            limit=10,
+            include_dry_run=self._is_dry_run(group_id),
+        ):
+            if r.id in batch_id_set:
+                continue
+            rendered = render_assistant_history(r.content, r.media)
+            if rendered:
+                just_sent_rows.append((r, rendered))
         just_sent_self_replies = [
             {
                 "id": r.id,
-                "content": clean_assistant_text(r.content),
+                "content": rendered,
                 "note": "晚于整批" if r.id > batch_max_id else "穿插于本批",
             }
-            for r in just_sent_rows
+            for r, rendered in just_sent_rows
         ]
         unassigned_msg_ids = [r.id for r in unassigned_prior]
-        for r in just_sent_rows:
+        for r, _ in just_sent_rows:
             if r.topic_id is None and r.id not in unassigned_msg_ids:
                 unassigned_msg_ids.append(r.id)
         unassigned_older = [r for r in unassigned_prior if r.id not in history_id_set]
@@ -7413,16 +7427,17 @@ class SpectraBot:
         director_seen_image_hashes: dict[str, str] = {}
         director_history_payload: list[dict[str, Any]] = []
         for r in history_rows:
-            h_content = (
-                format_content_with_duplicate_image_tags(
+            if r.role == "assistant":
+                h_content = render_assistant_history(r.content, r.media)
+            elif r.media:
+                h_content = format_content_with_duplicate_image_tags(
                     r.content,
                     r.media,
                     sender_name=r.sender_name,
                     seen_image_hashes=director_seen_image_hashes,
                 )
-                if r.role == "user" or r.media
-                else r.content
-            )
+            else:
+                h_content = r.content
             director_history_payload.append(
                 {
                     "id": r.id,
@@ -8055,7 +8070,13 @@ class SpectraBot:
                 f"{f'{bot_name}(我)' if r.role == 'assistant' else r.sender_name}: "
                 f"{text}"
                 for r in recent_msgs
-                if (text := r.content.strip())
+                if (
+                    text := (
+                        render_assistant_history(r.content, r.media)
+                        if r.role == "assistant"
+                        else r.content.strip()
+                    )
+                )
             ]
             recent_chat = "\n".join(lines) if lines else "（刚才大家聊得很开心）"
 
@@ -8156,7 +8177,17 @@ class SpectraBot:
                             user_id="",
                             jev_client=self._jev_client,
                             reply_text=reply_text,
-                            recent_messages=[r.content for r in recent_msgs[-4:]],
+                            recent_messages=[
+                                text
+                                for r in recent_msgs[-4:]
+                                if (
+                                    text := (
+                                        render_assistant_history(r.content, r.media)
+                                        if r.role == "assistant"
+                                        else r.content.strip()
+                                    )
+                                )
+                            ],
                             debug_out=sticker_debug
                             if self._config.trace.capture_payloads
                             else None,
@@ -8300,7 +8331,6 @@ class SpectraBot:
                             "persona_id": (
                                 persona.persona_id if persona is not None else None
                             ),
-                            "begin_dialogs_count": 0,
                             "llm_input_messages": llm_messages,
                         },
                         "llm": {

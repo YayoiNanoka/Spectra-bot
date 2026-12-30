@@ -19,7 +19,7 @@ from spectra.messages import (
 )
 from spectra.model_calls import ModelCallStore
 from spectra.model_transport import ModelCallEvent, TokenUsage
-from spectra.personas import PersonaStore, detect_begin_dialogs_prefix_count
+from spectra.personas import PersonaStore
 from spectra.trace import TraceEntry, TracePayloadStore
 from spectra.webui import create_webui_app
 
@@ -207,92 +207,6 @@ async def test_readonly_legacy_db_without_msg_uuid_column_safe_reads(
 
         after = await store.get_chat_messages_after("group:10001", 0, q="旧回放")
         assert len(after) == 1 and after[0].msg_uuid == ""
-
-
-def test_detect_begin_dialogs_prefix_count_exact_and_zero_false_positives() -> None:
-    bd_short = ("你好呀", "哈喽！")
-    bd_long = ("你好呀", "哈喽！", "今天天气不错", "是呀挺舒服的")
-    known = [bd_short, bd_long]
-
-    # Longest exact match wins
-    msgs_long = [
-        {"role": "system", "content": "sys"},
-        {"role": "user", "content": "你好呀"},
-        {"role": "assistant", "content": "哈喽！"},
-        {"role": "user", "content": "今天天气不错"},
-        {"role": "assistant", "content": "是呀挺舒服的"},
-        {"role": "user", "content": "真实聊天"},
-    ]
-    assert detect_begin_dialogs_prefix_count(msgs_long, known) == 4
-
-    # Shorter exact match
-    msgs_short = [
-        {"role": "system", "content": "sys"},
-        {"role": "user", "content": "你好呀"},
-        {"role": "assistant", "content": "哈喽！"},
-        {"role": "user", "content": "别的真实消息"},
-    ]
-    assert detect_begin_dialogs_prefix_count(msgs_short, known) == 2
-
-    # Non-matching text -> 0
-    msgs_mismatch = [
-        {"role": "system", "content": "sys"},
-        {"role": "user", "content": "你好呀"},
-        {"role": "assistant", "content": "不一样的内容"},
-        {"role": "user", "content": "真实聊天"},
-    ]
-    assert detect_begin_dialogs_prefix_count(msgs_mismatch, known) == 0
-
-    # First message is not system -> 0
-    assert (
-        detect_begin_dialogs_prefix_count(
-            [
-                {"role": "user", "content": "你好呀"},
-                {"role": "assistant", "content": "哈喽！"},
-                {"role": "user", "content": "真实聊天"},
-            ],
-            known,
-        )
-        == 0
-    )
-
-    # Wrong alternating role -> 0
-    assert (
-        detect_begin_dialogs_prefix_count(
-            [
-                {"role": "system", "content": "sys"},
-                {"role": "user", "content": "你好呀"},
-                {"role": "user", "content": "哈喽！"},
-            ],
-            known,
-        )
-        == 0
-    )
-
-    # Non-string multimodal content -> 0
-    assert (
-        detect_begin_dialogs_prefix_count(
-            [
-                {"role": "system", "content": "sys"},
-                {"role": "user", "content": [{"type": "text", "text": "你好呀"}]},
-                {"role": "assistant", "content": "哈喽！"},
-            ],
-            known,
-        )
-        == 0
-    )
-
-    # Too short (< 3 messages) -> 0
-    assert (
-        detect_begin_dialogs_prefix_count(
-            [
-                {"role": "system", "content": "sys"},
-                {"role": "user", "content": "你好呀"},
-            ],
-            known,
-        )
-        == 0
-    )
 
 
 async def test_webui_msg_uuid_and_begin_dialogs_endpoints(tmp_path: Path) -> None:
@@ -486,25 +400,26 @@ async def test_webui_msg_uuid_and_begin_dialogs_endpoints(tmp_path: Path) -> Non
             )
             assert r_miss.status_code == 404
 
-            # 4. /api/model-calls/<call_id> returns begin_dialogs_count = 4
+            # 4. /api/model-calls/<call_id> returns messages cleanly without inference
             r_mc = await client.get(f"/api/model-calls/{call_id}", headers=headers)
             assert r_mc.status_code == 200
             d_mc = await r_mc.get_json()
-            assert d_mc["begin_dialogs_count"] == 4
+            assert "begin_dialogs_count" not in d_mc
+            assert d_mc["request"]["messages"] == llm_msgs
 
-            # 5. /api/traces/<trace_id> infers context.begin_dialogs_count & model_calls
+            # 5. /api/traces/<trace_id> returns payload & model_calls cleanly
             r_t1 = await client.get("/api/traces/trace_pr107_infer", headers=headers)
             assert r_t1.status_code == 200
             d_t1 = await r_t1.get_json()
-            assert d_t1["payload"]["context"]["begin_dialogs_count"] == 4
+            assert "begin_dialogs_count" not in d_t1["payload"]["context"]
             assert len(d_t1["model_calls"]) == 1
-            assert d_t1["model_calls"][0]["begin_dialogs_count"] == 4
+            assert "begin_dialogs_count" not in d_t1["model_calls"][0]
 
-            # 6. /api/traces/<trace_id> preserves explicit begin_dialogs_count = 2
+            # 6. /api/traces/<trace_id> returns stored trace payload untouched
             r_t2 = await client.get("/api/traces/trace_pr107_explicit", headers=headers)
             assert r_t2.status_code == 200
             d_t2 = await r_t2.get_json()
-            assert d_t2["payload"]["context"]["begin_dialogs_count"] == 2
+            assert d_t2["payload"]["context"]["persona_id"] == "deleted_persona"
         finally:
             mc_store.close()
 
@@ -532,8 +447,8 @@ def test_webui_frontend_msg_uuid_trace_copy_and_begin_dialogs_collapse_runtime()
     assert 'id="btn-chat-copy-trace-id"' in html_src
     assert js_src.count('els.btnChatCopyTraceId.addEventListener("click"') == 1
     assert ".chat-msg-uuid-btn" in css_src
-    assert ".mc-begin-dialogs-group" in css_src
-    assert ".mc-begin-dialog-badge" in css_src
+    assert ".mc-begin-dialogs-group" not in css_src
+    assert ".mc-begin-dialog-badge" not in css_src
 
     # 3. Node ESM runtime test exercising actual webui.js functions
     def _extract_fn(src: str, start_sig: str, end_sig: str) -> str:
@@ -708,16 +623,11 @@ assert.equal(copiedTexts.at(-1), "trace_abc123");
 assert.ok(els.btnChatCopyTraceId.classList.contains("is-copied"));
 if (els.btnChatCopyTraceId._copyTimer) clearTimeout(els.btnChatCopyTraceId._copyTimer);
 
-// --- Test C: Model Call inspector collapses begin_dialogs[1..4] ---
+// --- Test C: Model Call inspector renders all messages directly ---
 const inspector = renderModelCallInspector({{
-  begin_dialogs_count: 4,
   request: {{
     messages: [
-      {{ role: "system", content: "sys prompt" }},
-      {{ role: "user", content: "demo u1" }},
-      {{ role: "assistant", content: "demo a1" }},
-      {{ role: "user", content: "demo u2" }},
-      {{ role: "assistant", content: "demo a2" }},
+      {{ role: "system", content: "sys prompt with <style-examples>" }},
       {{ role: "user", content: "real user message" }},
     ],
   }},
@@ -726,65 +636,21 @@ const inspector = renderModelCallInspector({{
 const inPane = inspector.children[0];
 const msgList = inPane.children.find((c) => c.className === "mc-msg-list");
 assert.ok(msgList, "mc-msg-list should exist");
-// Children: [systemCard, beginDialogsGroup, realUserCard]
-assert.equal(msgList.children.length, 3);
+assert.equal(msgList.children.length, 2);
 assert.ok(msgList.children[0].classList.contains("mc-msg-card"));
-const bdGroup = msgList.children[1];
-assert.equal(bdGroup.tagName, "DETAILS");
-assert.ok(bdGroup.classList.contains("mc-begin-dialogs-group"));
-assert.equal(bdGroup.open, false, "begin_dialogs group must be collapsed by default");
-assert.ok(
-  bdGroup.children[0].textContent.includes(
-    "人设开场示范 (begin_dialogs · 2 组 / 4 条)"
-  ),
-  "summary text mismatch: " + bdGroup.children[0].textContent
-);
-const bdBody = bdGroup.children[1];
-assert.equal(bdBody.children.length, 4);
-assert.ok(bdBody.children[0].textContent.includes("人设示范"));
-assert.ok(msgList.children[2].textContent.includes("real user message"));
+assert.ok(msgList.children[1].textContent.includes("real user message"));
 
-// --- Test D: Model Call inspector with begin_dialogs_count = 0 does not collapse ---
-const inspectorPlain = renderModelCallInspector({{
-  begin_dialogs_count: 0,
-  request: {{
-    messages: [
-      {{ role: "system", content: "sys" }},
-      {{ role: "user", content: "hello" }},
-    ],
-  }},
-  response: {{ choices: [] }},
-}});
-const plainList = inspectorPlain.children[0].children.find(
-  (c) => c.className === "mc-msg-list"
-);
-assert.equal(plainList.children.length, 2);
-assert.ok(
-  plainList.children.every((c) => !c.classList.contains("mc-begin-dialogs-group"))
-);
-
-// --- Test E: Trace drawer pipeline llm_input_messages collapses begin_dialogs ---
+// --- Test D: Trace drawer pipeline renders llm_input_messages directly ---
 const body = document.createElement("div");
-const ctx = {{ begin_dialogs_count: 2 }};
 const llmMsgs = [
-  {{ role: "system", content: "sys" }},
-  {{ role: "user", content: "demo u" }},
-  {{ role: "assistant", content: "demo a" }},
+  {{ role: "system", content: "sys with <style-examples>" }},
   {{ role: "user", content: "real msg" }},
 ];
 {trace_llm_block}
 const traceList = body.children[1];
-assert.equal(traceList.children.length, 3);
-const traceBdGroup = traceList.children[1];
-assert.equal(traceBdGroup.tagName, "DETAILS");
-assert.equal(traceBdGroup.open, false);
-assert.ok(
-  traceBdGroup.children[0].textContent.includes(
-    "人设开场示范 (begin_dialogs · 1 组 / 2 条)"
-  )
-);
-assert.equal(traceBdGroup.children[1].children.length, 2);
-assert.ok(traceList.children[2].textContent.includes("real msg"));
+assert.equal(traceList.children.length, 2);
+assert.ok(traceList.children[0].textContent.includes("<style-examples>"));
+assert.ok(traceList.children[1].textContent.includes("real msg"));
 """
 
     run_proc = subprocess.run(

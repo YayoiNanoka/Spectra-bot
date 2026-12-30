@@ -26,13 +26,13 @@ from spectra.config import (
     LLMConfig,
     render_bot_identity_placeholders,
 )
+from spectra.messages import render_assistant_history
 from spectra.model_transport import (
     ModelHttpTransport,
     OpenAIChatTransport,
     RetryPolicy,
 )
 from spectra.providers import resolve_openai_compat
-from spectra.sanitizer import clean_assistant_text
 from spectra.sessions import resolve_sender_identity_badge
 from spectra.usage import UsageCallback, UsageRecord, emit_usage
 
@@ -330,7 +330,14 @@ def build_director_history_messages(
         role = str(item.get("role") or "user").strip().lower()
         raw_content = str(item.get("content") or "")
         if role == "assistant":
-            formatted = clean_assistant_text(raw_content)
+            raw_media = item.get("media")
+            formatted = render_assistant_history(
+                raw_content,
+                raw_media
+                if isinstance(raw_media, Sequence)
+                and not isinstance(raw_media, (str, bytes, bytearray))
+                else (),
+            )
             if not formatted or not turns:
                 continue
             turn_role = "assistant"

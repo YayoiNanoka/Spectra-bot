@@ -16908,11 +16908,6 @@ function renderModelCallInspector(call, { wide = false } = {}) {
     const displayMessages = hasTopLevelSystem
       ? [{ role: "system", content: reqObj.system }, ...reqObj.messages]
       : reqObj.messages;
-    const rawBdc = Number(call.begin_dialogs_count || 0);
-    const bdCount =
-      Number.isInteger(rawBdc) && rawBdc > 0 && displayMessages.length > rawBdc
-        ? rawBdc
-        : 0;
     const hasNonDatetimeReminder = (text) => {
       if (!text) return false;
       const matches = text.match(/<system[-_]reminder>[\s\S]*?<\/system[-_]reminder>/gi);
@@ -16927,7 +16922,7 @@ function renderModelCallInspector(call, { wide = false } = {}) {
         return !/^Current datetime:[^\n]*$/i.test(inner);
       });
     };
-    const buildMcMsgCard = (m, idx, { isBeginDialog = false } = {}) => {
+    const buildMcMsgCard = (m, idx) => {
       const role = String(m?.role || "unknown");
       const text = formatMessageContentText(m?.content);
       const hasReminder = hasNonDatetimeReminder(text);
@@ -16941,44 +16936,15 @@ function renderModelCallInspector(call, { wide = false } = {}) {
         mkMcEl("span", `trace-role-badge role-${role}`, role),
         mkMcEl("span", "mono", `#${idx + 1} · ${text.length} 字`)
       );
-      if (isBeginDialog) {
-        head.appendChild(mkMcEl("span", "mc-begin-dialog-badge", "人设示范"));
-      }
       if (hasReminder) head.appendChild(makeChatBadge("<system-reminder>", "is-dryrun"));
       if (collapseDefault) head.appendChild(mkMcEl("span", "mc-msg-preview", preview));
       card.append(head, mkMcEl("pre", "mc-msg-body mono", text || "(empty)"));
       return card;
     };
 
-    if (bdCount > 0) {
-      list.appendChild(buildMcMsgCard(displayMessages[0], 0));
-      const group = mkMcEl("details", "mc-begin-dialogs-group");
-      const summary = mkMcEl("summary", "mc-begin-dialogs-head");
-      const pairs = Math.floor(bdCount / 2);
-      summary.append(
-        mkMcEl(
-          "span",
-          "mc-begin-dialogs-title",
-          `人设开场示范 (begin_dialogs · ${pairs} 组 / ${bdCount} 条)`
-        ),
-        mkMcEl("span", "mc-begin-dialogs-sub", "点击展开查看 few-shot 示范对话")
-      );
-      const groupBody = mkMcEl("div", "mc-begin-dialogs-body");
-      for (let i = 1; i <= bdCount; i += 1) {
-        groupBody.appendChild(
-          buildMcMsgCard(displayMessages[i], i, { isBeginDialog: true })
-        );
-      }
-      group.append(summary, groupBody);
-      list.appendChild(group);
-      for (let i = bdCount + 1; i < displayMessages.length; i += 1) {
-        list.appendChild(buildMcMsgCard(displayMessages[i], i));
-      }
-    } else {
-      displayMessages.forEach((m, idx) => {
-        list.appendChild(buildMcMsgCard(m, idx));
-      });
-    }
+    displayMessages.forEach((m, idx) => {
+      list.appendChild(buildMcMsgCard(m, idx));
+    });
     inPane.appendChild(list);
     if (Array.isArray(reqObj.tools) && reqObj.tools.length > 0) {
       inPane.appendChild(mkMcEl("div", "trace-sub-label", `声明工具（${reqObj.tools.length}）`));
@@ -17771,12 +17737,7 @@ function renderChatTraceDrawer(summary, payloadRecord, loading = false) {
           sub.textContent = `完整 llm_input_messages（${llmMsgs.length} 条）`;
           const list = document.createElement("div");
           list.className = "trace-llm-msg-list";
-          const rawBdc = Number(ctx.begin_dialogs_count || 0);
-          const bdCount =
-            Number.isInteger(rawBdc) && rawBdc > 0 && llmMsgs.length > rawBdc
-              ? rawBdc
-              : 0;
-          const buildTraceLlmCard = (m, idx, { isBeginDialog = false } = {}) => {
+          const buildTraceLlmCard = (m, idx) => {
             const role = String(m?.role || "unknown");
             const text = formatMessageContentText(m?.content);
             const card = document.createElement("details");
@@ -17801,14 +17762,7 @@ function renderChatTraceDrawer(summary, payloadRecord, loading = false) {
               ev.stopPropagation();
               void copyTextToClipboard(text, `消息 #${idx + 1} (${role})`);
             });
-            head.append(roleBadge, idxSpan);
-            if (isBeginDialog) {
-              const bdBadge = document.createElement("span");
-              bdBadge.className = "mc-begin-dialog-badge";
-              bdBadge.textContent = "人设示范";
-              head.appendChild(bdBadge);
-            }
-            head.append(charSpan, copyBtn);
+            head.append(roleBadge, idxSpan, charSpan, copyBtn);
 
             const pre = document.createElement("pre");
             pre.className = "trace-pre mono";
@@ -17817,37 +17771,9 @@ function renderChatTraceDrawer(summary, payloadRecord, loading = false) {
             return card;
           };
 
-          if (bdCount > 0) {
-            list.appendChild(buildTraceLlmCard(llmMsgs[0], 0));
-            const group = document.createElement("details");
-            group.className = "mc-begin-dialogs-group";
-            const summary = document.createElement("summary");
-            summary.className = "mc-begin-dialogs-head";
-            const pairs = Math.floor(bdCount / 2);
-            const titleEl = document.createElement("span");
-            titleEl.className = "mc-begin-dialogs-title";
-            titleEl.textContent = `人设开场示范 (begin_dialogs · ${pairs} 组 / ${bdCount} 条)`;
-            const subEl = document.createElement("span");
-            subEl.className = "mc-begin-dialogs-sub";
-            subEl.textContent = "点击展开查看 few-shot 示范对话";
-            summary.append(titleEl, subEl);
-            const groupBody = document.createElement("div");
-            groupBody.className = "mc-begin-dialogs-body";
-            for (let i = 1; i <= bdCount; i += 1) {
-              groupBody.appendChild(
-                buildTraceLlmCard(llmMsgs[i], i, { isBeginDialog: true })
-              );
-            }
-            group.append(summary, groupBody);
-            list.appendChild(group);
-            for (let i = bdCount + 1; i < llmMsgs.length; i += 1) {
-              list.appendChild(buildTraceLlmCard(llmMsgs[i], i));
-            }
-          } else {
-            llmMsgs.forEach((m, idx) => {
-              list.appendChild(buildTraceLlmCard(m, idx));
-            });
-          }
+          llmMsgs.forEach((m, idx) => {
+            list.appendChild(buildTraceLlmCard(m, idx));
+          });
           body.append(sub, list);
         }
       }

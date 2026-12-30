@@ -611,16 +611,7 @@ class OwnerChannel:
                 else:
                     persisted_stickers = list(sticker_list)
                 if cleaned or persisted_stickers:
-                    persisted_content = (
-                        cleaned
-                        if cleaned
-                        else " ".join(
-                            f"[动画表情: {s.description}]"
-                            if s.description
-                            else "[动画表情]"
-                            for s in persisted_stickers
-                        )
-                    )
+                    persisted_content = cleaned
                     outbound_media: list[dict[str, Any]] = []
                     for s in persisted_stickers:
                         media_entry: dict[str, Any] = {

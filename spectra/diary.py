@@ -31,7 +31,12 @@ from spectra.db import Database
 from spectra.jev import JevClient
 from spectra.llm import LLMClient, ToolSpec
 from spectra.memory import MemoryStore
-from spectra.messages import MessageRecord, MessageStore, _row_to_record
+from spectra.messages import (
+    MessageRecord,
+    MessageStore,
+    _row_to_record,
+    render_assistant_history,
+)
 from spectra.model_transport import model_call_scope
 from spectra.napcat import NapCatAdapter
 from spectra.owner_channel import OwnerChannel
@@ -204,7 +209,12 @@ def build_hourly_digest(
 
     lines: list[str] = []
     for rec in selected:
-        text = " ".join(rec.content.splitlines()).strip()
+        raw_text = (
+            render_assistant_history(rec.content, rec.media)
+            if rec.role == "assistant"
+            else rec.content
+        )
+        text = " ".join(raw_text.splitlines()).strip()
         if not text:
             continue
         dt = datetime.fromtimestamp(rec.created_at, tz=tz)
@@ -707,6 +717,7 @@ class DiaryManager:
         self._closed = False
         self._empty_dates_cache: set[str] | None = None
         self._owner_identity_cache = OwnerIdentityCache()
+        self._has_media_json_col: bool | None = None
 
     def invalidate_owner_identity_cache(self) -> None:
         """Invalidate cached owner identity metadata (e.g. after config reload)."""
@@ -730,9 +741,16 @@ class DiaryManager:
     async def _fetch_window_messages(
         self, start_ts: int, end_ts: int
     ) -> list[MessageRecord]:
+        if self._has_media_json_col is None:
+            col_rows = await self._db.fetchall("PRAGMA table_info(messages)")
+            self._has_media_json_col = any(
+                str(r["name"]) == "media_json" for r in col_rows
+            )
+        media_col = "media_json, " if self._has_media_json_col else ""
         rows = await self._db.fetchall(
             "SELECT id, group_id, user_id, sender_name, role, content, created_at, "
-            "platform_message_id, reply_to_message_id, is_dry_run, recalled "
+            f"platform_message_id, reply_to_message_id, {media_col}"
+            "is_dry_run, recalled "
             "FROM messages "
             "WHERE created_at >= ? AND created_at < ? "
             "AND is_dry_run = 0 AND recalled = 0 "

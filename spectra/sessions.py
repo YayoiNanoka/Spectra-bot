@@ -27,9 +27,13 @@ import aiosqlite
 from spectra.config import SessionConfig
 from spectra.db import Database
 from spectra.jev import JevClient
-from spectra.messages import MessageRecord, MessageStore, _parse_media_json
-from spectra.personas import validate_begin_dialogs
-from spectra.sanitizer import clean_assistant_text
+from spectra.messages import (
+    MessageRecord,
+    MessageStore,
+    _parse_media_json,
+    render_assistant_history,
+)
+from spectra.personas import format_begin_dialogs_system_section
 
 _MIGRATIONS: tuple[str, ...] = (
     """
@@ -105,7 +109,7 @@ _SESSION_COLUMNS = (
 )
 _MESSAGE_COLUMNS = (
     "id, group_id, user_id, sender_name, role, content, created_at, "
-    "platform_message_id, reply_to_message_id, media_json, recalled"
+    "platform_message_id, reply_to_message_id, recalled"
 )
 _MESSAGE_COLUMNS_WITH_ROLE = f"{_MESSAGE_COLUMNS}, sender_role"
 
@@ -837,9 +841,14 @@ class SessionStore:
         self._tz = ZoneInfo(config.timezone)
         self._has_sender_role_col: bool | None = None
         self._has_group_seq_col: bool | None = None
+        self._has_media_json_col: bool | None = None
 
     async def _message_columns(self) -> str:
-        if self._has_sender_role_col is None or self._has_group_seq_col is None:
+        if (
+            self._has_sender_role_col is None
+            or self._has_group_seq_col is None
+            or self._has_media_json_col is None
+        ):
             rows = await self._db.fetchall("PRAGMA table_info(messages)")
             col_names = {str(r["name"]) for r in rows}
             if self._has_sender_role_col is None:
@@ -850,7 +859,11 @@ class SessionStore:
                     self._has_sender_role_col = "sender_role" in col_names
             if self._has_group_seq_col is None:
                 self._has_group_seq_col = "group_seq" in col_names
+            if self._has_media_json_col is None:
+                self._has_media_json_col = "media_json" in col_names
         cols = _MESSAGE_COLUMNS
+        if self._has_media_json_col:
+            cols = f"{cols}, media_json"
         if self._has_group_seq_col:
             cols = f"{cols}, group_seq"
         if self._has_sender_role_col:
@@ -1680,6 +1693,12 @@ class SessionStore:
             )
         )
         msg_cols = await self._message_columns()
+        non_empty_clause = (
+            "(length(trim(content)) > 0 "
+            "OR (role = 'assistant' AND media_json NOT IN ('', '[]')))"
+            if self._has_media_json_col
+            else "length(trim(content)) > 0"
+        )
         if group_id is not None:
             rows = await self._db.fetchall(
                 f"""
@@ -1688,7 +1707,7 @@ class SessionStore:
                 WHERE group_id = ?
                   AND id >= ?
                   AND id <= ?
-                  AND length(trim(content)) > 0{dry_clause}
+                  AND {non_empty_clause}{dry_clause}
                 ORDER BY id DESC
                 LIMIT ?
                 """,
@@ -1703,7 +1722,7 @@ class SessionStore:
                   AND user_id = ?
                   AND id >= ?
                   AND id <= ?
-                  AND length(trim(content)) > 0{dry_clause}
+                  AND {non_empty_clause}{dry_clause}
                 ORDER BY id DESC
                 LIMIT ?
                 """,
@@ -2333,12 +2352,13 @@ class SessionStore:
         """Format a message for plain-text transcript inputs (e.g. Jev continuity)."""
         if rec.role == "assistant":
             self_label = rec.sender_name.strip() or "Spectra"
+            rendered = render_assistant_history(rec.content, rec.media)
             if is_group:
                 hh_mm = datetime.fromtimestamp(rec.created_at, tz=self._tz).strftime(
                     "%H:%M"
                 )
-                return f"[{self_label}(你) {hh_mm}]: {rec.content}"
-            return f"[{self_label}(你)]: {rec.content}"
+                return f"[{self_label}(你) {hh_mm}]: {rendered}"
+            return f"[{self_label}(你)]: {rendered}"
         return self._format_message(rec, is_group=is_group)
 
     def format_inbound_batch(
@@ -2400,20 +2420,21 @@ class SessionStore:
         Performs prefix-stable intra-episode block rollover when the active
         window exceeds ``config.window_max_messages`` (advancing only
         ``window_start_id`` while preserving ``episode_start_id`` and
-        ``profile_snapshot``), joins the frozen ``profile_snapshot`` into the
-        ``system`` prompt, inserts optional few-shot ``begin_dialogs`` pairs
-        immediately after ``messages[0]`` without attaching datetime reminders
-        or persisting them to SQLite, skips empty/whitespace rows and leading
-        assistant turns, and coalesces adjacent same-role turns into strict
-        alternating ``user`` / ``assistant`` messages.
+        ``profile_snapshot``), injects optional ``begin_dialogs`` pairs as a
+        ``<style-examples>`` section inside ``messages[0]`` (before
+        ``profile_snapshot``) without persisting them to SQLite, skips
+        empty/whitespace rows and leading assistant turns, and coalesces
+        adjacent same-role turns into strict alternating ``user`` /
+        ``assistant`` messages starting at ``messages[1]``.
 
         Args:
             session_key: Canonical session identifier.
             group_id: Group QQ ID for group chat, or ``None`` for private chat.
             user_id: Peer QQ ID (used for private chat message lookup).
             system_prompt: Base persona system prompt text.
-            begin_dialogs: Optional even-length sequence of few-shot example
-                messages ordered ``[user_0, assistant_0, ...]``.
+            begin_dialogs: Optional even-length sequence of style-example
+                messages ordered ``[user_0, assistant_0, ...]`` injected into
+                the ``system`` prompt's ``<style-examples>`` block.
             up_to_id: Optional inclusive upper bound on ``messages.id``.
             min_keep_id: Optional inclusive lower bound that rollover must
                 never discard (e.g. ``min(m.db_id for m in batch)``).
@@ -2426,7 +2447,7 @@ class SessionStore:
         Raises:
             ValueError: If ``begin_dialogs`` has odd length or empty items.
         """
-        validated_dialogs = validate_begin_dialogs(begin_dialogs)
+        style_examples = format_begin_dialogs_system_section(begin_dialogs)
         session = await self.get_or_create(session_key, now=now)
         effective_start_id = (
             min(session.window_start_id, min_keep_id)
@@ -2507,18 +2528,15 @@ class SessionStore:
         base_prompt = system_prompt.strip()
         if base_prompt:
             sys_parts.append(base_prompt)
+        if style_examples:
+            sys_parts.append(style_examples)
         snapshot = session.profile_snapshot.strip()
         if snapshot:
             sys_parts.append(snapshot)
         sys_text = "\n\n".join(sys_parts)
 
         messages: list[dict[str, Any]] = [{"role": "system", "content": sys_text}]
-        for idx in range(0, len(validated_dialogs), 2):
-            messages.append({"role": "user", "content": validated_dialogs[idx]})
-            messages.append(
-                {"role": "assistant", "content": validated_dialogs[idx + 1]}
-            )
-        prefix_len = len(messages)
+        prefix_len = 1
         user_block_timestamps: dict[int, int] = {}
 
         is_group = group_id is not None
@@ -2533,12 +2551,11 @@ class SessionStore:
         seen_image_hashes: dict[str, str] = {}
         for rec in active:
             if rec.role == "assistant":
-                cleaned_content = clean_assistant_text(rec.content)
-                if not cleaned_content:
+                formatted = render_assistant_history(rec.content, rec.media)
+                if not formatted:
                     continue
                 if len(messages) == prefix_len:
                     continue
-                formatted = cleaned_content
             else:
                 if not rec.content.strip():
                     continue
@@ -3024,7 +3041,16 @@ class SessionStore:
             include_later_assistant=True,
             include_dry_run=include_dry_run,
         )
-        return [r.content for r in rows if r.content.strip()]
+        texts: list[str] = []
+        for r in rows:
+            text = (
+                render_assistant_history(r.content, r.media)
+                if r.role == "assistant"
+                else r.content.strip()
+            )
+            if text:
+                texts.append(text)
+        return texts
 
     def _format_group_speaker_message(
         self,
@@ -3122,10 +3148,12 @@ class SessionStore:
         owner_ids: AbstractSet[str] = frozenset(),
     ) -> list[dict[str, Any]]:
         """Assemble the 4-stage append-only cache-friendly OpenAI messages array."""
-        validated_dialogs = validate_begin_dialogs(begin_dialogs)
+        style_examples = format_begin_dialogs_system_section(begin_dialogs)
         sys_parts: list[str] = []
         if base_prompt := system_prompt.strip():
             sys_parts.append(base_prompt)
+        if style_examples:
+            sys_parts.append(style_examples)
         if snapshot := session.profile_snapshot.strip():
             sys_parts.append(snapshot)
         if compacted := session.compacted_prefix_summary.strip():
@@ -3133,12 +3161,7 @@ class SessionStore:
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": "\n\n".join(sys_parts)}
         ]
-        for idx in range(0, len(validated_dialogs), 2):
-            messages.append({"role": "user", "content": validated_dialogs[idx]})
-            messages.append(
-                {"role": "assistant", "content": validated_dialogs[idx + 1]}
-            )
-        prefix_len = len(messages)
+        prefix_len = 1
         rows = await self._fetch_range_messages(
             group_id=str(group_id).strip(),
             user_id="",
@@ -3156,7 +3179,7 @@ class SessionStore:
         seen_image_hashes: dict[str, str] = {}
         for rec in rows:
             if rec.role == "assistant":
-                formatted = clean_assistant_text(rec.content)
+                formatted = render_assistant_history(rec.content, rec.media)
                 if not formatted or len(messages) == prefix_len:
                     continue
             else:
