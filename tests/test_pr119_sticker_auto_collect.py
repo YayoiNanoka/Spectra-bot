@@ -891,6 +891,7 @@ async def test_director_held_batch_does_not_double_observe_stickers(
         _batch: tuple[InboundMessage, ...],
         *,
         wait_context: str | None = None,
+        **_kw: Any,
     ) -> bool:
         nonlocal calls
         calls += 1

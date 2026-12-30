@@ -135,6 +135,7 @@ def _cfg(tmp: Path, **kw: Any) -> AppConfig:
             "director": {
                 "topic_expire_messages": kw.get("expire_msgs", 50),
                 "natural_batch_debounce_sec": 0.0,
+                "low_signal_skip_enabled": False,
                 "recall_top_k": 0,
             },
         }

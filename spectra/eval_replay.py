@@ -47,6 +47,7 @@ from spectra.bot import (
 )
 from spectra.config import AppConfig, load_config, parse_hhmm
 from spectra.db import Database
+from spectra.director_batch import DirectorLane, advance_director_deadline
 from spectra.messages import MessageStore
 from spectra.napcat import (
     InboundMessage,
@@ -1179,6 +1180,8 @@ class GroupDESState:
     first_arrival: float | None = None
     deadline: float | None = None
     max_deadline: float | None = None
+    lane: DirectorLane = "slow"
+    pending_fast_cont_ids: set[int] = field(default_factory=set)
     held_wait_batch: tuple[InboundMessage, ...] = ()
     wait_timeout_at: float | None = None
 
@@ -1258,10 +1261,30 @@ async def run_group_des_simulation(
         [str, tuple[InboundMessage, ...], str | None, float],
         Awaitable[BatchExecutionResult],
     ],
+    slow_debounce_sec: float | None = None,
+    slow_max_wait_sec: float | None = None,
+    cold_debounce_sec: float | None = None,
+    cold_max_wait_sec: float | None = None,
+    max_batch_messages: int = 0,
+    classify_lane_fn: (
+        Callable[[InboundMessage, float], tuple[DirectorLane, float | None]] | None
+    ) = None,
+    on_inbound_fn: Callable[[str], None] | None = None,
 ) -> int:
     """Run deterministic single-group DES loop to completion; return batch count."""
     batches_executed = 0
-    use_debounce = debounce_sec > 0.0 and max_wait_sec > 0.0
+    cfg_fast = (float(debounce_sec), float(max_wait_sec))
+    cfg_slow = (
+        float(slow_debounce_sec) if slow_debounce_sec is not None else cfg_fast[0],
+        float(slow_max_wait_sec) if slow_max_wait_sec is not None else cfg_fast[1],
+    )
+    cfg_cold = (
+        float(cold_debounce_sec) if cold_debounce_sec is not None else cfg_slow[0],
+        float(cold_max_wait_sec) if cold_max_wait_sec is not None else cfg_slow[1],
+    )
+    use_debounce = any(
+        d > 0.0 and mw > 0.0 for (d, mw) in (cfg_fast, cfg_slow, cfg_cold)
+    )
 
     while not state.is_done():
         nxt = state.next_action()
@@ -1274,21 +1297,34 @@ async def run_group_des_simulation(
             state.cursor += 1
             inbound = await ingest_fn(ev)
             arr_ts = float(ev.created_at)
-            if not state.pending:
-                state.first_arrival = arr_ts
-                if use_debounce:
-                    state.max_deadline = arr_ts + max_wait_sec
-                    state.deadline = min(state.max_deadline, arr_ts + debounce_sec)
-                else:
-                    state.max_deadline = arr_ts
-                    state.deadline = arr_ts
+            if classify_lane_fn is not None:
+                incoming_lane, cold_block_end = classify_lane_fn(inbound, arr_ts)
             else:
-                if use_debounce:
-                    assert state.max_deadline is not None
-                    state.deadline = min(state.max_deadline, arr_ts + debounce_sec)
-                else:
-                    state.deadline = arr_ts
+                incoming_lane, cold_block_end = ("fast", None)
+            if on_inbound_fn is not None:
+                on_inbound_fn(state.group_id)
+            was_empty = not state.pending
             state.pending.append(inbound)
+            (
+                state.lane,
+                state.first_arrival,
+                state.deadline,
+                state.max_deadline,
+            ) = advance_director_deadline(
+                arr_ts=arr_ts,
+                incoming_lane=incoming_lane,
+                cold_block_end=cold_block_end,
+                pending_count_after_append=len(state.pending),
+                cur_lane=None if was_empty else state.lane,
+                cur_first_arrival=None if was_empty else state.first_arrival,
+                cur_deadline=None if was_empty else state.deadline,
+                cur_max_deadline=None if was_empty else state.max_deadline,
+                cfg_fast=cfg_fast,
+                cfg_slow=cfg_slow,
+                cfg_cold=cfg_cold,
+                max_batch_messages=max_batch_messages,
+                debounce_enabled=use_debounce,
+            )
             # Arriving message cancels pending wait-timeout (keeps held_wait_batch).
             state.wait_timeout_at = None
             continue
@@ -1296,9 +1332,11 @@ async def run_group_des_simulation(
         if action_kind == "dispatch":
             incoming = tuple(state.pending)
             state.pending.clear()
+            state.pending_fast_cont_ids.clear()
             state.first_arrival = None
             state.deadline = None
             state.max_deadline = None
+            state.lane = "slow"
             if state.held_wait_batch:
                 batch = _merge_inbound_batches(state.held_wait_batch, incoming)
                 state.held_wait_batch = ()
@@ -2124,8 +2162,13 @@ async def run_replay(
             for gid, ev_list in events_by_group.items()
         }
 
-        debounce_sec, max_wait_sec = bot._resolve_director_debounce()
-        use_debounce = debounce_sec > 0.0 and max_wait_sec > 0.0
+        (
+            debounce_enabled,
+            cfg_fast,
+            cfg_slow,
+            cfg_cold,
+            max_batch_messages,
+        ) = bot._resolve_director_lane_windows()
 
         boundaries = (
             build_nightly_boundaries(
@@ -2238,6 +2281,7 @@ async def run_replay(
             batch: tuple[InboundMessage, ...],
             wait_context: str | None,
             exec_ts: float,
+            enqueued_fast_cont: bool | None = None,
         ) -> BatchExecutionResult:
             nonlocal total_batches
             assert bot is not None
@@ -2250,6 +2294,7 @@ async def run_replay(
                     batch,
                     wait_context=wait_context,
                     stage_flags_out=stage_flags,
+                    enqueued_fast_cont=enqueued_fast_cont,
                 )
                 await bot.drain_consolidator()
             wall_lat = max(0.0, time.monotonic() - t0)
@@ -2313,21 +2358,43 @@ async def run_replay(
                     st.cursor += 1
                     inbound = await _ingest_event(ev)
                     arr_ts = float(ev.created_at)
-                    if not st.pending:
-                        st.first_arrival = arr_ts
-                        if use_debounce:
-                            st.max_deadline = arr_ts + max_wait_sec
-                            st.deadline = min(st.max_deadline, arr_ts + debounce_sec)
-                        else:
-                            st.max_deadline = arr_ts
-                            st.deadline = arr_ts
-                    else:
-                        if use_debounce:
-                            assert st.max_deadline is not None
-                            st.deadline = min(st.max_deadline, arr_ts + debounce_sec)
-                        else:
-                            st.deadline = arr_ts
+                    with clock.scoped(arr_ts):
+                        if bot._gate is not None and bot._gate.is_fast_continuation(
+                            gid,
+                            inbound.user_id,
+                            now=arr_ts,
+                            post_reply_fast_messages=(
+                                replay_cfg.director.post_reply_fast_messages
+                            ),
+                        ):
+                            st.pending_fast_cont_ids.add(int(inbound.db_id))
+                        incoming_lane, cold_block_end = bot._classify_director_lane(
+                            inbound, now=arr_ts
+                        )
+                        if bot._gate is not None:
+                            bot._gate.note_group_inbound(gid)
+                    was_empty = not st.pending
                     st.pending.append(inbound)
+                    (
+                        st.lane,
+                        st.first_arrival,
+                        st.deadline,
+                        st.max_deadline,
+                    ) = advance_director_deadline(
+                        arr_ts=arr_ts,
+                        incoming_lane=incoming_lane,
+                        cold_block_end=cold_block_end,
+                        pending_count_after_append=len(st.pending),
+                        cur_lane=None if was_empty else st.lane,
+                        cur_first_arrival=None if was_empty else st.first_arrival,
+                        cur_deadline=None if was_empty else st.deadline,
+                        cur_max_deadline=None if was_empty else st.max_deadline,
+                        cfg_fast=cfg_fast,
+                        cfg_slow=cfg_slow,
+                        cfg_cold=cfg_cold,
+                        max_batch_messages=max_batch_messages,
+                        debounce_enabled=debounce_enabled,
+                    )
                     st.wait_timeout_at = None
                     ingested_any = True
 
@@ -2346,6 +2413,7 @@ async def run_replay(
                     tuple[InboundMessage, ...],
                     str | None,
                     float,
+                    bool | None,
                 ]
             ] = []
             for act_ts, gid, kind in candidates:
@@ -2363,9 +2431,12 @@ async def run_replay(
                 if kind == "dispatch":
                     incoming = tuple(st.pending)
                     st.pending.clear()
+                    enq_fast_ids = set(st.pending_fast_cont_ids)
+                    st.pending_fast_cont_ids.clear()
                     st.first_arrival = None
                     st.deadline = None
                     st.max_deadline = None
+                    st.lane = "slow"
                     if st.held_wait_batch:
                         batch = _merge_inbound_batches(st.held_wait_batch, incoming)
                         st.held_wait_batch = ()
@@ -2374,12 +2445,16 @@ async def run_replay(
                     else:
                         batch = incoming
                         wctx = None
+                    enq_fast_cont: bool | None = any(
+                        int(m.db_id) in enq_fast_ids for m in batch
+                    )
                 else:
                     batch = st.held_wait_batch
                     st.held_wait_batch = ()
                     st.wait_timeout_at = None
                     wctx = "timeout"
-                ready_to_run.append((gid, batch, wctx, act_ts))
+                    enq_fast_cont = None
+                ready_to_run.append((gid, batch, wctx, act_ts, enq_fast_cont))
 
             if not ready_to_run:
                 continue
@@ -2387,11 +2462,11 @@ async def run_replay(
             clock.advance_to(max(item[3] for item in ready_to_run))
             results = await asyncio.gather(
                 *(
-                    _execute_batch(gid, batch, wctx, act_ts)
-                    for gid, batch, wctx, act_ts in ready_to_run
+                    _execute_batch(gid, batch, wctx, act_ts, enq_fast_cont)
+                    for gid, batch, wctx, act_ts, enq_fast_cont in ready_to_run
                 )
             )
-            for (gid, batch, wctx, act_ts), res in zip(
+            for (gid, batch, wctx, act_ts, _enq_fc), res in zip(
                 ready_to_run, results, strict=True
             ):
                 st = group_states[gid]

@@ -333,11 +333,23 @@ async def test_production_incident_sleep_images_blocked_all_three_entrances(
         # 08:05 two normal post-wake messages (Director ignores)
         now_box[0] = _ts(2026, 5, 2, 8, 5)
         wake_id_1 = await _push_group_msg(
-            bot, gid, "u1", "甲", "早安大家", _ts(2026, 5, 2, 8, 5), "wake-1"
+            bot,
+            gid,
+            "u1",
+            "甲",
+            "早安大家今天起得好早",
+            _ts(2026, 5, 2, 8, 5),
+            "wake-1",
         )
         await bot.wait_director_idle(gid)
         wake_id_2 = await _push_group_msg(
-            bot, gid, "u2", "乙", "今天吃啥", _ts(2026, 5, 2, 8, 5) + 20, "wake-2"
+            bot,
+            gid,
+            "u2",
+            "乙",
+            "今天吃啥呀大家说说",
+            _ts(2026, 5, 2, 8, 5) + 20,
+            "wake-2",
         )
         await bot.wait_director_idle(gid)
 

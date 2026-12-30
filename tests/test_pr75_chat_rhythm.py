@@ -187,7 +187,10 @@ async def _make_bot(
         db={"path": tmp_path / "bot.db"},
         napcat={"dry_run": dry_run, "bot_name": "Bot"},
         gate=gate_cfg,
-        director={"natural_batch_debounce_sec": 0.0},
+        director={
+            "natural_batch_debounce_sec": 0.0,
+            "low_signal_skip_enabled": False,
+        },
         sleep={"enabled": False},
         memory={"enabled": False},
         stickers={"enabled": stickers_enabled},

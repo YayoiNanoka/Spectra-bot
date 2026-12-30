@@ -950,7 +950,7 @@ async def test_e2e_poke_closed_loop_and_group_read_the_air(tmp_path: Path) -> No
         mono_clock[0] += 400.0
         jev_before_sticker = len(jev_requests)
 
-        # 1) Unmentioned pure sticker -> Director ignores (no LLM, no Jev).
+        # 1) Unmentioned pure sticker -> skipped as low-signal before Director.
         await bot.adapter.handle_event(
             _group_event(
                 msg_id=3001,
@@ -964,7 +964,7 @@ async def test_e2e_poke_closed_loop_and_group_read_the_air(tmp_path: Path) -> No
         )
         await bot.wait_director_idle()
         assert len(jev_requests) == jev_before_sticker
-        assert _read_trace_entries(cfg.trace.path)[-1]["reason"] == "director_ignore"
+        assert _read_trace_entries(cfg.trace.path)[-1]["reason"] == "skipped_low_signal"
 
         # 2) Negated refusal (@Bot 你别闭嘴，继续聊) -> replies.
         mono_clock[0] += 5.0

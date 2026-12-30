@@ -11,7 +11,7 @@ import re
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import ExitStack
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta
 from typing import Any, Self
 from zoneinfo import ZoneInfo
@@ -49,8 +49,20 @@ from spectra.diary import (
     diary_date_for_dt,
 )
 from spectra.director import DirectorClient, DirectorDecision, DirectorResult
+from spectra.director_batch import (
+    DirectorLane,
+    advance_director_deadline,
+    classify_director_lane,
+    is_low_signal_message,
+    message_mentions_bot_name,
+)
 from spectra.embedding import EmbeddingClient
-from spectra.gate import EntryGate, GateDecision, ReplyKind
+from spectra.gate import (
+    EntryGate,
+    GateDecision,
+    ReplyKind,
+    _contains_refusal_keyword,
+)
 from spectra.jev import JevClient
 from spectra.kb import (
     KBRecallResult,
@@ -224,6 +236,9 @@ class _DirectorGroupState:
     first_arrival: float | None = None
     deadline: float | None = None
     max_deadline: float | None = None
+    lane: DirectorLane = "slow"
+    wake_event: asyncio.Event = field(default_factory=asyncio.Event)
+    pending_fast_cont_ids: set[int] = field(default_factory=set)
     held_batch: tuple[InboundMessage, ...] = ()
     held_wait_timer: asyncio.Task[None] | None = None
     wait_timeout_due: bool = False
@@ -2593,10 +2608,7 @@ class SpectraBot:
                 msg.user_id,
                 self_id=msg.self_id,
             )
-            if self._gate is not None and (
-                msg.is_mentioned_bot
-                or bool(getattr(msg, "is_direct_reply_to_bot", False))
-            ):
+            if self._gate is not None and msg.is_mentioned_bot:
                 sender_uid = str(msg.user_id or "").strip()
                 sender_is_bot = False
                 if sender_uid and self._memory_store is not None:
@@ -6001,15 +6013,58 @@ class SpectraBot:
             except Exception:
                 logger.warning("Failed to save director trace payload.", exc_info=True)
 
-    def _resolve_director_debounce(self) -> tuple[float, float]:
-        """Resolve ``(debounce_sec, max_wait_sec)`` for group sliding debounce."""
-        if self._config.director.natural_batch_debounce_sec <= 0.0:
-            return 0.0, 0.0
-        debounce_sec = float(self._config.gate.group_debounce_sec)
-        max_wait_sec = float(self._config.gate.max_batch_wait_sec)
-        if debounce_sec <= 0.0 or max_wait_sec <= 0.0:
-            return 0.0, 0.0
-        return debounce_sec, max_wait_sec
+    def _resolve_director_lane_windows(
+        self,
+    ) -> tuple[
+        bool,
+        tuple[float, float],
+        tuple[float, float],
+        tuple[float, float],
+        int,
+    ]:
+        """Resolve 3-lane debounce config ``(enabled, fast, slow, cold, max_batch)``."""
+        dir_cfg = self._config.director
+        gate_cfg = self._config.gate
+        debounce_enabled = float(dir_cfg.natural_batch_debounce_sec) > 0.0
+        cfg_fast = (
+            float(gate_cfg.group_debounce_sec),
+            float(gate_cfg.max_batch_wait_sec),
+        )
+        cfg_slow = (
+            float(dir_cfg.slow_debounce_sec),
+            float(dir_cfg.slow_max_wait_sec),
+        )
+        cfg_cold = (
+            float(dir_cfg.cold_debounce_sec),
+            float(dir_cfg.cold_max_wait_sec),
+        )
+        return (
+            debounce_enabled,
+            cfg_fast,
+            cfg_slow,
+            cfg_cold,
+            int(dir_cfg.max_batch_messages),
+        )
+
+    def _classify_director_lane(
+        self,
+        msg: InboundMessage,
+        *,
+        now: float,
+    ) -> tuple[DirectorLane, float | None]:
+        """Classify ``msg`` into ``(fast|slow|cold, cold_block_end)``."""
+        assert msg.group_id is not None
+        gid = msg.group_id
+        return classify_director_lane(
+            msg,
+            gate=self._gate,
+            group_id=gid,
+            now=now,
+            bot_name=self._config.napcat.bot_name,
+            bot_aliases=self._config.napcat.bot_aliases,
+            post_reply_fast_messages=self._config.director.post_reply_fast_messages,
+            dry_run=self._is_dry_run(gid),
+        )
 
     def _cleanup_director_state_if_idle(self, group_id: str) -> None:
         state = self._director_states.get(group_id)
@@ -6125,18 +6180,47 @@ class SpectraBot:
             return
         state = self._director_states.setdefault(gid, _DirectorGroupState())
         q = self._director_queues.setdefault(gid, [])
-        debounce_sec, max_wait_sec = self._resolve_director_debounce()
         now = self._clock_fn()
-        if not q:
-            state.first_arrival = now
-            state.max_deadline = now + max_wait_sec
-            state.deadline = min(state.max_deadline, now + debounce_sec)
-        else:
-            if state.max_deadline is None:
-                state.first_arrival = now
-                state.max_deadline = now + max_wait_sec
-            state.deadline = min(state.max_deadline, now + debounce_sec)
+        if self._gate is not None and self._gate.is_fast_continuation(
+            gid,
+            msg.user_id,
+            now=now,
+            post_reply_fast_messages=self._config.director.post_reply_fast_messages,
+        ):
+            state.pending_fast_cont_ids.add(int(msg.db_id))
+        incoming_lane, cold_block_end = self._classify_director_lane(msg, now=now)
+        if self._gate is not None:
+            self._gate.note_group_inbound(gid)
+        was_empty = not q
         q.append(msg)
+        (
+            debounce_enabled,
+            cfg_fast,
+            cfg_slow,
+            cfg_cold,
+            max_batch_messages,
+        ) = self._resolve_director_lane_windows()
+        (
+            state.lane,
+            state.first_arrival,
+            state.deadline,
+            state.max_deadline,
+        ) = advance_director_deadline(
+            arr_ts=now,
+            incoming_lane=incoming_lane,
+            cold_block_end=cold_block_end,
+            pending_count_after_append=len(q),
+            cur_lane=None if was_empty else state.lane,
+            cur_first_arrival=None if was_empty else state.first_arrival,
+            cur_deadline=None if was_empty else state.deadline,
+            cur_max_deadline=None if was_empty else state.max_deadline,
+            cfg_fast=cfg_fast,
+            cfg_slow=cfg_slow,
+            cfg_cold=cfg_cold,
+            max_batch_messages=max_batch_messages,
+            debounce_enabled=debounce_enabled,
+        )
+        state.wake_event.set()
         self._cancel_director_wait_timer(gid, clear_held=False)
         w = self._director_workers.get(gid)
         if w is None or w.done():
@@ -6153,16 +6237,15 @@ class SpectraBot:
                 )
                 q = self._director_queues.get(group_id)
                 if q:
-                    debounce_sec, max_wait_sec = self._resolve_director_debounce()
                     if (
-                        debounce_sec > 0.0
-                        and max_wait_sec > 0.0
+                        self._config.director.natural_batch_debounce_sec > 0.0
                         and state.first_arrival is not None
                     ):
                         slept_until = state.first_arrival
                         while not self._closed and (
                             q := self._director_queues.get(group_id)
                         ):
+                            state.wake_event.clear()
                             now = self._clock_fn()
                             effective_now = max(now, slept_until)
                             target = state.deadline
@@ -6171,15 +6254,34 @@ class SpectraBot:
                             remaining = target - effective_now
                             if remaining <= 0.0:
                                 break
-                            await self._sleep_fn(remaining)
-                            slept_until = max(slept_until, target)
+                            sleep_task = asyncio.create_task(self._sleep_fn(remaining))
+                            wake_task = asyncio.create_task(state.wake_event.wait())
+                            try:
+                                done, _ = await asyncio.wait(
+                                    {sleep_task, wake_task},
+                                    return_when=asyncio.FIRST_COMPLETED,
+                                )
+                            finally:
+                                for task in (sleep_task, wake_task):
+                                    if not task.done():
+                                        task.cancel()
+                                await asyncio.gather(
+                                    sleep_task, wake_task, return_exceptions=True
+                                )
+                            if sleep_task in done and not sleep_task.cancelled():
+                                slept_until = max(slept_until, target)
                     if self._closed or not (q := self._director_queues.get(group_id)):
                         return
                     incoming = tuple(q)
                     q.clear()
+                    enqueued_fast_ids: set[int] | None = set(
+                        state.pending_fast_cont_ids
+                    )
+                    state.pending_fast_cont_ids.clear()
                     state.first_arrival = None
                     state.deadline = None
                     state.max_deadline = None
+                    state.lane = "slow"
 
                     wait_context: str | None = None
                     fresh_observe_ids: set[int]
@@ -6204,6 +6306,7 @@ class SpectraBot:
                     state.wait_timeout_due = False
                     wait_context = "timeout"
                     fresh_observe_ids = set()
+                    enqueued_fast_ids = None
                 else:
                     return
 
@@ -6220,6 +6323,11 @@ class SpectraBot:
                     if not kept_batch:
                         continue
                     batch = tuple(kept_batch)
+                    enqueued_fast_cont: bool | None = (
+                        any(int(m.db_id) in enqueued_fast_ids for m in batch)
+                        if enqueued_fast_ids is not None
+                        else None
+                    )
                     if fresh_observe_ids:
                         observe_batch = tuple(
                             m for m in batch if int(m.db_id) in fresh_observe_ids
@@ -6233,6 +6341,7 @@ class SpectraBot:
                             group_id,
                             batch,
                             wait_context=wait_context,
+                            enqueued_fast_cont=enqueued_fast_cont,
                         )
                     if should_hold and wait_context is None:
                         self._hold_director_wait_batch(group_id, batch)
@@ -6393,6 +6502,7 @@ class SpectraBot:
         *,
         wait_context: str | None = None,
         stage_flags_out: dict[str, bool] | None = None,
+        enqueued_fast_cont: bool | None = None,
     ) -> bool:
         """Process one group Director batch under the per-group session lock."""
         async with self.get_session_lock(f"group:{group_id}"):
@@ -6401,6 +6511,7 @@ class SpectraBot:
                 batch,
                 wait_context=wait_context,
                 stage_flags_out=stage_flags_out,
+                enqueued_fast_cont=enqueued_fast_cont,
             )
 
     async def drain_consolidator(self) -> None:
@@ -6418,6 +6529,7 @@ class SpectraBot:
         *,
         wait_context: str | None = None,
         stage_flags_out: dict[str, bool] | None = None,
+        enqueued_fast_cont: bool | None = None,
     ) -> bool:
         """Run Director evaluation, topic CRUD, hippocampus dispatch, and Speaker."""
         trace_id = new_trace_id()
@@ -6430,6 +6542,7 @@ class SpectraBot:
                 trace_id=trace_id,
                 wait_context=wait_context,
                 stage_flags_out=stage_flags_out,
+                enqueued_fast_cont=enqueued_fast_cont,
             )
 
     async def _resolve_director_history_rows(
@@ -6591,6 +6704,7 @@ class SpectraBot:
         trace_id: str,
         wait_context: str | None = None,
         stage_flags_out: dict[str, bool] | None = None,
+        enqueued_fast_cont: bool | None = None,
     ) -> bool:
         assert self._topic_store is not None
         assert self._director_client is not None
@@ -6685,6 +6799,7 @@ class SpectraBot:
             include_dry_run=self._is_dry_run(group_id),
         )
         prev_ts = prev_rows[-1].created_at if prev_rows else session_rec.last_message_at
+        idle_reset_triggered = False
         if (
             prev_ts > 0
             and session_rec.window_start_id < batch_min_id
@@ -6699,8 +6814,10 @@ class SpectraBot:
             elif idle_sec >= no_active_sec and not active_topics:
                 idle_reason = "idle_no_active"
             if idle_reason is not None:
+                idle_reset_triggered = True
                 self._director_window_start_id[group_id] = batch_min_id
                 self._gate.clear_group_continuation(group_id)
+                enqueued_fast_cont = False
                 await self._session_store.apply_group_idle_reset(
                     session_key=session_key,
                     window_start_id=batch_min_id,
@@ -6719,6 +6836,71 @@ class SpectraBot:
                 skip_reason="filtered_at_other",
             )
             return False
+
+        now_clock = self._clock_fn()
+        batch_mentions_bot_name = any(
+            message_mentions_bot_name(
+                m.content,
+                bot_name=self._config.napcat.bot_name,
+                bot_aliases=self._config.napcat.bot_aliases,
+                starts_with_at_other=m.starts_with_at_other,
+            )
+            for m in batch
+        )
+        batch_is_fast_cont = (
+            False
+            if idle_reset_triggered
+            else (
+                bool(enqueued_fast_cont)
+                or any(
+                    self._gate.is_fast_continuation(
+                        group_id,
+                        m.user_id,
+                        now=now_clock,
+                        post_reply_fast_messages=cfg.post_reply_fast_messages,
+                        already_counted=len(batch),
+                    )
+                    for m in batch
+                )
+            )
+        )
+        if (
+            cfg.low_signal_skip_enabled
+            and wait_context is None
+            and not batch_mentioned
+            and not batch_mentions_bot_name
+            and not batch_is_fast_cont
+            and batch
+            and not _contains_refusal_keyword(batch, self._config.gate.refusal_keywords)
+            and all(
+                is_low_signal_message(
+                    m.content,
+                    is_pure_sticker=m.is_pure_sticker,
+                    max_chars=cfg.low_signal_max_chars,
+                )
+                for m in batch
+            )
+        ):
+            lat = max(0.0, (self._clock_fn() - started) * 1000.0)
+            await self._emit_director_trace(
+                decision=_mk_dec(target, False, "skipped_low_signal", latency_ms=lat),
+                director_payload=None,
+                skip_reason="skipped_low_signal",
+            )
+            return False
+
+        is_cold_no_reply = (
+            not batch_mentioned
+            and not batch_mentions_bot_name
+            and not batch_is_fast_cont
+            and self._gate.initiation_block_until(
+                group_id,
+                now=now_clock,
+                dry_run=self._is_dry_run(group_id),
+                include_shadow_backoff=False,
+            )
+            is not None
+        )
 
         persona = await self._persona_store.resolve_effective_persona(
             group_id=group_id,
@@ -6742,7 +6924,12 @@ class SpectraBot:
 
         if self._config.memory.enabled and self._memory_store is not None:
             group_profile = await self._memory_store.render_group_profile(group_id)
-            if cfg.recall_top_k > 0 and self._config.embedding.is_configured and q_txt:
+            if (
+                not is_cold_no_reply
+                and cfg.recall_top_k > 0
+                and self._config.embedding.is_configured
+                and q_txt
+            ):
                 spk = list(
                     dict.fromkeys(u for m in batch if (u := str(m.user_id).strip()))
                 )
@@ -6793,7 +6980,12 @@ class SpectraBot:
                             exc_info=True,
                         )
 
-        if self._kb is not None and self._config.kb.enabled and q_txt:
+        if (
+            not is_cold_no_reply
+            and self._kb is not None
+            and self._config.kb.enabled
+            and q_txt
+        ):
             kb_topic_id: int | None = None
             if self._message_store is not None:
                 try:
@@ -6832,7 +7024,12 @@ class SpectraBot:
                 )
                 kb_recall = None
                 matched_jargon = []
-        elif self._config.memory.enabled and self._memory_store is not None and q_txt:
+        elif (
+            not is_cold_no_reply
+            and self._config.memory.enabled
+            and self._memory_store is not None
+            and q_txt
+        ):
             jargon = await self._memory_store.match_jargon_in_text(group_id, q_txt)
             matched_jargon = [{"term": j.term, "meaning": j.meaning} for j in jargon]
 
@@ -7067,9 +7264,14 @@ class SpectraBot:
             unassigned_since_ts = max(0, batch_ts - _DIRECTOR_UNASSIGNED_MAX_AGE_SEC)
             if sleep_wakeup_ts is not None:
                 unassigned_since_ts = max(unassigned_since_ts, sleep_wakeup_ts)
+        unassigned_fetch_limit = (
+            cfg.unassigned_window_messages * 3
+            if cfg.low_signal_skip_enabled
+            else cfg.unassigned_window_messages
+        )
         unassigned_rows = await self._topic_store.list_unassigned_messages(
             group_id,
-            limit=cfg.unassigned_window_messages,
+            limit=unassigned_fetch_limit,
             before_id=batch_min_id,
             min_group_seq=(
                 max(1, current_seq - cfg.topic_expire_messages)
@@ -7081,7 +7283,16 @@ class SpectraBot:
         unassigned_prior = [
             r
             for r in unassigned_rows
-            if r.id < batch_min_id and r.id not in batch_id_set
+            if r.id < batch_min_id
+            and r.id not in batch_id_set
+            and (
+                not cfg.low_signal_skip_enabled
+                or not is_low_signal_message(
+                    r.content,
+                    media=r.media,
+                    max_chars=cfg.low_signal_max_chars,
+                )
+            )
         ][-cfg.unassigned_window_messages :]
         just_sent_rows = [
             r
@@ -7532,6 +7743,7 @@ class SpectraBot:
                     affinity=target_aff,
                     reply_kind=reply_kind,
                     recent_share_hit=recent_share_hit,
+                    now=now_clock if is_cold_no_reply else None,
                 )
             if guardrail_block is None and (
                 batch_mentioned or reply_kind == "continuation"
@@ -7624,6 +7836,8 @@ class SpectraBot:
         )
         director_payload["reply_kind"] = reply_kind
         director_payload["would_backoff"] = would_backoff
+        if is_cold_no_reply:
+            director_payload["cold_lane_skip_recall"] = True
         if target_mentions_bot:
             director_payload["mentions_bot_name"] = True
         if target_mentioned_others:

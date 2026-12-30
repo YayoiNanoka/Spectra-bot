@@ -161,6 +161,9 @@ def _make_cfg(
             },
             "director": {
                 "natural_batch_debounce_sec": natural_batch_debounce_sec,
+                "slow_debounce_sec": group_debounce_sec,
+                "slow_max_wait_sec": max_batch_wait_sec,
+                "low_signal_skip_enabled": False,
                 "recall_top_k": 0,
             },
             "jev": {
@@ -573,7 +576,15 @@ async def test_director_and_speaker_split_opencode_session_header(
         )
         async with bot:
             adapter._ms = bot.message_store
-            await _push(bot, "665360915", "u1", "小明", "今天玩啥", 1_700_000_000, "c1")
+            await _push(
+                bot,
+                "665360915",
+                "u1",
+                "小明",
+                "今天晚上一起玩什么游戏",
+                1_700_000_000,
+                "c1",
+            )
             await bot.wait_director_idle("665360915")
 
             assert len(adapter.sent) == 1

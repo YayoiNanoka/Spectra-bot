@@ -699,7 +699,7 @@ async def test_p1_strict_alternation_prefix_cache_sticker_noreply_and_before_id(
             user_id="u1",
             sender_name="小明",
             role="user",
-            content="目标批",
+            content="目标批消息测试内容",
             created_at=1_700_000_100,
             platform_message_id="mt",
         )
@@ -719,7 +719,7 @@ async def test_p1_strict_alternation_prefix_cache_sticker_noreply_and_before_id(
             "g_back",
             "u1",
             "小明",
-            "目标批",
+            "目标批消息测试内容",
             False,
             False,
             1_700_000_100,

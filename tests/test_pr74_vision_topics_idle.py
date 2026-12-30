@@ -864,7 +864,7 @@ async def test_p0_5_idle_6h_triggers_idle_hard_atomic_sync(tmp_path: Path) -> No
                 user_id="1001",
                 sender_name="Alice",
                 timestamp=t0,
-                segments=[{"type": "text", "data": {"text": "早班打卡"}}],
+                segments=[{"type": "text", "data": {"text": "早班打卡开始干活了"}}],
             )
         )
         assert m1 is not None
@@ -879,7 +879,7 @@ async def test_p0_5_idle_6h_triggers_idle_hard_atomic_sync(tmp_path: Path) -> No
                 user_id="1002",
                 sender_name="Bob",
                 timestamp=t_6h,
-                segments=[{"type": "text", "data": {"text": "晚班来了"}}],
+                segments=[{"type": "text", "data": {"text": "晚班来了大家晚上好"}}],
             )
         )
         assert m2 is not None
@@ -892,8 +892,8 @@ async def test_p0_5_idle_6h_triggers_idle_hard_atomic_sync(tmp_path: Path) -> No
         assert director.calls[-1]["history_messages"] == []
 
         speaker_blob = "\n".join(str(m.get("content", "")) for m in llm.calls[-1])
-        assert "晚班来了" in speaker_blob
-        assert "早班打卡" not in speaker_blob
+        assert "晚班来了大家晚上好" in speaker_blob
+        assert "早班打卡开始干活了" not in speaker_blob
 
         raw_trace = await asyncio.to_thread(
             Path(cfg.trace.path).read_text, encoding="utf-8"

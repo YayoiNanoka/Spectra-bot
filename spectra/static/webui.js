@@ -13992,6 +13992,7 @@ function getTracePillMeta(tr) {
     filtered_pair_private: "群友双人私聊拦截",
     filtered_bot_loop: "外部机器人防乒乓死循环拦截",
     filtered_external_bot_cooldown: "外部机器人冷插话冷却中",
+    skipped_low_signal: "低信号直跳",
   };
   const labelReason = reasonMap[skipReason] || reasonMap[reason] || reason || "skip";
   const parts = ["已过滤", labelReason];
@@ -16567,6 +16568,7 @@ const TRACE_REASON_ZH = {
   filtered_bot_loop: "外部机器人防乒乓死循环拦截 (filtered_bot_loop)",
   filtered_external_bot_cooldown:
     "外部机器人冷插话冷却中 (filtered_external_bot_cooldown)",
+  skipped_low_signal: "低信号直跳 (skipped_low_signal)",
 };
 
 function formatTraceReasonZh(reason) {

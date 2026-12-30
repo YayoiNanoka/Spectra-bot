@@ -181,6 +181,7 @@ class EntryGate:
         self._last_replied_users: dict[str, list[str]] = {}
         self._continuation_anchor_at: dict[str, float] = {}
         self._last_bot_reply_db_id: dict[str, int] = {}
+        self._post_reply_inbound_count: dict[str, int] = {}
         self._closed = False
 
     async def __aenter__(self) -> Self:
@@ -602,6 +603,140 @@ class EntryGate:
         self._last_replied_users.pop(group_id, None)
         self._continuation_anchor_at.pop(group_id, None)
         self._last_bot_reply_db_id.pop(group_id, None)
+        self._post_reply_inbound_count.pop(group_id, None)
+
+    def note_group_inbound(self, group_id: str) -> None:
+        """Increment the post-reply inbound message counter for ``group_id``."""
+        if group_id in self._last_bot_reply_at:
+            self._post_reply_inbound_count[group_id] = (
+                self._post_reply_inbound_count.get(group_id, 0) + 1
+            )
+
+    def is_fast_continuation(
+        self,
+        group_id: str,
+        user_id: str | None,
+        *,
+        now: float | None = None,
+        post_reply_fast_messages: int = 6,
+        already_counted: int = 0,
+    ) -> bool:
+        """Return ``True`` if an inbound message qualifies for fast-lane continuation.
+
+        Strictly read-only (never mutates internal anchors or counters).
+        """
+        cur = self._clock() if now is None else float(now)
+        anchor_at = self._continuation_anchor_at.get(group_id)
+        if anchor_at is not None:
+            elapsed = cur - anchor_at
+            if 0.0 <= elapsed <= _CONTINUATION_BYSTANDER_WINDOW_SEC:
+                return True
+            if 0.0 <= elapsed <= _CONTINUATION_REGULAR_WINDOW_SEC:
+                uid = str(user_id or "").strip()
+                if uid and uid in self._last_replied_users.get(group_id, ()):
+                    return True
+        if post_reply_fast_messages > 0:
+            last_reply = self._last_bot_reply_at.get(group_id)
+            if last_reply is not None and 0.0 <= (cur - last_reply) <= 300.0:
+                count = self._post_reply_inbound_count.get(group_id, 0)
+                effective_count = max(0, count - max(0, int(already_counted)))
+                if effective_count < post_reply_fast_messages:
+                    return True
+        return False
+
+    def _check_static_initiation_block(self, group_id: str) -> str | None:
+        """Side-effect-free check for static/config-level initiation blocks."""
+        gate_cfg = self._config.gate
+        if self._group_is_muted(group_id):
+            return "filtered_group_muted"
+        if gate_cfg.proactive_mode == "off":
+            return "filtered_proactive_off"
+        if (
+            gate_cfg.active_reply.whitelist
+            and group_id not in gate_cfg.active_reply.whitelist
+        ):
+            return "filtered_whitelist"
+        if self._effective_hourly_cap(group_id) == 0:
+            return "filtered_group_silent"
+        return None
+
+    def initiation_block_until(
+        self,
+        group_id: str,
+        now: float | None = None,
+        *,
+        dry_run: bool = False,
+        include_shadow_backoff: bool = True,
+    ) -> float | None:
+        """Return timestamp when deterministic initiation blocks expire, or ``None``.
+
+        Strictly side-effect-free: never mutates internal deques or dicts.
+        Returns ``float('inf')`` for static/indefinite blocks (muted,
+        proactive_off, whitelist miss, hourly cap == 0).
+        When ``include_shadow_backoff=False``, matches ``check_director_guardrails``
+        1-to-1 by ignoring dry-run / shadow-only backoff timers.
+        """
+        if self._check_static_initiation_block(group_id) is not None:
+            return float("inf")
+
+        cur = self._clock() if now is None else float(now)
+        gate_cfg = self._config.gate
+        block_ends: list[float] = []
+
+        # 5. Active refusal cooldown.
+        refusal_until = self._refusal_until.get(group_id, 0.0)
+        if refusal_until > cur:
+            block_ends.append(refusal_until)
+
+        # 6. Sliding-window reply density cap (non-mutating).
+        if gate_cfg.density_limit_enabled:
+            max_replies = int(gate_cfg.density_max_replies)
+            if max_replies <= 0:
+                return float("inf")
+            window = float(gate_cfg.density_window_sec)
+            reply_dq = self._bot_reply_timestamps.get(group_id)
+            if reply_dq:
+                active_replies = sorted(ts for ts in reply_dq if (cur - ts) < window)
+                if len(active_replies) >= max_replies:
+                    earliest_blocking = active_replies[
+                        len(active_replies) - max_replies
+                    ]
+                    block_ends.append(earliest_blocking + window)
+
+        # 7. Unanswered backoff (live or dry-run shadow).
+        if gate_cfg.unanswered_backoff_threshold > 0:
+            if include_shadow_backoff:
+                use_shadow = bool(dry_run) or self._shadow_backoff_only
+                backoff_map = (
+                    self._dry_run_backoff_until if use_shadow else self._backoff_until
+                )
+                backoff_until = backoff_map.get(group_id, 0.0)
+                if backoff_until > cur:
+                    block_ends.append(backoff_until)
+            elif not self._shadow_backoff_only:
+                backoff_until = self._backoff_until.get(group_id, 0.0)
+                if backoff_until > cur:
+                    block_ends.append(backoff_until)
+
+        # 8. Hourly proactive cap (non-mutating).
+        effective_hourly_cap = self._effective_hourly_cap(group_id)
+        pro_dq = self._proactive_timestamps.get(group_id)
+        if pro_dq:
+            active_pro = sorted(ts for ts in pro_dq if (cur - ts) < _HOUR_SECONDS)
+            if len(active_pro) >= effective_hourly_cap:
+                earliest_blocking = active_pro[len(active_pro) - effective_hourly_cap]
+                block_ends.append(earliest_blocking + _HOUR_SECONDS)
+
+        # 9. Proactive cooldown.
+        if gate_cfg.proactive_cooldown_sec > 0.0:
+            last_pro = self._last_proactive_at.get(group_id)
+            if (
+                last_pro is not None
+                and (cur - last_pro) < gate_cfg.proactive_cooldown_sec
+            ):
+                block_ends.append(last_pro + gate_cfg.proactive_cooldown_sec)
+
+        return max(block_ends) if block_ends else None
 
     def get_last_replied_users(
         self,
@@ -779,6 +914,7 @@ class EntryGate:
         prev_anchor = self._continuation_anchor_at.get(group_id)
         self._last_bot_reply_at[group_id] = done_now
         self._continuation_anchor_at[group_id] = done_now
+        self._post_reply_inbound_count[group_id] = 0
         if reply_db_id is not None:
             self._last_bot_reply_db_id[group_id] = int(reply_db_id)
         else:
@@ -862,6 +998,7 @@ class EntryGate:
             self._last_replied_users,
             self._continuation_anchor_at,
             self._last_bot_reply_db_id,
+            self._post_reply_inbound_count,
         )
         if group_id is not None:
             gid = str(group_id).strip()
@@ -974,10 +1111,11 @@ class EntryGate:
         affinity: AffinitySnapshot | None,
         reply_kind: ReplyKind | None = None,
         recent_share_hit: bool = False,
+        now: float | None = None,
     ) -> str | None:
         """Enforce physical hard guardrails for a group Director batch."""
         gate_cfg = self._config.gate
-        now = self._clock()
+        cur = self._clock() if now is None else float(now)
         effective_kind: ReplyKind = (
             reply_kind
             if reply_kind is not None
@@ -988,7 +1126,7 @@ class EntryGate:
         if effective_kind == "mentioned":
             has_refusal = _contains_refusal_keyword(batch, gate_cfg.refusal_keywords)
             if has_refusal and gate_cfg.refusal_cooldown_sec > 0.0:
-                self._refusal_until[group_id] = now + gate_cfg.refusal_cooldown_sec
+                self._refusal_until[group_id] = cur + gate_cfg.refusal_cooldown_sec
             if self._is_estranged(target_user_id, affinity):
                 p = self._config.affinity.estranged_avoid_direct_prob
                 if p > 0.0 and self._rand() < p:
@@ -997,19 +1135,13 @@ class EntryGate:
                 self._refusal_until.pop(group_id, None)
             return None
 
-        if gate_cfg.proactive_mode == "off":
-            return "filtered_proactive_off"
-        if (
-            gate_cfg.active_reply.whitelist
-            and group_id not in gate_cfg.active_reply.whitelist
-        ):
-            return "filtered_whitelist"
+        static_block = self._check_static_initiation_block(group_id)
+        if static_block is not None:
+            return static_block
         effective_hourly_cap = self._effective_hourly_cap(group_id)
-        if effective_hourly_cap == 0:
-            return "filtered_group_silent"
-        if self.observe_group_refusal(group_id, batch, now=now):
+        if self.observe_group_refusal(group_id, batch, now=cur):
             return "filtered_refusal_cooldown"
-        if now < self._refusal_until.get(group_id, 0.0):
+        if cur < self._refusal_until.get(group_id, 0.0):
             return "filtered_refusal_cooldown"
         if self._is_estranged(target_user_id, affinity):
             return "filtered_affinity_avoid"
@@ -1017,17 +1149,17 @@ class EntryGate:
             return None
         if (
             gate_cfg.density_limit_enabled
-            and self.density_factor(group_id, now)[0] <= 0.0
+            and self.density_factor(group_id, cur)[0] <= 0.0
         ):
             return "filtered_density_cap"
         if not self._shadow_backoff_only:
             backoff_until = self._backoff_until.get(group_id, 0.0)
-            if gate_cfg.unanswered_backoff_threshold > 0 and now < backoff_until:
+            if gate_cfg.unanswered_backoff_threshold > 0 and cur < backoff_until:
                 return "filtered_unanswered_backoff"
-            if group_id in self._backoff_until and now >= backoff_until:
+            if group_id in self._backoff_until and cur >= backoff_until:
                 self._backoff_until.pop(group_id, None)
         ts_dq = self._proactive_timestamps[group_id]
-        while ts_dq and (now - ts_dq[0]) >= _HOUR_SECONDS:
+        while ts_dq and (cur - ts_dq[0]) >= _HOUR_SECONDS:
             ts_dq.popleft()
         if len(ts_dq) >= effective_hourly_cap:
             return "filtered_hourly_cap"
@@ -1035,7 +1167,7 @@ class EntryGate:
             last_pro = self._last_proactive_at.get(group_id)
             if (
                 last_pro is not None
-                and (now - last_pro) < gate_cfg.proactive_cooldown_sec
+                and (cur - last_pro) < gate_cfg.proactive_cooldown_sec
             ):
                 return "filtered_proactive_cooldown"
         if recent_share_hit:

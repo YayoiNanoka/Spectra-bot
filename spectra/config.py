@@ -4663,9 +4663,79 @@ class DirectorConfig(BaseModel):
         allow_inf_nan=False,
         title="自然队列合批防抖（秒）",
         description=(
-            "群内串行队列防抖开关：大于 0.0 时启用滑动防抖"
-            "（复用 gate.group_debounce_sec 与 gate.max_batch_wait_sec）；"
+            "群内串行队列防抖开关：大于 0.0 时启用三档滑动防抖"
+            "（快档复用 gate.group_debounce_sec / gate.max_batch_wait_sec）；"
             "设为 0.0 即零等待。"
+        ),
+    )
+    slow_debounce_sec: float = Field(
+        default=12.0,
+        ge=0.0,
+        le=120.0,
+        allow_inf_nan=False,
+        title="慢档滑动防抖（秒）",
+        description=("普通群聊未@、非热延续消息的滑动静默等待时长（秒，默认 12.0）。"),
+    )
+    slow_max_wait_sec: float = Field(
+        default=30.0,
+        ge=0.0,
+        le=300.0,
+        allow_inf_nan=False,
+        title="慢档最大等待上限（秒）",
+        description=("普通群聊慢档合批的最长等待硬上限（秒，默认 30.0）。"),
+    )
+    cold_debounce_sec: float = Field(
+        default=30.0,
+        ge=0.0,
+        le=300.0,
+        allow_inf_nan=False,
+        title="冷档滑动防抖（秒）",
+        description=(
+            "群处于确定性禁开口冷却/退避/上限期间的冷档静默等待时长（秒，默认 30.0）。"
+        ),
+    )
+    cold_max_wait_sec: float = Field(
+        default=90.0,
+        ge=0.0,
+        le=600.0,
+        allow_inf_nan=False,
+        title="冷档最大等待上限（秒）",
+        description=(
+            "冷档合批的最长等待硬上限（秒，默认 90.0，且不会晚于冷却结束时刻）。"
+        ),
+    )
+    max_batch_messages: int = Field(
+        default=16,
+        ge=1,
+        le=64,
+        title="单批最大合批条数",
+        description=("队列待处理消息达到此条数时立即触发场控合批（默认 16）。"),
+    )
+    post_reply_fast_messages: int = Field(
+        default=6,
+        ge=0,
+        le=30,
+        title="回复后快档保护条数",
+        description=(
+            "Bot 发言后 300 秒内前 N 条入群消息走快档防抖且免低信号直跳"
+            "（默认 6，0 关闭）。"
+        ),
+    )
+    low_signal_skip_enabled: bool = Field(
+        default=True,
+        title="低信号消息零 LLM 直跳",
+        description=(
+            "整批均为纯表情包或极短水群低信号词（且非@、非点名、非热延续、非拒绝词）时"
+            "直接跳过向量召回与场控 LLM。"
+        ),
+    )
+    low_signal_max_chars: int = Field(
+        default=4,
+        ge=0,
+        le=20,
+        title="低信号有效字数上限",
+        description=(
+            "去除空白、标点与符号/Emoji 后剩余字符数不超过此阈值视为低信号（默认 4）。"
         ),
     )
     persona_card: str = Field(
@@ -4989,6 +5059,14 @@ HOT_RELOAD_DIRECTOR_FIELDS: frozenset[str] = frozenset(
         "recent_context_messages",
         "recall_top_k",
         "natural_batch_debounce_sec",
+        "slow_debounce_sec",
+        "slow_max_wait_sec",
+        "cold_debounce_sec",
+        "cold_max_wait_sec",
+        "max_batch_messages",
+        "post_reply_fast_messages",
+        "low_signal_skip_enabled",
+        "low_signal_max_chars",
         "persona_card",
         "system_prompt",
         "reply_criteria_prompt",
