@@ -1050,7 +1050,7 @@ class NapCatAdapter:
         ) = None,
         sleep_fn: Callable[[float], Awaitable[None]] | None = None,
         wall_clock_fn: Callable[[], float] = time.time,
-        defer_group_vision: bool = False,
+        defer_vision: bool = False,
         vision_concurrency: int = 4,
     ) -> None:
         self._config = config
@@ -1063,7 +1063,7 @@ class NapCatAdapter:
         self._recent_works_provider = recent_works_provider
         self._sleep = sleep_fn or asyncio.sleep
         self._wall_clock = wall_clock_fn
-        self._defer_group_vision: bool = bool(defer_group_vision)
+        self._defer_vision: bool = bool(defer_vision)
         self._vision_semaphore = asyncio.Semaphore(max(1, int(vision_concurrency)))
         self._inflight_vision_tasks: dict[str, dict[int, asyncio.Task[None]]] = {}
         self._vision_call_ids_by_msg: dict[int, tuple[int, ...]] = {}
@@ -1843,9 +1843,7 @@ class NapCatAdapter:
                 or not (self.is_group_muted(group_id) and not self.is_dry_run(group_id))
             )
         )
-        defer_vision = bool(
-            self._defer_group_vision and group_id is not None and vision_allowed
-        )
+        defer_vision = bool(self._defer_vision and vision_allowed)
         deferred_slots: list[_DeferredVisionSlot] = []
         has_non_deferred_non_sticker = False
 
@@ -2273,7 +2271,7 @@ class NapCatAdapter:
             sender_role=sender_role,
         )
 
-        if deferred_slots and group_id is not None:
+        if deferred_slots:
             has_other_non_sticker = has_non_deferred_non_sticker or any(
                 (is_txt and bool(chunk.strip()))
                 or (
@@ -3953,7 +3951,7 @@ class NapCatAdapter:
     def _spawn_deferred_vision_task(
         self,
         *,
-        group_id: str,
+        group_id: str | None = None,
         db_id: int,
         msg_session_key: str,
         tokens: list[tuple[bool, str]],
@@ -3973,16 +3971,16 @@ class NapCatAdapter:
                 base_saw_sticker=base_saw_sticker,
                 base_has_non_sticker=base_has_non_sticker,
             ),
-            name=f"vision-bg:{group_id}:{db_id}",
+            name=f"vision-bg:{msg_session_key}:{db_id}",
         )
-        group_map = self._inflight_vision_tasks.setdefault(group_id, {})
-        group_map[db_id] = task
+        session_map = self._inflight_vision_tasks.setdefault(msg_session_key, {})
+        session_map[db_id] = task
         return task
 
     async def _run_deferred_vision(
         self,
         *,
-        group_id: str,
+        group_id: str | None = None,
         db_id: int,
         msg_session_key: str,
         tokens: list[tuple[bool, str]],
@@ -4024,15 +4022,15 @@ class NapCatAdapter:
                 backfilled = True
             except Exception:
                 logger.debug(
-                    "Best-effort fallback backfill skipped (group=%s, db_id=%d).",
-                    group_id,
+                    "Best-effort fallback backfill skipped (session=%s, db_id=%d).",
+                    msg_session_key,
                     db_id,
                     exc_info=True,
                 )
 
         try:
             recent_works: tuple[str, ...] = ()
-            if self._recent_works_provider is not None:
+            if self._recent_works_provider is not None and group_id is not None:
                 try:
                     works = await self._recent_works_provider(group_id)
                     recent_works = tuple(
@@ -4158,8 +4156,8 @@ class NapCatAdapter:
                         raise
                     except Exception:
                         logger.warning(
-                            "Deferred vision resolution failed (group=%s, db_id=%d).",
-                            group_id,
+                            "Deferred vision resolution failed (session=%s, db_id=%d).",
+                            msg_session_key,
                             db_id,
                             exc_info=True,
                         )
@@ -4204,34 +4202,34 @@ class NapCatAdapter:
             raise
         except Exception:
             logger.exception(
-                "Unhandled error in deferred vision backfill (group=%s, db_id=%d).",
-                group_id,
+                "Unhandled error in deferred vision backfill (session=%s, db_id=%d).",
+                msg_session_key,
                 db_id,
             )
             if not backfilled:
                 await _backfill_fallback()
         finally:
-            gmap = self._inflight_vision_tasks.get(group_id)
-            if gmap is not None:
-                if gmap.get(db_id) is asyncio.current_task():
-                    gmap.pop(db_id, None)
-                if not gmap:
-                    self._inflight_vision_tasks.pop(group_id, None)
+            smap = self._inflight_vision_tasks.get(msg_session_key)
+            if smap is not None:
+                if smap.get(db_id) is asyncio.current_task():
+                    smap.pop(db_id, None)
+                if not smap:
+                    self._inflight_vision_tasks.pop(msg_session_key, None)
 
-    async def wait_group_vision(
+    async def wait_session_vision(
         self,
-        group_id: str,
+        session_key: str,
         *,
         up_to_msg_id: int | None = None,
         timeout_sec: float = 8.0,
     ) -> bool:
-        """Wait up to ``timeout_sec`` for in-flight vision tasks in ``group_id``."""
-        gmap = self._inflight_vision_tasks.get(str(group_id))
-        if not gmap:
+        """Wait up to ``timeout_sec`` for in-flight vision tasks in ``session_key``."""
+        smap = self._inflight_vision_tasks.get(str(session_key))
+        if not smap:
             return True
         tasks = [
             task
-            for mid, task in list(gmap.items())
+            for mid, task in list(smap.items())
             if not task.done() and (up_to_msg_id is None or mid <= up_to_msg_id)
         ]
         if not tasks:

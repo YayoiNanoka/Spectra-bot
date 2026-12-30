@@ -12,6 +12,7 @@ import asyncio
 import inspect
 import logging
 import random
+import re
 import time
 import uuid
 from collections import defaultdict, deque
@@ -24,7 +25,11 @@ from spectra.config import AppConfig
 from spectra.jev import EffortLevel, JevClient, JevDecision
 from spectra.messages import MessageRecord, MessageStore, render_assistant_history
 from spectra.model_transport import model_call_scope
-from spectra.napcat import InboundMessage
+from spectra.napcat import (
+    VISION_PENDING_IMAGE_TAG,
+    VISION_PENDING_STICKER_TAG,
+    InboundMessage,
+)
 from spectra.usage import UsageCallback
 
 logger = logging.getLogger(__name__)
@@ -38,6 +43,43 @@ _CONTINUATION_MAX_USERS = 2
 _RECENT_SHARE_WINDOW_MESSAGES = 10
 _RECENT_SHARE_WINDOW_SEC = 900.0
 _REFUSAL_NEGATIONS: tuple[str, ...] = ("不要", "不用", "别")
+_PRIVATE_IMAGE_REQUEST_FLOOR_SEC = 4.0
+_IMAGE_PRESENT_MARKERS: tuple[str, ...] = (
+    "[图片",
+    "[梗图",
+    "[表情包",
+    "[动画表情",
+    "[擦边",
+    VISION_PENDING_IMAGE_TAG,
+    VISION_PENDING_STICKER_TAG,
+    "VISION_PENDING_",
+)
+_PENDING_IMAGE_REQUEST_RE = re.compile(
+    r"(?:这张图|这图|这个图|上面.{0,4}图|下面.{0,4}图|解释.{0,6}图|"
+    r"看.{0,4}这张|看看.{0,4}图|发.{0,4}图|看下.{0,4}图|帮我.{0,6}图|截图)"
+)
+
+
+def _looks_like_pending_image_request(batch: Sequence[InboundMessage]) -> bool:
+    """Return ``True`` if a private batch explicitly expects a follow-up image.
+
+    Returns ``False`` immediately once any message in ``batch`` already carries
+    an image/sticker/attachment/pending marker or a quoted image.
+    """
+    if not batch:
+        return False
+    for msg in batch:
+        text = msg.content or ""
+        if (
+            msg.is_pure_sticker
+            or bool(getattr(msg, "has_media", False))
+            or bool(getattr(msg, "media", None))
+            or any(marker in text for marker in _IMAGE_PRESENT_MARKERS)
+        ):
+            return False
+    return any(
+        bool(_PENDING_IMAGE_REQUEST_RE.search(msg.content or "")) for msg in batch
+    )
 
 
 def _make_session_key(group_id: str | None, user_id: str) -> str:
@@ -140,6 +182,13 @@ class EntryGate:
         on_trigger: Callable[[GateDecision], Awaitable[bool | None]] | None = None,
         *,
         on_decision: Callable[[GateDecision], Awaitable[None] | None] | None = None,
+        prepare_batch: (
+            Callable[
+                [str, tuple[InboundMessage, ...]],
+                Awaitable[tuple[InboundMessage, ...]],
+            ]
+            | None
+        ) = None,
         is_group_muted: Callable[[str], bool] | None = None,
         affinity_resolver: (
             Callable[[str], Awaitable[AffinitySnapshot] | AffinitySnapshot] | None
@@ -160,6 +209,7 @@ class EntryGate:
         self._owns_jev_client = jev_client is None
         self._on_trigger = on_trigger
         self._on_decision = on_decision
+        self._prepare_batch = prepare_batch
         self._is_group_muted = is_group_muted
         self._affinity_resolver = affinity_resolver
         self._clock = clock_fn
@@ -288,11 +338,33 @@ class EntryGate:
         if not state.pending:
             state.first_arrival = now
             state.max_deadline = now + max_wait
-            state.deadline = min(state.max_deadline, now + debounce_sec)
-        else:
-            assert state.max_deadline is not None
-            state.deadline = min(state.max_deadline, now + debounce_sec)
+        assert state.first_arrival is not None
+        assert state.max_deadline is not None
+
         state.pending.append(msg)
+
+        if debounce_sec <= 0.0 or max_wait <= 0.0:
+            state.deadline = now
+        else:
+            normal_deadline = min(state.max_deadline, now + debounce_sec)
+            if _looks_like_pending_image_request(state.pending):
+                floor_deadline = min(
+                    state.max_deadline,
+                    state.first_arrival
+                    + max(debounce_sec, _PRIVATE_IMAGE_REQUEST_FLOOR_SEC),
+                )
+                if state.deadline is None:
+                    state.deadline = max(normal_deadline, floor_deadline)
+                else:
+                    state.deadline = max(
+                        state.deadline, normal_deadline, floor_deadline
+                    )
+            else:
+                state.deadline = (
+                    normal_deadline
+                    if state.deadline is None
+                    else max(state.deadline, normal_deadline)
+                )
 
         if state.debounce_task is None or state.debounce_task.done():
             task = asyncio.create_task(
@@ -415,7 +487,12 @@ class EntryGate:
                 if rendered:
                     recent_messages.append(f"[{bot_name}(你)]: {rendered}")
             else:
-                recent_messages.append(f"[{rec.sender_name}]: {rec.content}")
+                content = rec.content
+                if VISION_PENDING_IMAGE_TAG in content:
+                    content = content.replace(VISION_PENDING_IMAGE_TAG, "[图片]")
+                if VISION_PENDING_STICKER_TAG in content:
+                    content = content.replace(VISION_PENDING_STICKER_TAG, "[表情包]")
+                recent_messages.append(f"[{rec.sender_name}]: {content}")
         latest_batch = [f"[{m.sender_name}]: {m.content}" for m in batch]
         return {
             "chat_type": "private",
@@ -513,6 +590,10 @@ class EntryGate:
         trace_id: str,
     ) -> None:
         started = self._clock()
+        if self._prepare_batch is not None:
+            batch = await self._prepare_batch(session_key, batch)
+            if self._closed or not batch:
+                return
         batch_mentioned = any(m.is_mentioned_bot for m in batch)
         target, affinity = await self._select_target_and_affinity(
             None, batch, batch_mentioned

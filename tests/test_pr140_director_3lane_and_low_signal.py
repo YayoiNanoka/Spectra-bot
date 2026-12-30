@@ -1386,14 +1386,14 @@ async def test_post_reply_fast_snapshot_survives_concurrent_enqueue_and_recall(
         injected_7th = False
 
         async def _refresh_with_concurrent_7th(
-            gid: str, batch: tuple[InboundMessage, ...]
+            session_key: str, batch: tuple[InboundMessage, ...]
         ) -> tuple[InboundMessage, ...]:
             nonlocal injected_7th
-            if not injected_7th and gid == "g1":
+            if not injected_7th and session_key == "group:g1":
                 injected_7th = True
                 # 7th message arrives while 6th is in-flight, bumping count 6 -> 7!
                 await _push(bot, "g1", "u7", "友7", "6", 1_700_000_007, "c7")
-            return await orig_refresh(gid, batch)
+            return await orig_refresh(session_key, batch)
 
         bot._wait_and_refresh_batch_vision = _refresh_with_concurrent_7th  # type: ignore[method-assign]
 

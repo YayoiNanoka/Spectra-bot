@@ -94,7 +94,7 @@ def _make_adapter(
     wall_clock: _FakeClock | None = None,
     action_responses: dict[str, Any] | None = None,
     captioner: Any | None = None,
-    defer_group_vision: bool = True,
+    defer_vision: bool = True,
 ) -> tuple[NapCatAdapter, _ActionRecorder, _FakeClock]:
     clock = wall_clock or _FakeClock()
 
@@ -105,7 +105,7 @@ def _make_adapter(
         config=config or AppConfig(),
         message_store=store,
         captioner=captioner,
-        defer_group_vision=defer_group_vision,
+        defer_vision=defer_vision,
         sleep_fn=fake_sleep,
         wall_clock_fn=clock,
     )
@@ -685,7 +685,7 @@ async def test_dry_run_vision_gate_aligned_with_muted_group(
         config=cfg,
         wall_clock=clock,
         captioner=_FakeCaptioner(),
-        defer_group_vision=False,
+        defer_vision=False,
     )
     adapter._self_muted_groups["10001"] = GroupMuteState(
         group_id="10001", kind="self", muted_until=clock.now + 300

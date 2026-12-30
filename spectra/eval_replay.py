@@ -1124,14 +1124,15 @@ class ReplayNapCatAdapter:
 
     set_signature = set_self_longnick
 
-    async def wait_group_vision(
+    async def wait_session_vision(
         self,
-        group_id: str,
+        session_key: str,
         *,
-        up_to_msg_id: int,
+        up_to_msg_id: int | None = None,
         timeout_sec: float = 0.0,
-    ) -> None:
-        del group_id, up_to_msg_id, timeout_sec
+    ) -> bool:
+        del session_key, up_to_msg_id, timeout_sec
+        return True
 
     def pop_vision_call_ids(self, db_id: int) -> tuple[int, ...]:
         del db_id

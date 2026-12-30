@@ -2150,6 +2150,7 @@ class SpectraBot:
                 jev_client=self._jev_client,
                 on_trigger=self._handle_trigger,
                 on_decision=self._handle_decision,
+                prepare_batch=self._prepare_private_batch,
                 is_group_muted=self._is_group_muted,
                 affinity_resolver=self._resolve_user_affinity,
                 clock_fn=self._clock_fn,
@@ -2202,7 +2203,7 @@ class SpectraBot:
                     recent_works_provider=self._get_recent_works_for_group,
                     sleep_fn=self._sleep_fn,
                     wall_clock_fn=self._wall_clock_fn,
-                    defer_group_vision=True,
+                    defer_vision=True,
                 )
             elif isinstance(self._adapter, NapCatAdapter):
                 if self._adapter._on_message is None:
@@ -6323,7 +6324,9 @@ class SpectraBot:
                     return
 
                 try:
-                    batch = await self._wait_and_refresh_batch_vision(group_id, batch)
+                    batch = await self._wait_and_refresh_batch_vision(
+                        f"group:{group_id}", batch
+                    )
                     kept_batch: list[InboundMessage] = []
                     for msg_item in batch:
                         if not await self._is_message_recalled(
@@ -6444,20 +6447,37 @@ class SpectraBot:
         self._bg_tasks.add(task)
         task.add_done_callback(self._bg_tasks.discard)
 
-    async def _wait_and_refresh_batch_vision(
+    async def _prepare_private_batch(
         self,
-        group_id: str,
+        session_key: str,
         batch: tuple[InboundMessage, ...],
     ) -> tuple[InboundMessage, ...]:
-        """Await bounded in-flight group vision tasks and refresh batch from DB."""
+        """Await bounded vision refresh and exclude recalled private messages."""
+        refreshed = await self._wait_and_refresh_batch_vision(session_key, batch)
+        kept: list[InboundMessage] = []
+        for msg_item in refreshed:
+            if not await self._is_message_recalled(
+                group_id=msg_item.group_id,
+                db_id=msg_item.db_id,
+                platform_message_id=msg_item.message_id,
+            ):
+                kept.append(msg_item)
+        return tuple(kept)
+
+    async def _wait_and_refresh_batch_vision(
+        self,
+        session_key: str,
+        batch: tuple[InboundMessage, ...],
+    ) -> tuple[InboundMessage, ...]:
+        """Await bounded in-flight session vision tasks and refresh batch from DB."""
         if not batch or self._adapter is None:
             return batch
-        wait_fn = getattr(self._adapter, "wait_group_vision", None)
+        wait_fn = getattr(self._adapter, "wait_session_vision", None)
         if not callable(wait_fn):
             return batch
         batch_max_id = max(int(m.db_id) for m in batch)
         await wait_fn(
-            group_id,
+            session_key,
             up_to_msg_id=batch_max_id,
             timeout_sec=self._vision_wait_timeout_sec,
         )
