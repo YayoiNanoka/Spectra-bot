@@ -25,12 +25,12 @@ from spectra.sessions import (
 
 
 def test_director_schema_prompt_and_compat() -> None:
-    # Schema omits direction from reply_brief and retains intent + focus + avoid.
+    # Schema omits direction and focus from reply_brief and retains intent + avoid.
     assert (
-        '"reply_brief":{"intent":"help|humor|care|react","focus":"","avoid":""}'
-        in _SCHEMA_BLOCK
+        '"reply_brief":{"intent":"help|humor|care|react","avoid":""}' in _SCHEMA_BLOCK
     )
     assert '"direction"' not in _SCHEMA_BLOCK
+    assert '"focus"' not in _SCHEMA_BLOCK
 
     # Director prompt enforces identity isolation and empty-by-default avoid.
     assert "assistant" in DEFAULT_DIRECTOR_SYSTEM_PROMPT

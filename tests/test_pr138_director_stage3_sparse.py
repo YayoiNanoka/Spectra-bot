@@ -433,7 +433,7 @@ async def test_stage3_payload_diet_and_speaker_full_memory_passthrough(
                 should_quote=False,
                 effort="default",
                 reason="接一句",
-                reply_brief=ReplyBrief(intent="react", focus="", avoid=""),
+                reply_brief=ReplyBrief(intent="react", avoid=""),
             ),
         )
 

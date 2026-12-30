@@ -59,12 +59,11 @@ def test_ten_cases_4d_value_gate_veto_and_honesty_boundary_intact() -> None:
     ):
         assert dim in criteria, f"Missing 4D value gate dimension: {dim}"
 
-    # Empty-talk / repost veto preserved.
-    assert "空话/复述一票否决" in criteria
-    assert "纯转发梗图" in criteria
-    assert "标题党卡片" in criteria
-    assert "年度报告" in criteria
-    assert "长篇搬运段子" in criteria
+    # Stage-1 coarse filter & hard exclusions preserved (PR #145).
+    assert "硬排除四类情况" in criteria
+    assert "交给发言者自行判断是否开口" in criteria
+    assert "无需提前想好回复、笑点或新角度" in criteria
+    assert "just_sent_self_replies" in criteria
 
     # Video & unfetched link honesty boundary preserved in system prompt.
     sys_prompt = DEFAULT_DIRECTOR_SYSTEM_PROMPT
@@ -86,7 +85,10 @@ def test_schema_block_pr138_sparse_contract_and_wait_preserved() -> None:
     assert "`reply_to`" in _SCHEMA_BLOCK
     assert '"message_updates":[]' in _SCHEMA_BLOCK
     assert "summary_update" in _SCHEMA_BLOCK
-    assert '"focus":""' in _SCHEMA_BLOCK
+    assert '"focus"' not in _SCHEMA_BLOCK
+    assert (
+        '"reply_brief":{"intent":"help|humor|care|react","avoid":""}' in _SCHEMA_BLOCK
+    )
     assert "wait" in _SCHEMA_BLOCK
     assert "`wait`" in DEFAULT_DIRECTOR_SYSTEM_PROMPT
 

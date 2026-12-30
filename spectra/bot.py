@@ -4312,16 +4312,10 @@ class SpectraBot:
                         anchor, wrap_tag=not is_director
                     )
 
-            dir_reply_brief_for_refs: Any = None
-            if is_director and director_ctx is not None:
-                _dr = director_ctx.get("dir_res")
-                if _dr is not None:
-                    dir_reply_brief_for_refs = _dr.decision.reply_brief
             reply_ref_hits: list[ReplyRefHit] = await self._recall_reply_refs(
                 decision=decision,
                 persona=persona,
                 director_ctx=director_ctx,
-                reply_brief=dir_reply_brief_for_refs,
                 batch_ts=batch_ts,
             )
             dir_reply_refs_text = format_reply_refs_reminder(
@@ -5635,7 +5629,6 @@ class SpectraBot:
         decision: GateDecision,
         persona: EffectivePersona,
         director_ctx: Mapping[str, Any] | None,
-        reply_brief: Any,
         batch_ts: int,
     ) -> list[ReplyRefHit]:
         """Recall situational reply references for the Speaker turn only."""
@@ -5667,14 +5660,6 @@ class SpectraBot:
             if batch_txt:
                 query_parts.append(batch_txt)
         base_query = "\n".join(query_parts).strip()
-        if len(base_query) < 8 and reply_brief is not None:
-            focus = (
-                str(reply_brief.get("focus") or "").strip()
-                if isinstance(reply_brief, Mapping)
-                else str(getattr(reply_brief, "focus", "") or "").strip()
-            )
-            if focus:
-                base_query = f"{base_query}\n{focus}".strip() if base_query else focus
         precomputed_vec = (
             director_ctx.get("focus_query_vec")
             if isinstance(director_ctx, Mapping)

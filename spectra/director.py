@@ -136,12 +136,12 @@ _SCHEMA_BLOCK = (
     '"summary":"一句话摘要","seed_msg_ids":[98,99,101]}。\n'
     "- 非 `reply`（`wait`/`ignore`）仅填 3 键："
     '{"addressee":"to_self|open_to_group|pair_private",'
-    '"reason":"≤30字角度或忽略理由","action":"wait|ignore"}\n'
+    '"reason":"≤30字简述等待或忽略理由","action":"wait|ignore"}\n'
     '- `action == "reply"` 填完整交接单：'
     '{"addressee":"to_self|open_to_group|pair_private",'
-    '"reason":"≤30字原文外的新角度","action":"reply",'
+    '"reason":"≤30字简述放行理由","action":"reply",'
     '"target_msg_id":101,"should_quote":false,"effort":"low|high",'
-    '"reply_brief":{"intent":"help|humor|care|react","focus":"","avoid":""}}'
+    '"reply_brief":{"intent":"help|humor|care|react","avoid":""}}'
 )
 
 
@@ -152,14 +152,12 @@ class ReplyBrief:
     intent: ReplyIntent = "react"
     direction: str = ""
     avoid: str = ""
-    focus: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize into a JSON-compatible dictionary."""
         return {
             "intent": self.intent,
             "direction": self.direction,
-            "focus": self.focus,
             "avoid": self.avoid,
         }
 
@@ -267,14 +265,12 @@ def _parse_reply_brief(
             mapped_intent if known_intent else "react"  # type: ignore[assignment]
         )
         direction = str(raw_brief.get("direction") or "").strip()
-        focus = str(raw_brief.get("focus") or "").strip()[:80]
         avoid = str(raw_brief.get("avoid") or "").strip()
-        if direction or focus or avoid or known_intent:
+        if direction or avoid or known_intent:
             return ReplyBrief(
                 intent=intent,
                 direction=direction,
                 avoid=avoid,
-                focus=focus,
             )
     if aspects:
         return ReplyBrief(intent="react", direction="；".join(aspects), avoid="")

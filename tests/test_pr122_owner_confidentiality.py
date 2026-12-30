@@ -305,7 +305,7 @@ async def test_bot_e2e_reply_refs_and_newcomer_profile_owner_confidentiality(
             decision=DirectorDecision(
                 action="reply",
                 target_msg_id=m_grp_id,
-                reply_brief=ReplyBrief(intent="chat", focus="自我介绍"),
+                reply_brief=ReplyBrief(intent="chat"),
             ),
             latency_ms=5.0,
             degraded=False,

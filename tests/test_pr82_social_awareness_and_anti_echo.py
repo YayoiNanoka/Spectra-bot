@@ -881,10 +881,8 @@ def test_default_prompts_generic_and_example_config_sync(tmp_path: Path) -> None
         assert forbidden.search(blob) is None, f"Forbidden token found in: {blob[:80]}"
 
     assert "continues_at_other" in DEFAULT_DIRECTOR_SYSTEM_PROMPT
-    assert "纯转发梗图" in DEFAULT_DIRECTOR_REPLY_CRITERIA_PROMPT
-    assert "先在 `reason` 写出不复述原话/图面文字的新角度" in (
-        DEFAULT_DIRECTOR_REPLY_CRITERIA_PROMPT
-    )
+    assert "交给发言者自行判断是否开口" in DEFAULT_DIRECTOR_REPLY_CRITERIA_PROMPT
+    assert "无需提前想好回复、笑点或新角度" in DEFAULT_DIRECTOR_REPLY_CRITERIA_PROMPT
     assert "existing_group_profile" in DEFAULT_GROUP_PROFILE_SYNTHESIS_PROMPT
     assert "主动删除，严禁沿袭" in DEFAULT_GROUP_PROFILE_SYNTHESIS_PROMPT
     assert "严禁凭外部常识把群内简称脑补成另一部作品名" in (

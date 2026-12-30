@@ -811,7 +811,7 @@ async def test_bot_integration_single_recall_bot_name_cooldown_and_director_guar
             decision=DirectorDecision(
                 action="reply",
                 target_msg_id=msg_id,
-                reply_brief=ReplyBrief(intent="humor", focus="自我介绍"),
+                reply_brief=ReplyBrief(intent="humor"),
             ),
             latency_ms=10.0,
             degraded=False,

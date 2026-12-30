@@ -526,7 +526,7 @@ async def test_group_seq_stable_rendering_and_focus_handoff(tmp_path: Path) -> N
     finally:
         await db.close()
 
-    # ReplyBrief focus parsing (80-char cap + to_dict) & dynamic reminder rendering.
+    # PR #145: ReplyBrief cleanly ignores legacy focus and never renders 切入焦点.
     long_focus = "反差焦点" * 30
     parsed = parse_director_response(
         {
@@ -546,8 +546,7 @@ async def test_group_seq_stable_rendering_and_focus_handoff(tmp_path: Path) -> N
     assert parsed is not None
     brief = parsed[1].reply_brief
     assert brief is not None
-    assert len(brief.focus) == 80
-    assert brief.to_dict()["focus"] == brief.focus
+    assert "focus" not in brief.to_dict()
 
     tz = ZoneInfo("Asia/Shanghai")
     ts = int(datetime(2026, 12, 24, 14, 12, tzinfo=tz).timestamp())
@@ -557,25 +556,23 @@ async def test_group_seq_stable_rendering_and_focus_handoff(tmp_path: Path) -> N
         target_sender="小乙",
         target_seq=2,
         target_timestamp=ts,
-        reply_brief=ReplyBrief(
-            intent="humor", focus="写脚本把自己电脑跑卡死的反差", avoid=""
-        ),
+        reply_brief=ReplyBrief(intent="humor", avoid=""),
         reply_kind="initiation",
     )
-    assert "这句在接 #2 小乙 (14:12) 的话，玩梗吐槽。" in rem
-    assert "- 切入焦点：写脚本把自己电脑跑卡死的反差" in rem
+    assert "这句在接 #2 小乙 (14:12) 的话（若开口，参考方向：玩梗吐槽）。" in rem
+    assert "切入焦点" not in rem
 
     rem_no_sender = format_director_dynamic_reminder(
         target_seq=9,
         reply_brief={"intent": "react", "focus": "只剩 1% 电还在发图"},
     )
     assert "这句在接 #9 的话，随口接一句。" in rem_no_sender
-    assert "- 切入焦点：只剩 1% 电还在发图" in rem_no_sender
+    assert "切入焦点" not in rem_no_sender
+    assert "只剩 1% 电还在发图" not in rem_no_sender
 
-    assert '"focus":""' in _SCHEMA_BLOCK
-    assert "15~35 字" in DEFAULT_DIRECTOR_SYSTEM_PROMPT
-    assert "年度报告" in DEFAULT_DIRECTOR_REPLY_CRITERIA_PROMPT
-    assert "长篇搬运段子" in DEFAULT_DIRECTOR_REPLY_CRITERIA_PROMPT
+    assert '"focus"' not in _SCHEMA_BLOCK
+    assert "交给发言者自行判断是否开口" in DEFAULT_DIRECTOR_SYSTEM_PROMPT
+    assert "交给发言者自行判断是否开口" in DEFAULT_DIRECTOR_REPLY_CRITERIA_PROMPT
 
 
 # ---------------------------------------------------------------------------
@@ -653,7 +650,7 @@ async def test_critic_gate_initiation_drop_pass_failopen_and_skip_matrix(
                 should_quote=False,
                 effort="default",
                 reason="测试",
-                reply_brief=ReplyBrief(intent="react", focus="测试焦点", avoid=""),
+                reply_brief=ReplyBrief(intent="react", avoid=""),
             )
 
         adapter = _FakeAdapter()

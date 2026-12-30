@@ -513,7 +513,11 @@ async def test_count_assistant_turns_since_last_sticker_edge_cases() -> None:
 def test_format_director_dynamic_reminder_sticker_nudge() -> None:
     tz = ZoneInfo("Asia/Shanghai")
     ts = 1_700_000_100
-    nudge_text = (
+    nudge_text_init = (
+        "若决定开口且适合配图：可在文字末尾另起一行加 &&通用画面动作&&"
+        "（或只发一个 &&描述&&），表情标记另起一行，不占文字气泡。"
+    )
+    nudge_text_solicited = (
         "这轮很适合配一个表情增强情绪：可在文字末尾另起一行加 &&通用画面动作&&"
         "（或只发一个 &&描述&&），表情标记另起一行，不占文字气泡。"
     )
@@ -525,6 +529,7 @@ def test_format_director_dynamic_reminder_sticker_nudge() -> None:
         reply_kind="initiation",
         sticker_nudge=False,
     )
+    assert "若决定开口且适合配图" not in rem_off
     assert "这轮很适合配一个表情增强情绪" not in rem_off
     assert "&&" not in rem_off
 
@@ -535,9 +540,18 @@ def test_format_director_dynamic_reminder_sticker_nudge() -> None:
         reply_kind="initiation",
         sticker_nudge=True,
     )
-    assert nudge_text in rem_on
+    assert nudge_text_init in rem_on
     # Only adds the nudge line at the end of the reminder; prefix stays identical
-    assert rem_on.replace(f"\n{nudge_text}", "") == rem_off
+    assert rem_on.replace(f"\n{nudge_text_init}", "") == rem_off
+
+    rem_mentioned = format_director_dynamic_reminder(
+        timestamp=ts,
+        tz=tz,
+        reply_brief=ReplyBrief(intent="humor", avoid=""),
+        reply_kind="mentioned",
+        sticker_nudge=True,
+    )
+    assert nudge_text_solicited in rem_mentioned
 
 
 # ---------------------------------------------------------------------------

@@ -96,7 +96,7 @@ class _FakeDirectorClient:
                 should_quote=False,
                 effort=self._effort,  # type: ignore[arg-type]
                 reason="测试主动插话",
-                reply_brief=ReplyBrief(intent="react", focus="测试焦点", avoid=""),
+                reply_brief=ReplyBrief(intent="react", avoid=""),
             ),
             model="fake-director",
             latency_ms=4.0,

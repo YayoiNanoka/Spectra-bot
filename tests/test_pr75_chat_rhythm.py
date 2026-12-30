@@ -903,8 +903,7 @@ def test_director_react_rename_prompts_and_speaker_budget() -> None:
     # Prompt updates.
     assert "严重熬夜" not in DEFAULT_DIRECTOR_PERSONA_CARD
     assert "冲我来" in DEFAULT_DIRECTOR_PERSONA_CARD
-    assert "最低优先级" in DEFAULT_DIRECTOR_PERSONA_CARD
-    assert "尚未有他人回应" in DEFAULT_DIRECTOR_PERSONA_CARD
+    assert "交给后续发言阶段自行判断是否接话" in DEFAULT_DIRECTOR_PERSONA_CARD
     assert "help|humor|care|react" in DEFAULT_DIRECTOR_SYSTEM_PROMPT
     assert "严禁代写台词或句式" in DEFAULT_DIRECTOR_SYSTEM_PROMPT
     assert "默认留空字符串" in DEFAULT_DIRECTOR_SYSTEM_PROMPT

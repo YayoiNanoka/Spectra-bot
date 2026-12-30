@@ -247,15 +247,13 @@ def test_format_director_dynamic_reminder_identity_roles_and_bubble_cap() -> Non
     # PR #108: identity confirmation moved to inline badges; reminder stays clean.
     assert "身份确认" not in rem_owner
     assert (
-        "保持你当前人设的自然口吻，通常 1 条气泡为主，轻斗嘴或连击时最多 3 条，"
-        "长度服从表达；说完就停，不向对方索取回答或查户口，"
+        "若决定开口：保持你当前人设的自然口吻，通常 1 条气泡为主，"
+        "轻斗嘴或连击时最多 3 条，长度服从表达；说完就停，不向对方索取回答或查户口，"
         "允许自然的吐槽或反将式反问。" in rem_owner
     )
-    assert "没什么特别想说的就直接只输出 [NO_REPLY]。" in rem_owner
-    assert (
-        "这轮很适合配一个表情增强情绪：可在文字末尾另起一行加 &&通用画面动作&&"
-        in rem_owner
-    )
+    assert "你只是旁观群友，默认不插话。" in rem_owner
+    assert "任一点拿不准，就只输出 [NO_REPLY]。不要输出判断过程。" in rem_owner
+    assert "若决定开口且适合配图：可在文字末尾另起一行加 &&通用画面动作&&" in rem_owner
 
     rem_group_owner = format_director_dynamic_reminder(
         timestamp=ts,

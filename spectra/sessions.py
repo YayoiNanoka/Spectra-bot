@@ -701,28 +701,30 @@ def format_director_dynamic_reminder(
         else:
             target_clause = f"这句在接 {t_sender} 的话"
     b_intent = ""
-    b_focus = ""
     b_avoid = ""
     if reply_brief is not None:
         if isinstance(reply_brief, Mapping):
             b_intent = str(reply_brief.get("intent") or "").strip().lower()
-            b_focus = str(reply_brief.get("focus") or "").strip()
             b_avoid = str(reply_brief.get("avoid") or "").strip()
         else:
             b_intent = str(getattr(reply_brief, "intent", "") or "").strip().lower()
-            b_focus = str(getattr(reply_brief, "focus", "") or "").strip()
             b_avoid = str(getattr(reply_brief, "avoid", "") or "").strip()
         if b_intent == "engage":
             b_intent = "react"
     zh_intent = _REPLY_INTENT_LABELS.get(b_intent, b_intent) if b_intent else ""
+    is_initiation = reply_kind == "initiation"
     if target_clause and zh_intent:
-        brief_lines.append(f"{target_clause}，{zh_intent}。")
+        if is_initiation:
+            brief_lines.append(f"{target_clause}（若开口，参考方向：{zh_intent}）。")
+        else:
+            brief_lines.append(f"{target_clause}，{zh_intent}。")
     elif target_clause:
         brief_lines.append(f"{target_clause}。")
     elif zh_intent:
-        brief_lines.append(f"回复方向：{zh_intent}。")
-    if b_focus:
-        brief_lines.append(f"- 切入焦点：{b_focus}")
+        if is_initiation:
+            brief_lines.append(f"若开口，参考方向：{zh_intent}。")
+        else:
+            brief_lines.append(f"回复方向：{zh_intent}。")
     if b_avoid:
         brief_lines.append(f"- 注意避开：{b_avoid}")
     other_names = [s for raw in mentioned_other_names if (s := str(raw or "").strip())]
@@ -753,7 +755,16 @@ def format_director_dynamic_reminder(
         solicited = reply_kind in {"mentioned", "continuation"}
         question_allowed = solicited and b_intent == "help"
         rhetorical_allowed = b_intent in {"humor", "react"}
+        if is_initiation:
+            budget_lines.append(
+                "你只是旁观群友，默认不插话。发言前先默想："
+                "结合原话和图片，对方真正想表达或分享的亮点是什么？"
+                "相关人物、因果、事实和机制，我真的理解且无需猜测吗？"
+                "这句话是普通群友真想发的，有自己的意思，而非复述、同义反复或硬抬杠吗？"
+                "任一点拿不准，就只输出 [NO_REPLY]。不要输出判断过程。"
+            )
         if not ((director_degraded or director_bypassed) and reply_kind == "mentioned"):
+            speak_prefix = "若决定开口：" if is_initiation else ""
             if question_allowed:
                 budget_lines.append(
                     "对方在直接向你求助，可按需展开说明，口语自然不列清单，"
@@ -761,24 +772,28 @@ def format_director_dynamic_reminder(
                 )
             elif rhetorical_allowed:
                 budget_lines.append(
-                    "保持你当前人设的自然口吻，通常 1 条气泡为主，"
+                    f"{speak_prefix}保持你当前人设的自然口吻，通常 1 条气泡为主，"
                     "轻斗嘴或连击时最多 3 条，"
                     "长度服从表达；说完就停，不向对方索取回答或查户口，"
                     "允许自然的吐槽或反将式反问。"
                 )
             else:
                 budget_lines.append(
-                    "保持你当前人设的自然口吻，通常 1 条气泡为主，"
+                    f"{speak_prefix}保持你当前人设的自然口吻，通常 1 条气泡为主，"
                     "轻斗嘴或连击时最多 3 条，"
                     "长度服从表达；说完就停，不提问、不以问句收尾。"
                 )
-        if reply_kind == "initiation":
-            budget_lines.append("没什么特别想说的就直接只输出 [NO_REPLY]。")
     if sticker_nudge:
-        budget_lines.append(
-            "这轮很适合配一个表情增强情绪：可在文字末尾另起一行加 &&通用画面动作&&"
-            "（或只发一个 &&描述&&），表情标记另起一行，不占文字气泡。"
-        )
+        if is_initiation:
+            budget_lines.append(
+                "若决定开口且适合配图：可在文字末尾另起一行加 &&通用画面动作&&"
+                "（或只发一个 &&描述&&），表情标记另起一行，不占文字气泡。"
+            )
+        else:
+            budget_lines.append(
+                "这轮很适合配一个表情增强情绪：可在文字末尾另起一行加 &&通用画面动作&&"
+                "（或只发一个 &&描述&&），表情标记另起一行，不占文字气泡。"
+            )
     if budget_lines:
         sections.append("\n".join(budget_lines))
     if sections:

@@ -343,7 +343,7 @@ def test_dynamic_reminder_chinese_datetime_full_year_and_no_english_tags() -> No
     assert "现在是 2026-12-22 周二 14:22" in rem_plain
     assert "Current datetime:" not in rem_plain
     assert "Weekday:" not in rem_plain
-    assert "这句在接 阿哲 (14:22) 的话，玩梗吐槽。" in rem_plain
+    assert "这句在接 阿哲 (14:22) 的话（若开口，参考方向：玩梗吐槽）。" in rem_plain
     assert "(humor)" not in rem_plain
     assert "【回复对象】" not in rem_plain
     assert "- 注意避开：别提价格" in rem_plain
@@ -356,14 +356,15 @@ def test_dynamic_reminder_chinese_datetime_full_year_and_no_english_tags() -> No
         "相关记忆（仅背景参考，勿把他人特点套到自己头上）：\n- 阿哲喜欢浅烘"
         in rem_plain
     )
+    assert "你只是旁观群友，默认不插话。" in rem_plain
+    assert "任一点拿不准，就只输出 [NO_REPLY]。不要输出判断过程。" in rem_plain
     assert (
-        "保持你当前人设的自然口吻，通常 1 条气泡为主，轻斗嘴或连击时最多 3 条，"
-        "长度服从表达；"
+        "若决定开口：保持你当前人设的自然口吻，通常 1 条气泡为主，"
+        "轻斗嘴或连击时最多 3 条，长度服从表达；"
         "说完就停，不向对方索取回答或查户口，允许自然的吐槽或反将式反问。" in rem_plain
     )
-    assert "没什么特别想说的就直接只输出 [NO_REPLY]。" in rem_plain
     assert (
-        "这轮很适合配一个表情增强情绪：可在文字末尾另起一行加 &&通用画面动作&&"
+        "若决定开口且适合配图：可在文字末尾另起一行加 &&通用画面动作&&"
         "（或只发一个 &&描述&&），表情标记另起一行，不占文字气泡。" in rem_plain
     )
 

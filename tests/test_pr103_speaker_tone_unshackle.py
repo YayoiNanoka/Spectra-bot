@@ -70,15 +70,13 @@ def test_system_reminder_unshackled_tone_anchor_and_external_bot_isolation() -> 
     # PR #108: external bot identity moved to inline [bot] badges; reminder stays clean.
     assert "外部机器人（仅背景参考" not in rem_humor
     assert (
-        "保持你当前人设的自然口吻，通常 1 条气泡为主，轻斗嘴或连击时最多 3 条，"
-        "长度服从表达；"
+        "若决定开口：保持你当前人设的自然口吻，通常 1 条气泡为主，"
+        "轻斗嘴或连击时最多 3 条，长度服从表达；"
         "说完就停，不向对方索取回答或查户口，允许自然的吐槽或反将式反问。" in rem_humor
     )
-    assert "没什么特别想说的就直接只输出 [NO_REPLY]。" in rem_humor
-    assert (
-        "这轮很适合配一个表情增强情绪：可在文字末尾另起一行加 &&通用画面动作&&"
-        in rem_humor
-    )
+    assert "你只是旁观群友，默认不插话。" in rem_humor
+    assert "任一点拿不准，就只输出 [NO_REPLY]。不要输出判断过程。" in rem_humor
+    assert "若决定开口且适合配图：可在文字末尾另起一行加 &&通用画面动作&&" in rem_humor
 
     # Else branch (e.g. care or initiation + help)
     rem_care = format_director_dynamic_reminder(
