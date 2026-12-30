@@ -944,6 +944,7 @@ async def test_end_to_end_offline_replay_across_virtual_midnight(
     cfg.gate.unanswered_backoff_threshold = 1
     cfg.gate.unanswered_backoff_minutes = 60
     cfg.gate.density_limit_enabled = False
+    cfg.director.topic_promote_min_messages = 2
     cfg.memory.enabled = True
     cfg.memory.consolidation_enabled = True
     cfg.memory.profile_synthesis_enabled = True

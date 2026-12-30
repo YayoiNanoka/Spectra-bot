@@ -4746,6 +4746,17 @@ class DirectorConfig(BaseModel):
         ),
         json_schema_extra={"x_widget": "textarea", "x_rows": 8},
     )
+    quote_after_intervening_messages: int = Field(
+        default=3,
+        ge=0,
+        le=50,
+        title="发前自动引用间隔条数阈值",
+        description=(
+            "群聊回复发送前，若目标消息之后已插入超过 N 条有效消息"
+            "（不含纯表情包与已撤回消息），则自动强制引用回复目标消息；"
+            "设为 0 关闭此规则（默认 3，即插入 ≥4 条时自动引用）。"
+        ),
+    )
 
     def resolve_connection(
         self,
@@ -5012,6 +5023,7 @@ HOT_RELOAD_DIRECTOR_FIELDS: frozenset[str] = frozenset(
         "critic_gate_timeout_sec",
         "critic_gate_reasoning_effort",
         "critic_gate_prompt",
+        "quote_after_intervening_messages",
     }
 )
 HOT_RELOAD_STICKERS_FIELDS: frozenset[str] = frozenset(

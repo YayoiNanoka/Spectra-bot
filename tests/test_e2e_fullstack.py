@@ -1180,7 +1180,7 @@ async def test_fullstack_e2e_four_act_lifecycle(tmp_path: Path) -> None:
 
             assert len(llm_chat_requests) == 2
             act1_step1_req = llm_chat_requests[0]
-            assert act1_step1_req["reasoning_effort"] == "high"
+            assert act1_step1_req.get("reasoning_effort") is None
             act1_user_turn = "\n".join(
                 str(m["content"]) for m in act1_step1_req["messages"][1:]
             )
@@ -1195,12 +1195,8 @@ async def test_fullstack_e2e_four_act_lifecycle(tmp_path: Path) -> None:
                 if action == "send_group_msg"
             ]
             assert len(send_group_calls_act1) == 3
-            assert send_group_calls_act1[0]["message"][0] == {
-                "type": "reply",
-                "data": {"id": "1005"},
-            }
-            for follow in send_group_calls_act1[1:]:
-                assert all(seg["type"] != "reply" for seg in follow["message"])
+            for seg_call in send_group_calls_act1:
+                assert all(seg["type"] != "reply" for seg in seg_call["message"])
 
             g_rows_act1 = await bot.message_store.get_group_messages(str(GROUP_ID))
             bot_ep1_row = g_rows_act1[-1]

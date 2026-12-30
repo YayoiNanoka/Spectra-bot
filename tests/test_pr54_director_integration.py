@@ -223,7 +223,7 @@ async def test_director_always_on_group_and_private_zero_regression(
         await _push(bot, None, "u1", "小明", "你好", 1_700_000_000, "p1", True)
         await asyncio.sleep(0.05)
         assert not d.calls and len(ad.sent) == 1
-        await _push(bot, "g1", "u1", "小明", "@Spectra 嗨", 1_700_000_010, "g1m1", True)
+        await _push(bot, "g1", "u1", "小明", "大家好呀", 1_700_000_010, "g1m1", False)
         await bot.wait_director_idle("g1")
         assert len(d.calls) == 1 and len(ad.sent) == 2
         await _push(bot, None, "u1", "小明", "再聊一句", 1_700_000_020, "p2", True)

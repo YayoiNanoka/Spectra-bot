@@ -216,7 +216,7 @@ async def test_pk_inversion_director_speaker_and_jev_post_draft(
                 }
             ],
             "decision": {
-                "addressee": "open_to_group",
+                "addressee": "to_self",
                 "action": "reply",
                 "target_msg_id": 104,
                 "should_quote": False,
@@ -333,7 +333,7 @@ async def test_pk_inversion_director_speaker_and_jev_post_draft(
                 content=content,
                 timestamp=created_at,
                 message_id=str(mid),
-                is_mentioned_bot=(mid == 104),
+                is_mentioned_bot=False,
                 starts_with_at_other=False,
             )
             for mid, _g, uid, name, _role, content, created_at, _gseq in rows_to_insert[
@@ -341,6 +341,15 @@ async def test_pk_inversion_director_speaker_and_jev_post_draft(
             ]
         )
 
+        assert bot._gate is not None
+        bot._gate.record_group_reply(
+            gid,
+            reply_kind="mentioned",
+            proactive=False,
+            target_user_id="10002",
+            reply_db_id=102,
+            dry_run=False,
+        )
         await bot._process_director_batch(gid, batch_b)
 
         # --- Layer 1: Director ---

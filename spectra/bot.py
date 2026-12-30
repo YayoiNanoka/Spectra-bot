@@ -48,7 +48,7 @@ from spectra.diary import (
     build_read_diary_tool,
     diary_date_for_dt,
 )
-from spectra.director import DirectorClient, DirectorResult
+from spectra.director import DirectorClient, DirectorDecision, DirectorResult
 from spectra.embedding import EmbeddingClient
 from spectra.gate import EntryGate, GateDecision, ReplyKind
 from spectra.jev import JevClient
@@ -66,7 +66,7 @@ from spectra.memory import (
     format_jargon_reminder,
     format_mid_episode_user_reminder,
 )
-from spectra.messages import MessageRecord, MessageStore
+from spectra.messages import MessageRecord, MessageStore, is_pure_sticker_content
 from spectra.model_calls import ModelCallStore
 from spectra.model_transport import (
     collect_config_secrets,
@@ -3735,6 +3735,7 @@ class SpectraBot:
             if is_director and director_ctx is not None
             else True
         )
+        auto_quoted_intervening: int | None = None
         reply_kind: ReplyKind | None = (
             director_ctx.get("reply_kind")
             if is_director and director_ctx is not None
@@ -4429,6 +4430,15 @@ class SpectraBot:
                         ),
                         director_degraded=(
                             bool(dir_res.degraded) if dir_res is not None else False
+                        ),
+                        director_bypassed=(
+                            bool(
+                                (director_ctx.get("director_payload") or {}).get(
+                                    "bypassed_director"
+                                )
+                            )
+                            if director_ctx is not None
+                            else False
                         ),
                         sticker_nudge=sticker_nudge,
                         reply_refs_text=dir_reply_refs_text,
@@ -5235,8 +5245,34 @@ class SpectraBot:
                         now=batch_ts,
                     )
 
+            quote_threshold = int(
+                self._config.director.quote_after_intervening_messages
+            )
+            if (
+                decision.group_id is not None
+                and not should_quote_reply
+                and target_platform_msg_id
+                and quote_threshold > 0
+            ):
+                target_db_id = (
+                    dir_target_db_id
+                    if dir_target_db_id is not None
+                    else decision.messages[-1].db_id
+                )
+                effective_intervening = (
+                    await self._count_effective_intervening_messages(
+                        decision.group_id,
+                        target_db_id=target_db_id,
+                        include_dry_run=session_dry_run,
+                        stop_after=quote_threshold + 1,
+                    )
+                )
+                if effective_intervening > quote_threshold:
+                    should_quote_reply = True
+                    auto_quoted_intervening = effective_intervening
+
             reply_to = (
-                decision.reply_to_msg_id
+                (target_platform_msg_id or decision.reply_to_msg_id)
                 if decision.group_id is not None and should_quote_reply
                 else None
             )
@@ -5494,6 +5530,11 @@ class SpectraBot:
                             **(
                                 {"should_quote": should_quote_reply}
                                 if is_director
+                                else {}
+                            ),
+                            **(
+                                {"auto_quoted_intervening": auto_quoted_intervening}
+                                if auto_quoted_intervening is not None
                                 else {}
                             ),
                             "reply_db_id": reply_db_id,
@@ -6503,6 +6544,45 @@ class SpectraBot:
             if r.role == "user" and str(r.user_id).strip() not in {target_uid, bot_uid}
         )
 
+    async def _count_effective_intervening_messages(
+        self,
+        group_id: str,
+        *,
+        target_db_id: int,
+        include_dry_run: bool,
+        exclude_db_id: int | None = None,
+        stop_after: int | None = None,
+        page_size: int = 100,
+        max_pages: int = 10,
+    ) -> int:
+        """Count non-recalled, non-sticker messages in ``group_id`` after target."""
+        if self._message_store is None or target_db_id <= 0:
+            return 0
+        cursor = target_db_id
+        count = 0
+        limit = max(1, int(page_size))
+        for _ in range(max(1, int(max_pages))):
+            rows = await self._message_store.get_group_messages(
+                group_id,
+                limit=limit,
+                after_id=cursor,
+                include_dry_run=include_dry_run,
+                include_recalled=False,
+            )
+            if not rows:
+                break
+            for r in rows:
+                if (
+                    exclude_db_id is None or r.id != exclude_db_id
+                ) and not is_pure_sticker_content(r.content, r.media):
+                    count += 1
+                    if stop_after is not None and count >= stop_after:
+                        return count
+            if len(rows) < limit:
+                break
+            cursor = rows[-1].id
+        return count
+
     async def _process_director_batch_body(
         self,
         group_id: str,
@@ -6755,6 +6835,222 @@ class SpectraBot:
         elif self._config.memory.enabled and self._memory_store is not None and q_txt:
             jargon = await self._memory_store.match_jargon_in_text(group_id, q_txt)
             matched_jargon = [{"term": j.term, "meaning": j.meaning} for j in jargon]
+
+        if batch_mentioned:
+            batch_self_id = str(target.self_id or "").strip()
+            bypass_replied_authors: dict[str, tuple[str, str, str]] = {}
+            for m in batch:
+                if m.message_id:
+                    bypass_replied_authors[m.message_id] = (
+                        "user",
+                        str(m.user_id or ""),
+                        str(m.sender_name or ""),
+                    )
+            missing_bypass_reply_ids = {
+                m.reply_to_message_id
+                for m in batch
+                if m.reply_to_message_id
+                and m.reply_to_message_id not in bypass_replied_authors
+            }
+            for pid in missing_bypass_reply_ids:
+                ref_id = await self._message_store.resolve_platform_message_id(
+                    platform_message_id=pid,
+                    group_id=group_id,
+                    user_id="",
+                )
+                if ref_id is not None:
+                    ref_rec = await self._message_store.get_message(ref_id)
+                    if ref_rec is not None:
+                        bypass_replied_authors[pid] = (
+                            ref_rec.role,
+                            str(ref_rec.user_id or ""),
+                            str(ref_rec.sender_name or ""),
+                        )
+
+            bypass_bot_uids: list[str] = []
+            for m in batch:
+                uid = str(m.user_id or "").strip()
+                if uid and uid != batch_self_id:
+                    bypass_bot_uids.append(uid)
+            for ref_role, ref_uid, _ in bypass_replied_authors.values():
+                if ref_role == "user":
+                    uid = str(ref_uid or "").strip()
+                    if uid and uid != batch_self_id:
+                        bypass_bot_uids.append(uid)
+            bypass_bot_flags: dict[str, bool] = (
+                await self._memory_store.get_user_bot_flags(bypass_bot_uids)
+                if self._memory_store is not None and bypass_bot_uids
+                else {}
+            )
+            bypass_active_other_bots: list[str] = []
+            bypass_seen_bot_names: set[str] = set()
+            for m in batch:
+                uid = str(m.user_id or "").strip()
+                if uid and uid != batch_self_id and bypass_bot_flags.get(uid, False):
+                    bname = str(m.sender_name or "").strip() or uid
+                    if bname not in bypass_seen_bot_names:
+                        bypass_seen_bot_names.add(bname)
+                        bypass_active_other_bots.append(bname)
+            for ref_role, ref_uid, ref_name in bypass_replied_authors.values():
+                if ref_role == "user":
+                    uid = str(ref_uid or "").strip()
+                    if (
+                        uid
+                        and uid != batch_self_id
+                        and bypass_bot_flags.get(uid, False)
+                    ):
+                        bname = str(ref_name or "").strip() or uid
+                        if bname not in bypass_seen_bot_names:
+                            bypass_seen_bot_names.add(bname)
+                            bypass_active_other_bots.append(bname)
+
+            target_msg = target
+            if bypass_bot_flags.get(str(target_msg.user_id or "").strip(), False):
+                human_mentioned_msgs = [
+                    m
+                    for m in batch
+                    if m.is_mentioned_bot
+                    and not bypass_bot_flags.get(str(m.user_id or "").strip(), False)
+                ]
+                if human_mentioned_msgs:
+                    target_msg = human_mentioned_msgs[-1]
+
+            target_is_bot = bool(
+                bypass_bot_flags.get(str(target_msg.user_id or "").strip(), False)
+            )
+            target_reply_to_is_bot = False
+            if target_msg.reply_to_message_id:
+                ref_author = bypass_replied_authors.get(target_msg.reply_to_message_id)
+                if (
+                    ref_author is not None
+                    and ref_author[0] == "user"
+                    and bypass_bot_flags.get(str(ref_author[1] or "").strip(), False)
+                ):
+                    target_reply_to_is_bot = True
+            target_aff = (
+                affinity
+                if target_msg.user_id == target.user_id
+                else await self._resolve_user_affinity(target_msg.user_id)
+            )
+            is_dry_run = self._is_dry_run(group_id)
+            reply_kind = self._gate.classify_group_reply_kind(
+                group_id,
+                batch_mentioned=True,
+                is_to_self=True,
+                target_user_id=target_msg.user_id,
+                intervening_other_messages=None,
+                mentions_bot_name=True,
+            )
+            guardrail_block: str | None = None
+            if target_is_bot:
+                (
+                    last_ext_bot_reply_at,
+                    last_reply_target_is_bot,
+                ) = await self._session_store.get_ext_bot_reply_state(
+                    group_id, is_dry_run=is_dry_run
+                )
+                anti_loop_win = float(
+                    self._config.gate.external_bot_anti_loop_window_sec
+                )
+                if (
+                    anti_loop_win > 0
+                    and last_reply_target_is_bot
+                    and last_ext_bot_reply_at > 0
+                    and (batch_ts - last_ext_bot_reply_at) <= anti_loop_win
+                ):
+                    guardrail_block = "filtered_bot_loop"
+            if guardrail_block is None:
+                guardrail_block = self._gate.check_director_guardrails(
+                    group_id,
+                    batch,
+                    batch_mentioned=True,
+                    target_user_id=target_msg.user_id,
+                    affinity=target_aff,
+                    reply_kind=reply_kind,
+                    recent_share_hit=False,
+                )
+            if guardrail_block is None:
+                self._gate.record_group_engagement(group_id)
+
+            dir_res = DirectorResult(
+                message_updates=[],
+                decision=DirectorDecision(
+                    action="reply",
+                    target_msg_id=target_msg.db_id,
+                    should_quote=False,
+                    effort="default",
+                    reason="bypass_mentioned",
+                    addressee="to_self",
+                ),
+                latency_ms=0.0,
+                degraded=False,
+                model="",
+            )
+            director_payload = self._serialize_director_payload(
+                dir_res, crud_res=None, recalled_memories=recalled_memories
+            )
+            director_payload["bypassed_director"] = True
+            director_payload["reply_kind"] = reply_kind
+            director_payload["would_backoff"] = False
+            if target_is_bot:
+                director_payload["target_is_bot"] = True
+            if target_reply_to_is_bot:
+                director_payload["reply_to_is_bot"] = True
+            if bypass_active_other_bots:
+                director_payload["active_other_bots"] = list(bypass_active_other_bots)
+            if kb_recall is not None:
+                director_payload["kb_layer_hits"] = dict(kb_recall.layer_hits)
+                director_payload["kb_vector_shadow_trace"] = list(
+                    kb_recall.vector_shadow_trace
+                )
+            dec_latency_ms = max(0.0, (self._clock_fn() - started) * 1000.0)
+            if guardrail_block is not None:
+                await self._emit_director_trace(
+                    decision=_mk_dec(
+                        target_msg,
+                        False,
+                        guardrail_block,
+                        dir_res.decision.effort,
+                        dec_latency_ms,
+                    ),
+                    director_payload=director_payload,
+                    skip_reason=guardrail_block,
+                    persona_id=persona.persona_id,
+                    reply_kind=reply_kind,
+                    would_backoff=False,
+                )
+                return False
+
+            reply_dec = _mk_dec(
+                target_msg,
+                True,
+                "director_mentioned",
+                dir_res.decision.effort,
+                dec_latency_ms,
+            )
+            if stage_flags_out is not None:
+                stage_flags_out["speaker"] = True
+            target_content_key = str(getattr(target_msg, "content", "") or "").strip()
+            target_query_emb = recall_query_embs.get(target_content_key)
+            await self._handle_trigger_locked(
+                reply_dec,
+                director_ctx={
+                    "target_msg": target_msg,
+                    "dir_res": dir_res,
+                    "director_payload": director_payload,
+                    "recalled_memories": recalled_memories,
+                    "recalled_memory_hits": recalled_memory_hits,
+                    "should_quote": False,
+                    "reply_kind": reply_kind,
+                    "would_backoff": False,
+                    "kb_recall": kb_recall,
+                    "focus_query_vec": target_query_emb,
+                    "mentioned_other_names": [],
+                    "active_other_bots": list(bypass_active_other_bots),
+                    "target_is_bot": target_is_bot,
+                },
+            )
+            return False
 
         history_rows = await self._resolve_director_history_rows(
             group_id=group_id,

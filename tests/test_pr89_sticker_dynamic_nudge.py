@@ -257,6 +257,7 @@ def _make_dir_reply_fn(
     *,
     intent: str = "humor",
     degraded: bool = False,
+    addressee: str = "open_to_group",
 ) -> Any:
     def _fn(kw: dict[str, Any]) -> DirectorResult:
         pending = kw["pending_messages"]
@@ -265,7 +266,7 @@ def _make_dir_reply_fn(
             message_updates=(),
             decision=DirectorDecision(
                 action="reply",
-                addressee="open_to_group",
+                addressee=addressee,
                 target_msg_id=target_id,
                 should_quote=False,
                 effort="low",
@@ -609,14 +610,58 @@ async def test_bot_sticker_nudge_intent_cooldown_probability_and_trace(
             content="降级兜底测试",
             created_at=1_700_000_100,
         )
-        await bot_deg._process_director_batch_body(
-            "g_nudge",
-            (_msg(db_id, content="降级兜底测试", mentioned=True),),
+        deg_msg = _msg(db_id, content="降级兜底测试", mentioned=True)
+        deg_res = DirectorResult(
+            message_updates=(),
+            decision=DirectorDecision(
+                action="reply",
+                addressee="to_self",
+                target_msg_id=db_id,
+                should_quote=False,
+                effort="low",
+                reply_brief=ReplyBrief(intent="humor", avoid=""),
+                reason="degraded_fallback",
+            ),
+            degraded=True,
+        )
+        from spectra.gate import GateDecision
+
+        deg_dec = GateDecision(
+            session_key="group:g_nudge",
+            group_id="g_nudge",
+            user_id=deg_msg.user_id,
+            self_id=deg_msg.self_id,
+            reply_to_msg_id=deg_msg.message_id,
+            messages=(deg_msg,),
+            batch_mentioned=True,
+            should_reply=True,
+            shadow=False,
+            effort="low",
+            reason="director_mentioned",
             trace_id="tr_degraded",
+        )
+        await bot_deg._handle_trigger_locked(
+            deg_dec,
+            director_ctx={
+                "target_msg": deg_msg,
+                "dir_res": deg_res,
+                "director_payload": bot_deg._serialize_director_payload(deg_res),
+                "recalled_memories": [],
+                "recalled_memory_hits": [],
+                "should_quote": False,
+                "reply_kind": "mentioned",
+                "would_backoff": False,
+                "kb_recall": None,
+                "focus_query_vec": None,
+                "mentioned_other_names": [],
+                "active_other_bots": [],
+                "target_is_bot": False,
+            },
         )
         assert len(llm_deg.calls) == 1
         assert nudge_marker not in str(llm_deg.calls[0][-1]["content"])
         payload_deg = await _get_trace_payload(bot_deg, "tr_degraded")
+        assert payload_deg["director"]["degraded"] is True
         assert payload_deg["delivery"]["sticker_nudge"] is False
         assert payload_deg["delivery"]["turns_since_last_sticker"] is None
 
@@ -625,7 +670,7 @@ async def test_bot_sticker_nudge_intent_cooldown_probability_and_trace(
     #   - 2 text turns after sticker -> allowed, controlled by probability
     bot2, llm2, adapter2, fake_store2 = await _make_bot(
         tmp_path / "case_cd",
-        _make_dir_reply_fn(intent="humor"),
+        _make_dir_reply_fn(intent="humor", addressee="to_self"),
         sticker_overrides={
             "prompt_nudge_enabled": True,
             "prompt_nudge_cooldown_turns": 2,
@@ -639,14 +684,14 @@ async def test_bot_sticker_nudge_intent_cooldown_probability_and_trace(
         bot2._sticker_store = fake_store2  # type: ignore[assignment]
         assert bot2._message_store is not None
 
-        # Seed: 1 assistant sticker + 1 text-only turn -> turns_since=1 (< 2)
+        # Seed: 1 assistant sticker + 1 text-only turn (>15m ago) -> turns_since=1 (< 2)
         await bot2._message_store.append_message(
             group_id="g_nudge",
             user_id="bot1",
             sender_name="Bot",
             role="assistant",
             content="上一张贴纸",
-            created_at=1_700_000_010,
+            created_at=1_699_990_010,
             media=[{"kind": "sticker", "description": "笑喷"}],
         )
         await bot2._message_store.append_message(
@@ -655,7 +700,7 @@ async def test_bot_sticker_nudge_intent_cooldown_probability_and_trace(
             sender_name="Bot",
             role="assistant",
             content="纯文字回复 1",
-            created_at=1_700_000_020,
+            created_at=1_699_990_020,
         )
 
         # Turn 1: turns_since == 1 (< cooldown 2) -> NO nudge, rand not consumed
@@ -669,7 +714,7 @@ async def test_bot_sticker_nudge_intent_cooldown_probability_and_trace(
         )
         await bot2._process_director_batch_body(
             "g_nudge",
-            (_msg(id1, content="哈哈太离谱了", mentioned=True, ts=1_700_000_100),),
+            (_msg(id1, content="哈哈太离谱了", mentioned=False, ts=1_700_000_100),),
             trace_id="tr_cd_1",
         )
 
@@ -690,7 +735,7 @@ async def test_bot_sticker_nudge_intent_cooldown_probability_and_trace(
         )
         await bot2._process_director_batch_body(
             "g_nudge",
-            (_msg(id2, content="而且他还摔了一跤", mentioned=True, ts=1_700_000_110),),
+            (_msg(id2, content="而且他还摔了一跤", mentioned=False, ts=1_700_000_110),),
             trace_id="tr_cd_2",
         )
 
@@ -711,7 +756,7 @@ async def test_bot_sticker_nudge_intent_cooldown_probability_and_trace(
         )
         await bot2._process_director_batch_body(
             "g_nudge",
-            (_msg(id3, content="笑死我了真的", mentioned=True, ts=1_700_000_120),),
+            (_msg(id3, content="笑死我了真的", mentioned=False, ts=1_700_000_120),),
             trace_id="tr_cd_3",
         )
 
@@ -733,7 +778,7 @@ async def test_bot_sticker_nudge_disabled_or_no_stickers_and_hot_reload(
     # Disabled via prompt_nudge_enabled=False -> never nudges; hot-reload turns it on
     bot, llm, adapter, fake_store = await _make_bot(
         tmp_path / "case_disabled",
-        _make_dir_reply_fn(intent="react"),
+        _make_dir_reply_fn(intent="react", addressee="to_self"),
         sticker_overrides={
             "prompt_nudge_enabled": False,
             "prompt_nudge_cooldown_turns": 0,
@@ -756,7 +801,7 @@ async def test_bot_sticker_nudge_disabled_or_no_stickers_and_hot_reload(
         )
         await bot._process_director_batch_body(
             "g_nudge",
-            (_msg(id1, content="第一句测试", mentioned=True, ts=1_700_000_100),),
+            (_msg(id1, content="第一句测试", mentioned=False, ts=1_700_000_100),),
             trace_id="tr_dis_1",
         )
         assert nudge_marker not in str(llm.calls[0][-1]["content"])
@@ -779,7 +824,7 @@ async def test_bot_sticker_nudge_disabled_or_no_stickers_and_hot_reload(
         )
         await bot._process_director_batch_body(
             "g_nudge",
-            (_msg(id2, content="第二句测试", mentioned=True, ts=1_700_000_110),),
+            (_msg(id2, content="第二句测试", mentioned=False, ts=1_700_000_110),),
             trace_id="tr_dis_2",
         )
         assert nudge_marker not in str(llm.calls[1][-1]["content"])
@@ -796,7 +841,7 @@ async def test_bot_sticker_nudge_disabled_or_no_stickers_and_hot_reload(
         )
         await bot._process_director_batch_body(
             "g_nudge",
-            (_msg(id3, content="第三句测试", mentioned=True, ts=1_700_000_120),),
+            (_msg(id3, content="第三句测试", mentioned=False, ts=1_700_000_120),),
             trace_id="tr_dis_3",
         )
         assert nudge_marker in str(llm.calls[2][-1]["content"])

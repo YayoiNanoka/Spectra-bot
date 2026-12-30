@@ -369,17 +369,15 @@ async def test_bot_fullstack_e2e_group_mention_tool_loop_and_trace(
 
             await waiter.wait_count(1)
 
-            # Verify Director received captioned image and routed high effort.
-            assert len(dir_client.calls) == 1
-            assert "[图片: 晴朗蓝天白云]" in str(
-                dir_client.calls[0]["pending_messages"][0]["content"]
-            )
+            # Verify Director LLM was bypassed on direct @mention, while captioned
+            # image still flowed to Speaker with default effort.
+            assert len(dir_client.calls) == 0
 
-            # Verify LLM received group persona, formatted [昵称(QQ号) HH:MM]: message,
-            # and high reasoning_effort routed from Director.
+            # Verify LLM received group persona, formatted [HH:MM #id] 昵称: message,
+            # and captioned image.
             assert len(llm_requests) == 2
             first_req = llm_requests[0]
-            assert first_req["reasoning_effort"] == "high"
+            assert first_req.get("reasoning_effort") is None
             assert first_req["messages"][0]["role"] == "system"
             assert first_req["messages"][0]["content"].startswith(
                 "你是群50001里的技术搭子 Spectra。"
@@ -393,22 +391,18 @@ async def test_bot_fullstack_e2e_group_mention_tool_loop_and_trace(
                     "<system-reminder>\n"
                     "现在是 2026-01-01 周四 10:30\n\n"
                     "这句在接 #1 小明 (10:30) 的话。\n\n"
-                    "保持你当前人设的自然口吻，通常 1 条气泡为主，"
-                    "轻斗嘴或连击时最多 3 条，"
-                    "长度服从表达；说完就停，不提问、不以问句收尾。\n\n"
                     "只接目标消息当前表达的意思。除非有明确引用、追问或语义延续，"
                     "不要把早先无关的话题拼进回复。\n"
                     "</system-reminder>"
                 ),
             }
 
-            # Verify segmented outbound group reply: 2 segments, only first quotes 777.
+            # Verify segmented outbound group reply: 2 segments, no quote needed.
             send_calls = [c for c in rpc_calls if c[0] == "send_group_msg"]
             assert len(send_calls) == 2
             assert send_calls[0][0] == "send_group_msg"
             assert send_calls[0][1]["group_id"] == 50001
             assert send_calls[0][1]["message"] == [
-                {"type": "reply", "data": {"id": "777"}},
                 {"type": "text", "data": {"text": "上海今天晴！"}},
             ]
             assert send_calls[1][0] == "send_group_msg"
@@ -436,7 +430,7 @@ async def test_bot_fullstack_e2e_group_mention_tool_loop_and_trace(
             assert trace["source"] == "director"
             assert trace["reason"] == "director_mentioned"
             assert trace["should_reply"] is True
-            assert trace["effort"] == "high"
+            assert trace["effort"] == "default"
             assert trace["llm_model"] == "gpt-4o"
             assert trace["steps"] == 2
             assert trace["tool_calls"] == ["lookup_weather"]
@@ -991,9 +985,6 @@ async def test_bot_fallback_user_turn_when_db_rows_missing(tmp_path: Path) -> No
                 "<system-reminder>\n"
                 "现在是 2026-01-01 周四 10:30\n\n"
                 "这句在接 #1 小明 (10:30) 的话。\n\n"
-                "保持你当前人设的自然口吻，通常 1 条气泡为主，"
-                "轻斗嘴或连击时最多 3 条，长度服从表达；"
-                "说完就停，不提问、不以问句收尾。\n\n"
                 "只接目标消息当前表达的意思。除非有明确引用、追问或语义延续，"
                 "不要把早先无关的话题拼进回复。\n"
                 "</system-reminder>"

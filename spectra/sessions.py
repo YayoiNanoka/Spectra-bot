@@ -629,6 +629,7 @@ def format_director_dynamic_reminder(
     mentioned_other_names: Sequence[str] = (),
     active_other_bots: Sequence[str] = (),
     director_degraded: bool = False,
+    director_bypassed: bool = False,
     sticker_nudge: bool = False,
     reply_refs_text: str = "",
 ) -> str:
@@ -748,7 +749,7 @@ def format_director_dynamic_reminder(
         solicited = reply_kind in {"mentioned", "continuation"}
         question_allowed = solicited and b_intent == "help"
         rhetorical_allowed = b_intent in {"humor", "react"}
-        if not (director_degraded and reply_kind == "mentioned"):
+        if not ((director_degraded or director_bypassed) and reply_kind == "mentioned"):
             if question_allowed:
                 budget_lines.append(
                     "对方在直接向你求助，可按需展开说明，口语自然不列清单，"

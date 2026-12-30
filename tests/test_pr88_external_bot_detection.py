@@ -840,7 +840,7 @@ async def test_bot_runtime_director_flags_anti_loop_cooldown_and_human_priority(
         await bot._process_director_batch_body("90001", (m_hum, m_bot2), trace_id="t3")
         assert len(triggered) == 2
         assert triggered[-1][0] == "10001"
-        assert director.calls[-1]["pending_messages"][0].get("reply_to_is_bot") is True
+        assert triggered[-1][1]["director_payload"].get("reply_to_is_bot") is True
 
         # 4) After human reply reset last_reply_target_is_bot=False, unmentioned
         #    external bot within 1800s -> blocked by filtered_external_bot_cooldown!

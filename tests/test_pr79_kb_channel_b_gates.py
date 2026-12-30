@@ -1278,7 +1278,7 @@ async def test_director_post_topic_assignment_hydrates_sticky_across_turns() -> 
                     user_id="u1",
                     sender_name="Alice",
                     content=content,
-                    is_mentioned_bot=True,
+                    is_mentioned_bot=False,
                     starts_with_at_other=False,
                     timestamp=ts,
                 )

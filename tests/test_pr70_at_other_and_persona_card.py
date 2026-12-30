@@ -385,9 +385,7 @@ async def test_at_other_plus_at_bot_is_not_blocked(tmp_path: Path) -> None:
         )
         await bot._process_director_batch_body("g70", (m1,), trace_id="tr-both")
 
-        assert len(director.calls) == 1
-        assert director.calls[0]["pending_messages"][0]["starts_with_at_other"] is True
-        assert director.calls[0]["pending_messages"][0]["is_mentioned_bot"] is True
+        assert len(director.calls) == 0
         assert len(llm.calls) == 1
         assert len(adapter.sent) == 1
 
@@ -562,7 +560,7 @@ async def test_mixed_batch_post_director_fallbacks_and_passthrough(
         )
         assert len(llm.calls) == 2
         assert len(adapter.sent) == 2
-        assert adapter.sent[-1]["reply_to_msg_id"] == m_at_bot.message_id
+        assert adapter.sent[-1]["reply_to_msg_id"] is None
 
     traces = {t["trace_id"]: t for t in _read_traces(tmp_path)}
     assert traces["tr-bad-to-self"]["reason"] == "filtered_at_other"
@@ -574,6 +572,8 @@ async def test_mixed_batch_post_director_fallbacks_and_passthrough(
     assert traces["tr-reverse-wait-to-self"]["reason"] == "director_wait"
     assert traces["tr-reverse-reply-none-target"]["reply_sent"] is True
     assert traces["tr-mentioned-anchor-fix"]["reply_sent"] is True
+    assert traces["tr-mentioned-anchor-fix"]["user_id"] == m_at_bot.user_id
+    assert traces["tr-mentioned-anchor-fix"]["reason"] == "director_mentioned"
 
 
 @pytest.mark.asyncio

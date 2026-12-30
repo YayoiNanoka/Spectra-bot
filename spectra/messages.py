@@ -160,6 +160,35 @@ _NON_CONTENT_RE = re.compile(
     r"[\s\.,!?;:\"'`~\-_=+\(\)\[\]\{\}<>/\\|@#$%^&*"
     r"，。！？、；：“”‘’（）【】《》…—～·]+"
 )
+_PURE_STICKER_TAG_RE = re.compile(
+    r"\[(?:表情包(?:识别中|\([^\]\n]*\))?(?:\s*[:：][^\]\n]*)?|动画表情(?:\s*[:：][^\]\n]*)?)\]"
+)
+
+
+def _is_sticker_media_item(item: Any) -> bool:
+    if not isinstance(item, Mapping):
+        return False
+    kind = str(item.get("kind") or "").strip().lower()
+    category = str(item.get("category") or "").strip().lower()
+    return kind in {"sticker", "mface"} or category == "sticker"
+
+
+def is_pure_sticker_content(
+    content: str,
+    media: Sequence[Any] = (),
+) -> bool:
+    """Return ``True`` if a message consists solely of sticker(s) with no other text."""
+    text = str(content or "").strip()
+    if not text:
+        return bool(media) and all(_is_sticker_media_item(item) for item in media)
+    if not _PURE_STICKER_TAG_RE.search(text):
+        return False
+    remainder = _PURE_STICKER_TAG_RE.sub("", text).strip()
+    if remainder:
+        return False
+    if media and not all(_is_sticker_media_item(item) for item in media):
+        return False
+    return True
 
 
 def is_effective_profile_message(content: str, *, min_chars: int = 5) -> bool:
