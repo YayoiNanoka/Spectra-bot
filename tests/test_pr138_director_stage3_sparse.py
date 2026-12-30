@@ -471,7 +471,7 @@ async def test_stage3_payload_diet_and_speaker_full_memory_passthrough(
         director_client=fake_dir,  # type: ignore[arg-type]
         clock_fn=clock,
         sleep_fn=clock.sleep,
-        wall_clock_fn=lambda: float(ts0 + 500),
+        wall_clock_fn=lambda: float(ts0 + 2000),
     ) as bot:
         assert bot.message_store is not None
         assert bot.topic_store is not None
@@ -607,7 +607,7 @@ async def test_stage3_payload_diet_and_speaker_full_memory_passthrough(
                 content="小鲸鱼 minecraft_raid 联机游戏一起吗",
                 message_id="pm_b",
                 reply_to_message_id="pm_nonexistent",
-                is_mentioned_bot=True,
+                is_mentioned_bot=False,
                 ts=ts0 + 102,
             ),
         )
@@ -635,7 +635,7 @@ async def test_stage3_payload_diet_and_speaker_full_memory_passthrough(
             assert forbidden not in p_a
 
         assert p_b["id"] == m_b_id
-        assert p_b["is_mentioned_bot"] is True
+        assert "is_mentioned_bot" not in p_b
         assert p_b["mentions_bot_name"] is True
         assert "reply_to" not in p_b
         assert "reply_to_message_id" not in p_b
