@@ -315,7 +315,9 @@ DEFAULT_CRITIC_GATE_PROMPT = (
     "2. AI 味生造比喻或脱口秀式尴尬金句；\n"
     "3. 群里没人提自己设定时，强行自说自话扯回自身人设词；\n"
     "4. 面对长段子/梗图/黑话没真正 get 到笑点，只字面概括其中一句；\n"
-    "5. 突然插进群聊显得莫名其妙、毫无信息或趣味增量。\n"
+    "5. 突然插进群聊显得莫名其妙、毫无信息或趣味增量；\n"
+    "6. 主客体或因果关系弄反、逻辑不通、同义反复，"
+    "或凭猜测断言不熟悉的游戏机制或领域规则。\n"
     "只输出严格 JSON，严禁输出任何解释或 Markdown 代码块："
     '{"verdict": "PASS" | "DROP", "reason": "15字内理由"}'
 )
@@ -4774,11 +4776,12 @@ class DirectorConfig(BaseModel):
             "发前品控闸单次 LLM 审稿硬超时（秒，1.0~60.0）；超时严格 Fail-Open 放行。"
         ),
     )
-    critic_gate_reasoning_effort: Literal["none", "low", "medium", "high"] = Field(
-        default="none",
+    critic_gate_reasoning_effort: Literal["", "none", "low", "medium", "high"] = Field(
+        default="",
         title="品控闸推理强度",
         description=(
-            "发前品控闸传给模型的 reasoning_effort（none/low/medium/high，默认 none）。"
+            '留空 "" 时默认跟随当前会话 Speaker 预设的默认推理强度'
+            "（none/low/medium/high 可显式覆写）。"
         ),
     )
     critic_gate_prompt: str = Field(

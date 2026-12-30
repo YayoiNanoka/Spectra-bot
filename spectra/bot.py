@@ -5035,6 +5035,8 @@ class SpectraBot:
                         if reply_ref_hits
                         else ""
                     ),
+                    llm_client=speaker_llm,
+                    model_preset_id=model_preset_id,
                 )
                 if critic_gate_payload.get("verdict") == "DROP":
                     skip_reason = "cancelled_critic"
@@ -5736,6 +5738,8 @@ class SpectraBot:
         target_msg: Any,
         draft_for_check: str,
         reply_refs_hint: str = "",
+        llm_client: Any = None,
+        model_preset_id: str | None = None,
     ) -> dict[str, Any]:
         """Run the strict, persona-free LLM Critic Gate on an initiation draft.
 
@@ -5836,22 +5840,44 @@ class SpectraBot:
             },
         ]
 
+        client = llm_client if llm_client is not None else self._llm_client
+        configured_model = str(
+            getattr(getattr(client, "_config", None), "model", "")
+            or getattr(getattr(client, "config", None), "model", "")
+            or ""
+        ).strip()
+        raw_effort = str(cfg.critic_gate_reasoning_effort or "").strip()
+        effort_override: str | None = raw_effort or None
+
         started = time.monotonic()
         try:
-            complete_fn = getattr(self._llm_client, "complete", None)
+            complete_fn = getattr(client, "complete", None)
             if not callable(complete_fn):
                 raise RuntimeError("LLM client does not implement complete().")
-            coro = complete_fn(
-                critic_messages,
-                session_key=f"spectra:critic:{decision.session_key}",
-                scene="critic_gate",
-                role_label="critic_gate",
-                reasoning_effort_override=cfg.critic_gate_reasoning_effort,
-                timeout_sec=timeout_sec,
-                max_tokens=128,
-            )
+            call_kwargs: dict[str, Any] = {
+                "session_key": f"spectra:critic:{decision.session_key}",
+                "scene": "critic_gate",
+                "role_label": "critic_gate",
+                "reasoning_effort_override": effort_override,
+                "timeout_sec": timeout_sec,
+                "max_tokens": 1024,
+            }
+            try:
+                params = inspect.signature(complete_fn).parameters
+                has_var_kw = any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+                )
+            except (TypeError, ValueError):
+                params = {}
+                has_var_kw = True
+            if has_var_kw or "effort" in params:
+                call_kwargs["effort"] = "default"
+            coro = complete_fn(critic_messages, **call_kwargs)
             resp = await asyncio.wait_for(coro, timeout=timeout_sec)
             latency_ms = round(max(0.0, (time.monotonic() - started) * 1000.0), 1)
+            resolved_model = (
+                str(getattr(resp, "model", "") or "").strip() or configured_model
+            )
             raw_out = str(getattr(resp, "content", "") or "").strip()
             verdict, reason = _parse_critic_gate_verdict(raw_out)
             if verdict is None:
@@ -5869,6 +5895,8 @@ class SpectraBot:
                     "draft_preview": draft_for_check[:200],
                     "degraded": True,
                     "error": "parse_error",
+                    "model": resolved_model,
+                    "model_preset_id": model_preset_id,
                 }
             return {
                 "triggered": True,
@@ -5878,6 +5906,8 @@ class SpectraBot:
                 "draft_preview": draft_for_check[:200],
                 "degraded": False,
                 "error": None,
+                "model": resolved_model,
+                "model_preset_id": model_preset_id,
             }
         except asyncio.CancelledError:
             raise
@@ -5897,6 +5927,8 @@ class SpectraBot:
                 "draft_preview": draft_for_check[:200],
                 "degraded": True,
                 "error": f"{type(exc).__name__}: {exc}",
+                "model": configured_model,
+                "model_preset_id": model_preset_id,
             }
 
     def _dispatch_topic_consolidation(self, topic: ArchivedTopic) -> None:

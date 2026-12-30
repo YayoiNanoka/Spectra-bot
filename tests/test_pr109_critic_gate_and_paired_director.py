@@ -598,7 +598,7 @@ def test_critic_gate_parser_config_usage_and_trace_labels() -> None:
     cfg = DirectorConfig()
     assert cfg.critic_gate_enabled is True
     assert cfg.critic_gate_timeout_sec == 10.0
-    assert cfg.critic_gate_reasoning_effort == "none"
+    assert cfg.critic_gate_reasoning_effort == ""
     assert "DROP" in cfg.critic_gate_prompt
     assert cfg.critic_gate_prompt == DEFAULT_CRITIC_GATE_PROMPT
 
@@ -780,7 +780,7 @@ async def test_critic_gate_initiation_drop_pass_failopen_and_skip_matrix(
     assert len(llm_drop.complete_calls) == 1
     assert llm_drop.complete_calls[0]["kwargs"]["scene"] == "critic_gate"
     assert llm_drop.complete_calls[0]["kwargs"]["role_label"] == "critic_gate"
-    assert llm_drop.complete_calls[0]["kwargs"]["max_tokens"] == 128
+    assert llm_drop.complete_calls[0]["kwargs"]["max_tokens"] == 1024
     assert (
         llm_drop.complete_calls[0]["kwargs"]["session_key"]
         == "spectra:critic:group:100101"
