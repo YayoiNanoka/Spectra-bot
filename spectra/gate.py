@@ -228,6 +228,18 @@ class EntryGate:
         self._backoff_until: dict[str, float] = {}
         self._dry_run_unanswered_streak: dict[str, int] = {}
         self._dry_run_backoff_until: dict[str, float] = {}
+        self._dropped_targets: dict[str, dict[int, float]] = {}
+        self._dry_run_dropped_targets: dict[str, dict[int, float]] = {}
+        self._dropped_media_shas: dict[str, dict[str, float]] = {}
+        self._dry_run_dropped_media_shas: dict[str, dict[str, float]] = {}
+        self._drop_user_streak: dict[str, dict[str, int]] = {}
+        self._drop_user_backoff_until: dict[str, dict[str, float]] = {}
+        self._drop_group_streak: dict[str, int] = {}
+        self._drop_group_freeze_until: dict[str, float] = {}
+        self._dry_run_drop_user_streak: dict[str, dict[str, int]] = {}
+        self._dry_run_drop_user_backoff_until: dict[str, dict[str, float]] = {}
+        self._dry_run_drop_group_streak: dict[str, int] = {}
+        self._dry_run_drop_group_freeze_until: dict[str, float] = {}
         self._last_replied_users: dict[str, list[str]] = {}
         self._continuation_anchor_at: dict[str, float] = {}
         self._last_bot_reply_db_id: dict[str, int] = {}
@@ -679,6 +691,213 @@ class EntryGate:
         self._dry_run_unanswered_streak.pop(group_id, None)
         self._dry_run_backoff_until.pop(group_id, None)
 
+    def clear_group_drop_backoff(
+        self,
+        group_id: str,
+        *,
+        dry_run: bool | None = None,
+    ) -> None:
+        """Clear initiation drop streaks, per-user backoffs, and group freeze."""
+        gid = str(group_id).strip()
+        if not gid:
+            return
+        if dry_run is None or not dry_run:
+            self._drop_user_streak.pop(gid, None)
+            self._drop_user_backoff_until.pop(gid, None)
+            self._drop_group_streak.pop(gid, None)
+            self._drop_group_freeze_until.pop(gid, None)
+        if dry_run is None or dry_run:
+            self._dry_run_drop_user_streak.pop(gid, None)
+            self._dry_run_drop_user_backoff_until.pop(gid, None)
+            self._dry_run_drop_group_streak.pop(gid, None)
+            self._dry_run_drop_group_freeze_until.pop(gid, None)
+
+    def record_initiation_drop(
+        self,
+        group_id: str,
+        *,
+        target_user_id: str | None = None,
+        target_db_id: int | None = None,
+        media_sha256s: Sequence[str] = (),
+        dry_run: bool = False,
+        now: float | None = None,
+    ) -> None:
+        """Record an initiation drop (``cancelled_critic`` / ``speaker_no_reply``).
+
+        Maintains completely independent in-memory state: never touches formal
+        reply quotas, density trackers, or ``record_group_reply``.
+        """
+        gid = str(group_id).strip()
+        if not gid:
+            return
+        cur = self._clock() if now is None else float(now)
+        gate_cfg = self._config.gate
+
+        # 1. Dropped target / media sha256 anti-reselect TTL (isolated by dry_run).
+        ttl = float(gate_cfg.dropped_target_ttl_sec)
+        if ttl > 0.0:
+            expires_at = cur + ttl
+            target_map = (
+                self._dry_run_dropped_targets if dry_run else self._dropped_targets
+            )
+            media_map = (
+                self._dry_run_dropped_media_shas
+                if dry_run
+                else self._dropped_media_shas
+            )
+            if target_db_id is not None and int(target_db_id) > 0:
+                g_targets = target_map.setdefault(gid, {})
+                for old_id in [k for k, exp in g_targets.items() if exp <= cur]:
+                    g_targets.pop(old_id, None)
+                g_targets[int(target_db_id)] = expires_at
+            norm_shas = [
+                s for raw in media_sha256s if (s := str(raw or "").strip().lower())
+            ]
+            if norm_shas:
+                g_shas = media_map.setdefault(gid, {})
+                for old_sha in [k for k, exp in g_shas.items() if exp <= cur]:
+                    g_shas.pop(old_sha, None)
+                for sha in norm_shas:
+                    g_shas[sha] = expires_at
+
+        # 2. Per-(group, target_user) exponential backoff + group 4-drop freeze.
+        use_shadow = bool(dry_run) or self._shadow_backoff_only
+        user_streak_map = (
+            self._dry_run_drop_user_streak if use_shadow else self._drop_user_streak
+        )
+        user_backoff_map = (
+            self._dry_run_drop_user_backoff_until
+            if use_shadow
+            else self._drop_user_backoff_until
+        )
+        group_streak_map = (
+            self._dry_run_drop_group_streak if use_shadow else self._drop_group_streak
+        )
+        group_freeze_map = (
+            self._dry_run_drop_group_freeze_until
+            if use_shadow
+            else self._drop_group_freeze_until
+        )
+
+        uid = str(target_user_id or "").strip()
+        base_sec = float(gate_cfg.drop_backoff_base_sec)
+        max_sec = float(gate_cfg.drop_backoff_max_sec)
+        if uid and base_sec > 0.0 and max_sec > 0.0:
+            g_u_streaks = user_streak_map.setdefault(gid, {})
+            n = g_u_streaks.get(uid, 0) + 1
+            g_u_streaks[uid] = n
+            delay = min(base_sec * (2.0 ** (n - 1)), max_sec)
+            g_u_backoffs = user_backoff_map.setdefault(gid, {})
+            g_u_backoffs[uid] = cur + delay
+
+        threshold = int(gate_cfg.drop_backoff_group_threshold)
+        freeze_sec = float(gate_cfg.drop_backoff_group_freeze_sec)
+        if threshold > 0 and freeze_sec > 0.0:
+            g_streak = group_streak_map.get(gid, 0) + 1
+            group_streak_map[gid] = g_streak
+            if g_streak >= threshold:
+                group_freeze_map[gid] = cur + freeze_sec
+
+    def is_dropped_target(
+        self,
+        group_id: str,
+        *,
+        target_db_id: int | None = None,
+        media_sha256s: Sequence[str] = (),
+        has_new_text: bool = False,
+        dry_run: bool = False,
+        now: float | None = None,
+    ) -> bool:
+        """Return ``True`` if an initiation target or uncaptioned media was dropped."""
+        gid = str(group_id).strip()
+        if not gid or float(self._config.gate.dropped_target_ttl_sec) <= 0.0:
+            return False
+        cur = self._clock() if now is None else float(now)
+        target_map = (
+            self._dry_run_dropped_targets if dry_run else self._dropped_targets
+        )
+        g_targets = target_map.get(gid)
+        if g_targets:
+            for old_id in [k for k, exp in g_targets.items() if exp <= cur]:
+                g_targets.pop(old_id, None)
+            if not g_targets:
+                target_map.pop(gid, None)
+            elif target_db_id is not None and int(target_db_id) in g_targets:
+                return True
+
+        if not has_new_text and media_sha256s:
+            media_map = (
+                self._dry_run_dropped_media_shas
+                if dry_run
+                else self._dropped_media_shas
+            )
+            g_shas = media_map.get(gid)
+            if g_shas:
+                for old_sha in [k for k, exp in g_shas.items() if exp <= cur]:
+                    g_shas.pop(old_sha, None)
+                if not g_shas:
+                    media_map.pop(gid, None)
+                else:
+                    for raw in media_sha256s:
+                        sha = str(raw or "").strip().lower()
+                        if sha and sha in g_shas:
+                            return True
+        return False
+
+    def is_drop_backoff_active(
+        self,
+        group_id: str,
+        *,
+        target_user_id: str | None = None,
+        dry_run: bool = False,
+        now: float | None = None,
+    ) -> bool:
+        """Return ``True`` if group freeze or per-user drop backoff is active."""
+        gid = str(group_id).strip()
+        if not gid:
+            return False
+        if not dry_run and self._shadow_backoff_only:
+            return False
+        cur = self._clock() if now is None else float(now)
+        gate_cfg = self._config.gate
+        use_shadow = bool(dry_run)
+        group_freeze_map = (
+            self._dry_run_drop_group_freeze_until
+            if use_shadow
+            else self._drop_group_freeze_until
+        )
+        if (
+            gate_cfg.drop_backoff_group_threshold > 0
+            and gate_cfg.drop_backoff_group_freeze_sec > 0.0
+        ):
+            freeze_until = group_freeze_map.get(gid, 0.0)
+            if cur < freeze_until:
+                return True
+            if gid in group_freeze_map and cur >= freeze_until:
+                group_freeze_map.pop(gid, None)
+
+        uid = str(target_user_id or "").strip()
+        if (
+            uid
+            and gate_cfg.drop_backoff_base_sec > 0.0
+            and gate_cfg.drop_backoff_max_sec > 0.0
+        ):
+            user_backoff_map = (
+                self._dry_run_drop_user_backoff_until
+                if use_shadow
+                else self._drop_user_backoff_until
+            )
+            g_backoffs = user_backoff_map.get(gid)
+            if g_backoffs:
+                until = g_backoffs.get(uid, 0.0)
+                if cur < until:
+                    return True
+                if uid in g_backoffs and cur >= until:
+                    g_backoffs.pop(uid, None)
+                    if not g_backoffs:
+                        user_backoff_map.pop(gid, None)
+        return False
+
     def clear_group_continuation(self, group_id: str) -> None:
         """Clear in-memory continuation anchor and recent interlocutors."""
         self._last_replied_users.pop(group_id, None)
@@ -816,6 +1035,26 @@ class EntryGate:
                 and (cur - last_pro) < gate_cfg.proactive_cooldown_sec
             ):
                 block_ends.append(last_pro + gate_cfg.proactive_cooldown_sec)
+
+        # 10. Drop-backoff group freeze (live or dry-run shadow).
+        if (
+            gate_cfg.drop_backoff_group_threshold > 0
+            and gate_cfg.drop_backoff_group_freeze_sec > 0.0
+        ):
+            if include_shadow_backoff:
+                use_shadow = bool(dry_run) or self._shadow_backoff_only
+                freeze_map = (
+                    self._dry_run_drop_group_freeze_until
+                    if use_shadow
+                    else self._drop_group_freeze_until
+                )
+                freeze_until = freeze_map.get(group_id, 0.0)
+                if freeze_until > cur:
+                    block_ends.append(freeze_until)
+            elif not self._shadow_backoff_only and not dry_run:
+                freeze_until = self._drop_group_freeze_until.get(group_id, 0.0)
+                if freeze_until > cur:
+                    block_ends.append(freeze_until)
 
         return max(block_ends) if block_ends else None
 
@@ -1025,6 +1264,10 @@ class EntryGate:
         window = self._config.gate.density_window_sec
         while dq and (done_now - dq[0]) >= window:
             dq.popleft()
+        self.clear_group_drop_backoff(
+            group_id,
+            dry_run=bool(dry_run) or self._shadow_backoff_only,
+        )
         if effective_kind == "initiation":
             self._last_proactive_at[group_id] = done_now
             pro_dq = self._proactive_timestamps[group_id]
@@ -1076,6 +1319,18 @@ class EntryGate:
             self._backoff_until,
             self._dry_run_unanswered_streak,
             self._dry_run_backoff_until,
+            self._dropped_targets,
+            self._dry_run_dropped_targets,
+            self._dropped_media_shas,
+            self._dry_run_dropped_media_shas,
+            self._drop_user_streak,
+            self._drop_user_backoff_until,
+            self._drop_group_streak,
+            self._drop_group_freeze_until,
+            self._dry_run_drop_user_streak,
+            self._dry_run_drop_user_backoff_until,
+            self._dry_run_drop_group_streak,
+            self._dry_run_drop_group_freeze_until,
             self._last_replied_users,
             self._continuation_anchor_at,
             self._last_bot_reply_db_id,

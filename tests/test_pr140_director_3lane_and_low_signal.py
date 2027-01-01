@@ -1431,14 +1431,16 @@ async def test_post_reply_fast_snapshot_survives_concurrent_enqueue_and_recall(
 
 
 def test_low_signal_protects_markdown_cards_and_short_urls() -> None:
-    """P1-3: QQ Markdown card tags and short URLs are never low-signal."""
+    """PR #140/#148: Markdown cards & captioned URLs pass; bare URLs are low-signal."""
     assert is_low_signal_message("[卡片消息]") is False
     assert is_low_signal_message("[卡片消息: 每日简报]") is False
     assert is_low_signal_message("[卡片图片]") is False
     assert is_low_signal_message("[卡片消息]\n好", max_chars=10) is False
-    assert is_low_signal_message("https://t.co/ab", max_chars=12) is False
-    assert is_low_signal_message("http://x.cn", max_chars=8) is False
-    assert is_low_signal_message("www.x.cn", max_chars=8) is False
+    assert is_low_signal_message("https://t.co/ab", max_chars=12) is True
+    assert is_low_signal_message("http://x.cn", max_chars=8) is True
+    assert is_low_signal_message("www.x.cn", max_chars=8) is True
+    assert is_low_signal_message("看这个 https://t.co/ab", max_chars=12) is False
+    assert is_low_signal_message("【杀戮尖塔2 MOD】新版本 https://b23.tv/abc") is False
 
 
 def test_message_mentions_bot_name_strips_reply_at_other_and_word_boundaries() -> None:

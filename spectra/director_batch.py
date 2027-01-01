@@ -257,17 +257,21 @@ def is_low_signal_message(
     is_pure_sticker: bool = False,
     max_chars: int = 4,
 ) -> bool:
-    """Return ``True`` if a message is a pure sticker or ultra-short low-signal noise.
+    """Return ``True`` if a message is a pure sticker, bare URL, or ultra-short noise.
 
     Non-sticker rich media (images, memes, videos, voice, share cards, forwards,
-    files) are never classified as low-signal.
+    files) and URLs accompanied by a title or caption are never classified as
+    low-signal.
     """
     if is_pure_sticker or is_pure_sticker_content(content, media=media):
         return True
     if media and any(not _is_sticker_media_item(item) for item in media):
         return False
     text = str(content or "")
-    if _NON_STICKER_MEDIA_MARKER_RE.search(text) or _URL_RE.search(text):
+    if _NON_STICKER_MEDIA_MARKER_RE.search(text):
         return False
+    if _URL_RE.search(text):
+        without_urls = _URL_RE.sub("", text)
+        return len(_strip_low_signal_noise(without_urls)) == 0
     stripped = _strip_low_signal_noise(text)
     return len(stripped) <= max(0, int(max_chars))

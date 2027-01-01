@@ -563,7 +563,8 @@ async def test_bot_director_v2_60_to_20_anchor_stage3_and_noreply_e2e(
         assert not any(r.content == "[NO_REPLY]" for r in all_rows)
 
         # Turn 2: Normal sentence containing "NO_REPLY" is NOT blocked.
-        await _push(bot, "g63", "u1", "小明", "正常提到 NO_REPLY", 1_700_000_020, "m2")
+        # Use a different user (u2) since u1 is in PR #148 per-user drop backoff.
+        await _push(bot, "g63", "u2", "小红", "正常提到 NO_REPLY", 1_700_000_020, "m2")
         await bot.wait_director_idle("g63")
         assert len(ad.sent) == 1
         assert "正常回复你" in ad.sent[0]["text"]

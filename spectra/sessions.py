@@ -100,12 +100,17 @@ _MIGRATIONS: tuple[str, ...] = (
         PRIMARY KEY (group_id, is_dry_run)
     );
     """,
+    """
+    ALTER TABLE sessions
+        ADD COLUMN known_bot_user_ids_json TEXT NOT NULL DEFAULT '[]';
+    """,
 )
 
 _SESSION_COLUMNS = (
     "session_key, episode_id, episode_start_id, window_start_id, "
     "last_message_at, last_extracted_id, profile_snapshot, "
-    "injected_speaker_ids_json, compacted_prefix_summary, updated_at"
+    "injected_speaker_ids_json, compacted_prefix_summary, "
+    "known_bot_user_ids_json, updated_at"
 )
 _MESSAGE_COLUMNS = (
     "id, group_id, user_id, sender_name, role, content, created_at, "
@@ -270,6 +275,7 @@ class SessionRecord:
     updated_at: int
     injected_speaker_ids: tuple[str, ...] = ()
     compacted_prefix_summary: str = ""
+    known_bot_user_ids: tuple[str, ...] = ()
 
 
 @dataclass(slots=True, frozen=True)
@@ -339,6 +345,11 @@ def _row_to_session(row: aiosqlite.Row) -> SessionRecord:
         if "compacted_prefix_summary" in keys
         else ""
     )
+    known_bots = (
+        _parse_injected_speaker_ids_json(row["known_bot_user_ids_json"])
+        if "known_bot_user_ids_json" in keys
+        else ()
+    )
     return SessionRecord(
         session_key=str(row["session_key"]),
         episode_id=int(row["episode_id"]),
@@ -352,6 +363,7 @@ def _row_to_session(row: aiosqlite.Row) -> SessionRecord:
             row["injected_speaker_ids_json"]
         ),
         compacted_prefix_summary=compacted,
+        known_bot_user_ids=known_bots,
     )
 
 
@@ -632,6 +644,7 @@ def format_director_dynamic_reminder(
     reply_kind: str | None = None,
     mentioned_other_names: Sequence[str] = (),
     active_other_bots: Sequence[str] = (),
+    unfrozen_active_bots: Sequence[str] = (),
     director_degraded: bool = False,
     director_bypassed: bool = False,
     sticker_nudge: bool = False,
@@ -736,6 +749,12 @@ def format_director_dynamic_reminder(
         )
     if brief_lines:
         sections.append("\n".join(brief_lines))
+    unfrozen_bots = [
+        s for raw in unfrozen_active_bots if (s := str(raw or "").strip())
+    ]
+    if unfrozen_bots:
+        bots_label = "、".join(dict.fromkeys(unfrozen_bots))
+        sections.append(f"本群其他 AI（新识别，历史行未标 [bot]）：{bots_label}")
     mems = (
         filter_recalled_memories_for_window(
             recalled_memories, visible_messages=visible_messages
@@ -1410,7 +1429,8 @@ class SessionStore:
                 "UPDATE sessions SET episode_id = ?, episode_start_id = ?, "
                 "window_start_id = ?, last_message_at = MAX(last_message_at, ?), "
                 "last_extracted_id = ?, profile_snapshot = '', "
-                "injected_speaker_ids_json = '[]', updated_at = MAX(updated_at, ?) "
+                "injected_speaker_ids_json = '[]', "
+                "known_bot_user_ids_json = '[]', updated_at = MAX(updated_at, ?) "
                 "WHERE session_key = ?",
                 (next_ep, msg_id, msg_id, ts, next_ext, ts, session_key),
             )
@@ -1819,6 +1839,9 @@ class SessionStore:
         initial_injected_speakers_loader: (
             Callable[[], Awaitable[Sequence[str]]] | None
         ) = None,
+        known_bot_user_ids_loader: (
+            Callable[[], Awaitable[Sequence[str]]] | None
+        ) = None,
         advance_extracted_on_close: bool = True,
         include_dry_run: bool = False,
     ) -> EpisodeResolution:
@@ -1875,7 +1898,13 @@ class SessionStore:
                 profile_loader,
                 initial_injected_speakers_loader,
             )
+            known_bots = (
+                _normalize_injected_speaker_ids(await known_bot_user_ids_loader())
+                if known_bot_user_ids_loader is not None
+                else ()
+            )
             injected_json = json.dumps(list(injected_speakers), ensure_ascii=False)
+            known_bots_json = json.dumps(list(known_bots), ensure_ascii=False)
             next_episode_id = max(1, session.episode_id)
             next_extracted = max(
                 session.last_extracted_id,
@@ -1891,6 +1920,7 @@ class SessionStore:
                 profile_snapshot=snapshot,
                 updated_at=batch_ts,
                 injected_speaker_ids=injected_speakers,
+                known_bot_user_ids=known_bots,
             )
             await self._db.execute(
                 """
@@ -1902,6 +1932,7 @@ class SessionStore:
                     last_extracted_id = ?,
                     profile_snapshot = ?,
                     injected_speaker_ids_json = ?,
+                    known_bot_user_ids_json = ?,
                     updated_at = ?
                 WHERE session_key = ?
                 """,
@@ -1913,6 +1944,7 @@ class SessionStore:
                     updated.last_extracted_id,
                     updated.profile_snapshot,
                     injected_json,
+                    known_bots_json,
                     updated.updated_at,
                     session_key,
                 ),
@@ -1970,6 +2002,8 @@ class SessionStore:
                 profile_snapshot=session.profile_snapshot,
                 updated_at=next_updated,
                 injected_speaker_ids=session.injected_speaker_ids,
+                compacted_prefix_summary=session.compacted_prefix_summary,
+                known_bot_user_ids=session.known_bot_user_ids,
             )
             await self._extend_episode(
                 session_key=session_key,
@@ -2101,6 +2135,8 @@ class SessionStore:
                 profile_snapshot=session.profile_snapshot,
                 updated_at=next_updated,
                 injected_speaker_ids=session.injected_speaker_ids,
+                compacted_prefix_summary=session.compacted_prefix_summary,
+                known_bot_user_ids=session.known_bot_user_ids,
             )
             await self._extend_episode(
                 session_key=session_key,
@@ -2142,7 +2178,13 @@ class SessionStore:
             profile_loader,
             initial_injected_speakers_loader,
         )
+        known_bots = (
+            _normalize_injected_speaker_ids(await known_bot_user_ids_loader())
+            if known_bot_user_ids_loader is not None
+            else ()
+        )
         injected_json = json.dumps(list(injected_speakers), ensure_ascii=False)
+        known_bots_json = json.dumps(list(known_bots), ensure_ascii=False)
         next_extracted = (
             max(session.last_extracted_id, closed_episode.end_msg_id)
             if (advance_extracted_on_close and closed_episode is not None)
@@ -2160,6 +2202,7 @@ class SessionStore:
             profile_snapshot=snapshot,
             updated_at=next_updated,
             injected_speaker_ids=injected_speakers,
+            known_bot_user_ids=known_bots,
         )
         await self._db.execute(
             """
@@ -2171,6 +2214,7 @@ class SessionStore:
                 last_extracted_id = ?,
                 profile_snapshot = ?,
                 injected_speaker_ids_json = ?,
+                known_bot_user_ids_json = ?,
                 updated_at = ?
             WHERE session_key = ?
             """,
@@ -2182,6 +2226,7 @@ class SessionStore:
                 updated.last_extracted_id,
                 updated.profile_snapshot,
                 injected_json,
+                known_bots_json,
                 updated.updated_at,
                 session_key,
             ),
@@ -2636,7 +2681,7 @@ class SessionStore:
             "UPDATE sessions SET episode_start_id=0, window_start_id=?, "
             "last_message_at=0, last_extracted_id=?, profile_snapshot='', "
             "injected_speaker_ids_json='[]', compacted_prefix_summary=?, "
-            "updated_at=? WHERE session_key=?",
+            "known_bot_user_ids_json='[]', updated_at=? WHERE session_key=?",
             (
                 win_id,
                 next_ext,
@@ -2656,6 +2701,7 @@ class SessionStore:
             next_updated,
             (),
             compacted,
+            (),
         )
 
     async def prepare_director_group_context(
@@ -2670,6 +2716,9 @@ class SessionStore:
             Callable[[], Awaitable[str | tuple[str, Sequence[str]]]] | None
         ) = None,
         initial_injected_speakers_loader: (
+            Callable[[], Awaitable[Sequence[str]]] | None
+        ) = None,
+        known_bot_user_ids_loader: (
             Callable[[], Awaitable[Sequence[str]]] | None
         ) = None,
         pending_idle_reset_reason: str | None = None,
@@ -2707,6 +2756,11 @@ class SessionStore:
             snap, inj = await self._load_initial_profile_and_speakers(
                 profile_loader, initial_injected_speakers_loader
             )
+            known_bots = (
+                _normalize_injected_speaker_ids(await known_bot_user_ids_loader())
+                if known_bot_user_ids_loader is not None
+                else ()
+            )
             next_ext = (
                 session.last_extracted_id
                 if not advance_extracted
@@ -2716,7 +2770,7 @@ class SessionStore:
                 "UPDATE sessions SET episode_start_id=0, window_start_id=?, "
                 "last_message_at=?, last_extracted_id=?, profile_snapshot=?, "
                 "injected_speaker_ids_json=?, compacted_prefix_summary=?, "
-                "updated_at=? WHERE session_key=?",
+                "known_bot_user_ids_json=?, updated_at=? WHERE session_key=?",
                 (
                     int(win_id),
                     next_last_msg,
@@ -2724,6 +2778,7 @@ class SessionStore:
                     snap,
                     json.dumps(list(inj), ensure_ascii=False),
                     compacted_summary,
+                    json.dumps(list(known_bots), ensure_ascii=False),
                     next_updated,
                     session_key,
                 ),
@@ -2739,6 +2794,7 @@ class SessionStore:
                 next_updated,
                 inj,
                 compacted_summary,
+                known_bots,
             )
             return DirectorGroupContextState(rec, reason, compacted_flag, reset_flag)
 
@@ -3035,6 +3091,7 @@ class SessionStore:
                 next_updated,
                 session.injected_speaker_ids,
                 session.compacted_prefix_summary,
+                session.known_bot_user_ids,
             ),
             "continue",
         )
@@ -3188,9 +3245,9 @@ class SessionStore:
         speaker_tracker = _GroupSpeakerNameTracker(
             profile_snapshot=session.profile_snapshot
         )
-        frozen_bot_user_ids = extract_bot_user_ids_from_profile_snapshot(
-            session.profile_snapshot
-        )
+        frozen_bot_user_ids = frozenset(
+            session.known_bot_user_ids
+        ) | extract_bot_user_ids_from_profile_snapshot(session.profile_snapshot)
         seen_image_hashes: dict[str, str] = {}
         for rec in rows:
             if rec.role == "assistant":
@@ -3518,6 +3575,7 @@ class SessionStore:
                     profile_snapshot = '',
                     injected_speaker_ids_json = '[]',
                     compacted_prefix_summary = '',
+                    known_bot_user_ids_json = '[]',
                     updated_at = MAX(updated_at, ?)
                 WHERE session_key = ?
                 """,

@@ -37,6 +37,10 @@ TRACE_REASON_LABELS: dict[str, str] = {
     "filtered_pair_private": "群友双人私聊拦截",
     "filtered_bot_loop": "外部机器人防乒乓死循环拦截",
     "filtered_external_bot_cooldown": "外部机器人冷插话冷却中",
+    "filtered_external_bot_target": "目标为外部机器人拦截",
+    "filtered_external_bot_replied": "外部机器人已回复该消息拦截",
+    "filtered_dropped_target": "同目标近期已弃权/拦截跳过",
+    "filtered_drop_backoff": "主动插话连续弃权/拦截退避中",
     "skipped_low_signal": "低信号直跳",
     "cancelled_critic": "品控闸拦截",
     "cancelled_group_muted": "禁言中止",
@@ -46,7 +50,12 @@ TRACE_REASON_LABELS: dict[str, str] = {
 def classify_trace_reason(reason: str | None) -> str:
     """Return a canonical category for a trace ``reason`` / ``skip_reason``."""
     key = str(reason or "").strip()
-    if key in ("filtered_bot_loop", "filtered_external_bot_cooldown"):
+    if key in (
+        "filtered_bot_loop",
+        "filtered_external_bot_cooldown",
+        "filtered_external_bot_target",
+        "filtered_external_bot_replied",
+    ):
         return "filtered_external_bot"
     if key.startswith("filtered_"):
         return "filtered"

@@ -1601,6 +1601,17 @@ class MemoryStore:
         assert updated is not None
         return _row_to_user_profile(updated)
 
+    async def list_bot_user_ids(self) -> list[str]:
+        """Return all user IDs currently confirmed with ``is_bot = 1``."""
+        rows = await self._db.fetchall(
+            "SELECT user_id FROM user_profiles WHERE is_bot = 1 ORDER BY user_id ASC"
+        )
+        return [
+            uid
+            for row in rows
+            if (uid := str(row["user_id"] or "").strip())
+        ]
+
     async def get_user_bot_flags(
         self,
         user_ids: Sequence[str],
