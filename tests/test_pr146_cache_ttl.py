@@ -455,8 +455,8 @@ def test_model_call_store_readonly_legacy_db_and_writable_migration(
     legacy_db = tmp_path / "legacy_ro.db"
     _create_legacy_model_calls_db(legacy_db)
 
-    # 1. Read-only open on legacy DB must NOT fail and default cache_creation_tokens=0
-    ro_store = ModelCallStore(legacy_db, read_only=True)
+    # 1. Read-only + immutable open on legacy DB must NOT fail and default to 0
+    ro_store = ModelCallStore(legacy_db, read_only=True, immutable=True)
     listed = ro_store.list_calls(limit=10)
     assert len(listed) == 1
     assert listed[0]["id"] == 1
@@ -572,15 +572,17 @@ async def test_usage_store_migration_and_legacy_v3_readonly_compat(
     conn.commit()
     conn.close()
 
-    # 1. Querying legacy DB without calling init() (simulating read-only replay DB)
-    db_ro = Database(db_path)
+    # 1. Querying legacy DB in true read-only immutable mode without init()
+    db_ro = Database(db_path, read_only=True, immutable=True)
     await db_ro.connect()
-    store_ro = UsageStore(db_ro)
-    summary_legacy = await store_ro.query_summary(window="all", now=now_ts)
-    assert summary_legacy["totals"]["input_tokens"] == 1000
-    assert summary_legacy["totals"]["cached_tokens"] == 400
-    assert summary_legacy["totals"]["cache_creation_tokens"] == 0
-    await db_ro.close()
+    try:
+        store_ro = UsageStore(db_ro)
+        summary_legacy = await store_ro.query_summary(window="all", now=now_ts)
+        assert summary_legacy["totals"]["input_tokens"] == 1000
+        assert summary_legacy["totals"]["cached_tokens"] == 400
+        assert summary_legacy["totals"]["cache_creation_tokens"] == 0
+    finally:
+        await db_ro.close()
 
     # 2. Running init() migrates v3 -> v4 idempotently and stores cache_creation_tokens
     db_rw = Database(db_path)
@@ -695,78 +697,80 @@ async def test_webui_presets_crud_usage_and_model_calls_cache_ttl(
         usage_store=usage_store,
         model_call_store=mc_store,
     )
-    client = app.test_client()
+    try:
+        async with app.test_app() as test_app:
+            client = test_app.test_client()
 
-    # 1. Preset CRUD with prompt_cache_ttl
-    r_create = await client.post(
-        "/api/model-presets",
-        json={
-            "id": "claude-1h",
-            "name": "Claude 1H",
-            "api_format": "anthropic",
-            "prompt_cache_ttl": "1h",
-            "model": "claude-sonnet-5-6",
-        },
-    )
-    assert r_create.status_code == 201
-    created_data = await r_create.get_json()
-    assert created_data["preset"]["prompt_cache_ttl"] == "1h"
-    assert created_data["preset"]["effective_prompt_cache_ttl"] == "1h"
-    assert created_data["preset"]["inherits_prompt_cache_ttl"] is False
-    assert created_data["restart_required"] is False
+            # 1. Preset CRUD with prompt_cache_ttl
+            r_create = await client.post(
+                "/api/model-presets",
+                json={
+                    "id": "claude-1h",
+                    "name": "Claude 1H",
+                    "api_format": "anthropic",
+                    "prompt_cache_ttl": "1h",
+                    "model": "claude-sonnet-5-6",
+                },
+            )
+            assert r_create.status_code == 201
+            created_data = await r_create.get_json()
+            assert created_data["preset"]["prompt_cache_ttl"] == "1h"
+            assert created_data["preset"]["effective_prompt_cache_ttl"] == "1h"
+            assert created_data["preset"]["inherits_prompt_cache_ttl"] is False
+            assert created_data["restart_required"] is False
 
-    # Update preset to inherit global TTL ("")
-    r_upd = await client.put(
-        "/api/model-presets/claude-1h",
-        json={
-            "name": "Claude Inherit",
-            "api_format": "anthropic",
-            "prompt_cache_ttl": "",
-            "model": "claude-sonnet-5-6",
-        },
-    )
-    assert r_upd.status_code == 200
-    upd_data = await r_upd.get_json()
-    assert upd_data["preset"]["prompt_cache_ttl"] == ""
-    assert upd_data["preset"]["effective_prompt_cache_ttl"] == "5m"
-    assert upd_data["preset"]["inherits_prompt_cache_ttl"] is True
+            # Update preset to inherit global TTL ("")
+            r_upd = await client.put(
+                "/api/model-presets/claude-1h",
+                json={
+                    "name": "Claude Inherit",
+                    "api_format": "anthropic",
+                    "prompt_cache_ttl": "",
+                    "model": "claude-sonnet-5-6",
+                },
+            )
+            assert r_upd.status_code == 200
+            upd_data = await r_upd.get_json()
+            assert upd_data["preset"]["prompt_cache_ttl"] == ""
+            assert upd_data["preset"]["effective_prompt_cache_ttl"] == "5m"
+            assert upd_data["preset"]["inherits_prompt_cache_ttl"] is True
 
-    # Invalid TTL rejected with 422
-    r_bad = await client.put(
-        "/api/model-presets/claude-1h",
-        json={"prompt_cache_ttl": "24h"},
-    )
-    assert r_bad.status_code == 422
+            # Invalid TTL rejected with 422
+            r_bad = await client.put(
+                "/api/model-presets/claude-1h",
+                json={"prompt_cache_ttl": "24h"},
+            )
+            assert r_bad.status_code == 422
 
-    # List presets exposes builtin prompt_cache_ttl
-    r_list = await client.get("/api/model-presets")
-    assert r_list.status_code == 200
-    list_data = await r_list.get_json()
-    assert list_data["builtin_default"]["prompt_cache_ttl"] == "5m"
+            # List presets exposes builtin prompt_cache_ttl
+            r_list = await client.get("/api/model-presets")
+            assert r_list.status_code == 200
+            list_data = await r_list.get_json()
+            assert list_data["builtin_default"]["prompt_cache_ttl"] == "5m"
 
-    # Saved config persists cleanly
-    reloaded = load_config(cfg_path)
-    assert reloaded.llm.presets["claude-1h"].prompt_cache_ttl == ""
+            # Saved config persists cleanly
+            reloaded = load_config(cfg_path)
+            assert reloaded.llm.presets["claude-1h"].prompt_cache_ttl == ""
 
-    # 2. /api/usage exposes cache_creation_tokens
-    r_usage = await client.get("/api/usage?window=all")
-    assert r_usage.status_code == 200
-    usage_data = await r_usage.get_json()
-    assert usage_data["totals"]["cache_creation_tokens"] == 3100
+            # 2. /api/usage exposes cache_creation_tokens
+            r_usage = await client.get("/api/usage?window=all")
+            assert r_usage.status_code == 200
+            usage_data = await r_usage.get_json()
+            assert usage_data["totals"]["cache_creation_tokens"] == 3100
 
-    # 3. /api/model-calls and /api/model-calls/<id> expose cache_creation_tokens
-    r_mc = await client.get("/api/model-calls?limit=10")
-    assert r_mc.status_code == 200
-    mc_data = await r_mc.get_json()
-    assert mc_data["calls"][0]["cache_creation_tokens"] == 3100
+            # 3. /api/model-calls and /api/model-calls/<id> expose cache_creation_tokens
+            r_mc = await client.get("/api/model-calls?limit=10")
+            assert r_mc.status_code == 200
+            mc_data = await r_mc.get_json()
+            assert mc_data["calls"][0]["cache_creation_tokens"] == 3100
 
-    r_mc_det = await client.get(f"/api/model-calls/{call_id}")
-    assert r_mc_det.status_code == 200
-    mc_det_data = await r_mc_det.get_json()
-    assert mc_det_data["cache_creation_tokens"] == 3100
-
-    mc_store.close()
-    await db.close()
+            r_mc_det = await client.get(f"/api/model-calls/{call_id}")
+            assert r_mc_det.status_code == 200
+            mc_det_data = await r_mc_det.get_json()
+            assert mc_det_data["cache_creation_tokens"] == 3100
+    finally:
+        mc_store.close()
+        await db.close()
 
 
 def test_webui_html_and_js_prompt_cache_ttl_and_no_innerhtml() -> None:
