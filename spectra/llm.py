@@ -1003,10 +1003,19 @@ class LLMClient:
                             "reasoning",
                         )
                     )
+                    has_thinking_blocks = any(
+                        isinstance(b, Mapping)
+                        and b.get("type") in ("thinking", "redacted_thinking")
+                        for msg_item in payload.get("messages", ())
+                        if isinstance(msg_item, Mapping)
+                        and msg_item.get("role") == "assistant"
+                        and isinstance(msg_item.get("content"), list)
+                        for b in msg_item["content"]
+                    )
                     thinking_rejected = (
                         not tr.ok
                         and not disable_thinking
-                        and has_thinking_param
+                        and (has_thinking_param or has_thinking_blocks)
                         and is_thinking_unsupported_error(tr.http_status, tr.error_body)
                     )
                     temp_rejected = (

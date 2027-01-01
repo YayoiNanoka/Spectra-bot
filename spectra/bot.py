@@ -386,14 +386,16 @@ def _resolve_identity_mentions(
     if not body:
         return False, []
     sid = str(self_id or "").strip()
-    cleaned_text = _AT_USER_MENTION_RE.sub(
-        lambda m: m.group(0) if (sid and m.group(2).strip() == sid) else " ",
+    bot_scan_text = _AT_USER_MENTION_RE.sub(
+        lambda m: (
+            m.group(0)
+            if (sid and m.group(2).strip() == sid)
+            else (" " * len(m.group(0)))
+        ),
         body,
     )
-    if not cleaned_text.strip():
-        return False, []
     spans: list[tuple[int, int, bool, str]] = []
-    if not starts_with_at_other:
+    if not starts_with_at_other and bot_scan_text.strip():
         seen_bot: set[str] = set()
         for raw in (bot_name, *bot_aliases):
             cleaned = str(raw or "").strip()
@@ -403,13 +405,13 @@ def _resolve_identity_mentions(
             if cf in seen_bot:
                 continue
             seen_bot.add(cf)
-            for m in _compile_identity_pattern(cleaned).finditer(cleaned_text):
+            for m in _compile_identity_pattern(cleaned).finditer(bot_scan_text):
                 spans.append((m.start(), m.end(), True, cleaned))
     for raw in active_other_members:
         cleaned = str(raw or "").strip()
         if len(cleaned) < 2:
             continue
-        for m in _compile_identity_pattern(cleaned).finditer(cleaned_text):
+        for m in _compile_identity_pattern(cleaned).finditer(body):
             spans.append((m.start(), m.end(), False, cleaned))
     if not spans:
         return False, []
@@ -1023,7 +1025,7 @@ def _is_rich_media_record(content: str, media: Sequence[Any] | None) -> bool:
 
 
 _NO_REPLY_BRACKETED_HEAD_RE = re.compile(
-    r"^(?:[\s`*_'\"“”‘’~]+)?\[\s*NO_REPLY\s*\](?:[\s`*_'\"“”‘’~.:：,，;；!！。\-—(（\[【]|$)",
+    r"^(?:[\s`*_'\"“”‘’~]+)?\[\s*NO_REPLY\s*\]",
     re.IGNORECASE,
 )
 _NO_REPLY_BARE_LINE_RE = re.compile(
@@ -5450,7 +5452,9 @@ class SpectraBot:
                             *sticker_load_failed_ids,
                             *list(delivery.failed_sticker_ids),
                         ]
+                        await _record_poke_only_turn_if_needed()
                         return False
+                    await _record_poke_only_turn_if_needed()
                     raise RuntimeError(
                         delivery.error or "OwnerChannel delivery failed."
                     )
@@ -5477,6 +5481,7 @@ class SpectraBot:
                     *list(send_res.failed_sticker_ids),
                 ]
                 if not send_res.delivered:
+                    await _record_poke_only_turn_if_needed()
                     return False
                 reply_db_id = send_res.message_db_id
                 text_sent_live = bool(send_res.sent_text) and not bool(send_res.dry_run)
@@ -5525,6 +5530,8 @@ class SpectraBot:
             skip_reason = "cancelled_group_muted"
             mute_error_detail = mute_err_str
             error = None
+            if poke_sent_targets:
+                await _record_poke_only_turn_if_needed()
             return False
         except Exception as exc:
             logger.exception(

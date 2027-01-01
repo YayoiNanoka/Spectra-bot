@@ -124,15 +124,25 @@ def is_temperature_unsupported_error(status_code: int | None, error_body: str) -
     return any(kw in low for kw in _TEMPERATURE_UNSUPPORTED_KEYWORDS)
 
 
+_RETRYABLE_ANTHROPIC_ERROR_TOKEN_RE = re.compile(
+    r"(?:^|[\s\"':{,])(overloaded_error|rate_limit_error|api_error)(?:$|[\s\"':,}])",
+    re.IGNORECASE,
+)
+_ANTHROPIC_ERROR_HEAD_RE = re.compile(r"^[a-z0-9_]+$")
+
+
 def is_retryable_anthropic_error(error_body: str) -> bool:
     """Return True if an Anthropic error body represents a transient server error."""
     low = (error_body or "").strip().lower()
     if not low:
         return False
-    head = low.split(":", 1)[0].strip()
-    if head in _RETRYABLE_ANTHROPIC_ERROR_TYPES:
-        return True
-    return any(err_type in low for err_type in _RETRYABLE_ANTHROPIC_ERROR_TYPES)
+    if ":" in low:
+        head = low.split(":", 1)[0].strip()
+        if _ANTHROPIC_ERROR_HEAD_RE.fullmatch(head):
+            return head in _RETRYABLE_ANTHROPIC_ERROR_TYPES
+    if _ANTHROPIC_ERROR_HEAD_RE.fullmatch(low):
+        return low in _RETRYABLE_ANTHROPIC_ERROR_TYPES
+    return _RETRYABLE_ANTHROPIC_ERROR_TOKEN_RE.search(low) is not None
 
 
 def _convert_tool_spec(tool: Any) -> dict[str, Any]:
@@ -488,6 +498,10 @@ def build_anthropic_request(
     """Build a strict Anthropic ``/v1/messages`` JSON request payload."""
     anthropic_tools = [_convert_tool_spec(t) for t in tools]
     has_tools = bool(anthropic_tools)
+    effort_norm = (reasoning_effort or "").strip().lower()
+    strip_thinking_blocks = disable_thinking or (
+        reasoning_effort_overridden and effort_norm in ("none", "minimal")
+    )
 
     system_blocks: list[dict[str, Any]] = []
     converted: list[tuple[str, list[dict[str, Any]]]] = []
@@ -539,7 +553,7 @@ def build_anthropic_request(
             blocks = _convert_assistant_blocks(
                 msg,
                 has_tools=has_tools,
-                disable_thinking=disable_thinking,
+                disable_thinking=strip_thinking_blocks,
             )
             if blocks:
                 converted.append(("assistant", blocks))
@@ -603,7 +617,6 @@ def build_anthropic_request(
         if k not in ("model", "messages"):
             payload[k] = v
 
-    effort_norm = (reasoning_effort or "").strip().lower()
     if disable_thinking:
         for key in (
             "thinking",

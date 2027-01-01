@@ -494,18 +494,31 @@ def test_p1b_resolve_identity_mentions_strips_reply_header_and_at_other() -> Non
     assert mb is False
     assert others == []
 
-    # @other(qq) whose nickname contains bot alias must NOT trigger mentions_bot_name.
+    # @other(qq) whose nickname contains bot alias must NOT trigger mentions_bot_name,
+    # while active_other_members MUST still be detected in non-leading @other(qq)!
     mb2, others2 = _resolve_identity_mentions(
         "喊一下 @小星团(10002) 来打排位",
         starts_with_at_other=False,
         is_mentioned_bot=False,
         bot_name="Spectra",
         bot_aliases=["小星"],
-        active_other_members=[],
+        active_other_members=["小星团", "Alice"],
         self_id="99999",
     )
     assert mb2 is False
-    assert others2 == []
+    assert others2 == ["小星团"]
+
+    mb2b, others2b = _resolve_identity_mentions(
+        "喊一下 @Alice(10002) 来打排位",
+        starts_with_at_other=False,
+        is_mentioned_bot=False,
+        bot_name="小星",
+        bot_aliases=["星团"],
+        active_other_members=["Alice", "小星团"],
+        self_id="99999",
+    )
+    assert mb2b is False
+    assert others2b == ["Alice"]
 
     # Genuine mention in body after quote header still matches.
     mb3, _ = _resolve_identity_mentions(
@@ -541,11 +554,25 @@ def test_p1d_reasoning_effort_override_adaptive_temp_and_convert_assistant_block
     None
 ):
     # ① Explicit reasoning_effort_override="none"/"minimal" clears extra_body
-    #    thinking/output_config and does NOT inflate max_tokens.
+    #    thinking/output_config, does NOT inflate max_tokens, AND strips historical
+    #    thinking/redacted_thinking blocks from assistant messages.
+    hist_messages = [
+        {"role": "user", "content": "prev"},
+        {
+            "role": "assistant",
+            "content": "prev answer",
+            "_anthropic_content": [
+                {"type": "thinking", "thinking": "secret", "signature": "sig1"},
+                {"type": "redacted_thinking", "data": "blob"},
+                {"type": "text", "text": "prev answer"},
+            ],
+        },
+        {"role": "user", "content": "hi"},
+    ]
     for effort in ("none", "minimal"):
         payload = build_anthropic_request(
             model="claude-sonnet-4-5",
-            messages=[{"role": "user", "content": "hi"}],
+            messages=hist_messages,
             max_tokens=1024,
             temperature=0.6,
             reasoning_effort=effort,
@@ -560,6 +587,8 @@ def test_p1d_reasoning_effort_override_adaptive_temp_and_convert_assistant_block
         assert "output_config" not in payload
         assert payload["max_tokens"] == 1024
         assert payload["temperature"] == 0.6
+        assistant_blocks = payload["messages"][1]["content"]
+        assert [b["type"] for b in assistant_blocks] == ["text"]
 
     # ② extra_body thinking: {"type": "adaptive"} strips temperature.
     adaptive = build_anthropic_request(
@@ -678,6 +707,65 @@ async def test_p1d_per_model_thinking_and_temperature_isolation_and_hot_reload()
         await pool.update_config(cfg)
         assert not client._anthropic_thinking_unsupported_models
         assert not client._anthropic_temperature_unsupported_models
+
+        # Historical thinking blocks alone (no top-level thinking param) on a
+        # non-thinking model still trigger 400 fallback & strip history blocks.
+        seen_hist: list[dict[str, Any]] = []
+
+        def hist_handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode("utf-8"))
+            seen_hist.append(body)
+            has_hist_th = any(
+                b.get("type") in ("thinking", "redacted_thinking")
+                for m in body.get("messages", [])
+                if m.get("role") == "assistant"
+                for b in m.get("content", [])
+            )
+            if has_hist_th:
+                return httpx.Response(400, text="thinking blocks not supported")
+            return httpx.Response(
+                200, json=_anthropic_ok_response("ok-hist", model=body["model"])
+            )
+
+        hist_http = httpx.AsyncClient(transport=httpx.MockTransport(hist_handler))
+        hist_transport = ModelHttpTransport(http_client=hist_http)
+        hist_cfg = LLMConfig(
+            base_url="https://api.anthropic.com",
+            api_key="sk-test",
+            model="claude-no-thinking",
+            api_format="anthropic",
+            default_effort="",
+            max_retries=1,
+        )
+        hist_client = LLMClient(
+            hist_cfg, http_transport=hist_transport, retry_wait=wait_none()
+        )
+        try:
+            resp_h = await hist_client.complete(
+                [
+                    {"role": "user", "content": "q1"},
+                    {
+                        "role": "assistant",
+                        "content": "a1",
+                        "_anthropic_content": [
+                            {"type": "thinking", "thinking": "t", "signature": "s"},
+                            {"type": "text", "text": "a1"},
+                        ],
+                    },
+                    {"role": "user", "content": "q2"},
+                ]
+            )
+            assert resp_h.content == "ok-hist"
+            assert len(seen_hist) == 2
+            assert (
+                "claude-no-thinking"
+                in hist_client._anthropic_thinking_unsupported_models
+            )
+            retry_blocks = seen_hist[1]["messages"][1]["content"]
+            assert [b["type"] for b in retry_blocks] == ["text"]
+        finally:
+            await hist_client.close()
+            await hist_http.aclose()
     finally:
         await client.close()
         await mock_http.aclose()
@@ -689,6 +777,10 @@ async def test_p1d_http_200_anthropic_error_body_retries_transient_errors() -> N
     assert is_retryable_anthropic_error("rate_limit_error: Slow down") is True
     assert is_retryable_anthropic_error("api_error: Internal error") is True
     assert is_retryable_anthropic_error("invalid_request_error: bad param") is False
+    assert (
+        is_retryable_anthropic_error("invalid_request_error: bad api_error_code field")
+        is False
+    )
 
     # 1) LLMClient retries HTTP 200 overloaded_error and succeeds on attempt 2.
     attempts = 0
@@ -1025,7 +1117,7 @@ async def test_p1e2_startup_backfill_filters_proactive_and_hydrates_density(
     conn.commit()
     conn.close()
 
-    legacy_db = Database(legacy_path)
+    legacy_db = Database(legacy_path, read_only=True, immutable=True)
     await legacy_db.connect()
     try:
         legacy_store = MessageStore(legacy_db)
@@ -1042,7 +1134,9 @@ def test_p1e3_is_speaker_no_reply_trailing_notes_and_no_false_positive() -> None
         "[NO_REPLY]",
         "NO_REPLY",
         "[NO_REPLY] 拿不准梗",
+        "[NO_REPLY]拿不准梗",
         "**[NO_REPLY]** 拿不准梗",
+        "**[NO_REPLY]**拿不准梗",
         "`[NO_REPLY]`（跳过）",
         "[NO_REPLY]: 没必要接",
         "[NO_REPLY]\n群友已经在聊别的了",
@@ -1069,12 +1163,15 @@ def test_p1e3_is_speaker_no_reply_trailing_notes_and_no_false_positive() -> None
         "cancelled_critic",
         "cancelled_stale_deterministic",
         "cancelled_recalled",
+        "cancelled_group_muted",
     ],
 )
 async def test_p1e4_send_poke_consistent_accounting_on_aborts(
     tmp_path: Path,
     abort_case: str,
 ) -> None:
+    from spectra.napcat import GroupMutedError
+
     cfg = AppConfig(
         db=DatabaseConfig(path=tmp_path / f"poke_{abort_case}.db"),
         access=AccessConfig(group_whitelist=["g1"]),
@@ -1088,6 +1185,12 @@ async def test_p1e4_send_poke_consistent_accounting_on_aborts(
         ),
     )
     adapter = _FakeAdapter()
+    if abort_case == "cancelled_group_muted":
+
+        async def _raise_muted(*_a: Any, **_kw: Any) -> int:
+            raise GroupMutedError("g1", 1_700_009_999.0, "muted")
+
+        adapter.send_reply = _raise_muted  # type: ignore[method-assign]
     reply_text = "[NO_REPLY] 跳过" if abort_case == "speaker_no_reply" else "拍拍你呀"
     bot_holder: list[SpectraBot] = []
 
