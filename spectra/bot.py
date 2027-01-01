@@ -373,12 +373,29 @@ def _resolve_identity_mentions(
     bot_name: str,
     bot_aliases: Sequence[str] = (),
     active_other_members: Sequence[str] = (),
+    self_id: str = "",
 ) -> tuple[bool, list[str]]:
-    """Resolve bot vs other-member mentions via ASCII boundaries & longest-span-wins."""
+    """Resolve bot vs other-member mentions via ASCII boundaries & longest-span-wins.
+
+    Strips leading ``[回复 ...]`` quote headers and non-bot ``@name(qq)`` tokens
+    before scanning names so quoted headers or peer nicknames cannot false-match.
+    """
     if not text:
         return False, []
+    body = _strip_leading_reply_prefix(text)
+    if not body:
+        return False, []
+    sid = str(self_id or "").strip()
+    bot_scan_text = _AT_USER_MENTION_RE.sub(
+        lambda m: (
+            m.group(0)
+            if (sid and m.group(2).strip() == sid)
+            else (" " * len(m.group(0)))
+        ),
+        body,
+    )
     spans: list[tuple[int, int, bool, str]] = []
-    if not starts_with_at_other:
+    if not starts_with_at_other and bot_scan_text.strip():
         seen_bot: set[str] = set()
         for raw in (bot_name, *bot_aliases):
             cleaned = str(raw or "").strip()
@@ -388,13 +405,13 @@ def _resolve_identity_mentions(
             if cf in seen_bot:
                 continue
             seen_bot.add(cf)
-            for m in _compile_identity_pattern(cleaned).finditer(text):
+            for m in _compile_identity_pattern(cleaned).finditer(bot_scan_text):
                 spans.append((m.start(), m.end(), True, cleaned))
     for raw in active_other_members:
         cleaned = str(raw or "").strip()
         if len(cleaned) < 2:
             continue
-        for m in _compile_identity_pattern(cleaned).finditer(text):
+        for m in _compile_identity_pattern(cleaned).finditer(body):
             spans.append((m.start(), m.end(), False, cleaned))
     if not spans:
         return False, []
@@ -436,6 +453,7 @@ def _compute_mentions_bot_name(
         bot_name=bot_name,
         bot_aliases=bot_aliases,
         active_other_members=active_other_members,
+        self_id=str(msg.self_id or ""),
     )
     return mentions_bot
 
@@ -458,6 +476,7 @@ def _compute_mentioned_other_names(
         bot_name=bot_name,
         bot_aliases=bot_aliases,
         active_other_members=active_other_members,
+        self_id=str(msg.self_id or ""),
     )
     return other_names
 
@@ -1005,13 +1024,40 @@ def _is_rich_media_record(content: str, media: Sequence[Any] | None) -> bool:
     return bool(_NON_STICKER_MEDIA_MARKER_RE.search(str(content or "")))
 
 
+_NO_REPLY_BRACKETED_HEAD_RE = re.compile(
+    r"^(?:[\s`*_'\"“”‘’~]+)?\[\s*NO_REPLY\s*\]",
+    re.IGNORECASE,
+)
+_NO_REPLY_BARE_LINE_RE = re.compile(
+    r"^(?:[\s`*_'\"“”‘’~]+)?NO_REPLY(?:[\s`*_'\"“”‘’~.:：,，;；!！。\-—(（\[【]*)$",
+    re.IGNORECASE,
+)
+_NO_REPLY_BARE_DELIM_RE = re.compile(
+    r"^(?:[\s`*_'\"“”‘’~]+)?NO_REPLY(?:[`*_'\"“”‘’~]+)?\s*[:：\-—(（]",
+    re.IGNORECASE,
+)
+
+
 def _is_speaker_no_reply(text: str) -> bool:
-    """Return True iff the speaker output is strictly a ``[NO_REPLY]`` abstention."""
-    cleaned = text.strip().strip(_NO_REPLY_STRIP_CHARS).strip()
-    if not cleaned:
+    """Return True if the speaker output is a ``[NO_REPLY]`` / ``NO_REPLY`` abstention.
+
+    Matches exact abstentions as well as leading ``[NO_REPLY]`` tokens or
+    standalone first-line ``NO_REPLY`` with optional markdown styling or brief
+    trailing rationale, while avoiding false positives on normal discussion
+    sentences like ``NO_REPLY 是什么意思？``.
+    """
+    stripped = str(text or "").strip()
+    if not stripped:
         return False
-    upper = cleaned.upper()
-    return upper in {"[NO_REPLY]", "NO_REPLY"}
+    cleaned = stripped.strip(_NO_REPLY_STRIP_CHARS).strip()
+    if cleaned and cleaned.upper() in {"[NO_REPLY]", "NO_REPLY"}:
+        return True
+    if _NO_REPLY_BRACKETED_HEAD_RE.match(stripped):
+        return True
+    first_line = stripped.splitlines()[0].strip()
+    if _NO_REPLY_BARE_LINE_RE.match(first_line):
+        return True
+    return bool(_NO_REPLY_BARE_DELIM_RE.match(first_line))
 
 
 _SERVICE_TAIL_RE = re.compile(
@@ -1898,6 +1944,10 @@ class SpectraBot:
             setattr(self._config.llm, field_name, val)
         if self._llm_pool is not None:
             await self._llm_pool.update_config(self._config.llm)
+        if self._llm_client is not None and hasattr(
+            self._llm_client, "reset_anthropic_compat_caches"
+        ):
+            self._llm_client.reset_anthropic_compat_caches()
 
         if (
             self._config.sleep.nightly_context_reset_enabled != old_nightly_enabled
@@ -2252,8 +2302,14 @@ class SpectraBot:
                         since_ts
                     )
                 )
+                recent_proactive_ts = (
+                    await self._message_store.get_recent_proactive_timestamps_by_group(
+                        since_ts
+                    )
+                )
                 self._gate.hydrate_hourly_reply_timestamps(
-                    recent_assistant_ts,
+                    recent_proactive_ts,
+                    reply_timestamps=recent_assistant_ts,
                     wall_now=wall_now,
                 )
             except Exception:
@@ -3522,6 +3578,7 @@ class SpectraBot:
             return recalled_db_id is not None and msg.db_id == recalled_db_id
 
         q = self._director_queues.get(gid)
+        q_had_items = bool(q)
         if q:
             q[:] = [m for m in q if not _matches_recalled(m)]
 
@@ -3533,6 +3590,10 @@ class SpectraBot:
             state.held_batch = remaining_held
             if not remaining_held:
                 self._cancel_director_wait_timer(gid, clear_held=True)
+            elif not q:
+                self._ensure_director_wait_timer(gid)
+        if q_had_items and not q and state is not None:
+            state.wake_event.set()
 
         logger.info(
             "Silently processed group_recall (group=%s, user=%s, operator=%s, "
@@ -4696,6 +4757,50 @@ class SpectraBot:
                         dry_run=session_dry_run,
                     )
 
+            async def _record_poke_only_turn_if_needed() -> None:
+                nonlocal reply_db_id
+                if not poke_sent_targets or reply_db_id is not None:
+                    return
+                assistant_uid = (
+                    decision.self_id
+                    if decision.group_id is not None
+                    else decision.user_id
+                )
+                reply_db_id = await self._message_store.append_message(
+                    group_id=decision.group_id,
+                    user_id=assistant_uid,
+                    sender_name=self._config.napcat.bot_name,
+                    role="assistant",
+                    content=POKE_OUTBOUND_ACTION_TEXT,
+                    created_at=batch_ts,
+                    is_dry_run=session_dry_run,
+                )
+                await self._session_store.record_turn(
+                    decision.session_key,
+                    message_at=batch_ts,
+                    message_id=reply_db_id,
+                )
+                if is_director and decision.group_id is not None:
+                    if self._gate is not None:
+                        self._gate.record_group_reply(
+                            decision.group_id,
+                            reply_kind=reply_kind,
+                            proactive=not decision.batch_mentioned,
+                            target_user_id=decision.user_id,
+                            reply_db_id=reply_db_id,
+                            dry_run=session_dry_run,
+                        )
+                    await self._session_store.record_group_reply_target(
+                        decision.group_id,
+                        is_dry_run=session_dry_run,
+                        target_is_bot=bool(
+                            director_ctx.get("target_is_bot", False)
+                            if isinstance(director_ctx, Mapping)
+                            else False
+                        ),
+                        replied_at=batch_ts,
+                    )
+
             if speaker_abstained:
                 skip_reason = "speaker_no_reply"
                 sticker_queries = []
@@ -4703,36 +4808,7 @@ class SpectraBot:
                 reply_chars = 0
                 _record_initiation_drop_if_needed()
                 if poke_sent_targets:
-                    assistant_uid = (
-                        decision.self_id
-                        if decision.group_id is not None
-                        else decision.user_id
-                    )
-                    reply_db_id = await self._message_store.append_message(
-                        group_id=decision.group_id,
-                        user_id=assistant_uid,
-                        sender_name=self._config.napcat.bot_name,
-                        role="assistant",
-                        content=POKE_OUTBOUND_ACTION_TEXT,
-                        created_at=batch_ts,
-                        is_dry_run=session_dry_run,
-                    )
-                    await self._session_store.record_turn(
-                        decision.session_key,
-                        message_at=batch_ts,
-                        message_id=reply_db_id,
-                    )
-                    if is_director and decision.group_id is not None:
-                        await self._session_store.record_group_reply_target(
-                            decision.group_id,
-                            is_dry_run=session_dry_run,
-                            target_is_bot=bool(
-                                director_ctx.get("target_is_bot", False)
-                                if isinstance(director_ctx, Mapping)
-                                else False
-                            ),
-                            replied_at=batch_ts,
-                        )
+                    await _record_poke_only_turn_if_needed()
                     logger.warning(
                         "Speaker abstained with [NO_REPLY] after send_poke "
                         "(session=%s, group=%s, poke_sent_targets=%s).",
@@ -4795,6 +4871,7 @@ class SpectraBot:
                 ):
                     skip_reason = "cancelled_recalled"
                     reply_chars = len(reply_text)
+                    await _record_poke_only_turn_if_needed()
                     logger.info(
                         "Pre-send recall guard cancelled reply "
                         "(session=%s, group=%s, db_id=%s, platform_id=%s).",
@@ -4826,30 +4903,10 @@ class SpectraBot:
                     if m.role == "user"
                     and str(m.user_id).strip() not in {det_target_uid, det_self_id}
                 ]
-                det_reply_candidates = det_other_users
-                if (
-                    target_platform_msg_id
-                    and dir_target_db_id is not None
-                    and dir_target_db_id < up_to_id
-                ):
-                    det_since_target_rows = (
-                        await self._message_store.get_group_messages(
-                            decision.group_id,
-                            limit=50,
-                            after_id=dir_target_db_id,
-                            include_dry_run=session_dry_run,
-                        )
-                    )
-                    det_reply_candidates = [
-                        m
-                        for m in det_since_target_rows
-                        if m.role == "user"
-                        and str(m.user_id).strip() not in {det_target_uid, det_self_id}
-                    ]
                 det_replied_to_target = (
                     [
                         m
-                        for m in det_reply_candidates
+                        for m in det_other_users
                         if str(m.reply_to_message_id or "").strip()
                         == target_platform_msg_id
                     ]
@@ -4880,48 +4937,7 @@ class SpectraBot:
                     }
                     if poke_sent_targets:
                         stale_check_payload["poke_already_sent"] = True
-                        assistant_uid = (
-                            decision.self_id
-                            if decision.group_id is not None
-                            else decision.user_id
-                        )
-                        poke_reply_db_id = await self._message_store.append_message(
-                            group_id=decision.group_id,
-                            user_id=assistant_uid,
-                            sender_name=self._config.napcat.bot_name,
-                            role="assistant",
-                            content=POKE_OUTBOUND_ACTION_TEXT,
-                            created_at=batch_ts,
-                            is_dry_run=session_dry_run,
-                        )
-                        await self._session_store.record_turn(
-                            decision.session_key,
-                            message_at=batch_ts,
-                            message_id=poke_reply_db_id,
-                        )
-                        if (
-                            is_director
-                            and decision.group_id is not None
-                            and self._gate is not None
-                        ):
-                            self._gate.record_group_reply(
-                                decision.group_id,
-                                reply_kind=reply_kind,
-                                proactive=not decision.batch_mentioned,
-                                target_user_id=decision.user_id,
-                                reply_db_id=poke_reply_db_id,
-                                dry_run=session_dry_run,
-                            )
-                            await self._session_store.record_group_reply_target(
-                                decision.group_id,
-                                is_dry_run=session_dry_run,
-                                target_is_bot=bool(
-                                    director_ctx.get("target_is_bot", False)
-                                    if isinstance(director_ctx, Mapping)
-                                    else False
-                                ),
-                                replied_at=batch_ts,
-                            )
+                        await _record_poke_only_turn_if_needed()
                         logger.warning(
                             "Pre-send deterministic stale gate cancelled reply "
                             "(%s) after send_poke (session=%s, group=%s, "
@@ -5116,6 +5132,7 @@ class SpectraBot:
                             reply_chars = len(reply_text)
                             if poke_sent_targets:
                                 stale_check_payload["poke_already_sent"] = True
+                                await _record_poke_only_turn_if_needed()
                                 logger.warning(
                                     "Pre-send post_draft cancelled reply (%s) after "
                                     "send_poke already executed (session=%s, group=%s, "
@@ -5185,6 +5202,7 @@ class SpectraBot:
                     _record_initiation_drop_if_needed()
                     if poke_sent_targets:
                         critic_gate_payload["poke_already_sent"] = True
+                        await _record_poke_only_turn_if_needed()
                         logger.warning(
                             "Pre-send Critic Gate dropped initiation draft after "
                             "send_poke (session=%s, group=%s, reason=%s, "
@@ -5252,48 +5270,7 @@ class SpectraBot:
             reply_chars = len(reply_text)
             if not reply_text and not outbound_stickers:
                 if poke_sent_targets:
-                    assistant_uid = (
-                        decision.self_id
-                        if decision.group_id is not None
-                        else decision.user_id
-                    )
-                    reply_db_id = await self._message_store.append_message(
-                        group_id=decision.group_id,
-                        user_id=assistant_uid,
-                        sender_name=self._config.napcat.bot_name,
-                        role="assistant",
-                        content=POKE_OUTBOUND_ACTION_TEXT,
-                        created_at=batch_ts,
-                        is_dry_run=session_dry_run,
-                    )
-                    await self._session_store.record_turn(
-                        decision.session_key,
-                        message_at=batch_ts,
-                        message_id=reply_db_id,
-                    )
-                    if (
-                        is_director
-                        and decision.group_id is not None
-                        and self._gate is not None
-                    ):
-                        self._gate.record_group_reply(
-                            decision.group_id,
-                            reply_kind=reply_kind,
-                            proactive=not decision.batch_mentioned,
-                            target_user_id=decision.user_id,
-                            reply_db_id=reply_db_id,
-                            dry_run=session_dry_run,
-                        )
-                        await self._session_store.record_group_reply_target(
-                            decision.group_id,
-                            is_dry_run=session_dry_run,
-                            target_is_bot=bool(
-                                director_ctx.get("target_is_bot", False)
-                                if isinstance(director_ctx, Mapping)
-                                else False
-                            ),
-                            replied_at=batch_ts,
-                        )
+                    await _record_poke_only_turn_if_needed()
                     if pending_injected_ids and not is_director:
                         await self._session_store.record_injected_speakers(
                             decision.session_key,
@@ -5327,6 +5304,7 @@ class SpectraBot:
                     platform_message_id=guard_pid,
                 ):
                     skip_reason = "cancelled_recalled"
+                    await _record_poke_only_turn_if_needed()
                     logger.info(
                         "Final pre-send recall guard cancelled reply "
                         "(session=%s, group=%s, db_id=%s, platform_id=%s).",
@@ -5482,7 +5460,9 @@ class SpectraBot:
                             *sticker_load_failed_ids,
                             *list(delivery.failed_sticker_ids),
                         ]
+                        await _record_poke_only_turn_if_needed()
                         return False
+                    await _record_poke_only_turn_if_needed()
                     raise RuntimeError(
                         delivery.error or "OwnerChannel delivery failed."
                     )
@@ -5509,6 +5489,7 @@ class SpectraBot:
                     *list(send_res.failed_sticker_ids),
                 ]
                 if not send_res.delivered:
+                    await _record_poke_only_turn_if_needed()
                     return False
                 reply_db_id = send_res.message_db_id
                 text_sent_live = bool(send_res.sent_text) and not bool(send_res.dry_run)
@@ -5557,6 +5538,8 @@ class SpectraBot:
             skip_reason = "cancelled_group_muted"
             mute_error_detail = mute_err_str
             error = None
+            if poke_sent_targets:
+                await _record_poke_only_turn_if_needed()
             return False
         except Exception as exc:
             logger.exception(
@@ -6337,6 +6320,26 @@ class SpectraBot:
             timer.cancel()
         self._cleanup_director_state_if_idle(group_id)
 
+    def _ensure_director_wait_timer(self, group_id: str) -> None:
+        """Re-arm the wait-timeout timer when ``held_batch`` exists with empty queue."""
+        if self._closed:
+            return
+        state = self._director_states.get(group_id)
+        if state is None or not state.held_batch:
+            return
+        if self._director_queues.get(group_id) or state.wait_timeout_due:
+            return
+        if self._is_group_muted(group_id):
+            self._cancel_director_wait_timer(group_id, clear_held=True)
+            return
+        if state.held_wait_timer is None or state.held_wait_timer.done():
+            state.held_wait_timer = asyncio.create_task(
+                self._director_wait_timeout_task(
+                    group_id, self._director_wait_timeout_sec
+                ),
+                name=f"director-wait-timeout:{group_id}",
+            )
+
     def _hold_director_wait_batch(
         self,
         group_id: str,
@@ -6350,12 +6353,7 @@ class SpectraBot:
         state.held_batch = batch
         state.wait_timeout_due = False
         if not self._director_queues.get(group_id):
-            state.held_wait_timer = asyncio.create_task(
-                self._director_wait_timeout_task(
-                    group_id, self._director_wait_timeout_sec
-                ),
-                name=f"director-wait-timeout:{group_id}",
-            )
+            self._ensure_director_wait_timer(group_id)
 
     async def _director_wait_timeout_task(
         self,
@@ -6512,7 +6510,18 @@ class SpectraBot:
                                 )
                             if sleep_task in done and not sleep_task.cancelled():
                                 slept_until = max(slept_until, target)
-                    if self._closed or not (q := self._director_queues.get(group_id)):
+                    if self._closed:
+                        return
+                    if not (q := self._director_queues.get(group_id)):
+                        state.pending_fast_cont_ids.clear()
+                        state.first_arrival = None
+                        state.deadline = None
+                        state.max_deadline = None
+                        state.lane = "slow"
+                        if state.held_batch:
+                            if state.wait_timeout_due:
+                                continue
+                            self._ensure_director_wait_timer(group_id)
                         return
                     incoming = tuple(q)
                     q.clear()
@@ -7109,6 +7118,8 @@ class SpectraBot:
             reason: str,
             effort: Any = "default",
             latency_ms: float = 0.0,
+            *,
+            shadow: bool = False,
         ) -> GateDecision:
             return GateDecision(
                 session_key,
@@ -7119,7 +7130,7 @@ class SpectraBot:
                 batch,
                 batch_mentioned,
                 should_reply,
-                False,
+                shadow,
                 effort,
                 reason,
                 decision_latency_ms=latency_ms,
@@ -7849,6 +7860,7 @@ class SpectraBot:
                 bot_name=self._config.napcat.bot_name,
                 bot_aliases=self._config.napcat.bot_aliases,
                 active_other_members=active_other_members,
+                self_id=batch_self_id,
             )
             msg_identity_flags[m.db_id] = (m_mentions_bot, m_mentioned_others)
             pending_content = format_content_with_duplicate_image_tags(
@@ -8368,6 +8380,24 @@ class SpectraBot:
                 would_backoff=would_backoff,
             )
             return will_hold_wait
+
+        if reply_kind == "initiation" and self._gate.is_proactive_shadow():
+            await self._emit_director_trace(
+                decision=_mk_dec(
+                    target_msg,
+                    False,
+                    "shadow_mode",
+                    dir_res.decision.effort,
+                    dec_latency_ms,
+                    shadow=True,
+                ),
+                director_payload=director_payload,
+                skip_reason="shadow_mode",
+                persona_id=persona.persona_id,
+                reply_kind=reply_kind,
+                would_backoff=would_backoff,
+            )
+            return False
 
         should_quote = (
             dir_res.decision.should_quote

@@ -1016,7 +1016,8 @@ async def test_det_replied_to_target_catches_same_batch_quote_without_false_move
         assert sent_a is True
         assert len(adapter.sent) == 1
 
-        # Case B: Another user quotes target WITHIN the same batch -> MUST cancel stale!
+        # Case B: Another user quotes target WITHIN the same batch -> already seen
+        # by Director & Speaker, so MUST NOT false-cancel as stale!
         t2_id = await bot.message_store.append_message(
             group_id="g1",
             user_id="u1",
@@ -1096,8 +1097,78 @@ async def test_det_replied_to_target_catches_same_batch_quote_without_false_move
                 "director_payload": {},
             },
         )
-        assert sent_b is False
-        assert len(adapter.sent) == 1
+        assert sent_b is True
+        assert len(adapter.sent) == 2
+
+        # Case C: Another user quotes target AFTER up_to_id -> MUST cancel stale!
+        t3_id = await bot.message_store.append_message(
+            group_id="g1",
+            user_id="u1",
+            sender_name="Alice",
+            role="user",
+            content="下一题怎么解",
+            created_at=1_700_000_200,
+            platform_message_id="pm_20",
+        )
+        await bot.message_store.append_message(
+            group_id="g1",
+            user_id="u2",
+            sender_name="Bob",
+            role="user",
+            content="选 D",
+            created_at=1_700_000_201,
+            platform_message_id="pm_21",
+            reply_to_message_id="pm_20",
+        )
+        msgs_c = (
+            InboundMessage(
+                t3_id,
+                "pm_20",
+                "bot",
+                "g1",
+                "u1",
+                "Alice",
+                "下一题怎么解",
+                False,
+                False,
+                1_700_000_200,
+            ),
+        )
+        dec_c = GateDecision(
+            session_key="group:g1",
+            group_id="g1",
+            user_id="u1",
+            self_id="bot",
+            messages=msgs_c,
+            batch_mentioned=False,
+            should_reply=True,
+            shadow=False,
+            reason="director_reply",
+            effort="default",
+            decision_latency_ms=1.0,
+            reply_to_msg_id="pm_20",
+        )
+        dir_res_c = DirectorResult(
+            [],
+            DirectorDecision(
+                action="reply",
+                target_msg_id=t3_id,
+                addressee="open_to_group",
+                reply_brief=ReplyBrief(intent="react"),
+            ),
+        )
+        sent_c = await bot._handle_trigger_locked(
+            dec_c,
+            director_ctx={
+                "dir_res": dir_res_c,
+                "target_msg": msgs_c[0],
+                "should_quote": False,
+                "reply_kind": "initiation",
+                "director_payload": {},
+            },
+        )
+        assert sent_c is False
+        assert len(adapter.sent) == 2
         traces = [
             json.loads(line)
             for line in (tmp_path / "trace.jsonl")

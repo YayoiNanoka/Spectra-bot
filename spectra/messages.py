@@ -11,6 +11,7 @@ import re
 import secrets
 import sqlite3
 import time
+import zlib
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -1608,6 +1609,118 @@ class MessageStore:
         )
         grouped: dict[str, list[float]] = {}
         for row in rows:
+            gid = str(row["group_id"])
+            grouped.setdefault(gid, []).append(float(row["created_at"]))
+        return grouped
+
+    async def get_recent_proactive_timestamps_by_group(
+        self,
+        since_ts: int,
+        *,
+        include_dry_run: bool = False,
+    ) -> dict[str, list[float]]:
+        """Return recent proactive group initiation timestamps grouped by ``group_id``.
+
+        Joins ``trace_payloads`` (when present) to exclude non-proactive replies
+        (``director_mentioned``, ``bedtime_goodnight``, ``poke*``, ``mentioned`` /
+        ``continuation`` ``reply_kind``, and ``POKE_OUTBOUND_ACTION_TEXT``).
+        Safely degrades on read-only/legacy databases without ``trace_payloads``
+        or when a message has no matching trace row.
+        """
+        dry_clause = "" if include_dry_run else " AND m.is_dry_run = 0"
+        from spectra.poke import POKE_OUTBOUND_ACTION_TEXT
+
+        has_trace_table = (
+            await self._db.fetchone(
+                "SELECT 1 FROM sqlite_master "
+                "WHERE type = 'table' AND name = 'trace_payloads'"
+            )
+            is not None
+        )
+        if not has_trace_table:
+            rows = await self._db.fetchall(
+                f"""
+                SELECT m.id, m.group_id, m.created_at, m.content
+                FROM messages m
+                WHERE m.group_id IS NOT NULL
+                  AND m.role = 'assistant'
+                  AND m.created_at >= ?
+                  AND m.recalled = 0{dry_clause}
+                ORDER BY m.created_at ASC, m.id ASC
+                """,
+                (int(since_ts),),
+            )
+            grouped: dict[str, list[float]] = {}
+            for row in rows:
+                if str(row["content"] or "").strip() == POKE_OUTBOUND_ACTION_TEXT:
+                    continue
+                gid = str(row["group_id"])
+                grouped.setdefault(gid, []).append(float(row["created_at"]))
+            return grouped
+
+        rows = await self._db.fetchall(
+            f"""
+            SELECT m.id, m.group_id, m.created_at, m.content,
+                   tp.reason AS trace_reason,
+                   tp.summary_json AS trace_summary_json,
+                   tp.payload_zlib AS trace_payload_zlib
+            FROM messages m
+            LEFT JOIN trace_payloads tp ON tp.reply_db_id = m.id
+            WHERE m.group_id IS NOT NULL
+              AND m.role = 'assistant'
+              AND m.created_at >= ?
+              AND m.recalled = 0{dry_clause}
+            ORDER BY m.created_at ASC, m.id ASC
+            """,
+            (int(since_ts),),
+        )
+        grouped = {}
+        seen_msg_ids: set[int] = set()
+        for row in rows:
+            mid = int(row["id"])
+            if mid in seen_msg_ids:
+                continue
+            seen_msg_ids.add(mid)
+            if str(row["content"] or "").strip() == POKE_OUTBOUND_ACTION_TEXT:
+                continue
+            raw_reason = row["trace_reason"]
+            if raw_reason is not None:
+                reason = str(raw_reason).strip()
+                if reason in ("director_mentioned", "bedtime_goodnight") or (
+                    reason.startswith("poke")
+                ):
+                    continue
+                summary_raw = row["trace_summary_json"]
+                if isinstance(summary_raw, str) and summary_raw:
+                    try:
+                        summary = json.loads(summary_raw)
+                    except Exception:
+                        summary = None
+                    if (
+                        isinstance(summary, Mapping)
+                        and summary.get("batch_mentioned") is True
+                    ):
+                        continue
+                payload_blob = row["trace_payload_zlib"]
+                if isinstance(payload_blob, (bytes, bytearray)) and payload_blob:
+                    try:
+                        payload = json.loads(zlib.decompress(payload_blob).decode())
+                    except Exception:
+                        payload = None
+                    if isinstance(payload, Mapping):
+                        gate_part = payload.get("gate")
+                        dir_part = payload.get("director")
+                        rk = (
+                            gate_part.get("reply_kind")
+                            if isinstance(gate_part, Mapping)
+                            else None
+                        ) or (
+                            dir_part.get("reply_kind")
+                            if isinstance(dir_part, Mapping)
+                            else None
+                        )
+                        if rk in ("mentioned", "continuation"):
+                            continue
             gid = str(row["group_id"])
             grouped.setdefault(gid, []).append(float(row["created_at"]))
         return grouped
