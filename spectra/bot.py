@@ -4349,6 +4349,7 @@ class SpectraBot:
                     session_key=decision.session_key,
                     session_dry_run=session_dry_run,
                     target_msg=inspect_target_msg,
+                    up_to_id=up_to_id,
                     is_recalled_fn=self._is_message_recalled,
                     on_call=_on_inspect_image_call,
                 )

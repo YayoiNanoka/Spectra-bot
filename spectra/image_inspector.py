@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import hashlib
 import ipaddress
 import json
 import logging
@@ -57,6 +56,9 @@ _MINE_TARGETS: frozenset[str] = frozenset({"mine", "我", "自己", "self"})
 _QUOTED_TARGETS: frozenset[str] = frozenset({"quoted", "引用", "reply"})
 _MEDIA_HINT_RE = re.compile(
     r"\[(?:图片|梗图|表情包|动画表情|擦边/色图|图片识别中|表情包识别中|合并转发)(?:[:：\]\s(]|$)"
+)
+_PENDING_OR_UNRESOLVED_MEDIA_RE = re.compile(
+    r"\[(?:图片识别中|表情包识别中|动画表情)(?:[:：\]\s]|$)"
 )
 _VIDEO_OR_FILE_TAG_RE = re.compile(r"\[(?:视频|文件)(?:[:：\]\s]|$)")
 _NSFW_PLACEHOLDER_TAG_RE = re.compile(r"\[擦边/色图(?:[:：\]\s(]|$)")
@@ -267,7 +269,18 @@ def _row_is_nsfw_only(row: MessageRecord) -> bool:
         return all(_media_item_is_nsfw(m) for m in media_items)
     body = _strip_leading_reply_prefix(row.content)
     spans = _find_top_level_media_tag_spans(body)
-    if spans and all(kind == "擦边/色图" for _, _, kind, _ in spans):
+    if spans:
+        return all(kind == "擦边/色图" for _, _, kind, _ in spans)
+    return bool(_NSFW_PLACEHOLDER_TAG_RE.search(body))
+
+
+def _row_has_any_nsfw(row: MessageRecord) -> bool:
+    media_items = [m for m in (row.media or ()) if isinstance(m, Mapping)]
+    if any(_media_item_is_nsfw(m) for m in media_items):
+        return True
+    body = _strip_leading_reply_prefix(row.content)
+    spans = _find_top_level_media_tag_spans(body)
+    if any(kind == "擦边/色图" for _, _, kind, _ in spans):
         return True
     return bool(_NSFW_PLACEHOLDER_TAG_RE.search(body))
 
@@ -293,6 +306,7 @@ class MediaTargetResolver:
         user_id: str,
         session_dry_run: bool = False,
         target_msg: Any = None,
+        up_to_id: int | None = None,
         is_recalled_fn: IsRecalledFn | None = None,
     ) -> None:
         self._message_store = message_store
@@ -302,10 +316,13 @@ class MediaTargetResolver:
         self._user_id = str(user_id or "").strip()
         self._session_dry_run = bool(session_dry_run)
         self._target_msg = target_msg
+        self._up_to_id = int(up_to_id) if up_to_id is not None else None
         self._is_recalled_fn = is_recalled_fn
 
     def _belongs_to_session(self, row: MessageRecord) -> bool:
         if not self._session_dry_run and row.is_dry_run:
+            return False
+        if self._up_to_id is not None and row.id > self._up_to_id:
             return False
         if self._group_id is not None:
             return row.group_id == self._group_id
@@ -336,15 +353,19 @@ class MediaTargetResolver:
             return await self._message_store.get_group_messages(
                 self._group_id,
                 limit=MAX_RECENT_CANDIDATES,
+                before_id=(self._up_to_id + 1 if self._up_to_id is not None else None),
                 include_dry_run=self._session_dry_run,
                 include_recalled=False,
             )
-        return await self._message_store.get_private_messages(
+        rows = await self._message_store.get_private_messages(
             self._user_id,
             limit=MAX_RECENT_CANDIDATES,
             include_dry_run=self._session_dry_run,
             include_recalled=False,
         )
+        if self._up_to_id is not None:
+            return [r for r in rows if r.id <= self._up_to_id]
+        return rows
 
     async def _resolve_current_row(
         self, recent: Sequence[MessageRecord]
@@ -615,8 +636,13 @@ async def _collect_image_urls_from_segments(
         elif seg_type == "forward" and depth < MAX_FORWARD_DEPTH:
             nodes: list[Mapping[str, Any]] | None = None
             inline_content = data.get("content")
-            if isinstance(inline_content, list):
-                nodes = [n for n in inline_content if isinstance(n, Mapping)]
+            inline_nodes = (
+                [n for n in inline_content if isinstance(n, Mapping)]
+                if isinstance(inline_content, list)
+                else []
+            )
+            if inline_nodes:
+                nodes = inline_nodes
             else:
                 forward_id = str(data.get("id") or "").strip()
                 if forward_id and callable(fetch_forward_fn):
@@ -756,12 +782,14 @@ class ImageInspector:
 
     async def close(self) -> None:
         """Close owned VLM transport and HTTP client."""
-        if self._owns_transport and self._transport is not None:
-            transport, self._transport = self._transport, None
-            await transport.aclose()
-        if self._owns_http_client and self._http_client is not None:
-            client, self._http_client = self._http_client, None
-            await client.aclose()
+        try:
+            if self._owns_transport and self._transport is not None:
+                transport, self._transport = self._transport, None
+                await transport.aclose()
+        finally:
+            if self._owns_http_client and self._http_client is not None:
+                client, self._http_client = self._http_client, None
+                await client.aclose()
 
     async def inspect_bytes(
         self,
@@ -879,24 +907,23 @@ async def _load_images_for_row(
     adapter: Any,
     self_id: str | None,
     http_client: httpx.AsyncClient,
-) -> tuple[bool, list[tuple[int, bytes]], int, str, str, str]:
+) -> tuple[bool, list[tuple[int, bytes]], int, str, str]:
     """Load target image bytes in strict priority order.
 
-    Returns ``(ok, [(disp_idx, bytes), ...], total_images, source_key, error, msg)``.
+    Returns ``(ok, [(disp_idx, bytes), ...], total_images, error, msg)``.
     """
     # Priority 1: Assistant's own sent stickers -> read directly from StickerStore.
     if row.role == "assistant":
         sticker_ids = _extract_assistant_sticker_ids(row)
         if not sticker_ids:
-            return False, [], 0, "", "no_media", "这条消息里没有我发过的表情包"
+            return False, [], 0, "no_media", "这条消息里没有我发过的表情包"
         if sticker_store is None:
-            return False, [], 0, "", "sticker_deleted", "表情库不可用或表情在库里已删"
+            return False, [], 0, "sticker_deleted", "表情库不可用或表情在库里已删"
         total = len(sticker_ids)
         selected_indices, idx_err = _select_indices(total, image_index)
         if idx_err is not None:
-            return False, [], total, "", "invalid_index", idx_err
+            return False, [], total, "invalid_index", idx_err
         loaded: list[tuple[int, bytes]] = []
-        key_parts: list[str] = []
         storage_dir = getattr(sticker_store, "storage_dir", None)
         if storage_dir is None:
             raw_dir = getattr(
@@ -912,7 +939,6 @@ async def _load_images_for_row(
                     False,
                     [],
                     total,
-                    "",
                     "sticker_deleted",
                     "这张表情包在表情库里已删，无法查看",
                 )
@@ -922,14 +948,12 @@ async def _load_images_for_row(
                     False,
                     [],
                     total,
-                    "",
                     "sticker_deleted",
                     "这张表情包原文件在表情库里已删，无法查看",
                 )
             raw = await asyncio.to_thread(_read_bytes_sync, resolved_path)
             loaded.append((disp_idx, raw))
-            key_parts.append(f"s{sid}")
-        return True, loaded, total, f"sticker:{row.id}:{','.join(key_parts)}", "", ""
+        return True, loaded, total, "", ""
 
     # NSFW placeholder guard for message-level nsfw-only rows.
     if nsfw_mode == "placeholder" and _row_is_nsfw_only(row):
@@ -937,24 +961,23 @@ async def _load_images_for_row(
             False,
             [],
             0,
-            "",
             "nsfw_blocked",
             "该图片为敏感内容占位，当前模式不支持查看",
         )
 
     # Priority 2: Inbound regular message with complete media_cache alignment.
-    media_with_sha = [
-        m
-        for m in (row.media or ())
-        if isinstance(m, Mapping) and str(m.get("sha256") or "").strip()
-    ]
+    media_items = [m for m in (row.media or ()) if isinstance(m, Mapping)]
+    media_with_sha = [m for m in media_items if str(m.get("sha256") or "").strip()]
+    body = _strip_leading_reply_prefix(row.content)
     top_spans = _find_top_level_media_tag_spans(row.content)
     has_forward = _row_has_forward_tag(row)
+    has_pending_or_unresolved = bool(_PENDING_OR_UNRESOLVED_MEDIA_RE.search(body))
 
     cached_entries: list[tuple[Mapping[str, Any], Path, str]] = []
     cache_complete = False
     if (
         not has_forward
+        and not has_pending_or_unresolved
         and media_with_sha
         and len(media_with_sha) == len(top_spans)
         and media_cache_dir is not None
@@ -973,24 +996,21 @@ async def _load_images_for_row(
         total = len(cached_entries)
         selected_indices, idx_err = _select_indices(total, image_index)
         if idx_err is not None:
-            return False, [], total, "", "invalid_index", idx_err
+            return False, [], total, "invalid_index", idx_err
         loaded = []
-        shas: list[str] = []
         for disp_idx in selected_indices:
-            item, path, sha = cached_entries[disp_idx - 1]
+            item, path, _sha = cached_entries[disp_idx - 1]
             if nsfw_mode == "placeholder" and _media_item_is_nsfw(item):
                 return (
                     False,
                     [],
                     total,
-                    "",
                     "nsfw_blocked",
                     "该图片为敏感内容占位，当前模式不支持查看",
                 )
             raw = await asyncio.to_thread(_read_bytes_sync, path)
             loaded.append((disp_idx, raw))
-            shas.append(sha[:16])
-        return True, loaded, total, f"cache:{row.id}:{','.join(shas)}", "", ""
+        return True, loaded, total, "", ""
 
     # Priority 3: Live NapCat segment fetch (for forwards, pending/unrecognized images,
     # partially-cached messages, or cache misses).
@@ -1010,36 +1030,32 @@ async def _load_images_for_row(
                 total = len(partial)
                 selected_indices, idx_err = _select_indices(total, image_index)
                 if idx_err is not None:
-                    return False, [], total, "", "invalid_index", idx_err
+                    return False, [], total, "invalid_index", idx_err
                 loaded = []
-                shas = []
                 for disp_idx in selected_indices:
-                    item, path, sha = partial[disp_idx - 1]
+                    item, path, _sha = partial[disp_idx - 1]
                     if nsfw_mode == "placeholder" and _media_item_is_nsfw(item):
                         return (
                             False,
                             [],
                             total,
-                            "",
                             "nsfw_blocked",
                             "该图片为敏感内容占位，当前模式不支持查看",
                         )
                     raw = await asyncio.to_thread(_read_bytes_sync, path)
                     loaded.append((disp_idx, raw))
-                    shas.append(sha[:16])
-                return True, loaded, total, f"cache:{row.id}:{','.join(shas)}", "", ""
+                return True, loaded, total, "", ""
         return (
             False,
             [],
             0,
-            "",
             "expired",
             "图片已过期或当前环境无法重新拉取原图",
         )
 
     segments = await fetch_msg_fn(row.platform_message_id, self_id=self_id)
     if not segments:
-        return False, [], 0, "", "expired", "原消息段已过期或无法从平台拉取"
+        return False, [], 0, "expired", "原消息段已过期或无法从平台拉取"
 
     urls = await _collect_image_urls_from_segments(
         segments,
@@ -1051,7 +1067,6 @@ async def _load_images_for_row(
             False,
             [],
             0,
-            "",
             "expired",
             "原消息中未找到可拉取的图片链接（可能已过期）",
         )
@@ -1059,10 +1074,39 @@ async def _load_images_for_row(
     total = len(urls)
     selected_indices, idx_err = _select_indices(total, image_index)
     if idx_err is not None:
-        return False, [], total, "", "invalid_index", idx_err
+        return False, [], total, "invalid_index", idx_err
+
+    # Enforce nsfw_mode == "placeholder" before downloading or calling VLM.
+    if nsfw_mode == "placeholder":
+        spans_aligned = (
+            not has_forward
+            and not has_pending_or_unresolved
+            and (len(top_spans) == total)
+        )
+        media_aligned = not has_forward and len(media_items) == total
+        if spans_aligned or media_aligned:
+            for disp_idx in selected_indices:
+                pos = disp_idx - 1
+                is_nsfw_span = spans_aligned and top_spans[pos][2] == "擦边/色图"
+                is_nsfw_media = media_aligned and _media_item_is_nsfw(media_items[pos])
+                if is_nsfw_span or is_nsfw_media:
+                    return (
+                        False,
+                        [],
+                        total,
+                        "nsfw_blocked",
+                        "该图片为敏感内容占位，当前模式不支持查看",
+                    )
+        elif _row_has_any_nsfw(row):
+            return (
+                False,
+                [],
+                total,
+                "nsfw_blocked",
+                "该消息包含敏感内容占位，当前模式不支持查看",
+            )
 
     loaded = []
-    hashes: list[str] = []
     for disp_idx in selected_indices:
         url = urls[disp_idx - 1]
         try:
@@ -1072,17 +1116,15 @@ async def _load_images_for_row(
                 False,
                 [],
                 total,
-                "",
                 "ssrf_blocked",
                 f"图片链接未通过安全校验：{exc}",
             )
         except ImageTooLargeError:
-            return False, [], total, "", "too_large", "图片体积超过 64MB 限制，无法查看"
+            return False, [], total, "too_large", "图片体积超过 64MB 限制，无法查看"
         except ImageDownloadError:
-            return False, [], total, "", "expired", "图片下载失败或链接已过期"
+            return False, [], total, "expired", "图片下载失败或链接已过期"
         loaded.append((disp_idx, raw))
-        hashes.append(hashlib.sha256(raw).hexdigest()[:16])
-    return True, loaded, total, f"live:{row.id}:{','.join(hashes)}", "", ""
+    return True, loaded, total, "", ""
 
 
 def build_inspect_image_tool(
@@ -1098,6 +1140,7 @@ def build_inspect_image_tool(
     session_key: str,
     session_dry_run: bool = False,
     target_msg: Any = None,
+    up_to_id: int | None = None,
     is_recalled_fn: IsRecalledFn | None = None,
     on_call: Callable[[dict[str, Any]], None] | None = None,
 ) -> ToolSpec:
@@ -1108,6 +1151,7 @@ def build_inspect_image_tool(
         user_id=user_id,
         session_dry_run=session_dry_run,
         target_msg=target_msg,
+        up_to_id=up_to_id,
         is_recalled_fn=is_recalled_fn,
     )
 
@@ -1178,7 +1222,6 @@ def build_inspect_image_tool(
             ok_load,
             loaded,
             total_images,
-            source_key,
             load_err,
             load_msg,
         ) = await _load_images_for_row(
@@ -1197,12 +1240,6 @@ def build_inspect_image_tool(
                 "error": load_err or "load_failed",
                 "message": load_msg or "图片读取失败",
             }
-
-        img_dedup_key = (source_key, norm_question)
-        if img_dedup_key in turn_cache:
-            cached = dict(turn_cache[img_dedup_key])
-            cached["cached"] = True
-            return cached
 
         ok_vlm, obs_or_msg, vlm_err = await inspector.inspect_bytes(
             loaded,
@@ -1242,8 +1279,9 @@ def build_inspect_image_tool(
 
         success_calls += 1
         turn_cache[row_dedup_key] = dict(result_payload)
-        if source_key:
-            turn_cache[img_dedup_key] = dict(result_payload)
+        if total_images == 1:
+            turn_cache[(f"row:{row.id}:idx:0", norm_question)] = dict(result_payload)
+            turn_cache[(f"row:{row.id}:idx:1", norm_question)] = dict(result_payload)
         return result_payload
 
     async def _handler(

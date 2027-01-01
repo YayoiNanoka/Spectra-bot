@@ -1090,3 +1090,424 @@ def test_sanitize_observation_text() -> None:
     assert "]" not in cleaned
     assert "&&" not in cleaned
     assert "你好" in cleaned
+
+
+async def test_p1_1_nsfw_placeholder_mixed_live_fetch_and_no_media_json(
+    tmp_path: Path,
+) -> None:
+    """P1-1: mixed normal+nsfw in Priority 3 blocks nsfw index & allows safe index."""
+    db = Database(tmp_path / "bot.db")
+    await db.connect()
+    try:
+        msg_store = MessageStore(db)
+        await msg_store.init()
+        img_bytes = _png_bytes((40, 40))
+
+        # Case A: Mixed message WITH media_json but missing media_cache -> Priority 3.
+        mid_a = await msg_store.append_message(
+            group_id="100",
+            user_id="u1",
+            sender_name="小明",
+            role="user",
+            content="[图片: 猫猫] [擦边/色图]",
+            created_at=1000,
+            platform_message_id="pm_mix_a",
+            media=[
+                {"sha256": "a" * 64, "kind": "image"},
+                {"sha256": "b" * 64, "kind": "nsfw"},
+            ],
+        )
+        row_a = await msg_store.get_message(mid_a)
+
+        # Case B: Mixed message WITHOUT media_json -> must NOT falsely block image 1.
+        mid_b = await msg_store.append_message(
+            group_id="100",
+            user_id="u1",
+            sender_name="小明",
+            role="user",
+            content="[图片: 猫猫] [擦边/色图]",
+            created_at=1001,
+            platform_message_id="pm_mix_b",
+        )
+        row_b = await msg_store.get_message(mid_b)
+
+        # Case C: Unaligned count with nsfw tag -> fail-closed.
+        mid_c = await msg_store.append_message(
+            group_id="100",
+            user_id="u1",
+            sender_name="小明",
+            role="user",
+            content="[图片: 猫猫] [擦边/色图] [图片识别中]",
+            created_at=1002,
+            platform_message_id="pm_mix_c",
+        )
+        row_c = await msg_store.get_message(mid_c)
+
+        fake_adapter = _FakeNapCatFetchAdapter(
+            msg_segments={
+                "pm_mix_a": [
+                    {"type": "image", "data": {"url": "https://gchat.qpic.cn/1.png"}},
+                    {"type": "image", "data": {"url": "https://gchat.qpic.cn/2.png"}},
+                ],
+                "pm_mix_b": [
+                    {"type": "image", "data": {"url": "https://gchat.qpic.cn/1.png"}},
+                    {"type": "image", "data": {"url": "https://gchat.qpic.cn/2.png"}},
+                ],
+                "pm_mix_c": [
+                    {"type": "image", "data": {"url": "https://gchat.qpic.cn/1.png"}},
+                    {"type": "image", "data": {"url": "https://gchat.qpic.cn/2.png"}},
+                ],
+            }
+        )
+        http_client = httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda req: httpx.Response(200, content=img_bytes)
+            )
+        )
+        try:
+            transport = _FakeTransport(output_text="一只可爱的橘猫")
+            inspector = ImageInspector(
+                VisionConfig(api_key="sk-test", nsfw_mode="placeholder"),
+                transport=transport,  # type: ignore[arg-type]
+                http_client=http_client,
+            )
+            # Case A: image_index=0 (includes nsfw #2) & image_index=2 -> blocked.
+            for idx in (0, 2):
+                tool_a = build_inspect_image_tool(
+                    inspector,
+                    message_store=msg_store,
+                    sticker_store=None,
+                    adapter=fake_adapter,
+                    media_cache_dir=None,
+                    group_id="100",
+                    user_id="u1",
+                    self_id="bot",
+                    session_key="group:100",
+                    target_msg=row_a,
+                )
+                r = json.loads(await tool_a.handler(target="", image_index=idx))
+                assert r["ok"] is False and r["error"] == "nsfw_blocked"
+            assert transport.calls == []
+
+            # Case B (no media_json): image_index=1 allowed, image_index=2 blocked.
+            tool_b1 = build_inspect_image_tool(
+                inspector,
+                message_store=msg_store,
+                sticker_store=None,
+                adapter=fake_adapter,
+                media_cache_dir=None,
+                group_id="100",
+                user_id="u1",
+                self_id="bot",
+                session_key="group:100",
+                target_msg=row_b,
+            )
+            rb1 = json.loads(await tool_b1.handler(target="", image_index=1))
+            assert rb1["ok"] is True
+
+            tool_b2 = build_inspect_image_tool(
+                inspector,
+                message_store=msg_store,
+                sticker_store=None,
+                adapter=fake_adapter,
+                media_cache_dir=None,
+                group_id="100",
+                user_id="u1",
+                self_id="bot",
+                session_key="group:100",
+                target_msg=row_b,
+            )
+            rb2 = json.loads(await tool_b2.handler(target="", image_index=2))
+            assert rb2["ok"] is False and rb2["error"] == "nsfw_blocked"
+
+            # Case C: unaligned count with nsfw tag -> fail-closed.
+            tool_c = build_inspect_image_tool(
+                inspector,
+                message_store=msg_store,
+                sticker_store=None,
+                adapter=fake_adapter,
+                media_cache_dir=None,
+                group_id="100",
+                user_id="u1",
+                self_id="bot",
+                session_key="group:100",
+                target_msg=row_c,
+            )
+            rc = json.loads(await tool_c.handler(target="", image_index=1))
+            assert rc["ok"] is False and rc["error"] == "nsfw_blocked"
+            await inspector.close()
+        finally:
+            await http_client.aclose()
+    finally:
+        await db.close()
+
+
+async def test_p1_2_pending_tag_forces_live_fetch(tmp_path: Path) -> None:
+    """P1-2: [图片识别中] alongside a cached image must NOT skip live fetch."""
+    db = Database(tmp_path / "bot.db")
+    await db.connect()
+    try:
+        msg_store = MessageStore(db)
+        await msg_store.init()
+        cache_dir = resolve_media_cache_dir(db.db_path)
+        assert cache_dir is not None
+        img = _png_bytes((40, 40))
+        sha, _ = save_media_cache_sync(cache_dir, img)
+        mid = await msg_store.append_message(
+            group_id="100",
+            user_id="u1",
+            sender_name="小明",
+            role="user",
+            content="[图片: 猫猫] [图片识别中]",
+            created_at=1000,
+            platform_message_id="pm_pend",
+            media=[{"sha256": sha, "kind": "image"}],
+        )
+        row = await msg_store.get_message(mid)
+        fake_adapter = _FakeNapCatFetchAdapter(
+            msg_segments={
+                "pm_pend": [
+                    {"type": "image", "data": {"url": "https://gchat.qpic.cn/1.png"}},
+                    {"type": "image", "data": {"url": "https://gchat.qpic.cn/2.png"}},
+                ]
+            }
+        )
+        http_client = httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda req: httpx.Response(200, content=img))
+        )
+        try:
+            transport = _FakeTransport(output_text="两张图都在")
+            inspector = ImageInspector(
+                VisionConfig(api_key="sk-test"),
+                transport=transport,  # type: ignore[arg-type]
+                http_client=http_client,
+            )
+            tool = build_inspect_image_tool(
+                inspector,
+                message_store=msg_store,
+                sticker_store=None,
+                adapter=fake_adapter,
+                media_cache_dir=cache_dir,
+                group_id="100",
+                user_id="u1",
+                self_id="bot",
+                session_key="group:100",
+                target_msg=row,
+            )
+            res = json.loads(await tool.handler(target=""))
+            assert res["ok"] is True
+            assert fake_adapter.msg_calls == [("pm_pend", "bot")]
+            assert "共 2 张" in res["note"]
+            await inspector.close()
+        finally:
+            await http_client.aclose()
+    finally:
+        await db.close()
+
+
+async def test_p1_3_up_to_id_blocks_concurrent_future_images(tmp_path: Path) -> None:
+    """P1-3: MediaTargetResolver ignores messages with id > up_to_id."""
+    db = Database(tmp_path / "bot.db")
+    await db.connect()
+    try:
+        msg_store = MessageStore(db)
+        await msg_store.init()
+        m_old = await msg_store.append_message(
+            group_id="100",
+            user_id="u1",
+            sender_name="甲",
+            role="user",
+            content="[图片: 旧截图]",
+            created_at=1000,
+        )
+        m_ask = await msg_store.append_message(
+            group_id="100",
+            user_id="u2",
+            sender_name="乙",
+            role="user",
+            content="上面那个报错写的啥？",
+            created_at=1001,
+        )
+        m_future = await msg_store.append_message(
+            group_id="100",
+            user_id="u3",
+            sender_name="丙",
+            role="user",
+            content="[图片: 未来无关图]",
+            created_at=1002,
+        )
+        ask_row = await msg_store.get_message(m_ask)
+        future_row = await msg_store.get_message(m_future)
+        assert future_row is not None and future_row.group_seq is not None
+
+        resolver = MediaTargetResolver(
+            message_store=msg_store,
+            group_id="100",
+            user_id="u2",
+            target_msg=ask_row,
+            up_to_id=m_ask,
+        )
+        res = await resolver.resolve("")
+        assert res.ok and res.row is not None
+        assert res.row.id == m_old
+
+        res_future_seq = await resolver.resolve(f"#{future_row.group_seq}")
+        assert not res_future_seq.ok
+        assert res_future_seq.error == "not_found"
+    finally:
+        await db.close()
+
+
+async def test_p1_4_forward_empty_inline_content_falls_back_to_fetch(
+    tmp_path: Path,
+) -> None:
+    """P1-4: forward segment with empty inline content=[] fetches via forward_id."""
+    db = Database(tmp_path / "bot.db")
+    await db.connect()
+    try:
+        msg_store = MessageStore(db)
+        await msg_store.init()
+        img = _png_bytes((40, 40))
+        mid = await msg_store.append_message(
+            group_id="100",
+            user_id="u1",
+            sender_name="小明",
+            role="user",
+            content="[合并转发]",
+            created_at=1000,
+            platform_message_id="pm_empty_fwd",
+        )
+        row = await msg_store.get_message(mid)
+        fake_adapter = _FakeNapCatFetchAdapter(
+            msg_segments={
+                "pm_empty_fwd": [
+                    {"type": "forward", "data": {"id": "fwd_real", "content": []}}
+                ]
+            },
+            forward_nodes={
+                "fwd_real": [
+                    {
+                        "type": "node",
+                        "data": {
+                            "content": [
+                                {
+                                    "type": "image",
+                                    "data": {"url": "https://gchat.qpic.cn/real.png"},
+                                }
+                            ]
+                        },
+                    }
+                ]
+            },
+        )
+        http_client = httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda req: httpx.Response(200, content=img))
+        )
+        try:
+            transport = _FakeTransport(output_text="转发里的图片内容")
+            inspector = ImageInspector(
+                VisionConfig(api_key="sk-test"),
+                transport=transport,  # type: ignore[arg-type]
+                http_client=http_client,
+            )
+            tool = build_inspect_image_tool(
+                inspector,
+                message_store=msg_store,
+                sticker_store=None,
+                adapter=fake_adapter,
+                media_cache_dir=None,
+                group_id="100",
+                user_id="u1",
+                self_id="bot",
+                session_key="group:100",
+                target_msg=row,
+            )
+            res = json.loads(await tool.handler(target=""))
+            assert res["ok"] is True
+            assert fake_adapter.forward_calls == [("fwd_real", "bot")]
+            await inspector.close()
+        finally:
+            await http_client.aclose()
+    finally:
+        await db.close()
+
+
+async def test_p2_single_image_dedup_close_safety_and_readonly_immutable_db(
+    tmp_path: Path,
+) -> None:
+    """P2-1/2/3: idx=0 & idx=1 share cache; close() closes both; immutable DB works."""
+    db_path = tmp_path / "bot.db"
+    rw_db = Database(db_path)
+    await rw_db.connect()
+    try:
+        msg_store = MessageStore(rw_db)
+        await msg_store.init()
+        cache_dir = resolve_media_cache_dir(db_path)
+        assert cache_dir is not None
+        img = _png_bytes((40, 40))
+        sha, _ = save_media_cache_sync(cache_dir, img)
+        mid = await msg_store.append_message(
+            group_id="100",
+            user_id="u1",
+            sender_name="小明",
+            role="user",
+            content="[图片: 单图]",
+            created_at=1000,
+            media=[{"sha256": sha, "kind": "image"}],
+        )
+    finally:
+        await rw_db.close()
+
+    # Open strictly read-only & immutable DB (mirrors eval_replay).
+    ro_db = Database(db_path, read_only=True, immutable=True)
+    await ro_db.connect()
+    try:
+        ro_store = MessageStore(ro_db)
+        row = await ro_store.get_message(mid)
+        transport = _FakeTransport(output_text="只读库单图观察")
+        inspector = ImageInspector(
+            VisionConfig(api_key="sk-test"),
+            transport=transport,  # type: ignore[arg-type]
+        )
+        tool = build_inspect_image_tool(
+            inspector,
+            message_store=ro_store,
+            sticker_store=None,
+            adapter=_OfflineReplayAdapter(),
+            media_cache_dir=cache_dir,
+            group_id="100",
+            user_id="u1",
+            self_id="bot",
+            session_key="group:100",
+            target_msg=row,
+            up_to_id=mid,
+        )
+        r0 = json.loads(await tool.handler(target="", question="细节", image_index=0))
+        assert r0["ok"] is True
+        r1 = json.loads(await tool.handler(target="", question="细节", image_index=1))
+        assert r1["ok"] is True and r1["cached"] is True
+        assert len(transport.calls) == 1
+        await inspector.close()
+    finally:
+        await ro_db.close()
+
+    # P2-2: close() still closes http_client when transport.aclose() raises.
+    closed_http = False
+
+    class _FailingTransport:
+        async def aclose(self) -> None:
+            raise RuntimeError("boom")
+
+    class _TrackingClient:
+        async def aclose(self) -> None:
+            nonlocal closed_http
+            closed_http = True
+
+    insp = ImageInspector(VisionConfig(api_key="sk-test"))
+    insp._transport = _FailingTransport()  # type: ignore[assignment]
+    insp._owns_transport = True
+    insp._http_client = _TrackingClient()  # type: ignore[assignment]
+    insp._owns_http_client = True
+    with pytest.raises(RuntimeError, match="boom"):
+        await insp.close()
+    assert closed_http is True

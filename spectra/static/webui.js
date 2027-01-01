@@ -8633,6 +8633,7 @@ export const USAGE_SCENE_LABELS = {
   signature: "个性签名",
   vision_inbound: "入站识图",
   vision_sticker: "表情包打标",
+  vision_tool: "按需识图",
   sticker_agent: "表情包助手",
   sticker_agent_vision: "表情包助手看图",
   sticker_ai_edit: "表情包 AI 纠错",
