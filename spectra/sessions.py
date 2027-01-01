@@ -691,27 +691,28 @@ def format_director_dynamic_reminder(
         and target_seq > 0
         else None
     )
-    target_clause = ""
+    target_ref = ""
     if valid_seq is not None and t_sender:
         if target_timestamp is not None and int(target_timestamp) > 0:
             resolved_tz = tz if tz is not None else ZoneInfo(tz_name)
             hh_mm = datetime.fromtimestamp(
                 int(target_timestamp), tz=resolved_tz
             ).strftime("%H:%M")
-            target_clause = f"这句在接 #{valid_seq} {t_sender} ({hh_mm}) 的话"
+            target_ref = f"#{valid_seq} {t_sender} ({hh_mm})"
         else:
-            target_clause = f"这句在接 #{valid_seq} {t_sender} 的话"
+            target_ref = f"#{valid_seq} {t_sender}"
     elif valid_seq is not None:
-        target_clause = f"这句在接 #{valid_seq} 的话"
+        target_ref = f"#{valid_seq}"
     elif t_sender:
         if target_timestamp is not None and int(target_timestamp) > 0:
             resolved_tz = tz if tz is not None else ZoneInfo(tz_name)
             hh_mm = datetime.fromtimestamp(
                 int(target_timestamp), tz=resolved_tz
             ).strftime("%H:%M")
-            target_clause = f"这句在接 {t_sender} ({hh_mm}) 的话"
+            target_ref = f"{t_sender} ({hh_mm})"
         else:
-            target_clause = f"这句在接 {t_sender} 的话"
+            target_ref = t_sender
+    target_clause = f"这句在接 {target_ref} 的话" if target_ref else ""
     b_intent = ""
     b_avoid = ""
     if reply_brief is not None:
@@ -725,13 +726,18 @@ def format_director_dynamic_reminder(
             b_intent = "react"
     zh_intent = _REPLY_INTENT_LABELS.get(b_intent, b_intent) if b_intent else ""
     is_initiation = reply_kind == "initiation"
-    if target_clause and zh_intent:
+    if target_ref and zh_intent:
         if is_initiation:
-            brief_lines.append(f"{target_clause}（若开口，参考方向：{zh_intent}）。")
+            brief_lines.append(
+                f"候选消息：{target_ref}（可跳过；若开口，参考方向：{zh_intent}）。"
+            )
         else:
             brief_lines.append(f"{target_clause}，{zh_intent}。")
-    elif target_clause:
-        brief_lines.append(f"{target_clause}。")
+    elif target_ref:
+        if is_initiation:
+            brief_lines.append(f"候选消息：{target_ref}（可跳过）。")
+        else:
+            brief_lines.append(f"{target_clause}。")
     elif zh_intent:
         if is_initiation:
             brief_lines.append(f"若开口，参考方向：{zh_intent}。")

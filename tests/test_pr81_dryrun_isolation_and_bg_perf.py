@@ -833,7 +833,9 @@ def test_dynamic_reminder_single_topic_and_sender_hhmm() -> None:
     )
     assert "现在是 2026-12-19 周六 14:35（聊着：新版本讨论）" in rem
     assert "无关话题" not in rem
-    assert "这句在接 #42 Alice (14:35) 的话" in rem
+    assert (
+        "候选消息：#42 Alice (14:35)（可跳过；若开口，参考方向：随口接一句）。" in rem
+    )
     assert "允许自然的吐槽或反将式反问" in rem
 
     # Unmatched / None target_topic_id omits active topics section entirely

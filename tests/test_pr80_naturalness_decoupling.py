@@ -99,7 +99,7 @@ def test_dynamic_reminder_decoupling_and_no_ghostwriting() -> None:
     )
     assert "【本轮回复交接单】" not in rem
     assert "切入方向" not in rem
-    assert "这句在接 #17 Alice 的话" in rem
+    assert "候选消息：#17 Alice（可跳过；若开口，参考方向：玩梗吐槽）。" in rem
     assert "玩梗吐槽" in rem
     assert "(humor)" not in rem
     assert "注意避开" not in rem

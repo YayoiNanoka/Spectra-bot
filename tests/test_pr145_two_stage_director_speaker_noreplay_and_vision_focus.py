@@ -306,7 +306,9 @@ def test_dynamic_reminder_initiation_vs_solicited_no_reply_gate() -> None:
         "任一点拿不准，就只输出 [NO_REPLY]。不要输出判断过程。"
     )
     assert gate_phrase in rem_init
-    assert "这句在接 #8 阿哲 (14:00) 的话（若开口，参考方向：玩梗吐槽）。" in rem_init
+    assert (
+        "候选消息：#8 阿哲 (14:00)（可跳过；若开口，参考方向：玩梗吐槽）。" in rem_init
+    )
     assert "若决定开口：保持你当前人设的自然口吻" in rem_init
     assert "若决定开口且适合配图：可在文字末尾另起一行加 &&通用画面动作&&" in rem_init
     assert "切入焦点" not in rem_init

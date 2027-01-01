@@ -559,7 +559,7 @@ async def test_group_seq_stable_rendering_and_focus_handoff(tmp_path: Path) -> N
         reply_brief=ReplyBrief(intent="humor", avoid=""),
         reply_kind="initiation",
     )
-    assert "这句在接 #2 小乙 (14:12) 的话（若开口，参考方向：玩梗吐槽）。" in rem
+    assert "候选消息：#2 小乙 (14:12)（可跳过；若开口，参考方向：玩梗吐槽）。" in rem
     assert "切入焦点" not in rem
 
     rem_no_sender = format_director_dynamic_reminder(

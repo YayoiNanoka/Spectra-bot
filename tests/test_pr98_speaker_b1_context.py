@@ -343,7 +343,7 @@ def test_dynamic_reminder_chinese_datetime_full_year_and_no_english_tags() -> No
     assert "现在是 2026-12-22 周二 14:22" in rem_plain
     assert "Current datetime:" not in rem_plain
     assert "Weekday:" not in rem_plain
-    assert "这句在接 阿哲 (14:22) 的话（若开口，参考方向：玩梗吐槽）。" in rem_plain
+    assert "候选消息：阿哲 (14:22)（可跳过；若开口，参考方向：玩梗吐槽）。" in rem_plain
     assert "(humor)" not in rem_plain
     assert "【回复对象】" not in rem_plain
     assert "- 注意避开：别提价格" in rem_plain

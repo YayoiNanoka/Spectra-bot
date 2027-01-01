@@ -5151,6 +5151,11 @@ class SpectraBot:
                 and self._config.director.critic_gate_enabled
                 and self._llm_client is not None
             ):
+                critic_kb_terms = [
+                    str(item.get("term") or "").strip()
+                    for item in matched_jargon_list
+                    if isinstance(item, Mapping) and str(item.get("term") or "").strip()
+                ]
                 critic_gate_payload = await self._run_pre_send_critic_gate(
                     decision=decision,
                     group_id=decision.group_id,
@@ -5168,6 +5173,9 @@ class SpectraBot:
                         if reply_ref_hits
                         else ""
                     ),
+                    recalled_memories=filtered_recalled_memories,
+                    kb_terms=critic_kb_terms,
+                    is_pure_sticker_draft=bool(not reply_text and sticker_queries),
                     llm_client=speaker_llm,
                     model_preset_id=model_preset_id,
                 )
@@ -5877,6 +5885,10 @@ class SpectraBot:
         target_msg: Any,
         draft_for_check: str,
         reply_refs_hint: str = "",
+        recalled_memories: Sequence[str] = (),
+        kb_terms: Sequence[str] = (),
+        is_pure_sticker_draft: bool = False,
+        now_ts: int | float | None = None,
         llm_client: Any = None,
         model_preset_id: str | None = None,
     ) -> dict[str, Any]:
@@ -5964,13 +5976,59 @@ class SpectraBot:
         system_prompt = (cfg.critic_gate_prompt or "").strip() or (
             DEFAULT_CRITIC_GATE_PROMPT
         )
-        critic_user_content = (
-            f"【最近群聊消息】\n{recent_text}\n\n"
-            f"【目标消息】\n{target_line}\n\n"
-            f"【准备发出的草稿】\n{draft_for_check}"
+        resolved_now = int(now_ts) if now_ts is not None else int(self._wall_clock_fn())
+        now_dt = datetime.fromtimestamp(resolved_now, tz=tz)
+        weekdays_zh = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
+        now_line = (
+            f"【当前时间】{now_dt.strftime('%Y-%m-%d')} "
+            f"{weekdays_zh[now_dt.weekday()]} {now_dt.strftime('%H:%M')}"
         )
+
+        bg_lines: list[str] = []
+        clean_memories: list[str] = []
+        for raw_mem in recalled_memories:
+            m_text = " ".join(str(raw_mem or "").split()).strip()
+            if not m_text:
+                continue
+            if len(m_text) > 60:
+                m_text = m_text[:59].rstrip() + "…"
+            clean_memories.append(m_text)
+            if len(clean_memories) >= 3:
+                break
+        if clean_memories:
+            bg_lines.append("记忆：")
+            bg_lines.extend(f"- {m}" for m in clean_memories)
+
+        clean_kb_terms: list[str] = []
+        seen_kb_terms: set[str] = set()
+        for raw_term in kb_terms:
+            term = " ".join(str(raw_term or "").split()).strip()
+            if not term or term in seen_kb_terms:
+                continue
+            seen_kb_terms.add(term)
+            clean_kb_terms.append(term)
+            if len(clean_kb_terms) >= 5:
+                break
+        if clean_kb_terms:
+            bg_lines.append(f"命中词条：{', '.join(clean_kb_terms)}")
+
+        user_sections: list[str] = [
+            now_line,
+            f"【最近群聊消息】\n{recent_text}",
+        ]
+        if bg_lines:
+            user_sections.append("【已知背景参考】\n" + "\n".join(bg_lines))
+        user_sections.append(f"【目标消息】\n{target_line}")
+        draft_block = f"【准备发出的草稿】\n{draft_for_check}"
+        if is_pure_sticker_draft:
+            draft_block += (
+                "\n（说明：此草稿为准备发送的纯表情包情绪意图，并非字面台词，"
+                "只需判断此时发这类表情回应是否自然贴合语境。）"
+            )
+        user_sections.append(draft_block)
         if reply_refs_hint and reply_refs_hint.strip():
-            critic_user_content = f"{critic_user_content}\n\n{reply_refs_hint.strip()}"
+            user_sections.append(reply_refs_hint.strip())
+        critic_user_content = "\n\n".join(user_sections)
         critic_messages = [
             {"role": "system", "content": system_prompt},
             {
