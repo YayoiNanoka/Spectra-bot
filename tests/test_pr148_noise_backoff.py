@@ -549,8 +549,7 @@ async def test_gate_drop_backoff_exponential_group_freeze_and_isolation(
             # Verify group freeze right after 4th drop BEFORE advancing past 300s
             if idx == 4:
                 assert (
-                    gate.initiation_block_until("g1", now=t_now + 10.0)
-                    == t_now + 300.0
+                    gate.initiation_block_until("g1", now=t_now + 10.0) == t_now + 300.0
                 )
             # Advance to just before expiry -> still active
             clock.advance(exp_delay - 1.0)
@@ -587,8 +586,7 @@ async def test_gate_drop_backoff_exponential_group_freeze_and_isolation(
         assert gate.is_dropped_target("g1", target_db_id=501, dry_run=True) is False
         # After 1800s TTL -> expired
         assert (
-            gate.is_dropped_target("g1", target_db_id=501, now=t_drop + 1801.0)
-            is False
+            gate.is_dropped_target("g1", target_db_id=501, now=t_drop + 1801.0) is False
         )
         assert (
             gate.is_dropped_target(
@@ -631,27 +629,73 @@ async def test_gate_drop_backoff_exponential_group_freeze_and_isolation(
         assert lane == "cold"
         assert cold_end == pytest.approx(clock.now + 300.0)
 
-        # Dry-run freeze respects include_shadow_backoff=False and dry_run isolation
+        # Dry-run freeze is a deterministic hard block in dry_run=True regardless of
+        # include_shadow_backoff, and stays strictly isolated from dry_run=False.
         gate.clear_group_runtime_state("g3")
         for i in range(4):
             gate.record_initiation_drop(
                 "g3", target_user_id=f"u{i}", target_db_id=700 + i, dry_run=True
             )
+        assert gate.initiation_block_until(
+            "g3", now=clock.now, dry_run=True, include_shadow_backoff=True
+        ) == pytest.approx(clock.now + 300.0)
+        assert gate.initiation_block_until(
+            "g3", now=clock.now, dry_run=True, include_shadow_backoff=False
+        ) == pytest.approx(clock.now + 300.0)
         assert (
             gate.initiation_block_until(
-                "g3", now=clock.now, dry_run=True, include_shadow_backoff=True
-            )
-            == pytest.approx(clock.now + 300.0)
-        )
-        assert (
-            gate.initiation_block_until(
-                "g3", now=clock.now, dry_run=True, include_shadow_backoff=False
+                "g3", now=clock.now, dry_run=False, include_shadow_backoff=True
             )
             is None
         )
         assert (
             gate.initiation_block_until(
-                "g3", now=clock.now, dry_run=False, include_shadow_backoff=True
+                "g3", now=clock.now, dry_run=False, include_shadow_backoff=False
+            )
+            is None
+        )
+
+        # Offline replay mode (shadow_backoff_only=True): drop_backoff still works
+        # normally for live (dry_run=False), stays isolated from dry_run=True, and
+        # clears cleanly on clear_group_drop_backoff / record_group_reply!
+        replay_gate = EntryGate(
+            cfg, ms, clock_fn=clock, sleep_fn=clock.sleep, shadow_backoff_only=True
+        )
+        for i in range(4):
+            replay_gate.record_initiation_drop(
+                "g_rep", target_user_id=f"u{i}", target_db_id=800 + i, dry_run=False
+            )
+        assert (
+            replay_gate.is_drop_backoff_active(
+                "g_rep", target_user_id="u5", dry_run=False
+            )
+            is True
+        )
+        assert (
+            replay_gate.is_drop_backoff_active(
+                "g_rep", target_user_id="u5", dry_run=True
+            )
+            is False
+        )
+        assert replay_gate.initiation_block_until(
+            "g_rep", now=clock.now, dry_run=False, include_shadow_backoff=False
+        ) == pytest.approx(clock.now + 300.0)
+        assert (
+            replay_gate.initiation_block_until(
+                "g_rep", now=clock.now, dry_run=True, include_shadow_backoff=True
+            )
+            is None
+        )
+        replay_gate.clear_group_drop_backoff("g_rep", dry_run=False)
+        assert (
+            replay_gate.is_drop_backoff_active(
+                "g_rep", target_user_id="u5", dry_run=False
+            )
+            is False
+        )
+        assert (
+            replay_gate.initiation_block_until(
+                "g_rep", now=clock.now, dry_run=False, include_shadow_backoff=False
             )
             is None
         )
@@ -1109,8 +1153,7 @@ def test_pr148_config_hot_reload_and_trace_webui_labels(tmp_path: Path) -> None:
         assert r in TRACE_REASON_LABELS
         assert r in js_text
     assert (
-        classify_trace_reason("filtered_external_bot_target")
-        == "filtered_external_bot"
+        classify_trace_reason("filtered_external_bot_target") == "filtered_external_bot"
     )
     assert (
         classify_trace_reason("filtered_external_bot_replied")
@@ -1118,3 +1161,137 @@ def test_pr148_config_hot_reload_and_trace_webui_labels(tmp_path: Path) -> None:
     )
     assert classify_trace_reason("filtered_dropped_target") == "filtered"
     assert classify_trace_reason("filtered_drop_backoff") == "filtered"
+
+
+@pytest.mark.asyncio
+async def test_readonly_legacy_v6_sessions_db_compat(tmp_path: Path) -> None:
+    """Read-only immutable v6 DB without known_bot_user_ids_json degrades cleanly."""
+    from spectra.config import SessionConfig
+    from spectra.sessions import SessionStore
+
+    db_path = tmp_path / "legacy_v6.db"
+    db = Database(db_path)
+    await db.connect()
+    try:
+        # Build legacy v6 sessions schema (no known_bot_user_ids_json column)
+        await db.execute(
+            """
+            CREATE TABLE sessions (
+                session_key TEXT PRIMARY KEY,
+                episode_id INTEGER NOT NULL DEFAULT 1,
+                episode_start_id INTEGER NOT NULL DEFAULT 0,
+                window_start_id INTEGER NOT NULL DEFAULT 0,
+                last_message_at INTEGER NOT NULL DEFAULT 0,
+                last_extracted_id INTEGER NOT NULL DEFAULT 0,
+                profile_snapshot TEXT NOT NULL DEFAULT '',
+                injected_speaker_ids_json TEXT NOT NULL DEFAULT '[]',
+                compacted_prefix_summary TEXT NOT NULL DEFAULT '',
+                updated_at INTEGER NOT NULL
+            )
+            """
+        )
+        await db.execute(
+            """
+            INSERT INTO sessions (
+                session_key, episode_id, episode_start_id, window_start_id,
+                last_message_at, last_extracted_id, profile_snapshot,
+                injected_speaker_ids_json, compacted_prefix_summary, updated_at
+            ) VALUES ('group:100', 2, 10, 10, 1750000000, 9, '', '[]', '', 1750000000)
+            """
+        )
+    finally:
+        await db.close()
+
+    ro_db = Database(db_path, read_only=True, immutable=True)
+    await ro_db.connect()
+    try:
+        ms = MessageStore(ro_db)
+        ss = SessionStore(ro_db, ms, SessionConfig())
+        rec = await ss.get_or_create("group:100")
+        assert rec.session_key == "group:100"
+        assert rec.episode_id == 2
+        assert rec.known_bot_user_ids == ()
+    finally:
+        await ro_db.close()
+
+
+@pytest.mark.asyncio
+async def test_dropped_media_skips_stickers_and_ext_bot_quoting_other_not_blocked(
+    tmp_path: Path,
+) -> None:
+    """P2 fixes: sticker sha256 excluded; ext bot quoting another msg is not blocked."""
+    from spectra.bot import _extract_media_sha256s
+
+    assert _extract_media_sha256s(
+        [
+            {"kind": "image", "sha256": "IMG_A"},
+            {"kind": "sticker", "sha256": "STK_1"},
+            {"kind": "meme", "sha256": "MEME_B"},
+        ]
+    ) == ("img_a", "meme_b")
+
+    clock = _FakeClock()
+
+    def _reply_first(kw: dict[str, Any]) -> DirectorResult:
+        return DirectorResult(
+            [],
+            DirectorDecision(
+                action="reply",
+                target_msg_id=int(kw["pending_messages"][0]["id"]),
+                addressee="open_to_group",
+                reason="test",
+            ),
+        )
+
+    director = _FakeDirector(_reply_first)
+    llm = _FakeLLM("正常回复")
+    adapter = _FakeAdapter()
+    cfg = _make_cfg(tmp_path)
+
+    async with SpectraBot(
+        cfg,
+        llm_client=llm,
+        director_client=director,  # type: ignore[arg-type]
+        adapter=adapter,
+        clock_fn=clock,
+        sleep_fn=clock.sleep,
+    ) as bot:
+        assert bot._memory_store is not None
+        await bot._memory_store.set_user_bot_status(
+            "40001", is_bot=True, reason="confirmed ext bot"
+        )
+        t0 = 1_750_000_000
+        m_old = await _append_user_msg(
+            bot,
+            group_id="g_p2",
+            user_id="u9",
+            sender_name="OldUser",
+            content="更早的一条消息",
+            ts=t0 - 100,
+            msg_id="pm_old",
+        )
+        del m_old
+        m_target = await _append_user_msg(
+            bot,
+            group_id="g_p2",
+            user_id="u1",
+            sender_name="Alice",
+            content="大家周末想玩什么游戏",
+            ts=t0,
+            msg_id="pm_target",
+        )
+        # ExtBot explicitly quotes pm_old (NOT pm_target) within 60s -> must NOT block!
+        m_ext_other = await _append_user_msg(
+            bot,
+            group_id="g_p2",
+            user_id="40001",
+            sender_name="ExtBot",
+            content="回复更早那条",
+            ts=t0 + 10,
+            msg_id="pm_ext_other",
+            reply_to_message_id="pm_old",
+        )
+        await bot._process_director_batch_body(
+            "g_p2", (m_target, m_ext_other), trace_id="tr_p2_other_quote"
+        )
+        assert len(llm.calls) == 1

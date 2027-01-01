@@ -760,22 +760,23 @@ class EntryGate:
                 for sha in norm_shas:
                     g_shas[sha] = expires_at
 
-        # 2. Per-(group, target_user) exponential backoff + group 4-drop freeze.
-        use_shadow = bool(dry_run) or self._shadow_backoff_only
+        # 2. Per-(group, target_user) exponential backoff + group 4-drop freeze
+        #    (strictly isolated by dry_run; independent of _shadow_backoff_only).
+        use_dry = bool(dry_run)
         user_streak_map = (
-            self._dry_run_drop_user_streak if use_shadow else self._drop_user_streak
+            self._dry_run_drop_user_streak if use_dry else self._drop_user_streak
         )
         user_backoff_map = (
             self._dry_run_drop_user_backoff_until
-            if use_shadow
+            if use_dry
             else self._drop_user_backoff_until
         )
         group_streak_map = (
-            self._dry_run_drop_group_streak if use_shadow else self._drop_group_streak
+            self._dry_run_drop_group_streak if use_dry else self._drop_group_streak
         )
         group_freeze_map = (
             self._dry_run_drop_group_freeze_until
-            if use_shadow
+            if use_dry
             else self._drop_group_freeze_until
         )
 
@@ -813,9 +814,7 @@ class EntryGate:
         if not gid or float(self._config.gate.dropped_target_ttl_sec) <= 0.0:
             return False
         cur = self._clock() if now is None else float(now)
-        target_map = (
-            self._dry_run_dropped_targets if dry_run else self._dropped_targets
-        )
+        target_map = self._dry_run_dropped_targets if dry_run else self._dropped_targets
         g_targets = target_map.get(gid)
         if g_targets:
             for old_id in [k for k, exp in g_targets.items() if exp <= cur]:
@@ -856,14 +855,12 @@ class EntryGate:
         gid = str(group_id).strip()
         if not gid:
             return False
-        if not dry_run and self._shadow_backoff_only:
-            return False
         cur = self._clock() if now is None else float(now)
         gate_cfg = self._config.gate
-        use_shadow = bool(dry_run)
+        use_dry = bool(dry_run)
         group_freeze_map = (
             self._dry_run_drop_group_freeze_until
-            if use_shadow
+            if use_dry
             else self._drop_group_freeze_until
         )
         if (
@@ -884,7 +881,7 @@ class EntryGate:
         ):
             user_backoff_map = (
                 self._dry_run_drop_user_backoff_until
-                if use_shadow
+                if use_dry
                 else self._drop_user_backoff_until
             )
             g_backoffs = user_backoff_map.get(gid)
@@ -1036,25 +1033,21 @@ class EntryGate:
             ):
                 block_ends.append(last_pro + gate_cfg.proactive_cooldown_sec)
 
-        # 10. Drop-backoff group freeze (live or dry-run shadow).
+        # 10. Drop-backoff group freeze (deterministic hard block in both live
+        #     and dry-run, strictly isolated by dry_run and independent of
+        #     _shadow_backoff_only / include_shadow_backoff).
         if (
             gate_cfg.drop_backoff_group_threshold > 0
             and gate_cfg.drop_backoff_group_freeze_sec > 0.0
         ):
-            if include_shadow_backoff:
-                use_shadow = bool(dry_run) or self._shadow_backoff_only
-                freeze_map = (
-                    self._dry_run_drop_group_freeze_until
-                    if use_shadow
-                    else self._drop_group_freeze_until
-                )
-                freeze_until = freeze_map.get(group_id, 0.0)
-                if freeze_until > cur:
-                    block_ends.append(freeze_until)
-            elif not self._shadow_backoff_only and not dry_run:
-                freeze_until = self._drop_group_freeze_until.get(group_id, 0.0)
-                if freeze_until > cur:
-                    block_ends.append(freeze_until)
+            freeze_map = (
+                self._dry_run_drop_group_freeze_until
+                if dry_run
+                else self._drop_group_freeze_until
+            )
+            freeze_until = freeze_map.get(group_id, 0.0)
+            if freeze_until > cur:
+                block_ends.append(freeze_until)
 
         return max(block_ends) if block_ends else None
 
@@ -1266,7 +1259,7 @@ class EntryGate:
             dq.popleft()
         self.clear_group_drop_backoff(
             group_id,
-            dry_run=bool(dry_run) or self._shadow_backoff_only,
+            dry_run=bool(dry_run),
         )
         if effective_kind == "initiation":
             self._last_proactive_at[group_id] = done_now

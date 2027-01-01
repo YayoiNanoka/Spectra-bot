@@ -106,11 +106,10 @@ _MIGRATIONS: tuple[str, ...] = (
     """,
 )
 
-_SESSION_COLUMNS = (
+_SESSION_COLUMNS_BASE = (
     "session_key, episode_id, episode_start_id, window_start_id, "
     "last_message_at, last_extracted_id, profile_snapshot, "
-    "injected_speaker_ids_json, compacted_prefix_summary, "
-    "known_bot_user_ids_json, updated_at"
+    "injected_speaker_ids_json, compacted_prefix_summary, updated_at"
 )
 _MESSAGE_COLUMNS = (
     "id, group_id, user_id, sender_name, role, content, created_at, "
@@ -749,9 +748,7 @@ def format_director_dynamic_reminder(
         )
     if brief_lines:
         sections.append("\n".join(brief_lines))
-    unfrozen_bots = [
-        s for raw in unfrozen_active_bots if (s := str(raw or "").strip())
-    ]
+    unfrozen_bots = [s for raw in unfrozen_active_bots if (s := str(raw or "").strip())]
     if unfrozen_bots:
         bots_label = "、".join(dict.fromkeys(unfrozen_bots))
         sections.append(f"本群其他 AI（新识别，历史行未标 [bot]）：{bots_label}")
@@ -876,6 +873,16 @@ class SessionStore:
         self._has_sender_role_col: bool | None = None
         self._has_group_seq_col: bool | None = None
         self._has_media_json_col: bool | None = None
+        self._has_known_bot_user_ids_col: bool | None = None
+
+    async def _session_columns(self) -> str:
+        if self._has_known_bot_user_ids_col is None:
+            rows = await self._db.fetchall("PRAGMA table_info(sessions)")
+            col_names = {str(r["name"]) for r in rows}
+            self._has_known_bot_user_ids_col = "known_bot_user_ids_json" in col_names
+        if self._has_known_bot_user_ids_col:
+            return f"{_SESSION_COLUMNS_BASE}, known_bot_user_ids_json"
+        return _SESSION_COLUMNS_BASE
 
     async def _message_columns(self) -> str:
         if (
@@ -907,6 +914,7 @@ class SessionStore:
     async def init(self) -> None:
         """Apply schema migrations for the ``sessions`` module."""
         await self._db.migrate("sessions", _MIGRATIONS)
+        self._has_known_bot_user_ids_col = None
         await self._backfill_active_episodes()
 
     async def get_ext_bot_reply_state(
@@ -1196,8 +1204,9 @@ class SessionStore:
         Returns:
             The persisted :class:`SessionRecord`.
         """
+        sess_cols = await self._session_columns()
         row = await self._db.fetchone(
-            f"SELECT {_SESSION_COLUMNS} FROM sessions WHERE session_key = ?",
+            f"SELECT {sess_cols} FROM sessions WHERE session_key = ?",
             (session_key,),
         )
         if row is not None:
@@ -1215,7 +1224,7 @@ class SessionStore:
             (session_key, ts),
         )
         row = await self._db.fetchone(
-            f"SELECT {_SESSION_COLUMNS} FROM sessions WHERE session_key = ?",
+            f"SELECT {sess_cols} FROM sessions WHERE session_key = ?",
             (session_key,),
         )
         assert row is not None
@@ -1343,8 +1352,9 @@ class SessionStore:
         else:
             is_group, group_id, user_id = False, None, session_key
 
+        sess_cols = await self._session_columns()
         row = await self._db.fetchone(
-            f"SELECT {_SESSION_COLUMNS} FROM sessions WHERE session_key = ?",
+            f"SELECT {sess_cols} FROM sessions WHERE session_key = ?",
             (session_key,),
         )
         session = _row_to_session(row) if row is not None else None
@@ -3444,8 +3454,9 @@ class SessionStore:
 
         async def _reset_one(session_key: str) -> None:
             nonlocal groups_reset
+            sess_cols = await self._session_columns()
             row = await self._db.fetchone(
-                f"SELECT {_SESSION_COLUMNS} FROM sessions WHERE session_key = ?",
+                f"SELECT {sess_cols} FROM sessions WHERE session_key = ?",
                 (session_key,),
             )
             has_active_topics = False

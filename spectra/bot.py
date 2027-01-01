@@ -941,13 +941,13 @@ _MEDIA_TAG_PREFIXES: tuple[str, ...] = (
 
 
 def _extract_media_sha256s(media: Sequence[Any] | None) -> tuple[str, ...]:
-    """Extract normalized, deduplicated non-empty ``sha256`` strings from media."""
+    """Extract normalized non-sticker ``sha256`` strings from media items."""
     if not media:
         return ()
     seen: set[str] = set()
     result: list[str] = []
     for item in media:
-        if not isinstance(item, Mapping):
+        if not isinstance(item, Mapping) or _is_sticker_media_item(item):
             continue
         sha = str(item.get("sha256") or "").strip().lower()
         if sha and sha not in seen:
@@ -4029,6 +4029,11 @@ class SpectraBot:
                     )
                     return False
 
+            async def _load_known_bot_user_ids() -> list[str]:
+                if self._memory_store is None:
+                    return []
+                return await self._memory_store.list_bot_user_ids()
+
             if is_director:
                 dir_target_topic_id = trec.topic_id if trec is not None else None
                 pending_idle_reason = (
@@ -4041,11 +4046,6 @@ class SpectraBot:
                     if batch_ts > 0
                     else None
                 )
-                async def _load_known_bot_user_ids() -> list[str]:
-                    if self._memory_store is None:
-                        return []
-                    return await self._memory_store.list_bot_user_ids()
-
                 ctx_state = await self._session_store.prepare_director_group_context(
                     session_key=decision.session_key,
                     group_id=decision.group_id,
@@ -4075,11 +4075,6 @@ class SpectraBot:
                 episode_id = active_session.episode_id
                 continuity_reason = dir_reset_reason
             else:
-                async def _load_known_bot_user_ids_ep() -> list[str]:
-                    if self._memory_store is None:
-                        return []
-                    return await self._memory_store.list_bot_user_ids()
-
                 resolution = await self._session_store.resolve_episode(
                     session_key=decision.session_key,
                     group_id=decision.group_id,
@@ -4087,7 +4082,7 @@ class SpectraBot:
                     batch_messages=decision.messages,
                     jev_client=self._jev_client,
                     profile_loader=_load_profile,
-                    known_bot_user_ids_loader=_load_known_bot_user_ids_ep,
+                    known_bot_user_ids_loader=_load_known_bot_user_ids,
                     advance_extracted_on_close=(
                         self._on_episode_closed is None and self._consolidator is None
                     ),
@@ -4675,6 +4670,7 @@ class SpectraBot:
                 reply_text = sanitize_outbound_reply_text(reply_text)
                 if is_director and _is_speaker_no_reply(reply_text):
                     speaker_abstained = True
+
             def _record_initiation_drop_if_needed() -> None:
                 if (
                     is_director
@@ -6864,45 +6860,6 @@ class SpectraBot:
             if r.role == "user" and str(r.user_id).strip() not in {target_uid, bot_uid}
         )
 
-    async def _count_effective_intervening_messages(
-        self,
-        group_id: str,
-        *,
-        target_db_id: int,
-        include_dry_run: bool,
-        exclude_db_id: int | None = None,
-        stop_after: int | None = None,
-        page_size: int = 100,
-        max_pages: int = 10,
-    ) -> int:
-        """Count non-recalled, non-sticker messages in ``group_id`` after target."""
-        if self._message_store is None or target_db_id <= 0:
-            return 0
-        cursor = target_db_id
-        count = 0
-        limit = max(1, int(page_size))
-        for _ in range(max(1, int(max_pages))):
-            rows = await self._message_store.get_group_messages(
-                group_id,
-                limit=limit,
-                after_id=cursor,
-                include_dry_run=include_dry_run,
-                include_recalled=False,
-            )
-            if not rows:
-                break
-            for r in rows:
-                if (
-                    exclude_db_id is None or r.id != exclude_db_id
-                ) and not is_pure_sticker_content(r.content, r.media):
-                    count += 1
-                    if stop_after is not None and count >= stop_after:
-                        return count
-            if len(rows) < limit:
-                break
-            cursor = rows[-1].id
-        return count
-
     async def _evaluate_auto_quote_intervening(
         self,
         group_id: str,
@@ -7051,7 +7008,11 @@ class SpectraBot:
                 continue
             if target_pid and reply_to_pid and reply_to_pid == target_pid:
                 return True
-            if idx <= 2 and 0 <= (cand_ts - target_ts) <= 60:
+            if (
+                (not reply_to_pid or not target_pid)
+                and idx <= 2
+                and 0 <= (cand_ts - target_ts) <= 60
+            ):
                 return True
         return False
 
@@ -8138,8 +8099,13 @@ class SpectraBot:
                     else getattr(target_msg, "media", ())
                 )
                 target_shas = _extract_media_sha256s(target_media)
+                target_text_for_check = (
+                    target_rec.content
+                    if target_rec is not None and target_rec.content
+                    else target_msg.content
+                )
                 target_has_new_text = _has_meaningful_text_besides_media(
-                    target_msg.content
+                    target_text_for_check
                 )
                 if self._gate.is_dropped_target(
                     group_id,

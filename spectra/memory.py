@@ -1606,11 +1606,7 @@ class MemoryStore:
         rows = await self._db.fetchall(
             "SELECT user_id FROM user_profiles WHERE is_bot = 1 ORDER BY user_id ASC"
         )
-        return [
-            uid
-            for row in rows
-            if (uid := str(row["user_id"] or "").strip())
-        ]
+        return [uid for row in rows if (uid := str(row["user_id"] or "").strip())]
 
     async def get_user_bot_flags(
         self,
