@@ -107,14 +107,14 @@ async def test_media_cache_saves_static_and_animated_and_prunes(tmp_path: Path) 
     assert cache_dir == tmp_path / "media_cache"
     assert resolve_media_cache_dir(":memory:") is None
 
-    large_png = _png((1200, 800))
+    large_png = _png((1600, 800))
     sha_static, mime_static = save_media_cache_sync(cache_dir, large_png)
     assert sha_static == hashlib.sha256(large_png).hexdigest()
     assert mime_static == "image/jpeg"
     found = find_cached_media_file(cache_dir, sha_static)
     assert found is not None
     with Image.open(found[0]) as im:
-        assert max(im.size) <= 640
+        assert max(im.size) <= 1280
 
     gif_bytes = _anim_gif()
     sha_gif, mime_gif = save_media_cache_sync(cache_dir, gif_bytes)

@@ -60,7 +60,7 @@ _SPEAKER_SCENES: frozenset[str] = frozenset(
     }
 )
 _VISION_SCENES: frozenset[str] = frozenset(
-    {"vision_inbound", "vision_sticker", "vision"}
+    {"vision_inbound", "vision_sticker", "vision", "vision_tool"}
 )
 _STICKER_AGENT_SCENES: frozenset[str] = frozenset(
     {

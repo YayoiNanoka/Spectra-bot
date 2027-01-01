@@ -92,7 +92,13 @@
     "detective_api_key": "",
     "detective_model": "",
     "detective_timeout_sec": 45.0,
-    "detective_reasoning_effort": ""
+    "detective_reasoning_effort": "",
+    "inspect_enabled": true,
+    "inspect_base_url": "",
+    "inspect_api_key": "",
+    "inspect_model": "",
+    "inspect_reasoning_effort": "",
+    "inspect_timeout_sec": 20.0
   },
   "llm": {
     "base_url": "https://api.openai.com/v1",

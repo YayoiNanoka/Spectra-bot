@@ -1424,8 +1424,14 @@ async def test_e2e_diary_signature_owner_brief_privacy_firewall_and_webui(
                 200, json=_chat_completion_json(content=synced_sig_text)
             )
 
-        if ("对话摘要" in user_text or "单会话" in sys_text or "摘要" in sys_text) and (
-            secret_text in user_text or "热血番" in user_text
+        if (
+            "【主人早报通知】" not in user_text
+            and (
+                "对话摘要" in user_text
+                or "单会话" in sys_text
+                or "日记素材笔记" in sys_text
+            )
+            and (secret_text in user_text or "热血番" in user_text)
         ):
             subagent_requests.append(body)
             note = (

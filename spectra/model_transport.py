@@ -180,6 +180,7 @@ def collect_config_secrets(config: Any, *extra_clients: Any) -> tuple[str, ...]:
     secret_attrs = (
         "api_key",
         "detective_api_key",
+        "inspect_api_key",
         "access_token",
         "webui_token",
         "auth_token",

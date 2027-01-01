@@ -1709,6 +1709,72 @@ class NapCatAdapter:
         summary = _truncate(" | ".join(entries), _FORWARD_SUMMARY_MAX_LEN)
         return f"[合并转发: {summary}]"
 
+    async def fetch_message_segments(
+        self,
+        platform_message_id: str,
+        self_id: str | None = None,
+    ) -> list[dict[str, Any]] | None:
+        """Read-only OneBot ``get_msg`` lookup returning normalized segment dicts."""
+        msg_id = str(platform_message_id or "").strip()
+        if not msg_id:
+            return None
+        resolved_self_id = str(self_id or self._last_self_id or "").strip()
+        routing: dict[str, Any] = (
+            {"self_id": _maybe_int(resolved_self_id)} if resolved_self_id else {}
+        )
+        try:
+            resp = await self._call_action(
+                "get_msg",
+                message_id=_maybe_int(msg_id),
+                **routing,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug(
+                "fetch_message_segments failed (message_id=%s): %s", msg_id, exc
+            )
+            return None
+        if not isinstance(resp, Mapping):
+            return None
+        raw_message = resp.get("message")
+        if not isinstance(raw_message, list):
+            return None
+        return [dict(seg) for seg in raw_message if isinstance(seg, Mapping)]
+
+    async def fetch_forward_segments(
+        self,
+        forward_id: str,
+        self_id: str | None = None,
+    ) -> list[dict[str, Any]] | None:
+        """Read-only OneBot ``get_forward_msg`` lookup returning forward node dicts."""
+        fid = str(forward_id or "").strip()
+        if not fid:
+            return None
+        resolved_self_id = str(self_id or self._last_self_id or "").strip()
+        routing: dict[str, Any] = (
+            {"self_id": _maybe_int(resolved_self_id)} if resolved_self_id else {}
+        )
+        try:
+            resp = await self._call_action(
+                "get_forward_msg",
+                id=fid,
+                **routing,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug("fetch_forward_segments failed (forward_id=%s): %s", fid, exc)
+            return None
+        if not isinstance(resp, Mapping):
+            return None
+        nodes = resp.get("messages")
+        if not isinstance(nodes, list):
+            nodes = resp.get("message")
+        if not isinstance(nodes, list):
+            return None
+        return [dict(node) for node in nodes if isinstance(node, Mapping)]
+
     async def handle_event(
         self,
         event: Mapping[str, Any],

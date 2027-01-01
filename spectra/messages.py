@@ -1155,6 +1155,32 @@ class MessageStore:
             )
         return [_row_to_record(row) for row in rows]
 
+    async def get_group_message_by_seq(
+        self,
+        group_id: str,
+        group_seq: int,
+        *,
+        include_dry_run: bool = False,
+        include_recalled: bool = False,
+    ) -> MessageRecord | None:
+        """Read-only lookup of a single group message by ``(group_id, group_seq)``."""
+        if int(group_seq) <= 0:
+            return None
+        dry_clause = "" if include_dry_run else " AND is_dry_run = 0"
+        recalled_clause = "" if include_recalled else " AND recalled = 0"
+        cols = await self._select_columns()
+        row = await self._db.fetchone(
+            f"""
+            SELECT {cols}
+            FROM messages
+            WHERE group_id = ? AND group_seq = ?{dry_clause}{recalled_clause}
+            ORDER BY id DESC
+            LIMIT 1
+            """,
+            (str(group_id), int(group_seq)),
+        )
+        return _row_to_record(row) if row is not None else None
+
     async def get_group_assistant_messages_after(
         self,
         group_id: str,

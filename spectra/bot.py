@@ -65,6 +65,7 @@ from spectra.gate import (
     ReplyKind,
     _contains_refusal_keyword,
 )
+from spectra.image_inspector import ImageInspector, build_inspect_image_tool
 from spectra.jev import JevClient
 from spectra.kb import (
     KBRecallResult,
@@ -1249,6 +1250,7 @@ class SpectraBot:
         character_kb: CharacterKB | None = None,
         wd_tagger: WdTaggerEngine | None = None,
         character_detective: CharacterDetective | None = None,
+        image_inspector: ImageInspector | None = None,
         jev_client: JevClient | None = None,
         llm_client: LLMClient | None = None,
         adapter: NapCatAdapter | None = None,
@@ -1300,6 +1302,8 @@ class SpectraBot:
         self._owns_wd_tagger = wd_tagger is None
         self._character_detective = character_detective
         self._owns_character_detective = character_detective is None
+        self._image_inspector = image_inspector
+        self._owns_image_inspector = image_inspector is None
         self._jev_client = jev_client
         self._owns_jev_client = jev_client is None
         self._llm_client = llm_client
@@ -1577,6 +1581,11 @@ class SpectraBot:
     def character_detective(self) -> CharacterDetective | None:
         """Return the active :class:`CharacterDetective`, if initialized."""
         return self._character_detective
+
+    @property
+    def image_inspector(self) -> ImageInspector | None:
+        """Return the active :class:`ImageInspector`, if initialized."""
+        return self._image_inspector
 
     @property
     def jev_client(self) -> JevClient | None:
@@ -2063,6 +2072,17 @@ class SpectraBot:
                 and getattr(self._character_detective, "_usage_callback", None) is None
             ):
                 self._character_detective.set_usage_callback(usage_cb)
+
+            if self._image_inspector is None:
+                self._image_inspector = ImageInspector(
+                    self._config.vision,
+                    usage_callback=usage_cb,
+                )
+            elif (
+                hasattr(self._image_inspector, "set_usage_callback")
+                and getattr(self._image_inspector, "_usage_callback", None) is None
+            ):
+                self._image_inspector.set_usage_callback(usage_cb)
 
             if self._captioner is None and self._config.vision.enabled:
                 self._captioner = ImageCaptioner(
@@ -3960,6 +3980,8 @@ class SpectraBot:
         turns_since_last_sticker: int | None = None
         poke_sent_targets: list[str] = []
         collected_stickers: list[dict[str, Any]] = []
+        inspect_image_calls: list[dict[str, Any]] = []
+        image_observations: list[str] = []
         reply_db_id: int | None = None
         skip_reason: str | None = None
         muted_mid_send = False
@@ -4295,6 +4317,42 @@ class SpectraBot:
                     on_result=collected_stickers.append,
                 )
                 turn_tools = _merge_tools(turn_tools, (collect_tool,))
+            if self._image_inspector is not None and self._image_inspector.enabled:
+
+                def _on_inspect_image_call(entry: dict[str, Any]) -> None:
+                    inspect_image_calls.append(entry)
+                    if entry.get("ok") and not entry.get("cached"):
+                        obs = str(entry.get("observation") or "").strip()
+                        if obs:
+                            tgt = str(entry.get("target") or "").strip()
+                            image_observations.append(f"{tgt}: {obs}" if tgt else obs)
+
+                inspect_target_msg = (
+                    director_ctx["target_msg"]
+                    if isinstance(director_ctx, Mapping)
+                    and "target_msg" in director_ctx
+                    else (decision.messages[-1] if decision.messages else None)
+                )
+                inspect_tool = build_inspect_image_tool(
+                    self._image_inspector,
+                    message_store=self._message_store,
+                    sticker_store=self._sticker_store,
+                    adapter=self._adapter,
+                    media_cache_dir=(
+                        resolve_media_cache_dir(self._db.db_path)
+                        if self._db is not None
+                        else None
+                    ),
+                    group_id=decision.group_id,
+                    user_id=decision.user_id,
+                    self_id=decision.self_id,
+                    session_key=decision.session_key,
+                    session_dry_run=session_dry_run,
+                    target_msg=inspect_target_msg,
+                    is_recalled_fn=self._is_message_recalled,
+                    on_call=_on_inspect_image_call,
+                )
+                turn_tools = _merge_tools(turn_tools, (inspect_tool,))
             if (
                 self._config.diary.enabled
                 and self._config.diary.enable_read_diary_tool
@@ -5192,6 +5250,7 @@ class SpectraBot:
                     ),
                     recalled_memories=filtered_recalled_memories,
                     kb_terms=critic_kb_terms,
+                    image_observations=image_observations,
                     is_pure_sticker_draft=bool(not reply_text and sticker_queries),
                     llm_client=speaker_llm,
                     model_preset_id=model_preset_id,
@@ -5733,6 +5792,7 @@ class SpectraBot:
                                 if r.id in failed_sticker_ids
                             ],
                             "stickers_collected": collected_stickers,
+                            "inspect_image_calls": inspect_image_calls,
                             "poke_sent_targets": poke_sent_targets,
                             "trimmed_tail": trimmed_tail,
                             "shadow_tail_question": shadow_tail_question,
@@ -5870,6 +5930,7 @@ class SpectraBot:
         reply_refs_hint: str = "",
         recalled_memories: Sequence[str] = (),
         kb_terms: Sequence[str] = (),
+        image_observations: Sequence[str] = (),
         is_pure_sticker_draft: bool = False,
         now_ts: int | float | None = None,
         llm_client: Any = None,
@@ -5994,6 +6055,25 @@ class SpectraBot:
                 break
         if clean_kb_terms:
             bg_lines.append(f"命中词条：{', '.join(clean_kb_terms)}")
+
+        clean_image_obs: list[str] = []
+        for raw_obs in image_observations:
+            o_text = " ".join(str(raw_obs or "").split()).strip()
+            if not o_text:
+                continue
+            for ch in ("&&", "＆＆", "[", "]", "【", "】", "{", "}"):
+                o_text = o_text.replace(ch, "")
+            o_text = " ".join(o_text.split()).strip()
+            if not o_text:
+                continue
+            if len(o_text) > 120:
+                o_text = o_text[:119].rstrip() + "…"
+            clean_image_obs.append(o_text)
+            if len(clean_image_obs) >= 2:
+                break
+        if clean_image_obs:
+            bg_lines.append("识图精看（我刚用工具看过的客观画面）：")
+            bg_lines.extend(f"- {obs}" for obs in clean_image_obs)
 
         user_sections: list[str] = [
             now_line,
@@ -9324,6 +9404,8 @@ class SpectraBot:
             steps.append(("captioner", self._captioner.close))
         if self._owns_character_detective and self._character_detective is not None:
             steps.append(("character_detective", self._character_detective.stop))
+        if self._owns_image_inspector and self._image_inspector is not None:
+            steps.append(("image_inspector", self._image_inspector.close))
         if self._owns_wd_tagger and self._wd_tagger is not None:
             steps.append(("wd_tagger", self._wd_tagger.unload))
         if self._owns_web_search and self._web_search is not None:

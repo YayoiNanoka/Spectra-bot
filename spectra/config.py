@@ -1407,6 +1407,51 @@ class VisionConfig(BaseModel):
         title="侦探推理强度",
         description="可选，侦探模型的 reasoning_effort（留空回退识图配置）。",
     )
+    inspect_enabled: bool = Field(
+        default=True,
+        title="启用按需识图工具",
+        description=(
+            "是否向 Speaker 提供按需精看图片的 inspect_image 工具"
+            "（生效需具备有效的接口地址、模型与 API Key，不依赖入站识图开关）。"
+        ),
+    )
+    inspect_base_url: str = Field(
+        default="",
+        title="按需识图接口地址",
+        description=(
+            "可选，按需识图专用 OpenAI 兼容接口 Base URL"
+            "（留空继承识图配置的 base_url、custom_headers 与 extra_body）。"
+        ),
+    )
+    inspect_api_key: str = Field(
+        default="",
+        title="按需识图 API 密钥",
+        description="可选，按需识图专用 API Key（留空继承识图配置的 api_key）。",
+        json_schema_extra={"x_secret": True},
+    )
+    inspect_model: str = Field(
+        default="",
+        title="按需识图模型名称",
+        description="可选，按需识图专用多模态模型名称（留空继承识图配置的 model）。",
+    )
+    inspect_reasoning_effort: Literal["", "none", "low", "medium", "high"] = Field(
+        default="",
+        title="按需识图推理强度",
+        description=(
+            "可选，按需识图模型的 reasoning_effort"
+            "（留空继承识图配置的 reasoning_effort）。"
+        ),
+    )
+    inspect_timeout_sec: float = Field(
+        default=20.0,
+        ge=3.0,
+        le=120.0,
+        allow_inf_nan=False,
+        title="按需识图超时时间（秒）",
+        description=(
+            "按需识图工具单次调用的整体超时时间（含拉图与模型推理，范围 3~120 秒）。"
+        ),
+    )
 
 
 _PRESET_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,48}$")

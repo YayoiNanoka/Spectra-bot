@@ -394,7 +394,9 @@ async def test_production_incident_sleep_images_blocked_all_three_entrances(
 
         # Entrance 1: Speaker received ZERO sleep [图片], BOTH 08:05 messages preserved
         assert len(llm.calls) == 1
-        speaker_text = "\n".join(str(m.get("content", "")) for m in llm.calls[0])
+        speaker_text = "\n".join(
+            str(m.get("content", "")) for m in llm.calls[0] if m.get("role") != "system"
+        )
         assert "[图片]" not in speaker_text
         assert "早安大家" in speaker_text
         assert "今天吃啥" in speaker_text
