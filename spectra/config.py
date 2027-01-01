@@ -2408,6 +2408,61 @@ class GateConfig(BaseModel):
             "即使被外部机器人 @ 也会拦截。"
         ),
     )
+    drop_backoff_base_sec: float = Field(
+        default=90.0,
+        ge=0.0,
+        le=86400.0,
+        allow_inf_nan=False,
+        title="主动插话被拒指数退避基数（秒）",
+        description=(
+            "群聊主动插话（initiation）以 cancelled_critic 或 speaker_no_reply 结束时，"
+            "对同一 (群, 目标用户) 的指数轻退避基数（秒，默认 90 秒；0 表示关闭）。"
+        ),
+    )
+    drop_backoff_max_sec: float = Field(
+        default=900.0,
+        ge=0.0,
+        le=86400.0,
+        allow_inf_nan=False,
+        title="主动插话被拒指数退避上限（秒）",
+        description=(
+            "同一 (群, 目标用户) 连续主动插话被拒时的指数轻退避上限"
+            "（秒，默认 900 秒即 15 分钟）。"
+        ),
+    )
+    drop_backoff_group_threshold: int = Field(
+        default=4,
+        ge=0,
+        le=50,
+        title="同群连续被拒轻冻结阈值",
+        description=(
+            "同一群内连续主动插话被拒（cancelled_critic / speaker_no_reply，不分用户）"
+            "达到该次数后触发整群短暂轻冻结（默认 4 次；0 表示关闭）。"
+        ),
+    )
+    drop_backoff_group_freeze_sec: float = Field(
+        default=300.0,
+        ge=0.0,
+        le=86400.0,
+        allow_inf_nan=False,
+        title="同群连续被拒轻冻结时长（秒）",
+        description=(
+            "同一群触发连续被拒轻冻结后的暂停主动插话时长（秒，默认 300 秒即 5 分钟）；"
+            "期间不影响 @提及与接话，且任意实际回复或 @提及会立即清空退避。"
+        ),
+    )
+    dropped_target_ttl_sec: float = Field(
+        default=1800.0,
+        ge=0.0,
+        le=86400.0,
+        allow_inf_nan=False,
+        title="已拒目标防重抽有效期（秒）",
+        description=(
+            "主动插话以 cancelled_critic 或 speaker_no_reply 结束后，"
+            "同目标消息与无新附言同图媒体不再被重抽的有效期"
+            "（秒，默认 1800 秒即 30 分钟；0 表示关闭）。"
+        ),
+    )
     hot_window_sec: float = Field(
         default=30.0,
         ge=0.0,
@@ -4827,9 +4882,10 @@ class DirectorConfig(BaseModel):
         le=50,
         title="发前自动引用间隔条数阈值",
         description=(
-            "群聊回复发送前，若目标消息之后已插入超过 N 条有效消息"
-            "（不含纯表情包与已撤回消息），则自动强制引用回复目标消息；"
-            "设为 0 关闭此规则（默认 3，即插入 ≥4 条时自动引用）。"
+            "群聊回复发送前以 target_db_id 为锚点检查后续非撤回、非纯表情消息："
+            "他人（含外部 Bot）插话 ≥1 条、同一发送者后续发富媒体 ≥1 条、"
+            "同一发送者连续发纯文本 ≥3 条，或后续有效消息超过 N 条时自动引用目标消息；"
+            "设为 0 关闭全部自动引用规则（默认 3）。"
         ),
     )
 
@@ -5079,6 +5135,11 @@ HOT_RELOAD_GATE_FIELDS: frozenset[str] = frozenset(
         "unanswered_backoff_minutes",
         "external_bot_reply_cooldown_sec",
         "external_bot_anti_loop_window_sec",
+        "drop_backoff_base_sec",
+        "drop_backoff_max_sec",
+        "drop_backoff_group_threshold",
+        "drop_backoff_group_freeze_sec",
+        "dropped_target_ttl_sec",
     }
 )
 HOT_RELOAD_DIRECTOR_FIELDS: frozenset[str] = frozenset(

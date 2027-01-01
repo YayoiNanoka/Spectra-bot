@@ -753,14 +753,48 @@ async def test_bot_runtime_director_flags_anti_loop_cooldown_and_human_priority(
             "40001", is_bot=True, reason="confirmed ext bot"
         )
 
-        # Seed bot message (platform_id="p_bot_1") and a human quote-replying to it.
+        # 0) Unmentioned initiation targeting external bot -> blocked by
+        #    PR #148 filtered_external_bot_target (while Director still receives
+        #    active_other_bots & sender_is_bot context).
         t0 = 1_750_000_000
+        bot_db_id0 = await bot.message_store.append_message(
+            group_id="90001",
+            user_id="40001",
+            sender_name="ExtBotX",
+            role="user",
+            content="外部机器人主动发言",
+            created_at=t0 - 10,
+            platform_message_id="p_bot_0",
+        )
+        m_bot0 = InboundMessage(
+            db_id=bot_db_id0,
+            message_id="p_bot_0",
+            self_id="99999",
+            group_id="90001",
+            user_id="40001",
+            sender_name="ExtBotX",
+            content="外部机器人主动发言",
+            is_mentioned_bot=False,
+            starts_with_at_other=False,
+            timestamp=t0 - 10,
+        )
+        await bot._process_director_batch_body("90001", (m_bot0,), trace_id="t0")
+        assert len(triggered) == 0
+        assert traces[-1] == (
+            "filtered_external_bot_target",
+            "filtered_external_bot_target",
+        )
+        assert director.calls[-1]["active_other_bots"] == ["ExtBotX"]
+        assert director.calls[-1]["pending_messages"][0].get("sender_is_bot") is True
+
+        # 1) Direct @mention from external bot (first time) -> allowed and arms
+        #    ext_bot_reply_state for anti-loop testing.
         bot_db_id = await bot.message_store.append_message(
             group_id="90001",
             user_id="40001",
             sender_name="ExtBotX",
             role="user",
-            content="外部机器人第一句",
+            content="@Bot 外部机器人第一句",
             created_at=t0,
             platform_message_id="p_bot_1",
         )
@@ -771,8 +805,8 @@ async def test_bot_runtime_director_flags_anti_loop_cooldown_and_human_priority(
             group_id="90001",
             user_id="40001",
             sender_name="ExtBotX",
-            content="外部机器人第一句",
-            is_mentioned_bot=False,
+            content="@Bot 外部机器人第一句",
+            is_mentioned_bot=True,
             starts_with_at_other=False,
             timestamp=t0,
         )
@@ -780,8 +814,6 @@ async def test_bot_runtime_director_flags_anti_loop_cooldown_and_human_priority(
         assert len(triggered) == 1
         assert triggered[0][0] == "40001"
         assert triggered[0][1]["target_is_bot"] is True
-        assert director.calls[-1]["active_other_bots"] == ["ExtBotX"]
-        assert director.calls[-1]["pending_messages"][0].get("sender_is_bot") is True
 
         # 2) Within 300s, external bot @mentions us -> MUST be blocked by
         #    filtered_bot_loop EVEN WITH batch_mentioned=True!
@@ -843,14 +875,31 @@ async def test_bot_runtime_director_flags_anti_loop_cooldown_and_human_priority(
         assert triggered[-1][1]["director_payload"].get("reply_to_is_bot") is True
 
         # 4) After human reply reset last_reply_target_is_bot=False, unmentioned
-        #    external bot within 1800s -> blocked by filtered_external_bot_cooldown!
+        #    continuation targeting external bot within 1800s -> blocked by
+        #    filtered_external_bot_cooldown! (Unmentioned initiation is already
+        #    blocked unconditionally by filtered_external_bot_target in step 0.)
         t3 = t0 + 500
+        assert bot.gate is not None
+        bot_reply_db_id = await bot.message_store.append_message(
+            group_id="90001",
+            user_id="99999",
+            sender_name="Bot",
+            role="assistant",
+            content="我刚回了一句",
+            created_at=t3 - 5,
+        )
+        bot.gate.record_group_reply(
+            "90001",
+            reply_kind="mentioned",
+            target_user_id="10001",
+            reply_db_id=bot_reply_db_id,
+        )
         bot_db_id3 = await bot.message_store.append_message(
             group_id="90001",
             user_id="40001",
             sender_name="ExtBotX",
             role="user",
-            content="外部机器人又说话了",
+            content="Spectra 外部机器人又说话了",
             created_at=t3,
             platform_message_id="p_bot_3",
         )
@@ -861,7 +910,7 @@ async def test_bot_runtime_director_flags_anti_loop_cooldown_and_human_priority(
             group_id="90001",
             user_id="40001",
             sender_name="ExtBotX",
-            content="外部机器人又说话了",
+            content="Spectra 外部机器人又说话了",
             is_mentioned_bot=False,
             starts_with_at_other=False,
             timestamp=t3,

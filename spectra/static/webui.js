@@ -14037,6 +14037,10 @@ function getTracePillMeta(tr) {
     filtered_pair_private: "群友双人私聊拦截",
     filtered_bot_loop: "外部机器人防乒乓死循环拦截",
     filtered_external_bot_cooldown: "外部机器人冷插话冷却中",
+    filtered_external_bot_target: "目标为外部机器人拦截",
+    filtered_external_bot_replied: "外部机器人已回复该消息拦截",
+    filtered_dropped_target: "同目标近期已弃权/拦截跳过",
+    filtered_drop_backoff: "主动插话连续弃权/拦截退避中",
     skipped_low_signal: "低信号直跳",
   };
   const labelReason = reasonMap[skipReason] || reasonMap[reason] || reason || "skip";
@@ -16613,6 +16617,14 @@ const TRACE_REASON_ZH = {
   filtered_bot_loop: "外部机器人防乒乓死循环拦截 (filtered_bot_loop)",
   filtered_external_bot_cooldown:
     "外部机器人冷插话冷却中 (filtered_external_bot_cooldown)",
+  filtered_external_bot_target:
+    "目标为外部机器人拦截 (filtered_external_bot_target)",
+  filtered_external_bot_replied:
+    "外部机器人已回复该消息拦截 (filtered_external_bot_replied)",
+  filtered_dropped_target:
+    "同目标近期已弃权/拦截跳过 (filtered_dropped_target)",
+  filtered_drop_backoff:
+    "主动插话连续弃权/拦截退避中 (filtered_drop_backoff)",
   skipped_low_signal: "低信号直跳 (skipped_low_signal)",
 };
 

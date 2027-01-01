@@ -50,7 +50,9 @@ from spectra.diary import (
 )
 from spectra.director import DirectorClient, DirectorDecision, DirectorResult
 from spectra.director_batch import (
+    _NON_STICKER_MEDIA_MARKER_RE,
     DirectorLane,
+    _strip_low_signal_noise,
     advance_director_deadline,
     classify_director_lane,
     is_low_signal_message,
@@ -81,6 +83,7 @@ from spectra.memory import (
 from spectra.messages import (
     MessageRecord,
     MessageStore,
+    _is_sticker_media_item,
     is_pure_sticker_content,
     render_assistant_history,
 )
@@ -142,6 +145,7 @@ from spectra.sanitizer import clean_assistant_text, normalize_literal_newlines
 from spectra.sessions import (
     ClosedEpisode,
     SessionStore,
+    extract_bot_user_ids_from_profile_snapshot,
     filter_recalled_memories_for_window,
     format_content_with_duplicate_image_tags,
     format_director_dynamic_reminder,
@@ -917,6 +921,88 @@ def _parse_critic_gate_verdict(raw_text: str) -> tuple[str | None, str]:
     if head_upper in {"PASS", "DROP"}:
         return head_upper, ""
     return None, ""
+
+
+_MEDIA_TAG_PREFIXES: tuple[str, ...] = (
+    "图片",
+    "梗图",
+    "表情包",
+    "动画表情",
+    "擦边/色图",
+    "视频",
+    "语音",
+    "文件",
+    "分享卡片",
+    "卡片消息",
+    "卡片图片",
+    "转发",
+    "合并转发",
+)
+
+
+def _extract_media_sha256s(media: Sequence[Any] | None) -> tuple[str, ...]:
+    """Extract normalized non-sticker ``sha256`` strings from media items."""
+    if not media:
+        return ()
+    seen: set[str] = set()
+    result: list[str] = []
+    for item in media:
+        if not isinstance(item, Mapping) or _is_sticker_media_item(item):
+            continue
+        sha = str(item.get("sha256") or "").strip().lower()
+        if sha and sha not in seen:
+            seen.add(sha)
+            result.append(sha)
+    return tuple(result)
+
+
+def _strip_top_level_media_tags(text: str) -> str:
+    """Remove top-level ``[图片...]`` / ``[梗图...]`` / etc. tags from ``text``."""
+    if not text or "[" not in text:
+        return text
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        if text[i] != "[":
+            out.append(text[i])
+            i += 1
+            continue
+        depth = 0
+        end = -1
+        for j in range(i, n):
+            ch = text[j]
+            if ch == "[":
+                depth += 1
+            elif ch == "]":
+                depth -= 1
+                if depth == 0:
+                    end = j
+                    break
+        if end < 0:
+            out.append(text[i])
+            i += 1
+            continue
+        inner = text[i + 1 : end].strip()
+        if any(inner.startswith(prefix) for prefix in _MEDIA_TAG_PREFIXES):
+            i = end + 1
+            continue
+        out.append(text[i : end + 1])
+        i = end + 1
+    return "".join(out)
+
+
+def _has_meaningful_text_besides_media(content: str) -> bool:
+    """Return ``True`` if ``content`` carries non-noise text outside media tags."""
+    stripped_tags = _strip_top_level_media_tags(str(content or ""))
+    return bool(_strip_low_signal_noise(stripped_tags))
+
+
+def _is_rich_media_record(content: str, media: Sequence[Any] | None) -> bool:
+    """Return ``True`` if a message carries non-sticker rich media."""
+    if media and any(not _is_sticker_media_item(item) for item in media):
+        return True
+    return bool(_NON_STICKER_MEDIA_MARKER_RE.search(str(content or "")))
 
 
 def _is_speaker_no_reply(text: str) -> bool:
@@ -3765,6 +3851,7 @@ class SpectraBot:
             else True
         )
         auto_quoted_intervening: int | None = None
+        auto_quote_reason: str | None = None
         reply_kind: ReplyKind | None = (
             director_ctx.get("reply_kind")
             if is_director and director_ctx is not None
@@ -3942,6 +4029,11 @@ class SpectraBot:
                     )
                     return False
 
+            async def _load_known_bot_user_ids() -> list[str]:
+                if self._memory_store is None:
+                    return []
+                return await self._memory_store.list_bot_user_ids()
+
             if is_director:
                 dir_target_topic_id = trec.topic_id if trec is not None else None
                 pending_idle_reason = (
@@ -3961,6 +4053,7 @@ class SpectraBot:
                     active_topics=dir_active_topics,
                     recent_archived_topics=recent_archived,
                     profile_loader=_load_profile,
+                    known_bot_user_ids_loader=_load_known_bot_user_ids,
                     pending_idle_reset_reason=pending_idle_reason,
                     sleep_wakeup_ts=sleep_wakeup_ts,
                     now=batch_ts,
@@ -3989,6 +4082,7 @@ class SpectraBot:
                     batch_messages=decision.messages,
                     jev_client=self._jev_client,
                     profile_loader=_load_profile,
+                    known_bot_user_ids_loader=_load_known_bot_user_ids,
                     advance_extracted_on_close=(
                         self._on_episode_closed is None and self._consolidator is None
                     ),
@@ -4424,6 +4518,23 @@ class SpectraBot:
                         if dir_target_sender
                         else None
                     )
+                    frozen_bot_ids = frozenset(
+                        active_session.known_bot_user_ids
+                    ) | extract_bot_user_ids_from_profile_snapshot(
+                        active_session.profile_snapshot
+                    )
+                    raw_bot_pairs = (
+                        director_ctx.get("active_other_bot_pairs", ())
+                        if director_ctx is not None
+                        else ()
+                    )
+                    unfrozen_active_bots: list[str] = []
+                    for b_uid, b_name in raw_bot_pairs:
+                        clean_uid = str(b_uid or "").strip()
+                        if clean_uid and clean_uid not in frozen_bot_ids:
+                            unfrozen_active_bots.append(
+                                resolve_speaker(b_name, clean_uid)
+                            )
                     return format_director_dynamic_reminder(
                         timestamp=batch_ts,
                         tz=ZoneInfo(self._config.session.timezone),
@@ -4451,6 +4562,7 @@ class SpectraBot:
                             if director_ctx is not None
                             else ()
                         ),
+                        unfrozen_active_bots=unfrozen_active_bots,
                         director_degraded=(
                             bool(dir_res.degraded) if dir_res is not None else False
                         ),
@@ -4558,11 +4670,38 @@ class SpectraBot:
                 reply_text = sanitize_outbound_reply_text(reply_text)
                 if is_director and _is_speaker_no_reply(reply_text):
                     speaker_abstained = True
+
+            def _record_initiation_drop_if_needed() -> None:
+                if (
+                    is_director
+                    and reply_kind == "initiation"
+                    and decision.group_id is not None
+                    and self._gate is not None
+                ):
+                    drop_media = (
+                        trec.media
+                        if trec is not None and trec.media
+                        else (
+                            getattr(director_ctx["target_msg"], "media", ())
+                            if isinstance(director_ctx, Mapping)
+                            and "target_msg" in director_ctx
+                            else ()
+                        )
+                    )
+                    self._gate.record_initiation_drop(
+                        decision.group_id,
+                        target_user_id=dir_target_user_id or decision.user_id,
+                        target_db_id=dir_target_db_id,
+                        media_sha256s=_extract_media_sha256s(drop_media),
+                        dry_run=session_dry_run,
+                    )
+
             if speaker_abstained:
                 skip_reason = "speaker_no_reply"
                 sticker_queries = []
                 final_reply_text = ""
                 reply_chars = 0
+                _record_initiation_drop_if_needed()
                 if poke_sent_targets:
                     assistant_uid = (
                         decision.self_id
@@ -5035,6 +5174,7 @@ class SpectraBot:
                 if critic_gate_payload.get("verdict") == "DROP":
                     skip_reason = "cancelled_critic"
                     reply_chars = len(reply_text)
+                    _record_initiation_drop_if_needed()
                     if poke_sent_targets:
                         critic_gate_payload["poke_already_sent"] = True
                         logger.warning(
@@ -5285,17 +5425,26 @@ class SpectraBot:
                     if dir_target_db_id is not None
                     else decision.messages[-1].db_id
                 )
-                effective_intervening = (
-                    await self._count_effective_intervening_messages(
-                        decision.group_id,
-                        target_db_id=target_db_id,
-                        include_dry_run=session_dry_run,
-                        stop_after=quote_threshold + 1,
-                    )
+                target_uid = (
+                    dir_target_user_id
+                    if dir_target_user_id is not None
+                    else decision.user_id
                 )
-                if effective_intervening > quote_threshold:
+                (
+                    should_auto_quote,
+                    effective_intervening,
+                    reason_auto_quote,
+                ) = await self._evaluate_auto_quote_intervening(
+                    decision.group_id,
+                    target_db_id=target_db_id,
+                    target_user_id=target_uid,
+                    include_dry_run=session_dry_run,
+                    quote_threshold=quote_threshold,
+                )
+                if should_auto_quote:
                     should_quote_reply = True
                     auto_quoted_intervening = effective_intervening
+                    auto_quote_reason = reason_auto_quote
 
             reply_to = (
                 (target_platform_msg_id or decision.reply_to_msg_id)
@@ -5556,6 +5705,11 @@ class SpectraBot:
                             **(
                                 {"auto_quoted_intervening": auto_quoted_intervening}
                                 if auto_quoted_intervening is not None
+                                else {}
+                            ),
+                            **(
+                                {"auto_quote_reason": auto_quote_reason}
+                                if auto_quote_reason
                                 else {}
                             ),
                             "reply_db_id": reply_db_id,
@@ -6706,22 +6860,35 @@ class SpectraBot:
             if r.role == "user" and str(r.user_id).strip() not in {target_uid, bot_uid}
         )
 
-    async def _count_effective_intervening_messages(
+    async def _evaluate_auto_quote_intervening(
         self,
         group_id: str,
         *,
         target_db_id: int,
+        target_user_id: str | None,
         include_dry_run: bool,
+        quote_threshold: int,
         exclude_db_id: int | None = None,
-        stop_after: int | None = None,
         page_size: int = 100,
         max_pages: int = 10,
-    ) -> int:
-        """Count non-recalled, non-sticker messages in ``group_id`` after target."""
-        if self._message_store is None or target_db_id <= 0:
-            return 0
+    ) -> tuple[bool, int, str | None]:
+        """Evaluate non-tail auto-quote rules strictly after ``target_db_id``.
+
+        Triggers auto-quote when any of the following holds for non-recalled,
+        non-pure-sticker messages strictly after ``target_db_id``:
+        1. Another sender (including external bots or assistant) sent >= 1 message.
+        2. Same sender sent >= 1 non-sticker rich-media message.
+        3. Same sender sent >= 3 plain-text messages.
+        4. Total effective intervening messages > ``quote_threshold`` (fallback).
+        """
+        if self._message_store is None or target_db_id <= 0 or quote_threshold <= 0:
+            return False, 0, None
+        target_uid = str(target_user_id or "").strip()
         cursor = target_db_id
-        count = 0
+        total_effective = 0
+        other_sender_count = 0
+        same_sender_rich_media_count = 0
+        same_sender_text_count = 0
         limit = max(1, int(page_size))
         for _ in range(max(1, int(max_pages))):
             rows = await self._message_store.get_group_messages(
@@ -6735,15 +6902,119 @@ class SpectraBot:
                 break
             for r in rows:
                 if (
-                    exclude_db_id is None or r.id != exclude_db_id
-                ) and not is_pure_sticker_content(r.content, r.media):
-                    count += 1
-                    if stop_after is not None and count >= stop_after:
-                        return count
+                    exclude_db_id is not None and r.id == exclude_db_id
+                ) or is_pure_sticker_content(r.content, r.media):
+                    continue
+                total_effective += 1
+                is_same_sender = (
+                    r.role == "user"
+                    and bool(target_uid)
+                    and str(r.user_id or "").strip() == target_uid
+                )
+                if not is_same_sender:
+                    other_sender_count += 1
+                elif _is_rich_media_record(r.content, r.media):
+                    same_sender_rich_media_count += 1
+                else:
+                    same_sender_text_count += 1
             if len(rows) < limit:
                 break
             cursor = rows[-1].id
-        return count
+
+        if other_sender_count >= 1:
+            return True, total_effective, "other_sender_intervened"
+        if same_sender_rich_media_count >= 1:
+            return True, total_effective, "same_sender_rich_media"
+        if same_sender_text_count >= 3:
+            return True, total_effective, "same_sender_text_burst"
+        if total_effective > quote_threshold:
+            return True, total_effective, "intervening_threshold"
+        return False, total_effective, None
+
+    async def _has_external_bot_replied_after_target(
+        self,
+        group_id: str,
+        *,
+        batch: Sequence[InboundMessage],
+        target_msg: InboundMessage,
+        up_to_id: int,
+        bot_flags: Mapping[str, bool],
+        is_dry_run: bool,
+    ) -> bool:
+        """Return ``True`` if a confirmed external bot already replied after target."""
+        if self._message_store is None or target_msg.db_id <= 0:
+            return False
+        if up_to_id <= target_msg.db_id:
+            return False
+
+        self_id = str(target_msg.self_id or "").strip()
+        target_pid = str(target_msg.message_id or "").strip()
+        target_ts = int(target_msg.timestamp)
+        if not target_pid or target_ts <= 0:
+            trec = await self._message_store.get_message(target_msg.db_id)
+            if trec is not None:
+                if not target_pid:
+                    target_pid = str(trec.platform_message_id or "").strip()
+                if target_ts <= 0:
+                    target_ts = int(trec.created_at)
+
+        db_rows = await self._message_store.get_group_messages(
+            group_id,
+            limit=50,
+            after_id=target_msg.db_id,
+            before_id=up_to_id + 1,
+            include_dry_run=is_dry_run,
+            include_recalled=False,
+        )
+        # Merge DB rows and batch messages strictly in (target_db_id, up_to_id].
+        # Tuple fields: (role, user_id, reply_to_message_id, created_at)
+        candidates: dict[int, tuple[str, str, str, int]] = {}
+        for r in db_rows:
+            if target_msg.db_id < r.id <= up_to_id:
+                candidates[r.id] = (
+                    r.role,
+                    str(r.user_id or "").strip(),
+                    str(r.reply_to_message_id or "").strip(),
+                    int(r.created_at),
+                )
+        for m in batch:
+            if target_msg.db_id < m.db_id <= up_to_id and m.db_id not in candidates:
+                candidates[m.db_id] = (
+                    "user",
+                    str(m.user_id or "").strip(),
+                    str(m.reply_to_message_id or "").strip(),
+                    int(m.timestamp),
+                )
+        if not candidates:
+            return False
+
+        resolved_flags = dict(bot_flags)
+        missing_uids = [
+            uid
+            for role, uid, _, _ in candidates.values()
+            if role == "user" and uid and uid != self_id and uid not in resolved_flags
+        ]
+        if missing_uids and self._memory_store is not None:
+            resolved_flags.update(
+                await self._memory_store.get_user_bot_flags(missing_uids)
+            )
+
+        for idx, (_, (role, uid, reply_to_pid, cand_ts)) in enumerate(
+            sorted(candidates.items(), key=lambda kv: kv[0])
+        ):
+            if role != "user" or not uid or uid == self_id:
+                continue
+            if not resolved_flags.get(uid, False):
+                continue
+            if target_pid and reply_to_pid and reply_to_pid == target_pid:
+                return True
+            if (
+                (not reply_to_pid or not target_pid)
+                and idx <= 2
+                and 0 <= (cand_ts - target_ts) <= 60
+            ):
+                return True
+        return False
 
     async def _process_director_batch_body(
         self,
@@ -7129,7 +7400,9 @@ class SpectraBot:
                 else {}
             )
             bypass_active_other_bots: list[str] = []
+            bypass_active_other_bot_pairs: list[tuple[str, str]] = []
             bypass_seen_bot_names: set[str] = set()
+            bypass_seen_bot_uids: set[str] = set()
             for m in batch:
                 uid = str(m.user_id or "").strip()
                 if uid and uid != batch_self_id and bypass_bot_flags.get(uid, False):
@@ -7137,6 +7410,9 @@ class SpectraBot:
                     if bname not in bypass_seen_bot_names:
                         bypass_seen_bot_names.add(bname)
                         bypass_active_other_bots.append(bname)
+                    if uid not in bypass_seen_bot_uids:
+                        bypass_seen_bot_uids.add(uid)
+                        bypass_active_other_bot_pairs.append((uid, bname))
             for ref_role, ref_uid, ref_name in bypass_replied_authors.values():
                 if ref_role == "user":
                     uid = str(ref_uid or "").strip()
@@ -7149,6 +7425,9 @@ class SpectraBot:
                         if bname not in bypass_seen_bot_names:
                             bypass_seen_bot_names.add(bname)
                             bypass_active_other_bots.append(bname)
+                        if uid not in bypass_seen_bot_uids:
+                            bypass_seen_bot_uids.add(uid)
+                            bypass_active_other_bot_pairs.append((uid, bname))
 
             target_msg = target
             if bypass_bot_flags.get(str(target_msg.user_id or "").strip(), False):
@@ -7217,6 +7496,7 @@ class SpectraBot:
                 )
             if guardrail_block is None:
                 self._gate.record_group_engagement(group_id)
+                self._gate.clear_group_drop_backoff(group_id, dry_run=is_dry_run)
 
             dir_res = DirectorResult(
                 message_updates=[],
@@ -7293,6 +7573,7 @@ class SpectraBot:
                     "focus_query_vec": target_query_emb,
                     "mentioned_other_names": [],
                     "active_other_bots": list(bypass_active_other_bots),
+                    "active_other_bot_pairs": list(bypass_active_other_bot_pairs),
                     "target_is_bot": target_is_bot,
                 },
             )
@@ -7433,7 +7714,9 @@ class SpectraBot:
             else {}
         )
         active_other_bots: list[str] = []
+        active_other_bot_pairs: list[tuple[str, str]] = []
         seen_bot_names: set[str] = set()
+        seen_bot_uids: set[str] = set()
         for r in history_rows:
             if r.role == "user":
                 uid = str(r.user_id or "").strip()
@@ -7442,6 +7725,9 @@ class SpectraBot:
                     if bname not in seen_bot_names:
                         seen_bot_names.add(bname)
                         active_other_bots.append(bname)
+                    if uid not in seen_bot_uids:
+                        seen_bot_uids.add(uid)
+                        active_other_bot_pairs.append((uid, bname))
         for m in batch:
             uid = str(m.user_id or "").strip()
             if uid and uid != batch_self_id and bot_flags.get(uid, False):
@@ -7449,6 +7735,9 @@ class SpectraBot:
                 if bname not in seen_bot_names:
                     seen_bot_names.add(bname)
                     active_other_bots.append(bname)
+                if uid not in seen_bot_uids:
+                    seen_bot_uids.add(uid)
+                    active_other_bot_pairs.append((uid, bname))
 
         msg_at_other_followups = _compute_at_other_followups(
             history_rows,
@@ -7762,30 +8051,79 @@ class SpectraBot:
                 if is_dry_run or self._gate_shadow_backoff_only:
                     would_backoff = self._gate.would_unanswered_backoff(group_id)
             if target_is_bot:
-                (
-                    last_ext_bot_reply_at,
-                    last_reply_target_is_bot,
-                ) = await self._session_store.get_ext_bot_reply_state(
-                    group_id, is_dry_run=is_dry_run
-                )
-                anti_loop_win = float(
-                    self._config.gate.external_bot_anti_loop_window_sec
-                )
-                ext_bot_cd = float(self._config.gate.external_bot_reply_cooldown_sec)
-                if (
-                    anti_loop_win > 0
-                    and last_reply_target_is_bot
-                    and last_ext_bot_reply_at > 0
-                    and (batch_ts - last_ext_bot_reply_at) <= anti_loop_win
+                if reply_kind == "initiation":
+                    guardrail_block = "filtered_external_bot_target"
+                else:
+                    (
+                        last_ext_bot_reply_at,
+                        last_reply_target_is_bot,
+                    ) = await self._session_store.get_ext_bot_reply_state(
+                        group_id, is_dry_run=is_dry_run
+                    )
+                    anti_loop_win = float(
+                        self._config.gate.external_bot_anti_loop_window_sec
+                    )
+                    ext_bot_cd = float(
+                        self._config.gate.external_bot_reply_cooldown_sec
+                    )
+                    if (
+                        anti_loop_win > 0
+                        and last_reply_target_is_bot
+                        and last_ext_bot_reply_at > 0
+                        and (batch_ts - last_ext_bot_reply_at) <= anti_loop_win
+                    ):
+                        guardrail_block = "filtered_bot_loop"
+                    elif (
+                        not batch_mentioned
+                        and ext_bot_cd > 0
+                        and last_ext_bot_reply_at > 0
+                        and (batch_ts - last_ext_bot_reply_at) < ext_bot_cd
+                    ):
+                        guardrail_block = "filtered_external_bot_cooldown"
+            if guardrail_block is None and reply_kind == "initiation":
+                up_to_id = max(m.db_id for m in batch)
+                if await self._has_external_bot_replied_after_target(
+                    group_id,
+                    batch=batch,
+                    target_msg=target_msg,
+                    up_to_id=up_to_id,
+                    bot_flags=bot_flags,
+                    is_dry_run=is_dry_run,
                 ):
-                    guardrail_block = "filtered_bot_loop"
-                elif (
-                    not batch_mentioned
-                    and ext_bot_cd > 0
-                    and last_ext_bot_reply_at > 0
-                    and (batch_ts - last_ext_bot_reply_at) < ext_bot_cd
+                    guardrail_block = "filtered_external_bot_replied"
+            if guardrail_block is None and reply_kind == "initiation":
+                target_rec = await self._message_store.get_message(target_msg.db_id)
+                target_media = (
+                    target_rec.media
+                    if target_rec is not None and target_rec.media
+                    else getattr(target_msg, "media", ())
+                )
+                target_shas = _extract_media_sha256s(target_media)
+                target_text_for_check = (
+                    target_rec.content
+                    if target_rec is not None and target_rec.content
+                    else target_msg.content
+                )
+                target_has_new_text = _has_meaningful_text_besides_media(
+                    target_text_for_check
+                )
+                if self._gate.is_dropped_target(
+                    group_id,
+                    target_db_id=target_msg.db_id,
+                    media_sha256s=target_shas,
+                    has_new_text=target_has_new_text,
+                    dry_run=is_dry_run,
+                    now=now_clock,
                 ):
-                    guardrail_block = "filtered_external_bot_cooldown"
+                    guardrail_block = "filtered_dropped_target"
+            if guardrail_block is None and reply_kind == "initiation":
+                if self._gate.is_drop_backoff_active(
+                    group_id,
+                    target_user_id=target_msg.user_id,
+                    dry_run=is_dry_run,
+                    now=now_clock,
+                ):
+                    guardrail_block = "filtered_drop_backoff"
             if guardrail_block is None:
                 guardrail_block = self._gate.check_director_guardrails(
                     group_id,
@@ -7801,6 +8139,8 @@ class SpectraBot:
                 batch_mentioned or reply_kind == "continuation"
             ):
                 self._gate.record_group_engagement(group_id)
+                if batch_mentioned:
+                    self._gate.clear_group_drop_backoff(group_id, dry_run=is_dry_run)
             if guardrail_block == "filtered_unanswered_backoff":
                 would_backoff = True
         elif (
@@ -8002,6 +8342,7 @@ class SpectraBot:
                 "focus_query_vec": target_query_emb,
                 "mentioned_other_names": list(target_mentioned_others),
                 "active_other_bots": list(active_other_bots),
+                "active_other_bot_pairs": list(active_other_bot_pairs),
                 "target_is_bot": target_is_bot,
             },
         )
