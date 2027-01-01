@@ -97,6 +97,7 @@ class TokenUsage:
     output_tokens: int = 0
     reasoning_tokens: int = 0
     total_tokens: int = 0
+    cache_creation_tokens: int = 0
 
 
 def parse_token_usage(usage_obj: Any) -> TokenUsage:
@@ -118,6 +119,10 @@ def parse_token_usage(usage_obj: Any) -> TokenUsage:
         _get(usage_obj, "cached_tokens"),
         _get(usage_obj, "cache_read_input_tokens"),
     )
+    cache_creation = _first_pos_int(
+        _get(usage_obj, "cache_creation_input_tokens"),
+        _get(usage_obj, "cache_creation_tokens"),
+    )
     ctd = _get(usage_obj, "completion_tokens_details")
     otd = _get(usage_obj, "output_tokens_details")
     reasoning = _first_pos_int(
@@ -132,6 +137,7 @@ def parse_token_usage(usage_obj: Any) -> TokenUsage:
         out_tok,
         reasoning,
         total if total is not None else in_tok + out_tok,
+        cache_creation,
     )
 
 
@@ -906,6 +912,7 @@ class ModelHttpTransport:
                     usage.output_tokens,
                     usage.reasoning_tokens,
                     ms,
+                    cache_creation_tokens=usage.cache_creation_tokens,
                 )
                 await emit_usage(usage_callback, rec)
             req_s = sanitize_payload_for_trace(sent_payload, secrets=eff_secrets)

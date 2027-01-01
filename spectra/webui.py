@@ -4076,6 +4076,7 @@ def create_webui_app(
             "base_url": llm_cfg.base_url,
             "api_format": llm_cfg.api_format,
             "prompt_cache": llm_cfg.prompt_cache,
+            "prompt_cache_ttl": llm_cfg.prompt_cache_ttl,
             "has_api_key": bool(llm_cfg.api_key.strip()),
             "model": llm_cfg.model,
             "fallback_model": llm_cfg.fallback_model,
@@ -4101,6 +4102,7 @@ def create_webui_app(
         has_own_url = bool(preset.base_url.strip())
         has_own_model = bool(preset.model.strip())
         has_own_format = bool(preset.api_format)
+        has_own_cache_ttl = bool(preset.prompt_cache_ttl)
         return {
             "id": preset_id,
             "name": preset.name,
@@ -4110,6 +4112,9 @@ def create_webui_app(
             "api_format": preset.api_format,
             "effective_api_format": resolved.api_format,
             "inherits_api_format": not has_own_format,
+            "prompt_cache_ttl": preset.prompt_cache_ttl,
+            "effective_prompt_cache_ttl": resolved.prompt_cache_ttl,
+            "inherits_prompt_cache_ttl": not has_own_cache_ttl,
             "api_key": SECRET_MASK if has_own_key else "",
             "has_api_key": has_own_key,
             "inherits_api_key": not has_own_key,
@@ -4159,6 +4164,7 @@ def create_webui_app(
             "name": str(payload.get("name") or ""),
             "base_url": str(payload.get("base_url") or ""),
             "api_format": str(payload.get("api_format") or "").strip(),
+            "prompt_cache_ttl": str(payload.get("prompt_cache_ttl") or "").strip(),
             "api_key": resolved_key,
             "model": str(payload.get("model") or ""),
             "fallback_model": str(payload.get("fallback_model") or ""),
@@ -5347,6 +5353,7 @@ def create_webui_app(
             cfg.base_url.strip().rstrip("/"),
             cfg.api_format,
             bool(cfg.prompt_cache),
+            cfg.prompt_cache_ttl,
             cfg.model.strip(),
             cfg.fallback_model.strip(),
             float(cfg.timeout_sec),

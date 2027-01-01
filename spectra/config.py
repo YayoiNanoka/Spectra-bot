@@ -1488,6 +1488,14 @@ class ModelPresetConfig(BaseModel):
             "anthropic（原生 /v1/messages）；留空表示继承全局 llm.api_format。"
         ),
     )
+    prompt_cache_ttl: Literal["", "5m", "1h"] = Field(
+        default="",
+        title="Prompt Cache 缓存时长（留空继承全局）",
+        description=(
+            "该预设使用 Anthropic 原生协议时的 Prompt Cache TTL："
+            "5m（5 分钟）或 1h（1 小时）；留空表示继承全局 llm.prompt_cache_ttl。"
+        ),
+    )
     api_key: str = Field(
         default="",
         title="API 密钥（留空继承全局）",
@@ -1548,6 +1556,7 @@ class ModelPresetConfig(BaseModel):
         "name",
         "base_url",
         "api_format",
+        "prompt_cache_ttl",
         "model",
         "fallback_model",
         "default_effort",
@@ -1591,6 +1600,15 @@ class LLMConfig(BaseModel):
         description=(
             "使用 Anthropic 原生协议时，是否在系统提示词与稳定历史消息上自动注入"
             "双断点 ephemeral cache_control 以降低输入成本。"
+        ),
+    )
+    prompt_cache_ttl: Literal["5m", "1h"] = Field(
+        default="5m",
+        title="Prompt Cache 缓存时长（TTL）",
+        description=(
+            "使用 Anthropic 原生协议且启用 prompt_cache 时的缓存保留时长："
+            "5m（默认 5 分钟）或 1h（1 小时扩展缓存，"
+            "适合长间隔多轮对话降低重复写缓存成本）。"
         ),
     )
     api_key: str = Field(
@@ -1753,6 +1771,11 @@ class LLMConfig(BaseModel):
         resolved_api_format: Literal["openai", "anthropic"] = (
             preset.api_format if preset.api_format else self.api_format
         )
+        resolved_prompt_cache_ttl: Literal["5m", "1h"] = (
+            preset.prompt_cache_ttl
+            if preset.prompt_cache_ttl
+            else self.prompt_cache_ttl
+        )
         # Guardrail: never inherit global extra_body when switching wire protocol
         # (e.g. OpenAI-specific fields would trigger HTTP 400 on Anthropic).
         resolved_extra_body = (
@@ -1764,6 +1787,7 @@ class LLMConfig(BaseModel):
             update={
                 "base_url": preset.base_url.strip() or self.base_url,
                 "api_format": resolved_api_format,
+                "prompt_cache_ttl": resolved_prompt_cache_ttl,
                 "api_key": preset.api_key if preset.api_key.strip() else self.api_key,
                 "model": preset.model.strip() or self.model,
                 "fallback_model": preset.fallback_model.strip(),
@@ -5111,6 +5135,7 @@ HOT_RELOAD_LLM_FIELDS: frozenset[str] = frozenset(
     {
         "api_format",
         "prompt_cache",
+        "prompt_cache_ttl",
         "presets",
         "default_preset_id",
         "session_preset_overrides",

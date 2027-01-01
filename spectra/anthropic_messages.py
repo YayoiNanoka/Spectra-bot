@@ -389,6 +389,8 @@ def _find_last_cacheable_block(blocks: list[dict[str, Any]]) -> dict[str, Any] |
 def _apply_prompt_cache_breakpoints(
     system_blocks: list[dict[str, Any]],
     anthropic_messages: list[dict[str, Any]],
+    *,
+    prompt_cache_ttl: str = "5m",
 ) -> None:
     """Place at most 2 exact ``ephemeral`` cache breakpoints.
 
@@ -401,7 +403,10 @@ def _apply_prompt_cache_breakpoints(
          message immediately preceding the final dynamic ``user`` message
          (never on the final dynamic ``user`` text message itself).
     """
-    cache_tag = {"type": "ephemeral"}
+    ttl = (prompt_cache_ttl or "").strip().lower()
+    cache_tag: dict[str, Any] = (
+        {"type": "ephemeral", "ttl": "1h"} if ttl == "1h" else {"type": "ephemeral"}
+    )
 
     if system_blocks:
         system_blocks[-1]["cache_control"] = dict(cache_tag)
@@ -444,6 +449,7 @@ def build_anthropic_request(
     reasoning_effort: str = "",
     extra_body: Mapping[str, Any] | None = None,
     prompt_cache: bool = True,
+    prompt_cache_ttl: str = "5m",
     disable_thinking: bool = False,
 ) -> dict[str, Any]:
     """Build a strict Anthropic ``/v1/messages`` JSON request payload."""
@@ -532,7 +538,9 @@ def build_anthropic_request(
             merged.append({"role": "user", "content": [{"type": "text", "text": "."}]})
 
     if prompt_cache:
-        _apply_prompt_cache_breakpoints(system_blocks, merged)
+        _apply_prompt_cache_breakpoints(
+            system_blocks, merged, prompt_cache_ttl=prompt_cache_ttl
+        )
 
     reply_max_tokens = (
         int(max_tokens)
@@ -631,6 +639,7 @@ def parse_anthropic_usage(data: Mapping[str, Any]) -> TransportTokenUsage:
         output_tokens=out_tok,
         reasoning_tokens=reasoning_tok,
         total_tokens=total_input + out_tok,
+        cache_creation_tokens=cache_creation,
     )
 
 

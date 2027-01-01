@@ -33,6 +33,7 @@ CREATE TABLE IF NOT EXISTS model_calls (
     model TEXT NOT NULL DEFAULT '', status TEXT NOT NULL, http_status INTEGER,
     started_at REAL NOT NULL, latency_ms REAL NOT NULL DEFAULT 0.0,
     input_tokens INTEGER NOT NULL DEFAULT 0, cached_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
     output_tokens INTEGER NOT NULL DEFAULT 0,
     reasoning_tokens INTEGER NOT NULL DEFAULT 0,
     error_code TEXT NOT NULL DEFAULT '', payload_gz BLOB NOT NULL
@@ -45,18 +46,24 @@ CREATE INDEX IF NOT EXISTS idx_model_calls_started_at
 CREATE INDEX IF NOT EXISTS idx_model_calls_status_time
     ON model_calls (status, started_at DESC);
 """
-_META_COLS = (
+_META_COLS_LEGACY = (
     "id, trace_id, session_key, scene, role_label, protocol, provider_host, "
     "endpoint_path, model, status, http_status, started_at, latency_ms, "
     "input_tokens, cached_tokens, output_tokens, reasoning_tokens, error_code"
 )
+_META_COLS = (
+    "id, trace_id, session_key, scene, role_label, protocol, provider_host, "
+    "endpoint_path, model, status, http_status, started_at, latency_ms, "
+    "input_tokens, cached_tokens, cache_creation_tokens, output_tokens, "
+    "reasoning_tokens, error_code"
+)
 _INSERT_SQL = (
     f"INSERT INTO model_calls ({_META_COLS}, payload_gz) "
-    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
 )
 _INSERT_AUTO_SQL = (
     f"INSERT INTO model_calls ({_META_COLS[4:]}, payload_gz) "
-    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
 )
 _DEFAULT_QUEUE_MAXSIZE = 2048
 _DEFAULT_BUSY_TIMEOUT_MS = 2000
@@ -165,6 +172,9 @@ def _summarize_trace_run(
         ),
         "total_input_tokens": sum(int(c.get("input_tokens") or 0) for c in ordered),
         "total_cached_tokens": sum(int(c.get("cached_tokens") or 0) for c in ordered),
+        "total_cache_creation_tokens": sum(
+            int(c.get("cache_creation_tokens") or 0) for c in ordered
+        ),
         "total_output_tokens": sum(int(c.get("output_tokens") or 0) for c in ordered),
         "total_reasoning_tokens": sum(
             int(c.get("reasoning_tokens") or 0) for c in ordered
@@ -208,6 +218,7 @@ def _row_to_meta(r: sqlite3.Row) -> dict[str, Any]:
     d = dict(r)
     d.pop("payload_gz", None)
     d["latency_ms"] = round(float(d.get("latency_ms") or 0.0), 3)
+    d["cache_creation_tokens"] = int(d.get("cache_creation_tokens") or 0)
     return d
 
 
@@ -287,6 +298,7 @@ class ModelCallStore:
         self._closed = False
         self._mem_conn: sqlite3.Connection | None = None
         self._initialized = False
+        self._has_cache_creation_col: bool | None = None
         self._queue: queue.Queue[Any] = queue.Queue(maxsize=self._queue_maxsize)
         self._writer_thread: threading.Thread | None = None
         if self._read_only:
@@ -294,7 +306,7 @@ class ModelCallStore:
             return
         try:
             with self._lock, self._connection() as conn:
-                conn.executescript(_SCHEMA_SQL)
+                self._ensure_schema(conn)
                 conn.commit()
                 self._seed_next_id(conn)
                 self._initialized = True
@@ -321,6 +333,30 @@ class ModelCallStore:
     def sqlite_uri(self) -> str | None:
         """Return the read-only SQLite URI when opened in read-only mode."""
         return self._sqlite_uri
+
+    def _ensure_schema(self, conn: sqlite3.Connection) -> None:
+        """Create ``model_calls`` and idempotently migrate missing columns."""
+        conn.executescript(_SCHEMA_SQL)
+        cols = {
+            str(r[1]) for r in conn.execute("PRAGMA table_info(model_calls)").fetchall()
+        }
+        if "cache_creation_tokens" not in cols:
+            conn.execute(
+                "ALTER TABLE model_calls "
+                "ADD COLUMN cache_creation_tokens INTEGER NOT NULL DEFAULT 0"
+            )
+        self._has_cache_creation_col = True
+
+    def _meta_cols_for(self, conn: sqlite3.Connection) -> str:
+        """Return SELECT column list compatible with old read-only DB schemas."""
+        if self._has_cache_creation_col is None:
+            rows = conn.execute("PRAGMA table_info(model_calls)").fetchall()
+            if not rows:
+                return _META_COLS_LEGACY
+            self._has_cache_creation_col = any(
+                str(r[1]) == "cache_creation_tokens" for r in rows
+            )
+        return _META_COLS if self._has_cache_creation_col else _META_COLS_LEGACY
 
     def _seed_next_id(self, conn: sqlite3.Connection) -> None:
         row = conn.execute("SELECT COALESCE(MAX(id), 0) FROM model_calls").fetchone()
@@ -548,6 +584,7 @@ class ModelCallStore:
             float(event.latency_ms),
             int(u.input_tokens),
             int(u.cached_tokens),
+            int(u.cache_creation_tokens),
             int(u.output_tokens),
             int(u.reasoning_tokens),
             str(event.error_code or ""),
@@ -555,7 +592,7 @@ class ModelCallStore:
         )
         with self._lock, self._connection() as conn:
             if not self._initialized:
-                conn.executescript(_SCHEMA_SQL)
+                self._ensure_schema(conn)
                 self._initialized = True
             try:
                 conn.execute(_INSERT_SQL, (row_id, *base_params))
@@ -623,7 +660,7 @@ class ModelCallStore:
         try:
             with self._lock, self._connection() as conn:
                 if not self._initialized:
-                    conn.executescript(_SCHEMA_SQL)
+                    self._ensure_schema(conn)
                     self._initialized = True
                 for i in range(0, len(ids), 500):
                     chunk = ids[i : i + 500]
@@ -727,10 +764,11 @@ class ModelCallStore:
         tid = (trace_id or "").strip()
         if not tid:
             return []
-        cols = f"{_META_COLS}, payload_gz" if include_payload else _META_COLS
         self.flush()
         try:
             with self._lock, self._connection() as conn:
+                meta_cols = self._meta_cols_for(conn)
+                cols = f"{meta_cols}, payload_gz" if include_payload else meta_cols
                 rows = conn.execute(
                     f"SELECT {cols} FROM model_calls "
                     "WHERE trace_id = ? ORDER BY id ASC",
@@ -757,11 +795,12 @@ class ModelCallStore:
         self.flush()
         try:
             with self._lock, self._connection() as conn:
+                meta_cols = self._meta_cols_for(conn)
                 for i in range(0, len(tids), 500):
                     chunk = tids[i : i + 500]
                     ph = ",".join("?" for _ in chunk)
                     rows = conn.execute(
-                        f"SELECT {_META_COLS} FROM model_calls "
+                        f"SELECT {meta_cols} FROM model_calls "
                         f"WHERE trace_id IN ({ph}) ORDER BY id ASC",
                         chunk,
                     ).fetchall()
@@ -810,8 +849,9 @@ class ModelCallStore:
         self.flush()
         try:
             with self._lock, self._connection() as conn:
+                meta_cols = self._meta_cols_for(conn)
                 rows = conn.execute(
-                    f"SELECT {_META_COLS} FROM model_calls {where} "
+                    f"SELECT {meta_cols} FROM model_calls {where} "
                     "ORDER BY id DESC LIMIT ?",
                     params,
                 ).fetchall()
@@ -832,13 +872,14 @@ class ModelCallStore:
         self.flush()
         try:
             with self._lock, self._connection() as conn:
+                meta_cols = self._meta_cols_for(conn)
                 modern_rows = conn.execute(
-                    f"SELECT {_META_COLS} FROM model_calls "
+                    f"SELECT {meta_cols} FROM model_calls "
                     "WHERE trace_id LIKE ? ORDER BY id ASC",
                     (f"diary:{target}:%",),
                 ).fetchall()
                 legacy_anchors = conn.execute(
-                    f"SELECT {_META_COLS} FROM model_calls "
+                    f"SELECT {meta_cols} FROM model_calls "
                     "WHERE (trace_id IS NULL OR trace_id = '') "
                     "AND session_key IN (?, ?) ORDER BY id ASC",
                     (f"diary:{target}", f"signature:{target}"),
@@ -854,7 +895,7 @@ class ModelCallStore:
                         + _LEGACY_DIARY_WINDOW_SEC
                     )
                     legacy_sessions = conn.execute(
-                        f"SELECT {_META_COLS} FROM model_calls "
+                        f"SELECT {meta_cols} FROM model_calls "
                         "WHERE (trace_id IS NULL OR trace_id = '') "
                         "AND scene = 'diary_session' "
                         "AND started_at >= ? AND started_at <= ? "
@@ -910,8 +951,9 @@ class ModelCallStore:
         self.flush()
         try:
             with self._lock, self._connection() as conn:
+                meta_cols = self._meta_cols_for(conn)
                 rows = conn.execute(
-                    f"SELECT {_META_COLS} FROM model_calls "
+                    f"SELECT {meta_cols} FROM model_calls "
                     f"WHERE session_key = ? AND scene IN ({_PROFILE_TRACE_SCENES_PH}) "
                     "ORDER BY id DESC LIMIT ?",
                     (sk, *_PROFILE_TRACE_SCENES, cap),
@@ -950,8 +992,9 @@ class ModelCallStore:
         self.flush()
         try:
             with self._lock, self._connection() as conn:
+                meta_cols = self._meta_cols_for(conn)
                 row = conn.execute(
-                    f"SELECT {_META_COLS}, payload_gz FROM model_calls WHERE id = ?",
+                    f"SELECT {meta_cols}, payload_gz FROM model_calls WHERE id = ?",
                     (int(call_id),),
                 ).fetchone()
             return (

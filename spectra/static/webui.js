@@ -131,6 +131,8 @@ const ENUM_LABELS = {
   openai: "OpenAI 兼容 (/v1/chat/completions)",
   anthropic: "Anthropic 原生 (/v1/messages)",
   anthropic_messages: "Anthropic Messages (/v1/messages)",
+  "5m": "5 分钟 (5m)",
+  "1h": "1 小时 (1h)",
   random: "随机区间 (random)",
   log: "对数延迟 (log)",
   regex: "正则表达式 (regex)",
@@ -11141,8 +11143,19 @@ function renderUsagePersonaTable(data) {
     tdCache.className = "usage-num-col mono";
     tdCache.textContent = formatCacheHitRate(row.cache_hit_rate);
     applyCacheHitTierClass(tdCache, row.cache_hit_rate);
+    const cacheTitleParts = [];
     if (Number(row.cached_tokens || 0) > 0) {
-      tdCache.title = `缓存命中 ${formatFullNumber(row.cached_tokens)} Tokens`;
+      cacheTitleParts.push(`缓存命中 ${formatFullNumber(row.cached_tokens)} Tokens`);
+    }
+    if (Number(row.cache_creation_tokens || 0) > 0) {
+      cacheTitleParts.push(`缓存写入 ${formatFullNumber(row.cache_creation_tokens)} Tokens`);
+      const note = document.createElement("span");
+      note.className = "usage-sub-note";
+      note.textContent = `写缓 ${formatCompactNumber(row.cache_creation_tokens)}`;
+      tdCache.appendChild(note);
+    }
+    if (cacheTitleParts.length > 0) {
+      tdCache.title = cacheTitleParts.join(" · ");
     }
 
     const tdOut = document.createElement("td");
@@ -11273,8 +11286,19 @@ function renderUsageAgentTable(data, shareByTokens, shareDenom) {
     tdCache.className = "usage-num-col mono";
     tdCache.textContent = formatCacheHitRate(row.cache_hit_rate);
     applyCacheHitTierClass(tdCache, row.cache_hit_rate);
+    const cacheTitleParts = [];
     if (Number(row.cached_tokens || 0) > 0) {
-      tdCache.title = `缓存命中 ${formatFullNumber(row.cached_tokens)} Tokens`;
+      cacheTitleParts.push(`缓存命中 ${formatFullNumber(row.cached_tokens)} Tokens`);
+    }
+    if (Number(row.cache_creation_tokens || 0) > 0) {
+      cacheTitleParts.push(`缓存写入 ${formatFullNumber(row.cache_creation_tokens)} Tokens`);
+      const note = document.createElement("span");
+      note.className = "usage-sub-note";
+      note.textContent = `写缓 ${formatCompactNumber(row.cache_creation_tokens)}`;
+      tdCache.appendChild(note);
+    }
+    if (cacheTitleParts.length > 0) {
+      tdCache.title = cacheTitleParts.join(" · ");
     }
 
     const tdOut = document.createElement("td");
@@ -11405,6 +11429,7 @@ function renderUsage() {
   const localHits = Number(totals.local_cache_hits || 0);
   const inputTokens = Number(totals.input_tokens || 0);
   const cachedTokens = Number(totals.cached_tokens || 0);
+  const cacheCreationTokens = Number(totals.cache_creation_tokens || 0);
   const uncachedTokens = Number(
     totals.uncached_input_tokens ?? Math.max(0, inputTokens - cachedTokens)
   );
@@ -11498,10 +11523,16 @@ function renderUsage() {
               : cacheTier === "low"
                 ? "usage-cache-tier-low"
                 : "",
-        valueTitle: `已命中缓存 ${formatFullNumber(cachedTokens)} / 输入 ${formatFullNumber(
+        valueTitle: `已命中缓存 ${formatFullNumber(cachedTokens)} / 缓存写入 ${formatFullNumber(
+          cacheCreationTokens
+        )} / 输入 ${formatFullNumber(
           inputTokens
         )} Tokens · 预计省流 ${savingsPctText}`,
-        sub: `预计省流 ${savingsPctText} · 范围：${scopeHint}`,
+        sub: `${
+          cacheCreationTokens > 0
+            ? `缓存写入 ${formatCompactNumber(cacheCreationTokens)} · `
+            : ""
+        }预计省流 ${savingsPctText} · 范围：${scopeHint}`,
       },
       {
         title: "总输出 Token",
@@ -11618,8 +11649,19 @@ function renderUsage() {
         tdCache.className = "usage-num-col mono";
         tdCache.textContent = formatCacheHitRate(row.cache_hit_rate);
         applyCacheHitTierClass(tdCache, row.cache_hit_rate);
+        const cacheTitleParts = [];
         if (Number(row.cached_tokens || 0) > 0) {
-          tdCache.title = `缓存命中 ${formatFullNumber(row.cached_tokens)} Tokens`;
+          cacheTitleParts.push(`缓存命中 ${formatFullNumber(row.cached_tokens)} Tokens`);
+        }
+        if (Number(row.cache_creation_tokens || 0) > 0) {
+          cacheTitleParts.push(`缓存写入 ${formatFullNumber(row.cache_creation_tokens)} Tokens`);
+          const note = document.createElement("span");
+          note.className = "usage-sub-note";
+          note.textContent = `写缓 ${formatCompactNumber(row.cache_creation_tokens)}`;
+          tdCache.appendChild(note);
+        }
+        if (cacheTitleParts.length > 0) {
+          tdCache.title = cacheTitleParts.join(" · ");
         }
 
         const tdOut = document.createElement("td");
@@ -16852,10 +16894,15 @@ function formatModelCallStatus(call) {
 function formatModelCallTokensSummary(call) {
   const inp = Number(call?.input_tokens) || 0;
   const cached = Number(call?.cached_tokens) || 0;
+  const cacheCreation = Number(call?.cache_creation_tokens) || 0;
   const out = Number(call?.output_tokens) || 0;
   const reas = Number(call?.reasoning_tokens) || 0;
   const hitPct = inp > 0 ? `${Math.round((cached / inp) * 100)}%` : "0%";
-  const base = `入 ${formatCompactNumber(inp)} (${hitPct}) · 出 ${formatCompactNumber(out)}`;
+  let base = `入 ${formatCompactNumber(inp)} (${hitPct})`;
+  if (cacheCreation > 0) {
+    base += ` · 写缓 ${formatCompactNumber(cacheCreation)}`;
+  }
+  base += ` · 出 ${formatCompactNumber(out)}`;
   return reas > 0 ? `${base} · 思 ${formatCompactNumber(reas)}` : base;
 }
 
@@ -17029,6 +17076,7 @@ function renderModelCallInspector(call, { wide = false } = {}) {
   paramsPane.appendChild(mkMcEl("div", "mc-pane-title", "⚙️ Params & Usage"));
   const inp = Number(call.input_tokens) || 0;
   const cached = Number(call.cached_tokens) || 0;
+  const cacheCreation = Number(call.cache_creation_tokens) || 0;
   const hitPct = inp > 0 ? `${((cached / inp) * 100).toFixed(1)}%` : "0.0%";
   const rf = reqObj?.response_format;
   const rfText = rf && typeof rf === "object" ? rf.type || JSON.stringify(rf) : rf != null ? String(rf) : "—";
@@ -17049,7 +17097,7 @@ function renderModelCallInspector(call, { wide = false } = {}) {
             : "—")
         } / ${rfText}`,
       ],
-      ["输入 / 缓存命中", `${inp} / ${cached} (${hitPct})`],
+      ["输入 / 缓存命中 / 写入", `${inp} / ${cached} (${hitPct}) / ${cacheCreation}`],
       ["输出 / 思考 / 耗时", `${call.output_tokens ?? 0} / ${call.reasoning_tokens ?? 0} / ${formatLatencyShort(call.latency_ms) || "0ms"}`],
     ])
   );
@@ -17066,13 +17114,14 @@ function renderModelCallInspector(call, { wide = false } = {}) {
 
 function renderModelCallWaterfall(calls, selectedId, onSelect) {
   const frag = document.createDocumentFragment();
-  let totLat = 0, totIn = 0, totCached = 0, totOut = 0, totReas = 0, errCnt = 0;
+  let totLat = 0, totIn = 0, totCached = 0, totCacheCreation = 0, totOut = 0, totReas = 0, errCnt = 0;
   let minStart = Infinity, maxEnd = -Infinity;
   for (const c of calls) {
     const lat = Math.max(0, Number(c.latency_ms) || 0);
     totLat += lat;
     totIn += Number(c.input_tokens) || 0;
     totCached += Number(c.cached_tokens) || 0;
+    totCacheCreation += Number(c.cache_creation_tokens) || 0;
     totOut += Number(c.output_tokens) || 0;
     totReas += Number(c.reasoning_tokens) || 0;
     if (String(c.status || "ok").toLowerCase() !== "ok") errCnt += 1;
@@ -17089,7 +17138,9 @@ function renderModelCallWaterfall(calls, selectedId, onSelect) {
   summaryBar.append(
     makeChatBadge(`共 ${calls.length} 次调用`),
     makeChatBadge(`累计耗时 ${formatLatencyShort(totLat) || "0ms"}`),
-    makeChatBadge(`入 ${formatCompactNumber(totIn)} (缓存 ${hitPct}) · 出 ${formatCompactNumber(totOut)}${totReas > 0 ? ` · 思 ${formatCompactNumber(totReas)}` : ""}`)
+    makeChatBadge(
+      `入 ${formatCompactNumber(totIn)} (缓存 ${hitPct})${totCacheCreation > 0 ? ` · 写缓 ${formatCompactNumber(totCacheCreation)}` : ""} · 出 ${formatCompactNumber(totOut)}${totReas > 0 ? ` · 思 ${formatCompactNumber(totReas)}` : ""}`
+    )
   );
   if (errCnt > 0) summaryBar.appendChild(mkMcEl("span", "mc-status-badge is-error", `异常 ${errCnt}`));
   frag.appendChild(summaryBar);
@@ -22386,6 +22437,7 @@ function _getMpEls() {
     fieldFallback: document.getElementById("mp-field-fallback-model"),
     fieldBaseUrl: document.getElementById("mp-field-base-url"),
     fieldApiFormat: document.getElementById("mp-field-api-format"),
+    fieldPromptCacheTtl: document.getElementById("mp-field-prompt-cache-ttl"),
     fieldApiKey: document.getElementById("mp-field-api-key"),
     fieldDefaultEffort: document.getElementById("mp-field-default-effort"),
     fieldHighEffort: document.getElementById("mp-field-high-effort"),
@@ -22431,6 +22483,8 @@ export function formatModelPresetMetaRows(preset, { isBuiltin = false } = {}) {
     fmt === "anthropic"
       ? "Anthropic 原生 (/v1/messages)"
       : "OpenAI 兼容 (/v1/chat/completions)";
+  const formatTtlLabel = (ttl) =>
+    ttl === "1h" ? "1 小时 (1h)" : "5 分钟 (5m)";
   const rows = [];
   if (isBuiltin) {
     rows.push(["主对话模型", preset.model || "—"]);
@@ -22438,6 +22492,9 @@ export function formatModelPresetMetaRows(preset, { isBuiltin = false } = {}) {
       rows.push(["备用降级", preset.fallback_model]);
     }
     rows.push(["接口协议", formatApiLabel(preset.api_format || "openai")]);
+    if ((preset.api_format || "openai") === "anthropic" || preset.prompt_cache_ttl === "1h") {
+      rows.push(["缓存 TTL", formatTtlLabel(preset.prompt_cache_ttl || "5m")]);
+    }
     rows.push(["接口地址", preset.base_url || "—"]);
     rows.push(["API 密钥", preset.has_api_key ? "已配置（全局）" : "未配置"]);
     rows.push([
@@ -22462,6 +22519,16 @@ export function formatModelPresetMetaRows(preset, { isBuiltin = false } = {}) {
       ? `继承全局（${formatApiLabel(effFmt)}）`
       : formatApiLabel(effFmt),
   ]);
+  if (effFmt === "anthropic" || preset.prompt_cache_ttl) {
+    const effTtl =
+      preset.effective_prompt_cache_ttl || preset.prompt_cache_ttl || "5m";
+    rows.push([
+      "缓存 TTL",
+      preset.inherits_prompt_cache_ttl
+        ? `继承全局（${formatTtlLabel(effTtl)}）`
+        : formatTtlLabel(effTtl),
+    ]);
+  }
   rows.push([
     "接口地址",
     preset.inherits_base_url
@@ -22558,6 +22625,10 @@ export function openModelPresetModal(preset = null) {
     mpEls.fieldBaseUrl.value = isEdit ? String(preset.base_url || "") : "";
   if (mpEls.fieldApiFormat)
     mpEls.fieldApiFormat.value = isEdit ? String(preset.api_format || "") : "";
+  if (mpEls.fieldPromptCacheTtl)
+    mpEls.fieldPromptCacheTtl.value = isEdit
+      ? String(preset.prompt_cache_ttl || "")
+      : "";
   if (mpEls.fieldApiKey)
     mpEls.fieldApiKey.value = isEdit ? String(preset.api_key || "") : "";
   if (mpEls.fieldDefaultEffort)
@@ -23049,6 +23120,7 @@ async function handleModelPresetFormSubmit(ev) {
     fallback_model: String(mpEls.fieldFallback?.value || "").trim(),
     base_url: String(mpEls.fieldBaseUrl?.value || "").trim(),
     api_format: String(mpEls.fieldApiFormat?.value || "").trim(),
+    prompt_cache_ttl: String(mpEls.fieldPromptCacheTtl?.value || "").trim(),
     api_key: String(mpEls.fieldApiKey?.value || ""),
     default_effort: String(mpEls.fieldDefaultEffort?.value || "").trim(),
     high_effort: String(mpEls.fieldHighEffort?.value || "").trim(),

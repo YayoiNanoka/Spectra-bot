@@ -1928,15 +1928,25 @@
             </div>
           </div>
 
-          <div class="persona-form-field">
-            <label class="field-label" for="mp-field-api-key">API 密钥（留空继承全局）</label>
-            <input
-              id="mp-field-api-key"
-              class="text-input mono"
-              type="password"
-              autocomplete="new-password"
-              placeholder="留空继承全局密钥；编辑时保留 •••••••• 即保持原密钥不变"
-            />
+          <div class="mp-modal-row-2">
+            <div class="persona-form-field">
+              <label class="field-label" for="mp-field-api-key">API 密钥（留空继承全局）</label>
+              <input
+                id="mp-field-api-key"
+                class="text-input mono"
+                type="password"
+                autocomplete="new-password"
+                placeholder="留空继承全局密钥；编辑时保留 •••••••• 即保持原密钥不变"
+              />
+            </div>
+            <div class="persona-form-field">
+              <label class="field-label" for="mp-field-prompt-cache-ttl">Prompt Cache TTL（Anthropic）</label>
+              <select id="mp-field-prompt-cache-ttl" class="select-input">
+                <option value="">继承全局默认</option>
+                <option value="5m">5 分钟 (5m)</option>
+                <option value="1h">1 小时 (1h)</option>
+              </select>
+            </div>
           </div>
 
           <div class="mp-modal-row-2">

@@ -136,6 +136,7 @@ def test_hot_reload_llm_fields_no_restart() -> None:
         {
             "api_format",
             "prompt_cache",
+            "prompt_cache_ttl",
             "presets",
             "default_preset_id",
             "session_preset_overrides",

@@ -286,22 +286,28 @@ _MIGRATIONS: tuple[str, ...] = (
     CREATE INDEX IF NOT EXISTS idx_model_usage_hourly_session_bucket
         ON model_usage_hourly(session_key, hour_bucket);
     """,
+    """
+    ALTER TABLE model_usage_hourly
+        ADD COLUMN cache_creation_tokens INTEGER NOT NULL DEFAULT 0;
+    """,
 )
 
 _UPSERT_USAGE_SQL = """
 INSERT INTO model_usage_hourly (
     hour_bucket, kind, scene, model, persona_id, session_key,
     request_count, error_count, local_cache_hits,
-    input_tokens, cached_tokens, output_tokens, reasoning_tokens,
+    input_tokens, cached_tokens, cache_creation_tokens,
+    output_tokens, reasoning_tokens,
     total_latency_ms, updated_at
 )
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(hour_bucket, kind, scene, model, persona_id, session_key) DO UPDATE SET
     request_count = request_count + excluded.request_count,
     error_count = error_count + excluded.error_count,
     local_cache_hits = local_cache_hits + excluded.local_cache_hits,
     input_tokens = input_tokens + excluded.input_tokens,
     cached_tokens = cached_tokens + excluded.cached_tokens,
+    cache_creation_tokens = cache_creation_tokens + excluded.cache_creation_tokens,
     output_tokens = output_tokens + excluded.output_tokens,
     reasoning_tokens = reasoning_tokens + excluded.reasoning_tokens,
     total_latency_ms = total_latency_ms + excluded.total_latency_ms,
@@ -326,6 +332,7 @@ class UsageRecord:
     timestamp: float | None = None
     persona_id: str = ""
     session_key: str = ""
+    cache_creation_tokens: int = 0
 
 
 UsageCallback = Callable[[UsageRecord], Awaitable[None] | None]
@@ -380,6 +387,7 @@ def _new_bucket() -> dict[str, Any]:
         "local_cache_hits": 0,
         "input_tokens": 0,
         "cached_tokens": 0,
+        "cache_creation_tokens": 0,
         "output_tokens": 0,
         "reasoning_tokens": 0,
         "total_latency_ms": 0.0,
@@ -393,6 +401,7 @@ def _accumulate_bucket(target: dict[str, Any], row: Any) -> None:
         "local_cache_hits",
         "input_tokens",
         "cached_tokens",
+        "cache_creation_tokens",
         "output_tokens",
         "reasoning_tokens",
     ):
@@ -405,6 +414,7 @@ def _finalize_metrics(bucket: dict[str, Any]) -> dict[str, Any]:
     err = int(bucket["error_count"])
     inp = int(bucket["input_tokens"])
     cached = min(inp, max(0, int(bucket["cached_tokens"])))
+    cache_creation = max(0, int(bucket["cache_creation_tokens"]))
     uncached = max(0, inp - cached)
     effective_inp = round(uncached + cached * 0.1)
     out = int(bucket["output_tokens"])
@@ -415,6 +425,7 @@ def _finalize_metrics(bucket: dict[str, Any]) -> dict[str, Any]:
         "local_cache_hits": int(bucket["local_cache_hits"]),
         "input_tokens": inp,
         "cached_tokens": cached,
+        "cache_creation_tokens": cache_creation,
         "uncached_input_tokens": uncached,
         "effective_input_tokens": effective_inp,
         "cache_savings_ratio": round(max(0.0, (inp - effective_inp) / inp), 4)
@@ -461,6 +472,7 @@ def _finalize_series_point(
         "local_cache_hits": int(bucket["local_cache_hits"]),
         "input_tokens": inp,
         "cached_tokens": cached,
+        "cache_creation_tokens": max(0, int(bucket["cache_creation_tokens"])),
         "uncached_input_tokens": max(0, inp - cached),
         "output_tokens": out,
         "reasoning_tokens": int(bucket["reasoning_tokens"]),
@@ -511,12 +523,14 @@ class UsageStore:
                 0,
                 0,
                 0,
+                0,
                 0.0,
                 ts,
             )
         else:
             in_tok = _non_neg_int(rec.input_tokens)
             cached_tok = _non_neg_int(rec.cached_tokens)
+            cache_creation_tok = _non_neg_int(rec.cache_creation_tokens)
             if cached_tok > in_tok:
                 in_tok = in_tok + cached_tok
             params = (
@@ -531,6 +545,7 @@ class UsageStore:
                 0,
                 in_tok,
                 min(in_tok, cached_tok),
+                cache_creation_tok,
                 _non_neg_int(rec.output_tokens),
                 _non_neg_int(rec.reasoning_tokens),
                 _non_neg_float(rec.latency_ms),
@@ -619,10 +634,20 @@ class UsageStore:
             params.extend([(from_ts // 3600) * 3600, to_hour_bucket])
 
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        table_cols = {
+            str(r["name"])
+            for r in await self._db.fetchall("PRAGMA table_info(model_usage_hourly)")
+        }
+        cache_creation_expr = (
+            "cache_creation_tokens"
+            if "cache_creation_tokens" in table_cols
+            else "0 AS cache_creation_tokens"
+        )
         rows = await self._db.fetchall(
             "SELECT hour_bucket, kind, scene, model, persona_id, session_key, "
             "request_count, error_count, local_cache_hits, input_tokens, "
-            "cached_tokens, output_tokens, reasoning_tokens, total_latency_ms "
+            f"cached_tokens, {cache_creation_expr}, output_tokens, "
+            "reasoning_tokens, total_latency_ms "
             f"FROM model_usage_hourly {where_sql} ORDER BY hour_bucket ASC",
             params,
         )
@@ -907,6 +932,9 @@ class UsageStore:
                     "hour": hour,
                     "input_tokens": inp,
                     "cached_tokens": cached,
+                    "cache_creation_tokens": max(
+                        0, int(h_acc["cache_creation_tokens"])
+                    ),
                     "output_tokens": out,
                     "total_tokens": inp + out,
                     "request_count": int(h_acc["request_count"]),

@@ -118,6 +118,7 @@ class TokenUsage:
     input_cached: int = 0
     output: int = 0
     reasoning: int = 0
+    cache_creation: int = 0
 
     @property
     def total_input(self) -> int:
@@ -137,6 +138,7 @@ class TokenUsage:
             input_cached=self.input_cached + other.input_cached,
             output=self.output + other.output,
             reasoning=self.reasoning + other.reasoning,
+            cache_creation=self.cache_creation + other.cache_creation,
         )
 
 
@@ -422,6 +424,7 @@ def _extract_usage(usage: Any) -> TokenUsage:
         input_cached=parsed.cached_tokens,
         output=parsed.output_tokens,
         reasoning=parsed.reasoning_tokens,
+        cache_creation=parsed.cache_creation_tokens,
     )
 
 
@@ -951,6 +954,7 @@ class LLMClient:
                         reasoning_effort=effort_value,
                         extra_body=self._config.extra_body,
                         prompt_cache=self._config.prompt_cache,
+                        prompt_cache_ttl=self._config.prompt_cache_ttl,
                         disable_thinking=self._anthropic_thinking_unsupported,
                     )
                     tr = await transport.post_json(
@@ -1010,6 +1014,7 @@ class LLMClient:
                             reasoning_effort=effort_value,
                             extra_body=self._config.extra_body,
                             prompt_cache=self._config.prompt_cache,
+                            prompt_cache_ttl=self._config.prompt_cache_ttl,
                             disable_thinking=True,
                         )
                         tr = await transport.post_json(
@@ -1062,6 +1067,7 @@ class LLMClient:
                         input_cached=parsed.usage.cached_tokens,
                         output=parsed.usage.output_tokens,
                         reasoning=parsed.usage.reasoning_tokens,
+                        cache_creation=parsed.usage.cache_creation_tokens,
                     )
                     resp = LLMResponse(
                         content=content,
@@ -1088,6 +1094,7 @@ class LLMClient:
                             output_tokens=resp.usage.output,
                             reasoning_tokens=resp.usage.reasoning,
                             latency_ms=latency_ms,
+                            cache_creation_tokens=resp.usage.cache_creation,
                         ),
                     )
                     return resp
@@ -1217,6 +1224,7 @@ class LLMClient:
                             output_tokens=resp.usage.output,
                             reasoning_tokens=resp.usage.reasoning,
                             latency_ms=latency_ms,
+                            cache_creation_tokens=resp.usage.cache_creation,
                         ),
                     )
                     tc_list = (
@@ -1250,6 +1258,7 @@ class LLMClient:
                             resp.usage.output,
                             resp.usage.reasoning,
                             resp.usage.total,
+                            resp.usage.cache_creation,
                         ),
                         response_obj=completion,
                         reasoning_content=resp.reasoning_content or "",
@@ -1514,6 +1523,7 @@ def _llm_config_signature(cfg: LLMConfig) -> tuple[Any, ...]:
         cfg.base_url.strip(),
         cfg.api_format,
         bool(cfg.prompt_cache),
+        cfg.prompt_cache_ttl,
         cfg.api_key,
         cfg.model.strip(),
         cfg.fallback_model.strip(),
