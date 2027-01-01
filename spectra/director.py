@@ -228,8 +228,20 @@ def _as_int(v: Any) -> int | None:
         return None
     if isinstance(v, int):
         return v
-    s = str(v).strip() if isinstance(v, str) else ""
-    return int(s) if s and s.lstrip("-").isdigit() else None
+    if not isinstance(v, str):
+        return None
+    s = v.strip()
+    if s.startswith("#"):
+        s = s[1:].strip()
+    if not s:
+        return None
+    body = s[1:] if s.startswith(("-", "+")) else s
+    if not (body and body.isascii() and body.isdigit()):
+        return None
+    try:
+        return int(s)
+    except ValueError:
+        return None
 
 
 def _as_str(v: Any) -> str | None:

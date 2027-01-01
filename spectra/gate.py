@@ -941,6 +941,10 @@ class EntryGate:
                     return True
         return False
 
+    def is_proactive_shadow(self) -> bool:
+        """Return True when group proactive mode is ``shadow``."""
+        return self._config.gate.proactive_mode == "shadow"
+
     def _check_static_initiation_block(self, group_id: str) -> str | None:
         """Side-effect-free check for static/config-level initiation blocks."""
         gate_cfg = self._config.gate
@@ -1176,33 +1180,59 @@ class EntryGate:
         self,
         mapping: Mapping[str, Sequence[float]],
         *,
+        reply_timestamps: Mapping[str, Sequence[float]] | None = None,
         wall_now: float | None = None,
     ) -> None:
-        """Hydrate per-group hourly reply deques from persisted timestamps."""
+        """Hydrate per-group hourly proactive and density-window deques."""
         mono_now = self._clock()
         auto_wall_now: float | None = None
+
+        def _to_mono_age(raw_ts: float) -> tuple[float, float]:
+            nonlocal auto_wall_now
+            ts = float(raw_ts)
+            if wall_now is not None:
+                ref_now = float(wall_now)
+            elif self._clock is time.monotonic and ts > mono_now + _HOUR_SECONDS:
+                if auto_wall_now is None:
+                    auto_wall_now = time.time()
+                ref_now = auto_wall_now
+            else:
+                ref_now = mono_now
+            age = ref_now - ts
+            return age, mono_now - max(0.0, age)
+
         for raw_gid, raw_timestamps in mapping.items():
             gid = str(raw_gid).strip()
             if not gid:
                 continue
             valid: list[float] = []
             for raw_ts in raw_timestamps:
-                ts = float(raw_ts)
-                if wall_now is not None:
-                    ref_now = float(wall_now)
-                elif self._clock is time.monotonic and ts > mono_now + _HOUR_SECONDS:
-                    if auto_wall_now is None:
-                        auto_wall_now = time.time()
-                    ref_now = auto_wall_now
-                else:
-                    ref_now = mono_now
-                age = ref_now - ts
+                age, mapped_ts = _to_mono_age(raw_ts)
                 if age < _HOUR_SECONDS:
-                    valid.append(mono_now - max(0.0, age))
+                    valid.append(mapped_ts)
             if valid:
                 valid.sort()
                 self._proactive_timestamps[gid] = deque(valid)
                 self._last_proactive_at[gid] = valid[-1]
+
+        density_window = float(self._config.gate.density_window_sec)
+        if density_window > 0.0:
+            reply_source = reply_timestamps if reply_timestamps is not None else mapping
+            for raw_gid, raw_timestamps in reply_source.items():
+                gid = str(raw_gid).strip()
+                if not gid:
+                    continue
+                valid_density: list[float] = []
+                for raw_ts in raw_timestamps:
+                    age, mapped_ts = _to_mono_age(raw_ts)
+                    if age < density_window:
+                        valid_density.append(mapped_ts)
+                if valid_density:
+                    valid_density.sort()
+                    self._bot_reply_timestamps[gid] = deque(valid_density)
+                    prev_last = self._last_bot_reply_at.get(gid)
+                    if prev_last is None or valid_density[-1] > prev_last:
+                        self._last_bot_reply_at[gid] = valid_density[-1]
 
     def record_group_reply(
         self,

@@ -33,7 +33,8 @@ from tenacity.wait import wait_base
 from spectra.anthropic_messages import (
     ANTHROPIC_API_VERSION,
     build_anthropic_request,
-    is_anthropic_error_body,
+    is_retryable_anthropic_error,
+    is_temperature_unsupported_error,
     is_thinking_unsupported_error,
     parse_anthropic_response,
     parse_anthropic_usage,
@@ -663,6 +664,12 @@ def _is_retryable_error(error: BaseException) -> bool:
     ):
         return True
 
+    if isinstance(error, AnthropicHTTPError) and (
+        error.error_code == "anthropic_error"
+        and is_retryable_anthropic_error(error.error_body)
+    ):
+        return True
+
     status_code = _get_status_code(error)
     if status_code is not None:
         return status_code in REQUEST_RETRY_STATUS_CODES or 500 <= status_code <= 599
@@ -790,7 +797,8 @@ class LLMClient:
         self._owns_client = openai_client is None
         self._http_transport = http_transport
         self._owns_transport = http_transport is None
-        self._anthropic_thinking_unsupported = False
+        self._anthropic_thinking_unsupported_models: set[str] = set()
+        self._anthropic_temperature_unsupported_models: set[str] = set()
         self._closed = False
         self._usage_callback = usage_callback
         self._retry_wait = retry_wait or wait_exponential(
@@ -802,6 +810,11 @@ class LLMClient:
     def set_usage_callback(self, callback: UsageCallback | None) -> None:
         """Attach or replace the model usage telemetry callback."""
         self._usage_callback = callback
+
+    def reset_anthropic_compat_caches(self) -> None:
+        """Clear per-model Anthropic thinking/temperature fallback caches."""
+        self._anthropic_thinking_unsupported_models.clear()
+        self._anthropic_temperature_unsupported_models.clear()
 
     @property
     def config(self) -> LLMConfig:
@@ -909,6 +922,7 @@ class LLMClient:
         sanitized_messages: list[dict[str, Any]],
         *,
         effort_value: str,
+        effort_overridden: bool = False,
         tools: Sequence[ToolSpec],
         scene: str = "llm",
         role_label: str = "",
@@ -932,6 +946,7 @@ class LLMClient:
         transport = self._get_http_transport()
         secrets = (self._config.api_key,) if self._config.api_key.strip() else ()
         eff_role = role_label or scene
+        model_key = model.strip()
 
         retrying = AsyncRetrying(
             retry=retry_if_exception(_is_retryable_error),
@@ -945,6 +960,12 @@ class LLMClient:
         try:
             async for attempt in retrying:
                 with attempt:
+                    disable_thinking = (
+                        model_key in self._anthropic_thinking_unsupported_models
+                    )
+                    disable_temperature = (
+                        model_key in self._anthropic_temperature_unsupported_models
+                    )
                     payload = build_anthropic_request(
                         model=model,
                         messages=sanitized_messages,
@@ -952,10 +973,12 @@ class LLMClient:
                         max_tokens=resolved_max_tokens,
                         temperature=resolved_temperature,
                         reasoning_effort=effort_value,
+                        reasoning_effort_overridden=effort_overridden,
                         extra_body=self._config.extra_body,
                         prompt_cache=self._config.prompt_cache,
                         prompt_cache_ttl=self._config.prompt_cache_ttl,
-                        disable_thinking=self._anthropic_thinking_unsupported,
+                        disable_thinking=disable_thinking,
+                        disable_temperature=disable_temperature,
                     )
                     tr = await transport.post_json(
                         endpoint_url,
@@ -980,31 +1003,40 @@ class LLMClient:
                             "reasoning",
                         )
                     )
-                    should_strip_thinking = (
+                    thinking_rejected = (
                         not tr.ok
-                        and not self._anthropic_thinking_unsupported
-                        and (
-                            (
-                                has_thinking_param
-                                and is_thinking_unsupported_error(
-                                    tr.http_status, tr.error_body
-                                )
-                            )
-                            or (
-                                not has_thinking_param
-                                and "temperature" in payload
-                                and tr.http_status == 400
-                                and "temperature" in (tr.error_body or "").lower()
-                            )
+                        and not disable_thinking
+                        and has_thinking_param
+                        and is_thinking_unsupported_error(tr.http_status, tr.error_body)
+                    )
+                    temp_rejected = (
+                        not tr.ok
+                        and not disable_temperature
+                        and "temperature" in payload
+                        and is_temperature_unsupported_error(
+                            tr.http_status, tr.error_body
                         )
                     )
-                    if should_strip_thinking:
+                    if thinking_rejected or temp_rejected:
+                        if thinking_rejected:
+                            self._anthropic_thinking_unsupported_models.add(model_key)
+                        if temp_rejected:
+                            self._anthropic_temperature_unsupported_models.add(
+                                model_key
+                            )
                         logger.warning(
-                            "Anthropic endpoint rejected thinking/temperature params "
+                            "Anthropic endpoint rejected %s params "
                             "(model=%r, status=400); retrying once without them.",
+                            "+".join(
+                                name
+                                for name, hit in (
+                                    ("thinking", thinking_rejected),
+                                    ("temperature", temp_rejected),
+                                )
+                                if hit
+                            ),
                             model,
                         )
-                        self._anthropic_thinking_unsupported = True
                         fallback_payload = build_anthropic_request(
                             model=model,
                             messages=sanitized_messages,
@@ -1012,10 +1044,17 @@ class LLMClient:
                             max_tokens=resolved_max_tokens,
                             temperature=resolved_temperature,
                             reasoning_effort=effort_value,
+                            reasoning_effort_overridden=effort_overridden,
                             extra_body=self._config.extra_body,
                             prompt_cache=self._config.prompt_cache,
                             prompt_cache_ttl=self._config.prompt_cache_ttl,
-                            disable_thinking=True,
+                            disable_thinking=(
+                                model_key in self._anthropic_thinking_unsupported_models
+                            ),
+                            disable_temperature=(
+                                model_key
+                                in self._anthropic_temperature_unsupported_models
+                            ),
                         )
                         tr = await transport.post_json(
                             endpoint_url,
@@ -1048,14 +1087,6 @@ class LLMClient:
                         )
 
                     data = tr.data or {}
-                    is_err, err_msg = is_anthropic_error_body(data)
-                    if is_err:
-                        raise AnthropicHTTPError(
-                            status_code=tr.http_status or 200,
-                            error_body=err_msg,
-                            error_code="anthropic_error",
-                        )
-
                     parsed = parse_anthropic_response(data, requested_model=model)
                     content = (
                         clean_assistant_text(parsed.content) if parsed.content else ""
@@ -1123,6 +1154,7 @@ class LLMClient:
         sanitized_messages: list[dict[str, Any]],
         *,
         effort_value: str,
+        effort_overridden: bool = False,
         tools: Sequence[ToolSpec],
         session_key: str | None = None,
         scene: str = "llm",
@@ -1136,6 +1168,7 @@ class LLMClient:
                 model,
                 sanitized_messages,
                 effort_value=effort_value,
+                effort_overridden=effort_overridden,
                 tools=tools,
                 scene=scene,
                 role_label=role_label,
@@ -1335,6 +1368,7 @@ class LLMClient:
             Exception: Propagates the final API/transport error after retries
                 (and fallback, if configured).
         """
+        effort_overridden = reasoning_effort_override is not None
         effort_value = (
             reasoning_effort_override.strip()
             if reasoning_effort_override is not None
@@ -1363,6 +1397,7 @@ class LLMClient:
                 primary_model,
                 sanitized_messages,
                 effort_value=effort_value,
+                effort_overridden=effort_overridden,
                 tools=tools,
                 session_key=session_key,
                 scene=resolved_scene,
@@ -1390,6 +1425,7 @@ class LLMClient:
                     fallback_model,
                     sanitized_messages,
                     effort_value=effort_value,
+                    effort_overridden=effort_overridden,
                     tools=tools,
                     session_key=session_key,
                     scene=resolved_scene,
@@ -1414,6 +1450,7 @@ class LLMClient:
                     fallback_model,
                     sanitized_messages,
                     effort_value=effort_value,
+                    effort_overridden=effort_overridden,
                     tools=tools,
                     session_key=session_key,
                     scene=resolved_scene,
@@ -1594,6 +1631,8 @@ class LLMClientPool:
     async def update_config(self, new_llm_cfg: LLMConfig) -> None:
         """Hot-reload the LLM config and close cached clients no longer referenced."""
         self._config = new_llm_cfg
+        if hasattr(self._base_client, "reset_anthropic_compat_caches"):
+            self._base_client.reset_anthropic_compat_caches()
         active_sigs: set[tuple[Any, ...]] = set()
         for pid in new_llm_cfg.presets:
             _, resolved_cfg = new_llm_cfg.resolve_preset_by_id(pid)
@@ -1609,6 +1648,9 @@ class LLMClientPool:
                         "Failed to close stale preset LLMClient during hot reload.",
                         exc_info=True,
                     )
+        for client in self._clients.values():
+            if hasattr(client, "reset_anthropic_compat_caches"):
+                client.reset_anthropic_compat_caches()
 
     async def close(self) -> None:
         """Close all pool-owned preset clients without closing ``base_client``."""

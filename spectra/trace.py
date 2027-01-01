@@ -42,6 +42,7 @@ TRACE_REASON_LABELS: dict[str, str] = {
     "filtered_dropped_target": "同目标近期已弃权/拦截跳过",
     "filtered_drop_backoff": "主动插话连续弃权/拦截退避中",
     "skipped_low_signal": "低信号直跳",
+    "shadow_mode": "影子模式仅评估不发送",
     "cancelled_critic": "品控闸拦截",
     "cancelled_group_muted": "禁言中止",
 }

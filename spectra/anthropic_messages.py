@@ -33,7 +33,16 @@ _THINKING_UNSUPPORTED_KEYWORDS: tuple[str, ...] = (
     "thinking",
     "budget",
     "effort",
-    "temperature",
+)
+
+_TEMPERATURE_UNSUPPORTED_KEYWORDS: tuple[str, ...] = ("temperature",)
+
+_RETRYABLE_ANTHROPIC_ERROR_TYPES: frozenset[str] = frozenset(
+    {
+        "overloaded_error",
+        "rate_limit_error",
+        "api_error",
+    }
 )
 
 _STOP_REASON_MAP: dict[str, str] = {
@@ -105,6 +114,25 @@ def is_thinking_unsupported_error(status_code: int | None, error_body: str) -> b
         return False
     low = (error_body or "").lower()
     return any(kw in low for kw in _THINKING_UNSUPPORTED_KEYWORDS)
+
+
+def is_temperature_unsupported_error(status_code: int | None, error_body: str) -> bool:
+    """Return True if an HTTP 400 error indicates unsupported temperature param."""
+    if status_code != 400:
+        return False
+    low = (error_body or "").lower()
+    return any(kw in low for kw in _TEMPERATURE_UNSUPPORTED_KEYWORDS)
+
+
+def is_retryable_anthropic_error(error_body: str) -> bool:
+    """Return True if an Anthropic error body represents a transient server error."""
+    low = (error_body or "").strip().lower()
+    if not low:
+        return False
+    head = low.split(":", 1)[0].strip()
+    if head in _RETRYABLE_ANTHROPIC_ERROR_TYPES:
+        return True
+    return any(err_type in low for err_type in _RETRYABLE_ANTHROPIC_ERROR_TYPES)
 
 
 def _convert_tool_spec(tool: Any) -> dict[str, Any]:
@@ -264,13 +292,14 @@ def _convert_assistant_blocks(
     msg: Mapping[str, Any],
     *,
     has_tools: bool,
+    disable_thinking: bool = False,
 ) -> list[dict[str, Any]]:
     """Convert an assistant message into Anthropic content blocks.
 
     When ``_anthropic_content`` is present, preserves ``thinking`` and
     ``redacted_thinking`` blocks verbatim (including ``signature`` even when
-    ``thinking == ""``) and filters ``tool_use`` blocks against surviving
-    ``tool_calls`` IDs.
+    ``thinking == ""``) unless ``disable_thinking=True``, and filters
+    ``tool_use`` blocks against surviving ``tool_calls`` IDs.
     """
     raw_tool_calls = msg.get("tool_calls")
     allowed_tool_ids: set[str] | None = None
@@ -292,8 +321,9 @@ def _convert_assistant_blocks(
             block = copy.deepcopy(dict(raw_block))
             btype = block.get("type")
             if btype in ("thinking", "redacted_thinking"):
-                # Never drop thinking blocks; preserve signature verbatim.
-                blocks.append(block)
+                if not disable_thinking:
+                    # Preserve thinking blocks & signature verbatim when enabled.
+                    blocks.append(block)
             elif btype == "text":
                 text = block.get("text")
                 if isinstance(text, str) and text:
@@ -330,7 +360,8 @@ def _convert_assistant_blocks(
             if isinstance(item, Mapping):
                 btype = item.get("type")
                 if btype in ("thinking", "redacted_thinking"):
-                    blocks.append(copy.deepcopy(dict(item)))
+                    if not disable_thinking:
+                        blocks.append(copy.deepcopy(dict(item)))
                 elif btype == "text":
                     text = item.get("text")
                     if isinstance(text, str) and text:
@@ -447,10 +478,12 @@ def build_anthropic_request(
     max_tokens: int | None = None,
     temperature: float | None = None,
     reasoning_effort: str = "",
+    reasoning_effort_overridden: bool = False,
     extra_body: Mapping[str, Any] | None = None,
     prompt_cache: bool = True,
     prompt_cache_ttl: str = "5m",
     disable_thinking: bool = False,
+    disable_temperature: bool = False,
 ) -> dict[str, Any]:
     """Build a strict Anthropic ``/v1/messages`` JSON request payload."""
     anthropic_tools = [_convert_tool_spec(t) for t in tools]
@@ -503,7 +536,11 @@ def build_anthropic_request(
                     )
                 )
         elif role == "assistant":
-            blocks = _convert_assistant_blocks(msg, has_tools=has_tools)
+            blocks = _convert_assistant_blocks(
+                msg,
+                has_tools=has_tools,
+                disable_thinking=disable_thinking,
+            )
             if blocks:
                 converted.append(("assistant", blocks))
         else:
@@ -566,21 +603,29 @@ def build_anthropic_request(
         if k not in ("model", "messages"):
             payload[k] = v
 
+    effort_norm = (reasoning_effort or "").strip().lower()
     if disable_thinking:
         for key in (
             "thinking",
             "output_config",
             "reasoning_effort",
             "reasoning",
-            "temperature",
         ):
             payload.pop(key, None)
+    elif reasoning_effort_overridden and effort_norm in ("none", "minimal"):
+        for key in (
+            "thinking",
+            "output_config",
+            "reasoning_effort",
+            "reasoning",
+        ):
+            payload.pop(key, None)
+        payload["max_tokens"] = reply_max_tokens
     else:
         user_explicit_thinking = (
             "thinking" in user_extra or "output_config" in user_extra
         )
         if not user_explicit_thinking:
-            effort_norm = (reasoning_effort or "").strip().lower()
             if effort_norm in ("none", "minimal"):
                 payload["thinking"] = {"type": "disabled"}
             elif effort_norm in _EFFORT_BUDGET_TOKENS:
@@ -595,16 +640,22 @@ def build_anthropic_request(
                     payload["tool_choice"] = {"type": "auto"}
         else:
             thinking_cfg = payload.get("thinking")
-            if (
-                isinstance(thinking_cfg, Mapping)
-                and thinking_cfg.get("type") == "enabled"
-            ):
-                budget = _non_neg_int(thinking_cfg.get("budget_tokens"))
-                if budget > 0 and int(payload["max_tokens"]) <= budget:
-                    payload["max_tokens"] = reply_max_tokens + budget
+            thinking_type = (
+                str(thinking_cfg.get("type") or "").strip().lower()
+                if isinstance(thinking_cfg, Mapping)
+                else ""
+            )
+            if thinking_type and thinking_type != "disabled":
+                if thinking_type == "enabled":
+                    budget = _non_neg_int(thinking_cfg.get("budget_tokens"))
+                    if budget > 0 and int(payload["max_tokens"]) <= budget:
+                        payload["max_tokens"] = reply_max_tokens + budget
                 payload.pop("temperature", None)
                 if anthropic_tools:
                     payload["tool_choice"] = {"type": "auto"}
+
+    if disable_temperature:
+        payload.pop("temperature", None)
 
     return payload
 

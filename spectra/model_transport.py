@@ -1078,6 +1078,29 @@ class ModelHttpTransport:
                     and policy.is_status_retryable(resp.status_code),
                     raw_text=resp.text,
                 )
+            if protocol == "anthropic_messages" and max_attempts > 1:
+                try:
+                    probe = resp.json()
+                except Exception:
+                    probe = None
+                if isinstance(probe, Mapping) and probe.get("type") == "error":
+                    err_obj = probe.get("error")
+                    if isinstance(err_obj, Mapping):
+                        et = str(err_obj.get("type") or "error").strip()
+                        em = str(err_obj.get("message") or "")
+                        err_msg = f"{et}: {em}" if em else et
+                    else:
+                        et = "error"
+                        err_msg = resp.text
+                    raise _TransportFailure(
+                        "http_error",
+                        resp.status_code,
+                        "anthropic_error",
+                        sanitize_error_body(err_msg, secrets=eff_secrets),
+                        retryable=et.lower()
+                        in {"overloaded_error", "rate_limit_error", "api_error"},
+                        raw_text=resp.text,
+                    )
             return resp
 
         response: httpx.Response | None = None

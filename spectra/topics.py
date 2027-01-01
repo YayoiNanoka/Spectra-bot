@@ -146,8 +146,20 @@ def _opt_int(raw: Any) -> int | None:
         return None
     if isinstance(raw, int):
         return raw
-    s = str(raw).strip()
-    return int(s) if s and s.lstrip("-").isdigit() else None
+    if not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if s.startswith("#"):
+        s = s[1:].strip()
+    if not s:
+        return None
+    body = s[1:] if s.startswith(("-", "+")) else s
+    if not (body and body.isascii() and body.isdigit()):
+        return None
+    try:
+        return int(s)
+    except ValueError:
+        return None
 
 
 def _field(obj: Any, name: str, default: Any = None) -> Any:
